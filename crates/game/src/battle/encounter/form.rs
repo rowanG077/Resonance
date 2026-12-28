@@ -216,10 +216,7 @@ mod tests {
             },
         ));
         assert!(apply_attack(&mut attack.clone(), None, Some((SCENE, &portrait(5)))).is_err());
-        let guard = Guard::Profile {
-            idle: None,
-            events: vec![AttackEvent::SpecialGuard, AttackEvent::sound(None)],
-        };
+        let guard = Guard::Profile(vec![AttackEvent::SpecialGuard, AttackEvent::sound(None)]);
         apply_attack(&mut attack, Some(&guard), Some((SCENE, &portrait(4))))?;
         let [(0, AttackEvent::ChooseLucky { variants, .. })] = attack.events.as_slice() else {
             panic!("the entry must remain a single choice")

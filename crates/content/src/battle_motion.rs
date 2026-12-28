@@ -46,6 +46,15 @@ fn parse(name: &str) -> Option<u16> {
         .or_else(|| name.strip_prefix("slot-")?.parse().ok())
 }
 
+/// Use the same slot spelling in an action's local motion map and its poses.
+pub fn slot(label: &str) -> anyhow::Result<u16> {
+    parse(label)
+        .filter(|&slot| name(slot) == label)
+        .ok_or_else(|| {
+            anyhow::anyhow!("expected a motion role or canonical slot name, got {label}")
+        })
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(transparent)]
 struct Selector(#[serde(with = "self")] u16);

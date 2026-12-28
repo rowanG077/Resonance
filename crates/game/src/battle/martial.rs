@@ -2,7 +2,7 @@
 #[cfg(all(test, feature = "test-support"))]
 use super::party::Character;
 use super::{ActionDefinition, projectile::stationary_contact, voice::Sound};
-use resonance_battle::{AttackEvent, AttackPose, PreparedAttack};
+use resonance_battle::{AttackEvent, PreparedAttack};
 /// An explicit notice schedule replaces the ordinary arte name at startup.
 pub(super) fn default_notice(events: &mut Vec<(u16, AttackEvent)>) {
     if !events.iter().any(|(_, event)| {
@@ -43,6 +43,8 @@ pub(super) struct Technique<'a> {
     pub(super) alternates:
         &'a std::collections::BTreeMap<u8, resonance_content::battle_martial::Attack>,
     pub(super) catalogue: u16,
+    pub(super) recovery_clip: u16,
+    pub(super) motions: &'a std::collections::BTreeMap<u16, u16>,
 }
 
 impl Technique<'_> {
@@ -60,11 +62,4 @@ fn attack_definition(attack: PreparedAttack, tp_cost: u16) -> ActionDefinition {
         tp_cost,
         execution: super::ActionExecution::Attack(attack),
     }
-}
-
-fn recovery_pose(attack: &PreparedAttack) -> Option<AttackPose> {
-    attack.events.iter().find_map(|(at, event)| match event {
-        AttackEvent::Pose(pose) if *at == attack.end_at => Some(*pose),
-        _ => None,
-    })
 }

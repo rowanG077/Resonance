@@ -203,9 +203,6 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
             (Execution::Normal { .. } | Execution::Martial(_), Self::EmitProjectile { .. }) => {
                 bail!("normal and martial actions do not support emit_projectile")
             }
-            (Execution::Technique { .. }, Self::Throw { .. }) => {
-                bail!("technique tracks do not support throw")
-            }
             (
                 Execution::Enemy { .. },
                 Self::Pose(_)
@@ -292,11 +289,18 @@ impl Resource for Definition {
                 );
             }
         }
-        ensure!(
-            self.motions.is_empty()
-                || matches!(self.execution, Execution::Martial(_) | Execution::Spell(_)),
-            "model-slot tracks cannot use local motions"
-        );
+        match self.execution {
+            Execution::Technique { .. } => {
+                for name in self.motions.keys() {
+                    crate::battle_motion::slot(name)?;
+                }
+            }
+            Execution::Martial(_) | Execution::Spell(_) => {}
+            _ => ensure!(
+                self.motions.is_empty(),
+                "this action cannot use local motions"
+            ),
+        }
         let pose = |pose: &ActionPose<String>| -> Result<()> {
             ensure!(
                 self.motions.contains_key(&pose.clip),

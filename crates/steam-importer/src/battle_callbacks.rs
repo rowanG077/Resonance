@@ -118,7 +118,7 @@ pub(crate) fn attach(
     // A model-dependent sequence (Falcon's Crest) keeps its raw clocks
     // until playback. Otherwise apply blend holds once to every callback
     // event. The initial scene setup runs before the first pose blend.
-    if attack.pose_sequence.is_none() {
+    if !attack.blend_timing {
         let holds = pose_holds(bytes)?;
         let events = attack.events[first_event..].iter_mut().map(|(age, _)| age);
         let presentation = attack.presentation.iter_mut().flatten().map(|(age, _)| age);

@@ -848,6 +848,47 @@ pub struct Playback {
     pub repeat: bool,
 }
 
+impl Playback {
+    /// Predict a non-looping clip's completion with the same clock as Model.
+    /// The starting update retains its sample. Rate requests run before each step.
+    pub fn completion_tick(
+        self,
+        start: u16,
+        end: f32,
+        blend: u8,
+        controls: &[(u16, f32)],
+    ) -> Result<u16> {
+        ensure!(
+            !self.repeat && self.rate >= 0.,
+            "pose continuation requires a forward motion"
+        );
+        let mut clock = Clock::new(self, end, blend)?;
+        let mut changes = controls
+            .iter()
+            .skip_while(|(at, _)| *at <= start)
+            .peekable();
+        for at in start..u16::MAX {
+            let tick = at + 1;
+            while let Some(&(_, rate)) = changes.next_if(|(at, _)| *at == tick) {
+                ensure!(
+                    rate >= 0. && valid_animation_rate(rate),
+                    "invalid pose continuation rate"
+                );
+                clock.rate = rate;
+            }
+            ensure!(
+                clock.rate != 0. || changes.peek().is_some(),
+                "continued pose remains held"
+            );
+            clock.step();
+            if clock.finished {
+                return Ok(tick);
+            }
+        }
+        anyhow::bail!("pose continuation exceeds timeline limit")
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelMaterial {
     #[default]

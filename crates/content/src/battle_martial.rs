@@ -45,6 +45,34 @@ pub fn gameplay_tick(
         .context("martial gameplay timeline exceeds limit")
 }
 
+/// Import converts fixed tracks immediately. For clip-relative tracks this
+/// same conversion runs once when the acting model's clips are available.
+pub fn elapse_events(events: &mut [(u16, Event)], holds: &[(u16, u8)]) -> Result<()> {
+    let mut preceding_contacts = 0;
+    for (at, event) in events {
+        *at = match event {
+            Event::Contact(_) => {
+                let elapsed = gameplay_tick(*at, preceding_contacts, holds)?;
+                preceding_contacts = preceding_contacts
+                    .checked_add(1)
+                    .context("too many martial contacts")?;
+                elapsed
+            }
+            Event::Projectile { .. } | Event::EmitProjectile { .. } => {
+                gameplay_tick(*at, preceding_contacts, holds)?
+            }
+            Event::Forward(_) | Event::Vertical(_) | Event::Gravity(_) if *at == 0 => {
+                holds.first().map_or(0, |(_, blend)| u16::from(*blend))
+            }
+            Event::Pose(_) => pose_tick(*at, holds)?,
+            Event::AnimationRate(_) => animation_rate_tick(*at, holds)?,
+            _ if *at == 0 => 0,
+            _ => gameplay_tick(*at, 0, holds)?,
+        };
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(bound(deserialize = "E: Deserialize<'de>"), deny_unknown_fields)]
 pub struct Attack<E = Event> {
@@ -79,10 +107,11 @@ pub struct Attack<E = Event> {
     pub launches: Vec<Launch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shots: Option<Shots>,
-    /// Model-dependent pose completion is resolved once during action preparation.
-    /// These actions retain authored event, duration, and chaining timestamps.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pose_sequence: Option<Vec<PoseStep>>,
+    /// Only unconverted source clocks count blend holds against gameplay.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub blend_timing: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pose_sequence: Vec<PoseStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// This pose waits for the floor at the end of the track. Gravity changes live in events.
     pub finish_pose: Option<ActionPose>,
@@ -205,11 +234,12 @@ impl Attack {
         }
         if let Some(hammer) = &self.hammer {
             extra.push(Sound::Cue(hammer.impact_sound));
+            extra.extend(hammer.fallback.hit.sound.map(Sound::Cue));
             extra.extend(
                 hammer
-                    .hits
+                    .variants
                     .iter()
-                    .filter_map(|hit| hit.sound)
+                    .filter_map(|variant| variant.projectile.hit.sound)
                     .map(Sound::Cue),
             );
             if let HammerPattern::Ring { opening_hit, .. } = &hammer.pattern {
@@ -461,38 +491,57 @@ pub struct LuckyAlternate {
 
 /// Repeated hammer contacts share one template. Each pattern owns its motion.
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Hammer {
     pub pattern: HammerPattern,
     pub member: u16,
-    /// Plain, Ice, and Toss Hammer birth programs, in contact order.
-    pub birth_effects: [u8; 3],
-    /// Plain, Ice, and Toss Hammer contacts, in selection order.
-    pub hits: [crate::battle_action::ActionHit; 3],
+    pub fallback: HammerShot,
+    /// Try in order for each projectile, stopping at the first successful roll.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<ProjectileVariant>,
     pub impact_effect: u16,
     pub impact_sound: u16,
 }
 
-/// Repeated hammers roll separately for every projectile. A successful
-/// Toss Hammer roll preempts the elemental roll.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HammerShot {
+    pub birth_effect: u8,
+    pub hit: crate::battle_action::ActionHit,
+}
+
+#[derive(
+    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
+)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectileVariant<P = HammerShot> {
+    pub when: ProjectileCondition,
+    pub projectile: P,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct HammerOdds {
-    pub minimum_uses: u16,
-    pub toss_luck_divisor: u16,
-    pub ice_element: crate::menu_data::Element,
-    pub ice_one_in: u16,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProjectileCondition {
+    Luck {
+        minimum_uses: u16,
+        luck_divisor: std::num::NonZeroU16,
+    },
+    Element {
+        minimum_uses: u16,
+        element: crate::menu_data::Element,
+        one_in: std::num::NonZeroU16,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HammerPattern {
     Volley {
-        odds: HammerOdds,
         offset: [f32; 3],
         forward: f32,
         jitter: f32,
     },
     Ring {
-        odds: HammerOdds,
         count: u8,
         jitter_range: u16,
         offset: [f32; 3],
@@ -606,10 +655,15 @@ mod tests {
                 [0,{"weighted_voice":{"sounds":[null,{"stream":17}],"first_chance":25}}],
                 [1,{"projectile":{"member":0,"hit":hit(2),"feedback":{"effect":0,"sound":3,"on_guard":false}}}]],
             "callback_hits":{"0":hit(4),"1":hit(5)},
-            "hammer":{"member":7,"birth_effects":[15,16,17],
-                "pattern":{"kind":"volley","offset":[0,0,0],"forward":1,"jitter":1,
-                    "odds":{"minimum_uses":200,"toss_luck_divisor":8,"ice_element":"ice","ice_one_in":4}},
-                "hits":[hit(6),hit(7),hit(8)],"impact_effect":0,"impact_sound":9},
+            "hammer":{"member":7,
+                "pattern":{"kind":"volley","offset":[0,0,0],"forward":1,"jitter":1},
+                "fallback":{"birth_effect":15,"hit":hit(6)},
+                "variants":[
+                    {"when":{"kind":"luck","minimum_uses":200,"luck_divisor":8},
+                        "projectile":{"birth_effect":17,"hit":hit(8)}},
+                    {"when":{"kind":"element","minimum_uses":200,"element":"ice","one_in":4},
+                        "projectile":{"birth_effect":16,"hit":hit(7)}}],
+                "impact_effect":0,"impact_sound":9},
             "steal":{"attempt_at":0,"luck_divisor":10,"success_duration":10,
                 "success_voice":{"stream":18},"failure_voice":{"stream":19},
                 "success_events":[[0,{"sound":{"cue":10,"priority":2}}],[0,{"voice":{"stream":15}}]],
@@ -631,12 +685,6 @@ mod tests {
         attack.steal.as_mut().unwrap().bonus = None;
         assert!(!attack.sounds().any(|sound| sound == Sound::Cue(11)));
         attack.hammer.as_mut().unwrap().pattern = HammerPattern::Ring {
-            odds: HammerOdds {
-                minimum_uses: 200,
-                toss_luck_divisor: 16,
-                ice_element: crate::menu_data::Element::Ice,
-                ice_one_in: 4,
-            },
             count: 10,
             jitter_range: 50,
             offset: [0.; 3],

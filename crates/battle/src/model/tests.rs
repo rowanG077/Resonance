@@ -73,6 +73,18 @@ fn continued_pose_samples_rate_changes_before_advancing() -> Result<()> {
                   controls: &[(u16, f32)],
                   through: u16|
      -> Result<(Option<u16>, f32)> {
+        let actual: Vec<_> = controls
+            .iter()
+            .map(|(raw, rate)| (raw + 1, *rate))
+            .collect();
+        let predicted = Playback {
+            clip: 1,
+            frame: 0.,
+            rate,
+            repeat: false,
+        }
+        .completion_tick(start, end, 0, &actual)
+        .ok();
         let mut definition = (*definition()).clone();
         Arc::make_mut(definition.motions.get_mut(&1).unwrap()).duration_frames = end;
         let actor = actor();
@@ -96,9 +108,11 @@ fn continued_pose_samples_rate_changes_before_advancing() -> Result<()> {
             }
             model.step(&actor, true)?;
             if model.animation.clock.finished {
+                assert_eq!(predicted, Some(at));
                 return Ok((Some(at), model.shown.frame));
             }
         }
+        assert_eq!(predicted, None);
         Ok((None, model.shown.frame))
     };
     assert_eq!(sample(0, 1., 0.5, &[(1, 0.)], 10)?, (None, 0.5));

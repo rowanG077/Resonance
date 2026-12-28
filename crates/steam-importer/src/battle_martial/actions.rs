@@ -9,9 +9,10 @@ use resonance_content::{
     arte::elemental,
     battle_action::{ActionHit, HitElement},
     battle_martial::{
-        Attack, BurstProjectile, ChainDelay, ContactBurst, Hammer, HammerOdds, HammerPattern,
-        Launch, LuckyAlternate, PoseStart, PoseStep, ProjectileFeedback, Shockwave, ShotBurst,
-        Shots, Steal, StealBonus, StealBonusOdds, animation_rate_tick, gameplay_tick, pose_tick,
+        Attack, BurstProjectile, ChainDelay, ContactBurst, Hammer, HammerPattern, HammerShot,
+        Launch, LuckyAlternate, PoseStart, PoseStep, ProjectileCondition, ProjectileFeedback,
+        ProjectileVariant, Shockwave, ShotBurst, Shots, Steal, StealBonus, StealBonusOdds,
+        elapse_events, gameplay_tick,
     },
     battle_normal::Event,
     battle_projectile::{DamageKind, Effect, ProjectileOrigin},
@@ -603,30 +604,8 @@ fn attack(
         }
         gameplay_tick(at, 0, &holds)
     };
-    let mut preceding_contacts = 0;
-    for (at, event) in &mut events {
-        if !model_timing && matches!(event, Event::Contact(_) | Event::Projectile { .. }) {
-            *at = gameplay_tick(*at, preceding_contacts, &holds)?;
-            if matches!(event, Event::Contact(_)) {
-                preceding_contacts = preceding_contacts
-                    .checked_add(1)
-                    .context("too many martial contacts")?;
-            }
-            continue;
-        }
-        *at = if *at == 0
-            && matches!(
-                event,
-                Event::Forward(_) | Event::Vertical(_) | Event::Gravity(_)
-            ) {
-            holds.first().map_or(0, |(_, ticks)| u16::from(*ticks))
-        } else if !model_timing && matches!(event, Event::Pose(_)) {
-            pose_tick(*at, &holds)?
-        } else if !model_timing && matches!(event, Event::AnimationRate(_)) {
-            animation_rate_tick(*at, &holds)?
-        } else {
-            elapsed(*at)?
-        };
+    if !model_timing {
+        elapse_events(&mut events, &holds)?;
     }
     let opening_blend = events
         .iter()
@@ -693,7 +672,8 @@ fn attack(
         seal: None,
         shots: None,
         launches: launches(id, variant, tracks, source.image, holds)?,
-        pose_sequence,
+        blend_timing: model_timing,
+        pose_sequence: pose_sequence.unwrap_or_default(),
         finish_pose,
         landing: super::landing::read(source.image, id, tracks.member, variant)?,
         lucky_alternate: None,
@@ -1032,7 +1012,7 @@ fn hammer(
     ensure!(rules.len() == 3 * 28, "invalid hammer hit count");
     let impact_effect = u16::from(rules[22]);
     let impact_sound = half(rules, 16)?;
-    let hammer_hit = |index| -> Result<_> {
+    let shot = |index| -> Result<_> {
         let mut hit = hit_rule(rules, index, DamageKind::Slash, projectile[0x13])?;
         ensure!(
             hit.effect_on_guard
@@ -1044,24 +1024,18 @@ fn hammer(
         hit.effect_on_guard = false;
         hit.sound = None;
         hit.effect = None;
-        Ok(hit)
+        Ok(HammerShot {
+            birth_effect: birth.wrapping_add(index),
+            hit,
+        })
     };
     // A right shift converts luck into a percentage. Repeated launches also
     // test the held element and a random bit mask before choosing Ice Hammer.
     let image = source.image;
-    let divisor = |at| -> Result<u16> {
+    let divisor = |at| {
         1u16.checked_shl(image.byte(at)?.into())
+            .and_then(std::num::NonZeroU16::new)
             .context("invalid hammer luck shift")
-    };
-    let odds = |minimum, shift, element, mask| -> Result<HammerOdds> {
-        Ok(HammerOdds {
-            minimum_uses: half(image.slice(minimum, 2)?, 0)?,
-            toss_luck_divisor: divisor(shift)?,
-            ice_element: *resonance_content::menu_data::Element::ALL
-                .get(usize::from(image.byte(element)?.wrapping_sub(1)))
-                .context("invalid hammer element")?,
-            ice_one_in: u16::from(image.byte(mask)?) + 1,
-        })
     };
     if id == PowHammer {
         // Each single throw has its own track, with one fixed hit and release.
@@ -1076,7 +1050,7 @@ fn hammer(
                 .context("missing Ice Hammer variant")?;
             action.lucky_alternate = Some(LuckyAlternate {
                 minimum_uses: ice.uses,
-                luck_divisor: divisor(0x408417)?.try_into()?,
+                luck_divisor: divisor(0x408417)?,
                 alternate: toss,
             });
             0
@@ -1088,13 +1062,14 @@ fn hammer(
         };
         let mut definition =
             resonance_importer::battle_projectiles::scene_record(projectile, source.reset_scale)?;
-        definition.bindings.birth_effect.member = birth.wrapping_add(index);
+        let shot = shot(index)?;
+        definition.bindings.birth_effect.member = shot.birth_effect;
         let launch = action.launches.pop().context("missing Pow Hammer launch")?;
         action.events.push((
             launch.at,
             Event::EmitProjectile {
                 definition: Box::new(definition),
-                hit: hammer_hit(index)?,
+                hit: shot.hit,
                 feedback: Some(ProjectileFeedback {
                     effect: impact_effect,
                     sound: impact_sound,
@@ -1107,7 +1082,6 @@ fn hammer(
     }
     let pattern = match id {
         PowPowHammer => HammerPattern::Volley {
-            odds: odds(0x408648, 0x408668, 0x40869f, 0x4086a8)?,
             offset: [
                 0.,
                 source.image.float(0x72f8cc)?,
@@ -1119,7 +1093,6 @@ fn hammer(
         HammerRain => {
             let opening_member = source.projectile_member(0x408829)?;
             HammerPattern::Ring {
-                odds: odds(0x408883, 0x4088bb, 0x4088d8, 0x4088f6)?,
                 count: image.byte(0x408ac5)?,
                 jitter_range: half(image.slice(0x408a13, 2)?, 0)?,
                 offset: [0., image.float(0x88308c)?, image.float(0x8830b0)?],
@@ -1140,11 +1113,37 @@ fn hammer(
         }
         _ => unreachable!("hammer action ID"),
     };
+    let (minimum, shift, element, mask) = match id {
+        PowPowHammer => (0x408648, 0x408668, 0x40869f, 0x4086a8),
+        HammerRain => (0x408883, 0x4088bb, 0x4088d8, 0x4088f6),
+        _ => unreachable!("hammer action ID"),
+    };
+    let minimum_uses = half(image.slice(minimum, 2)?, 0)?;
+    let element = *resonance_content::menu_data::Element::ALL
+        .get(usize::from(image.byte(element)?.wrapping_sub(1)))
+        .context("invalid hammer element")?;
     action.hammer = Some(Hammer {
         pattern,
         member,
-        birth_effects: [birth, birth.wrapping_add(1), birth.wrapping_add(2)],
-        hits: [hammer_hit(0)?, hammer_hit(1)?, hammer_hit(2)?],
+        fallback: shot(0)?,
+        // Toss is tried before Ice, despite their reversed order in the hit table.
+        variants: vec![
+            ProjectileVariant {
+                when: ProjectileCondition::Luck {
+                    minimum_uses,
+                    luck_divisor: divisor(shift)?,
+                },
+                projectile: shot(2)?,
+            },
+            ProjectileVariant {
+                when: ProjectileCondition::Element {
+                    minimum_uses,
+                    element,
+                    one_in: (u16::from(image.byte(mask)?) + 1).try_into()?,
+                },
+                projectile: shot(1)?,
+            },
+        ],
         impact_effect,
         impact_sound,
     });

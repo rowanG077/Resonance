@@ -310,8 +310,9 @@ fn sounds(attack: &mut Attack) -> Result<()> {
     }
     if let Some(hammer) = &mut attack.hammer {
         hammer.impact_sound = audio_effects::id(hammer.impact_sound)?;
-        for hit in &mut hammer.hits {
-            hit_sound(hit)?;
+        hit_sound(&mut hammer.fallback.hit)?;
+        for variant in &mut hammer.variants {
+            hit_sound(&mut variant.projectile.hit)?;
         }
         if let HammerPattern::Ring { opening_hit, .. } = &mut hammer.pattern {
             hit_sound(opening_hit)?;

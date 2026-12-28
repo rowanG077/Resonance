@@ -181,6 +181,10 @@ impl Resources<'_> {
             let cost = u16::from(entry.rules.tp_cost);
             let core = u16::try_from(entries.resolve(key)?)?;
             let special_guard = guard == Some(key);
+            let guard_profile = member
+                .special_guard
+                .as_ref()
+                .filter(|profile| special_guard && &profile.arte == key);
             anyhow::ensure!(
                 !special_guard
                     || matches!(
@@ -245,8 +249,17 @@ impl Resources<'_> {
                     alternates,
                     ..
                 } => {
+                    let motions = self.authored_motions.overrides(
+                        model.context("missing martial action model")?,
+                        &entry.action,
+                        selected,
+                    )?;
                     let technique = battle::martial::Technique {
                         owner: character,
+                        motions: &motions,
+                        recovery_clip: guard_profile
+                            .and_then(|_| model?.idle_motions[0])
+                            .unwrap_or(0),
                         catalogue: core,
                         alternates,
                     };
@@ -262,10 +275,8 @@ impl Resources<'_> {
                 let local = matches!(selected.execution, Execution::Martial(_));
                 if special_guard || cutin.is_some() {
                     use battle::martial::Guard;
-                    let guard = match (special_guard, &member.special_guard) {
-                        (true, Some(profile)) if !local && form.is_none() => {
-                            Some(Guard::profile(self, &source, model, profile)?)
-                        }
+                    let guard = match (special_guard, guard_profile) {
+                        (true, Some(profile)) => Some(Guard::profile(self, &source, profile)?),
                         (true, _) => Some(Guard::Plain),
                         (false, _) => None,
                     };

@@ -432,6 +432,55 @@ fn ordinary_artes_execute_edited_elemental_actions_without_menu_links() -> Resul
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
+fn local_guard_keeps_profile_feedback() -> Result<()> {
+    use resonance_content::sound;
+    let layer = tempfile::tempdir()?;
+    let profile: battle_rules::Character = common::cooked("battle/profiles/lloyd/profile.jsonc");
+    let guard = profile.special_guard.context("missing guard")?;
+    let entry: arte::Entry = common::cooked(guard.arte.entry_path());
+    common::write_mod(
+        layer.path(),
+        &entry.action.entry_path(),
+        &serde_json::json!({
+            "execution":{"kind":"martial","duration":15,"recovery":3,"events":[]}
+        }),
+    )?;
+    let library = common::mod_library("local guard", layer.path())?;
+    let expected = library
+        .catalogue::<sound::Definition>()?
+        .bind_sound(&guard.sound, sound::Role::Effect)?;
+    let id = TechniqueId(
+        library
+            .catalogue::<arte::Entry>()?
+            .resolve(&guard.arte)?
+            .try_into()?,
+    );
+    let mut battle = encounter(&library, vec![common::original::<characters::Entry>(1)])?.core;
+    let actor = ActorId::from_index(0)?;
+    let action = battle.record_technique_acquisition(actor, id)?;
+    let frame = battle.step(
+        ActionRequest {
+            actor,
+            action,
+            target: actor,
+        }
+        .into(),
+    )?;
+    assert_eq!(
+        battle.actors()[0].guard.kind,
+        resonance_battle::GuardKind::Special
+    );
+    assert!(
+        frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue, Cue::Sound {sound, ..} if *sound == expected))
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
 fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
     let layer = tempfile::tempdir()?;
     let path = "battle/profiles/colette/profile.jsonc";
@@ -523,6 +572,11 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
     let attack = "battle/artes/demon-fang-lloyd";
     let dive = "battle/artes/rising-falcon";
     let spell = "battle/artes/fire-ball-genis";
+    // The doll can learn Rising Phoenix even when it costs more than Rising Falcon.
+    let phoenix = common::original::<arte::Entry>(259);
+    let mut variant: arte::Entry = common::cooked(phoenix.entry_path());
+    variant.rules.tp_cost += 1;
+    common::write_mod(layer.path(), &phoenix.entry_path(), &variant)?;
     for i in 0..2 {
         let guard = if i == 0 {
             attack
@@ -541,7 +595,7 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
                 "properties":{"battle_form":{
                     "profile":"battle/profiles/duelist", "model":"battle/party/lloyd/default",
                     "weapon":"meshes/equipment/wooden-blade",
-                    "artes":[attack, dive, spell, crest, reward, "battle/artes/guardian"],
+                    "artes":[attack, dive, phoenix, spell, crest, reward, "battle/artes/guardian"],
                     "guard":guard, "unison_artes":[attack],
                     "shortcuts":[attack,null,null,null], "normal_combo_limit":4,
                     "ex_skills":{"name":"Duelist", "board":{"levels":levels,"compounds":{}},
@@ -597,6 +651,7 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
             resonance_game::battle::party::loadout(&resources.data, &party.members[slot], session)?;
         assert_eq!(loadout.arte_chain_limit, Some(2));
         assert_eq!(loadout.attributes.normal_combo_limit, 4);
+        assert!(!party.members[slot].active_arte(&phoenix));
         for hidden in [crest, reward] {
             assert!(!party.members[slot].active_arte(&arte::Key::new(hidden)?));
         }

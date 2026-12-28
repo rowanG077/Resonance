@@ -844,7 +844,6 @@ mod tests {
     #[test]
     fn contact_floor_requires_a_melee_follow_up() -> Result<()> {
         use crate::{AttackEvent, HammerProjectile, PreparedAttack, ProjectileShot};
-        use resonance_content::battle_martial::HammerOdds;
 
         let mut shot = crate::tests::contact_projectile(false, true);
         shot.motion.origin = ProjectileOrigin::ContactFloor;
@@ -857,13 +856,8 @@ mod tests {
         for event in [
             AttackEvent::Projectile(Arc::clone(&shot)),
             AttackEvent::HammerProjectile(Arc::new(HammerProjectile {
-                odds: HammerOdds {
-                    minimum_uses: 200,
-                    toss_luck_divisor: 8,
-                    ice_element: crate::Element::Ice,
-                    ice_one_in: 4,
-                },
-                choices: std::array::from_fn(|_| Arc::clone(&shot)),
+                fallback: Arc::clone(&shot),
+                variants: vec![],
                 ring: None,
             })),
             AttackEvent::ProjectileShot(Arc::new(ProjectileShot {

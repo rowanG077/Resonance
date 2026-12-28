@@ -35,7 +35,10 @@ impl Technique<'_> {
             self.prepare_hammer(resources, model, track, hammer)?
         } else if let Some(steal) = track.steal.take() {
             self.prepare_steal(resources, model, tp_cost, track, steal)?
-        } else if let Some(landing) = track.landing.take() {
+        } else if let Some(mut landing) = track.landing.take() {
+            if let Some(&slot) = self.motions.get(&landing.pose.clip) {
+                landing.pose.clip = slot;
+            }
             self.prepare_landing(resources, model, tp_cost, track, landing)?
         } else {
             self.prepare_authored_attack(resources, model, track)?

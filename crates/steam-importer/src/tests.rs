@@ -759,13 +759,25 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     }
                 }
                 if matches!(id, 41 | 42) {
-                    use resonance_content::battle_martial::HammerPattern;
+                    use resonance_content::battle_martial::{HammerPattern, ProjectileCondition};
                     let hammer = track.hammer.as_ref().context("missing repeated hammers")?;
                     assert!(track.lucky_alternate.is_none() && track.launches.len() >= 2);
                     assert!(matches!(
                         (id, &hammer.pattern),
                         (41, HammerPattern::Volley { .. }) | (42, HammerPattern::Ring { .. })
                     ));
+                    let [toss, ice] = hammer.variants.as_slice() else {
+                        anyhow::bail!("missing repeated hammer variants");
+                    };
+                    assert!(matches!(toss.when, ProjectileCondition::Luck { .. }));
+                    assert!(matches!(ice.when, ProjectileCondition::Element { .. }));
+                    let birth =
+                        english
+                            .executable
+                            .byte(if id == 41 { 0x408748 } else { 0x4089ad })?;
+                    assert_eq!(hammer.fallback.birth_effect, birth);
+                    assert_eq!(toss.projectile.birth_effect, birth.wrapping_add(2));
+                    assert_eq!(ice.projectile.birth_effect, birth.wrapping_add(1));
                 }
                 if matches!(id, 4 | 209 | 255 | 256) {
                     use resonance_content::{

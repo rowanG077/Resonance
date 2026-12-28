@@ -69,11 +69,14 @@ impl AttackEvent {
     pub fn runs_during_landing(&self) -> bool {
         matches!(
             self,
-            Self::Sound { .. } | Self::Cutin { .. } | Self::PassThrough { enabled: false, .. }
+            Self::Sound { .. }
+                | Self::Cutin { .. }
+                | Self::PassThrough { enabled: false, .. }
+                | Self::ReactionArmor(0)
         )
     }
 
-    fn emit_cue(
+    fn run_timed(
         &self,
         battle: &mut Battle,
         actor: crate::ActorId,
@@ -103,6 +106,12 @@ impl AttackEvent {
                     image,
                     duration,
                 });
+            }
+            Self::ReactionArmor(0) => {
+                let protection = &mut battle.actors[actor.index()].reaction.protection;
+                if protection.mode == crate::ProtectionMode::Armor {
+                    *protection = Default::default();
+                }
             }
             _ => {}
         }
@@ -576,7 +585,7 @@ impl PreparedAttack {
                         self.events[index + 1..]
                             .iter()
                             .all(|(_, event)| event.runs_during_landing()),
-                        "settling landing only permits sounds, cut-ins and collision cleanup afterward"
+                        "settling landing only permits sounds, cut-ins, collision and armor cleanup afterward"
                     );
                 }
                 AttackEvent::Move {
@@ -1098,7 +1107,7 @@ pub(crate) fn step(
                     battle.runtime[index].body_bypass = false;
                     battle.runtime[index].body_bypass_ticks = 0;
                 }
-                _ if age == u32::from(*at) => event.emit_cue(battle, actor, id, cues),
+                _ if age == u32::from(*at) => event.run_timed(battle, actor, id, cues),
                 _ => {}
             }
         }
@@ -1284,9 +1293,9 @@ pub(crate) fn step(
                     camera.request_distance(*distance, *duration, action, focus);
                 }
             }
-            AttackEvent::Sound { .. } | AttackEvent::Cutin { .. } => {
-                event.emit_cue(battle, actor, id, cues)
-            }
+            AttackEvent::Sound { .. }
+            | AttackEvent::Cutin { .. }
+            | AttackEvent::ReactionArmor(0) => event.run_timed(battle, actor, id, cues),
             AttackEvent::TemporaryWeapons(definitions) => battle
                 .models
                 .as_mut()
@@ -1979,16 +1988,10 @@ pub(crate) fn step(
             AttackEvent::SpecialGuard => {
                 battle.begin_special_guard(actor, sequence.action)?;
             }
-            AttackEvent::ReactionArmor(duration) => {
-                let protection = &mut battle.actors[index].reaction.protection;
-                if *duration == 0 {
-                    if protection.mode == crate::ProtectionMode::Armor {
-                        *protection = Default::default();
-                    }
-                } else {
-                    protection.armor(u32::from(*duration));
-                }
-            }
+            AttackEvent::ReactionArmor(duration) => battle.actors[index]
+                .reaction
+                .protection
+                .armor(u32::from(*duration)),
             AttackEvent::TransitionProtection(duration) => battle.actors[index]
                 .reaction
                 .protection
@@ -3945,6 +3948,7 @@ mod tests {
                     chain_retry_at: Some(7),
                     combo_input_until: Some(6),
                     events: vec![
+                        (0, AttackEvent::ReactionArmor(90)),
                         (
                             0,
                             AttackEvent::PassThrough {
@@ -3990,6 +3994,7 @@ mod tests {
                             },
                         ),
                         (12, AttackEvent::sound(Some(Sound::Cue(2)))),
+                        (12, AttackEvent::ReactionArmor(0)),
                         (
                             13,
                             AttackEvent::PassThrough {
@@ -4084,6 +4089,10 @@ mod tests {
                 elapsed < 2
             );
             assert_eq!(battle.actors[1].hp, if elapsed == 0 { 50 } else { 49 });
+            assert_eq!(
+                battle.actors[0].reaction.protection.mode == crate::ProtectionMode::Armor,
+                landed_age + elapsed < 12
+            );
             assert_eq!(
                 battle.bypasses_body_collision(ActorId(0)),
                 landed_age + elapsed < 13

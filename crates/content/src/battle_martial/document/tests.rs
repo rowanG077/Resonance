@@ -156,10 +156,9 @@ fn launch_fields_follow_the_selected_projectile_pattern() -> Result<()> {
     let original = json!({"execution":{
         "kind":"technique",
         "track":{"duration":12,"recovery":3,"events":[],"launches":[{"at":1},{"at":3}],
-            "hammer":{"member":7,"birth_effects":[15,16,17],
-                "pattern":{"kind":"volley","offset":[0,1,2],"forward":1,"jitter":1,
-                    "odds":{"minimum_uses":200,"toss_luck_divisor":8,"ice_element":"ice","ice_one_in":4}},
-                "hits":[hit,hit,hit],"impact_effect":0,"impact_sound":9}},
+            "hammer":{"member":7,
+                "pattern":{"kind":"volley","offset":[0,1,2],"forward":1,"jitter":1},
+                "fallback":{"birth_effect":15,"hit":hit},"impact_effect":0,"impact_sound":9}},
         "variants":{"characters/thief":{"duration":12,"recovery":3,"events":[],
             "callback_hits":{"0":hit},
             "shots":{"kind":"sweep","member":1,"forward":2,"ground":true},
@@ -249,8 +248,7 @@ fn fixed_callbacks_require_exactly_the_launches_they_consume() -> Result<()> {
     let ring = serde_json::from_value(json!({
         "kind":"ring","count":3,"jitter_range":1,"offset":[0,0,0],"step":1,
         "radians":1,"speed":1,"speed_jitter":1,"lift":1,"lift_jitter":1,
-        "opening_member":1,"opening_hit":{"kind":"slash","power":"normal"},
-        "odds":{"minimum_uses":200,"toss_luck_divisor":8,"ice_element":"ice","ice_one_in":4}
+        "opening_member":1,"opening_hit":{"kind":"slash","power":"normal"}
     }))?;
     for (hammer, seal, burst, expected) in [
         (Some(&ring), None, false, 2),

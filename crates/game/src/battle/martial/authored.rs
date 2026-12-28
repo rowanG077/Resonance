@@ -1,60 +1,26 @@
 //! Bind the party action table to the encounter's model, sound, and effect banks.
 use super::{Sound, Technique};
 use crate::battle::{encounter::resources::Resources, normal};
-use anyhow::{Context, Result, bail, ensure};
-use resonance_battle::{AttackEvent, AttackPose, PreparedAttack};
+use anyhow::{Context, Result, ensure};
+use resonance_battle::{AttackEvent, AttackPose, Playback, PreparedAttack};
 use resonance_content::{
     battle_action::ActionPose,
-    battle_martial::{Attack, PoseStart, PoseStep, animation_rate_tick, gameplay_tick, pose_tick},
+    battle_martial::{Attack, PoseStart, PoseStep, elapse_events, gameplay_tick},
     battle_normal::Event,
 };
 
 type TimedEvent<H, E, S, V, P, F> = (u16, Event<H, E, S, V, P, F>);
-
-fn pose_completion(start: u16, pose: ActionPose, end: f32, controls: &[(u16, f32)]) -> Result<u16> {
-    ensure!(
-        !pose.repeat && pose.rate.is_finite() && pose.rate >= 0.,
-        "pose continuation requires a finite forward motion"
-    );
-    ensure!(
-        end.is_finite() && pose.start.is_finite() && end >= pose.start,
-        "invalid continued martial motion length"
-    );
-    let (mut frame, mut rate) = (pose.start, pose.rate);
-    let mut controls = controls
-        .iter()
-        .map(|&(at, rate)| (u32::from(at) + 1, rate))
-        .filter(|&(at, _)| at > u32::from(start))
-        .peekable();
-    // A replacement retains its starting sample. On each later update, rate
-    // events apply before the model advances; reaching the exact end still
-    // displays that sample, and only crossing it completes the pose. Accumulate
-    // frame-by-frame here as the model clock does, including f32 rounding.
-    for at in u32::from(start) + 1..=u32::from(u16::MAX) {
-        while controls.peek().is_some_and(|&(change, _)| change == at) {
-            rate = controls.next().unwrap().1;
-            ensure!(
-                rate.is_finite() && rate >= 0.,
-                "pose continuation requires finite forward rate controls"
-            );
-        }
-        if rate == 0. && controls.peek().is_none() {
-            bail!("continued martial pose remains held without a forward rate");
-        }
-        frame += rate;
-        if frame > end {
-            return Ok(at as u16);
-        }
-    }
-    bail!("martial pose continuation exceeds timeline limit")
-}
 
 /// Flatten completion-relative poses once the character's motion lengths are known.
 pub(crate) fn append_poses<H, E, S, V, P, F>(
     sequence: Vec<PoseStep>,
     events: &mut Vec<TimedEvent<H, E, S, V, P, F>>,
     motion_duration: impl Fn(u16) -> Option<f32>,
+    blend_timing: bool,
 ) -> Result<Vec<(u16, u8)>> {
+    if sequence.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut rate_controls: Vec<_> = events
         .iter()
         .filter_map(|(at, event)| match event {
@@ -62,7 +28,15 @@ pub(crate) fn append_poses<H, E, S, V, P, F>(
             _ => None,
         })
         .collect();
-    rate_controls.sort_by_key(|(at, _)| *at);
+    // Source rate commands follow their sample. Elapsed commands already
+    // name the update on which the model applies the new rate.
+    if blend_timing {
+        for (at, _) in &mut rate_controls {
+            *at = at
+                .checked_add(1)
+                .context("martial animation rate exceeds timeline limit")?;
+        }
+    }
     let mut previous: Option<(u16, ActionPose)> = None;
     let mut holds = Vec::new();
     for step in sequence {
@@ -72,8 +46,20 @@ pub(crate) fn append_poses<H, E, S, V, P, F>(
                 let (start, pose) = previous.context("pose continuation has no preceding pose")?;
                 let motion_end =
                     motion_duration(pose.clip).context("missing continued martial motion")?;
-                // The previous clip's final sample is displayed before its successor.
-                pose_completion(start, pose, pose.end.unwrap_or(motion_end), &rate_controls)?
+                // Source tracks apply blend holds later, to all event types.
+                let blend = if blend_timing { 0 } else { pose.blend };
+                Playback {
+                    clip: pose.clip,
+                    frame: pose.start,
+                    rate: pose.rate,
+                    repeat: pose.repeat,
+                }
+                .completion_tick(
+                    start,
+                    pose.end.unwrap_or(motion_end),
+                    blend,
+                    &rate_controls,
+                )?
             }
         };
         ensure!(
@@ -84,49 +70,56 @@ pub(crate) fn append_poses<H, E, S, V, P, F>(
         events.push((at, Event::Pose(step.pose)));
         previous = Some((at, step.pose));
     }
+    if !blend_timing {
+        // A stable sort keeps explicit commands before sequence poses on ties.
+        events.sort_by_key(|(at, _)| *at);
+    }
     Ok(holds)
 }
 
-/// Imported recipes defer their native clock conversion until clip lengths are known.
-fn resolve_native(attack: &mut Attack, motion_duration: impl Fn(u16) -> Option<f32>) -> Result<()> {
-    let Some(sequence) = attack.pose_sequence.take() else {
-        return Ok(());
+/// Remap only the copied track. The model's original slot remains available
+/// to every other action, including its ordinary idle recovery.
+fn bind_motions(attack: &mut Attack, motions: &std::collections::BTreeMap<u16, u16>) {
+    if motions.is_empty() {
+        return;
+    }
+    let bind = |pose: &mut ActionPose| {
+        if let Some(&slot) = motions.get(&pose.clip) {
+            pose.clip = slot;
+        }
     };
-    let holds = append_poses(sequence, &mut attack.events, motion_duration)?;
+    for (_, event) in &mut attack.events {
+        if let Event::Pose(pose) = event {
+            bind(pose);
+        }
+    }
+    for step in &mut attack.pose_sequence {
+        bind(&mut step.pose);
+    }
+    if let Some(pose) = &mut attack.finish_pose {
+        bind(pose);
+    }
+}
+
+/// Imported recipes defer their native clock conversion until clip lengths are known.
+fn resolve_timing(attack: &mut Attack, motion_duration: impl Fn(u16) -> Option<f32>) -> Result<()> {
+    let blend_timing = std::mem::take(&mut attack.blend_timing);
+    let holds = append_poses(
+        std::mem::take(&mut attack.pose_sequence),
+        &mut attack.events,
+        motion_duration,
+        blend_timing,
+    )?;
+    if !blend_timing {
+        return Ok(());
+    }
     let elapsed = |at: u16| -> Result<u16> {
         if at == 0 {
             return Ok(0);
         }
         gameplay_tick(at, 0, &holds)
     };
-    let mut preceding_contacts = 0;
-    for (at, event) in &mut attack.events {
-        *at = if matches!(
-            event,
-            Event::Contact(_) | Event::Projectile { .. } | Event::EmitProjectile { .. }
-        ) {
-            let elapsed = gameplay_tick(*at, preceding_contacts, &holds)?;
-            if matches!(event, Event::Contact(_)) {
-                preceding_contacts = preceding_contacts
-                    .checked_add(1)
-                    .context("too many martial contact rows")?;
-            }
-            elapsed
-        } else if *at == 0
-            && matches!(
-                event,
-                Event::Forward(_) | Event::Vertical(_) | Event::Gravity(_)
-            )
-        {
-            holds.first().map_or(0, |(_, blend)| u16::from(*blend))
-        } else if matches!(event, Event::Pose(_)) {
-            pose_tick(*at, &holds)?
-        } else if matches!(event, Event::AnimationRate(_)) {
-            animation_rate_tick(*at, &holds)?
-        } else {
-            elapsed(*at)?
-        };
-    }
+    elapse_events(&mut attack.events, &holds)?;
     attack.duration = elapsed(attack.duration)?
         .checked_sub(1)
         .context("empty martial action")?;
@@ -206,7 +199,8 @@ impl Technique<'_> {
         mut attack: Attack,
     ) -> Result<PreparedAttack> {
         let model = model.context("missing martial action model")?;
-        resolve_native(&mut attack, |clip| {
+        bind_motions(&mut attack, self.motions);
+        resolve_timing(&mut attack, |clip| {
             model
                 .motions
                 .get(&clip)
@@ -278,8 +272,18 @@ impl Technique<'_> {
                         resources, &row, hit, *feedback, recoil,
                     )?)
                 }
-                Event::Throw { .. } => {
-                    bail!("unsupported martial action event")
+                Event::Throw {
+                    slot,
+                    flight,
+                    radius,
+                    hit,
+                } => {
+                    let hit = resources.native_hit(hit, |resources, member| {
+                        resources.prepared.effect_member(&effect_bank, member)
+                    })?;
+                    AttackEvent::Throw(std::sync::Arc::new(normal::flight(
+                        *slot, *flight, *radius, hit,
+                    )))
                 }
                 other => {
                     let Some(event) = resources.martial_event(
@@ -324,7 +328,7 @@ impl Technique<'_> {
             events.push((
                 attack.duration,
                 AttackEvent::Pose(pose(ActionPose {
-                    clip: 0,
+                    clip: self.recovery_clip,
                     start: 0.,
                     end: None,
                     rate: 0.5,
@@ -397,48 +401,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn continuation_keeps_intervening_held_and_restored_source_rates() -> Result<()> {
-        let pose = ActionPose {
-            clip: 69,
-            start: 0.,
-            end: None,
-            blend: 0,
-            rate: 0.75,
-            repeat: false,
-        };
-        assert_eq!(pose_completion(90, pose, 20., &[])?, 117);
-        assert_eq!(
-            pose_completion(90, pose, 20., &[(92, 0.05), (165, 0.4)])?,
-            203
-        );
-        // Later controls belong to the next pose and must not lengthen this one.
-        assert_eq!(pose_completion(90, pose, 20., &[(150, 0.01)])?, 117);
-        assert_eq!(
-            pose_completion(90, pose, 20., &[(92, 0.), (165, 0.4)])?,
-            212
-        );
-        assert!(pose_completion(90, pose, 20., &[(92, 0.)]).is_err());
-        assert!(pose_completion(90, pose, 20., &[(92, -1.)]).is_err());
+    fn elapsed_rate_controls_apply_on_the_authored_update() -> Result<()> {
+        for (blend, expected) in [(0, 3), (1, 3), (3, 6)] {
+            let pose = ActionPose {
+                clip: 1,
+                start: 0.,
+                end: None,
+                blend,
+                rate: 0.5,
+                repeat: false,
+            };
+            let mut events: Vec<(u16, Event)> = vec![(1, Event::AnimationRate(1.))];
+            let poses = vec![
+                PoseStep {
+                    start: PoseStart::At(0),
+                    pose,
+                },
+                PoseStep {
+                    start: PoseStart::AfterPrevious,
+                    pose,
+                },
+            ];
+            append_poses(poses, &mut events, |_| Some(2.), false)?;
+            assert_eq!(events.last().unwrap().0, expected);
+        }
         Ok(())
     }
 
     #[test]
-    fn continuation_applies_rate_changes_before_their_model_sample() -> Result<()> {
-        let pose = ActionPose {
-            clip: 0,
-            start: 0.,
-            end: Some(1.),
-            blend: 0,
-            rate: 0.5,
-            repeat: false,
+    fn local_technique_clip_controls_pose_completion_only() -> Result<()> {
+        use resonance_content::{action, resources::Resource};
+        let action: action::Definition = serde_json::from_value(serde_json::json!({
+            "motions": {"slot-34": {"file":"battle/artes/kick/kick.glb"}},
+            "execution": {"kind":"technique", "track": {
+                "duration":28, "chain_at":22, "recovery":3,
+                "events":[[0, {"gravity":0.1}], [6, {"forward":4.0}]],
+                "pose_sequence":[
+                    {"start":{"at":0}, "pose":{"clip":"slot-34", "blend":3, "rate":1.0}},
+                    {"start":"after_previous", "pose":{"clip":"idle"}}
+                ],
+                "steal":{"attempt_at":8,"luck_divisor":10,"success_duration":20,
+                    "success_events":[[8,{"pose":{"clip":"slot-34"}}]]}
+            }}
+        }))?;
+        action.validate()?;
+        let action::Execution::Technique { mut track, .. } = action.execution else {
+            unreachable!()
         };
-        // The real Model clock counterpart is covered in battle/model/tests.rs.
-        // Start sample 0; tick 1 -> .5; tick 2 applies the hold before advancing.
-        assert!(pose_completion(0, pose, 1., &[(1, 0.)]).is_err());
-        assert_eq!(pose_completion(0, pose, 1., &[(1, 0.), (4, 0.5)])?, 6);
-        // Holding at the would-be completion update retains the final sample.
-        assert!(pose_completion(0, pose, 1., &[(2, 0.)]).is_err());
-        assert_eq!(pose_completion(0, pose, 1., &[])?, 3);
+        let motions = [(34, 400)].into();
+        bind_motions(&mut track, &motions);
+        resolve_timing(&mut track, |slot| (slot == 400).then_some(2.))?;
+        assert_eq!((track.duration, track.chain_at), (28, Some(22)));
+        assert!(matches!(
+            track.events.as_slice(),
+            [
+                (0, Event::Gravity(_)),
+                (0, Event::Pose(ActionPose { clip: 400, .. })),
+                (6, Event::Forward(_)),
+                (6, Event::Pose(ActionPose { clip: 0, .. }))
+            ]
+        ));
+        track.events = track.steal.take().unwrap().success_events;
+        bind_motions(&mut track, &motions);
+        assert!(matches!(
+            track.events[0],
+            (8, Event::Pose(ActionPose { clip: 400, .. }))
+        ));
         Ok(())
     }
 
@@ -460,7 +488,8 @@ mod tests {
             skill_effects: false,
             presentation: None,
             events: vec![(0, Event::Gravity(0.1)), (46, Event::Forward(7.))],
-            pose_sequence: Some(vec![
+            blend_timing: true,
+            pose_sequence: vec![
                 PoseStep {
                     start: PoseStart::At(0),
                     pose: pose(34, 4, 0., None, 0.5),
@@ -473,7 +502,7 @@ mod tests {
                     start: PoseStart::AfterPrevious,
                     pose: pose(44, 4, 10., None, 0.45),
                 },
-            ]),
+            ],
             finish_pose: None,
             lucky_alternate: None,
             hammer: None,
@@ -488,7 +517,7 @@ mod tests {
             launches: Vec::new(),
             callback_hits: Default::default(),
         };
-        resolve_native(&mut attack, |clip| match clip {
+        resolve_timing(&mut attack, |clip| match clip {
             34 => Some(12.),
             35 => Some(22.),
             _ => None,
@@ -515,9 +544,9 @@ mod tests {
                 .any(|(at, event)| *at == 4
                     && matches!(event, Event::Gravity(value) if *value == 0.1))
         );
-        assert!(attack.pose_sequence.is_none());
+        assert!(attack.pose_sequence.is_empty());
         // Re-preparation must not count the same blend holds twice.
-        resolve_native(&mut attack, |_| None)?;
+        resolve_timing(&mut attack, |_| None)?;
         assert_eq!(attack.duration, 81);
         Ok(())
     }

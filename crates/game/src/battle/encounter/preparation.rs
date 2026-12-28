@@ -2080,7 +2080,9 @@ impl Assets {
                     .get(key)
                     .context("selected action was not captured")?;
                 match &mut row.model {
-                    Some(model) => authored_motions.bind(&self.files, key, selected, model)?,
+                    Some(model) => {
+                        authored_motions.bind(&self.files, key, selected, &row.source, model)?
+                    }
                     None => ensure!(selected.motions.is_empty(), "action {key} requires a model"),
                 }
             }

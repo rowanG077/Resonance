@@ -136,8 +136,9 @@ budget permits only 140. Check both hits and final facing before touching
 the power values.
 
 Keep events at the same update in order. They run before any
-`pose_sequence` poses due then. Earlier blend holds shift the sequence's
-pose times. An `after_previous` pose waits for the previous clip to finish.
+`pose_sequence` poses due then. An explicit `at` is an absolute update.
+An `after_previous` pose waits for the previous clip to finish, including
+its blend and any changes to playback speed.
 The contacts, `duration` and `chain_at` stay on the absolute action clock.
 If you stretch a GLB, check the [pose and hit timing](prism-cross.md).
 
@@ -172,7 +173,25 @@ by 17 ticks on the copy.
 A `technique` uses motion slots on the acting model. The default `track`
 works for any compatible skeleton. An entry in `variants` replaces that
 track for a named character. Check those overrides when editing a shared
-move. A `martial` action supplies its own named motion files.
+move.
+
+To use a GLB on a copied technique, find the pose's `clip` and add it to
+the action's top-level `motions` map under that same name. For example,
+`"motions": {"slot-110": {"file": "battle/artes/echo-fang/swing.glb"}}`
+replaces that slot only for this action, including its alternate and
+success tracks. Other poses still use the character's model. Use the same
+`joints` and `reference` options as Ghost Wolf. A standalone `martial`
+action can use arbitrary local clip names and named effects and sounds.
+
+Keep gameplay times in elapsed updates. Adding a `pose_sequence` only
+schedules poses. A few imported tracks use `blend_timing: true` because
+their callbacks depend on the length of the equipped model's clips.
+These tracks count blend holds and earlier contact completions when
+converting to elapsed updates. Remove that flag when authoring elapsed
+times yourself. Launch times are always elapsed.
+
+The active profile supplies the sound, voice and effect when its
+`special_guard.arte` matches the guard, including a local action.
 
 - `alternates` holds tracks chosen during combat. A diving attack checks
   whether the actor is already airborne. Keep the referenced slots when
@@ -186,7 +205,16 @@ move. A `martial` action supplies its own named motion files.
   to 1 to roll from the first use. The roll uses the actor's luck divided
   by `luck_divisor`. On success, `alternate` selects the track before
   elemental substitution. Edit its tick 0 `notice` to rename the throw.
-  Use `track.hammer` for repeated throws and rings that roll per release.
+- For repeated throws and rings, `track.hammer` chooses a projectile for
+  each throw or ring member. Set `fallback.birth_effect` and `fallback.hit`
+  for the ordinary shot. Each entry in `variants` pairs a `when` condition
+  with a `projectile` containing its own `birth_effect` and `hit`. The first
+  successful roll wins. Omit `variants` to always use the fallback.
+  Both conditions require `minimum_uses`. With `kind: "luck"`, the chance
+  in percent is luck divided by `luck_divisor`. With `kind: "element"`,
+  the held element must match `element` before the roll. For example,
+  `one_in: 4` gives a one in four chance. The imported throws try Toss
+  before Ice.
 - On a steal, `track.steal.luck_divisor` controls how much luck improves
   the item roll. Edit `success_events` to change when protection starts
   and how long it lasts. Remove `steal.bonus` to skip bonus projectiles,
@@ -197,7 +225,9 @@ move. A `martial` action supplies its own named motion files.
   to the original arte and set `rules.element` to the triggering element.
   `menu.elemental_uses` sets the base use threshold, counting the current
   attack. With elemental learning enabled, the variant becomes permanent
-  after 50 uses of the variant itself.
+  after 50 uses of the variant itself. Each fighter can have one variant
+  per base and element. Two fighters can use different variants for the
+  same pair.
 - `skill` in `arte.jsonc` points to a scene with effects, weapons or
   cut-in art. Enemies can use this artwork with their own timelines.
   Replacing the party action leaves their artwork intact. To give a new
@@ -220,6 +250,11 @@ Link two martial artes with the same target, offensive and revival flags,
 aerial availability and `regal_family`. Their regular combo families can
 differ. Neither may require low HP or Over Limit. A variant cannot serve
 as the base of another substitution.
+
+For a chain or dive, the wait for landing starts one update after the
+last contact or dive start, whichever comes later. Sounds, cut-ins,
+collision cleanup and ending armor can still run during the wait.
+Move other commands to or before the start of the wait.
 
 Launch ticks already include pose blends. Use `at` alone for hammers,
 sweeps, seals and contact bursts. A contact burst takes one release time

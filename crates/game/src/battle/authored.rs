@@ -6,6 +6,71 @@ use resonance_content::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+/// A shared action can carry clips for several incompatible skeletons.
+/// Return only the slots the selected owner can actually play.
+fn technique_slots(
+    action: &source::Definition,
+    owner: &super::model::ModelSource,
+) -> Option<std::collections::BTreeSet<u16>> {
+    use resonance_content::battle_martial::LandingKind;
+    let source::Execution::Technique {
+        track,
+        variants,
+        alternates,
+        ..
+    } = &action.execution
+    else {
+        return None;
+    };
+    let super::model::ModelSource::Party(owner) = owner else {
+        return None;
+    };
+    let track = variants.get(owner).unwrap_or(track);
+    let alternate = match track.landing.map(|landing| landing.kind) {
+        Some(LandingKind::Dive { airborne, .. }) => Some(airborne),
+        _ => track.lucky_alternate.map(|choice| choice.alternate),
+    };
+    let mut slots = std::collections::BTreeSet::new();
+    for row in std::iter::once(track).chain(alternate.and_then(|id| alternates.get(&id))) {
+        slots.extend(row.pose_sequence.iter().map(|step| step.pose.clip));
+        slots.extend(row.finish_pose.map(|pose| pose.clip));
+        slots.extend(row.landing.map(|landing| landing.pose.clip));
+        for (_, event) in row
+            .events
+            .iter()
+            .chain(row.steal.iter().flat_map(|steal| &steal.success_events))
+        {
+            if let Event::Pose(pose) = event {
+                slots.insert(pose.clip);
+            }
+        }
+    }
+    Some(slots)
+}
+
+#[test]
+fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
+    use super::model::ModelSource;
+    use resonance_content::characters::Key;
+    let action: source::Definition = serde_json::from_value(serde_json::json!({
+        "execution":{"kind":"technique",
+            "track":{"duration":20,"recovery":3,"events":[[0,{"pose":{"clip":"slot-34"}}]]},
+            "variants":{"characters/lloyd":{
+                "duration":20,"recovery":3,"events":[[0,{"pose":{"clip":"slot-35"}}]],
+                "landing":{"pose":{"clip":"slot-36"},"settle":3,"kind":{"dive":{"sound":2,"airborne":1}}}
+            }},
+            "alternates":{"1":{"duration":15,"recovery":3,"events":[[0,{"pose":{"clip":"slot-37"}}]]}}
+        }
+    }))?;
+    let selected = |key| technique_slots(&action, &ModelSource::Party(key));
+    assert_eq!(
+        selected(Key::new("characters/lloyd")?),
+        Some([35, 36, 37].into())
+    );
+    assert_eq!(selected(Key::new("characters/zelos")?), Some([34].into()));
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct MotionBindings(
     BTreeMap<
@@ -20,11 +85,13 @@ impl MotionBindings {
         files: &Files,
         owner: &source::Key,
         action: &source::Definition,
+        actor: &super::model::ModelSource,
         model: &mut Arc<engine::ModelDefinition>,
     ) -> Result<()> {
         if action.motions.is_empty() {
             return Ok(());
         }
+        let used = technique_slots(action, actor);
         let model = Arc::make_mut(model);
         let bones = model
             .skeleton
@@ -40,6 +107,11 @@ impl MotionBindings {
                 .named(&selected)
         };
         for (name, motion) in &action.motions {
+            if let Some(slots) = &used
+                && !slots.contains(&resonance_content::battle_motion::slot(name)?)
+            {
+                continue;
+            }
             let key = (model.resource, owner.clone(), name.clone());
             if let Some((slot, motion)) = self.0.get(&key) {
                 ensure!(
@@ -86,6 +158,21 @@ impl MotionBindings {
         }
         Ok(())
     }
+    pub(super) fn overrides(
+        &self,
+        model: &engine::ModelDefinition,
+        owner: &source::Key,
+        action: &source::Definition,
+    ) -> Result<BTreeMap<u16, u16>> {
+        let mut slots = BTreeMap::new();
+        for name in action.motions.keys() {
+            if let Some(&(clip, _)) = self.0.get(&(model.resource, owner.clone(), name.clone())) {
+                slots.insert(resonance_content::battle_motion::slot(name)?, clip);
+            }
+        }
+        Ok(slots)
+    }
+
     fn slot(
         &self,
         model: &engine::ModelDefinition,
@@ -223,7 +310,6 @@ impl Context<'_> {
     }
     fn martial(&mut self, source: &source::Martial) -> Result<engine::PreparedAttack> {
         use super::martial::authored::append_poses;
-        use resonance_content::battle_martial::pose_tick;
         let mut timeline = source
             .events
             .iter()
@@ -240,20 +326,17 @@ impl Context<'_> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let holds = append_poses(poses, &mut timeline, |clip| {
-            self.model?
-                .motions
-                .get(&clip)
-                .map(|motion| motion.duration_frames)
-        })?;
-        // Only the appended sequence poses use the blend clock. A stable sort
-        // keeps explicit events in authored order before any same-tick poses.
-        if !holds.is_empty() {
-            for (at, _) in &mut timeline[source.events.len()..] {
-                *at = pose_tick(*at, &holds)?;
-            }
-            timeline.sort_by_key(|(at, _)| *at);
-        }
+        append_poses(
+            poses,
+            &mut timeline,
+            |clip| {
+                self.model?
+                    .motions
+                    .get(&clip)
+                    .map(|motion| motion.duration_frames)
+            },
+            false,
+        )?;
         let mut events = Vec::new();
         for (at, event) in &timeline {
             let event = match event {

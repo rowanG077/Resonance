@@ -15,8 +15,7 @@ fn rejected_events_identify_the_action_and_index_at_load() {
     for (kind, event, reason) in [
         ("normal", projectile.clone(), "projectile"),
         ("opener", projectile, "projectile"),
-        ("opener", throw.clone(), "throw"),
-        ("technique", throw, "throw"),
+        ("opener", throw, "throw"),
         (
             "technique",
             json!({"voice_choice":{"options":[]}}),
