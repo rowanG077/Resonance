@@ -146,17 +146,16 @@ impl Resources<'_> {
                     };
                     landing_at = landing_at.max(end);
                 }
-                attack.events.retain(|(at, _)| *at <= landing_at);
-                attack.events.push((
+                return insert_landing(
+                    attack,
                     landing_at,
-                    AttackEvent::Land {
+                    [AttackEvent::Land {
                         pose: Some(landing_pose),
                         effect: None,
                         settle: Some(landing.settle),
                         recovery_pose: Some(recovery_pose),
-                    },
-                ));
-                return Ok(());
+                    }],
+                );
             }
             LandingKind::Chain { effect, projectile } => (effect, projectile),
             LandingKind::Dive { .. } => anyhow::bail!("dive requires a starting track"),
