@@ -247,6 +247,11 @@ impl BattleForm {
             );
         }
         for link in &self.overlimit_links {
+            ensure!(
+                !self.hidden.contains(&link.finisher),
+                "Over Limit link requires a learnable arte, but {} is a hidden profile finisher",
+                link.finisher
+            );
             let target = &entries.get(&link.finisher)?.rules.capabilities;
             ensure!(
                 known.contains(&link.finisher)
