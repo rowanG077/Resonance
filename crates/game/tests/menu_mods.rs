@@ -213,6 +213,90 @@ fn menu_files(root: &Path, layers: &[PathBuf]) -> Result<Files> {
 }
 
 #[test]
+#[ignore = "requires imported Steam library (RESONANCE_TEST_ASSETS)"]
+fn aster_assigns_a_teammates_arte_on_two_independent_controllers() -> Result<()> {
+    use resonance_content::input::{InputChord, PhysicalInput};
+    use resonance_game::menu::script::Pose;
+
+    let aster = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/aster");
+    let library = Library::open_paths(&common::asset_root(), &[aster])?;
+    let mut menu = open(common::gameplay(&library, true)?, Page::Tech)?;
+    let session = &menu.resources.as_ref().unwrap().session;
+    let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+    for member in &mut party.members[..2] {
+        member.techniques.extend(
+            session.characters[&member.character]
+                .allowed_techniques
+                .iter()
+                .take(1)
+                .cloned(),
+        );
+    }
+    wait(&mut menu, 1);
+    screen(&menu, "menus/tech");
+
+    let chord = InputChord(vec![PhysicalInput::Key("F11".into())]);
+    let record = |menu: &mut GameMenu| {
+        press(menu, Accept);
+        assert!(menu.capture_physical(&Default::default()));
+        assert!(menu.capture_physical(&[chord.0[0].clone()].into()));
+        assert!(menu.capture_physical(&Default::default()));
+        wait(menu, 1);
+    };
+    let target = |menu: &GameMenu, owner| menu.party().arte_binding_target(owner, &chord);
+    record(&mut menu);
+    let own = target(&menu, 0).unwrap();
+    assert_eq!(own.character, menu.party().members[0].character);
+    let preview = |menu: &GameMenu| match menu.script_frame().unwrap().panel.as_deref() {
+        Some([Draw::Scene(scene)]) if let Pose::Arte { tick, .. } = scene.members[0].pose => {
+            (scene.rect[2], tick)
+        }
+        _ => panic!("missing arte preview"),
+    };
+    wait(&mut menu, 140);
+    let (small, start) = preview(&menu);
+    let mut growing = small;
+    for elapsed in 1..=41 {
+        wait(&mut menu, 1);
+        let (width, tick) = preview(&menu);
+        assert_eq!(tick, start + elapsed);
+        if elapsed == 21 {
+            growing = width;
+        }
+    }
+    let (full, _) = preview(&menu);
+    assert!(small < growing && growing < full && full >= 640.);
+    // The full-screen preview must intercept Clear and keep the editor open.
+    press(&mut menu, Start);
+    assert_eq!(target(&menu, 0).as_ref(), Some(&own));
+    wait(&mut menu, 181);
+    assert_eq!(preview(&menu).0, small);
+    press(&mut menu, Right);
+    record(&mut menu);
+    let resonance_game::menu::techniques::Recording::Conflict(pending) =
+        &menu.drafts().arte_binding
+    else {
+        panic!("missing binding conflict");
+    };
+    assert_eq!(pending.previous, own);
+    assert_eq!(target(&menu, 0).as_ref(), Some(&own));
+    press(&mut menu, Right);
+    press(&mut menu, Accept);
+    let command = target(&menu, 0).unwrap();
+    assert_eq!(command.character, menu.party().members[1].character);
+    assert_ne!(command.technique, own.technique);
+
+    // The teammate can bind that same arte to the same key on their own controls.
+    press(&mut menu, NextPage);
+    record(&mut menu);
+    assert_eq!(target(&menu, 1).as_ref(), Some(&command));
+    press(&mut menu, Start);
+    assert_eq!(target(&menu, 1), None);
+    assert_eq!(target(&menu, 0), Some(command));
+    Ok(())
+}
+
+#[test]
 fn mod_picker_can_await_editors_by_formation_slot() -> Result<()> {
     let (base, _) = fixture::library_with(|_| Ok(()))?;
     let stock = common::published_menus()?;

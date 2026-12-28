@@ -1,0 +1,145 @@
+script menu;
+use aster::style;
+use game::ui;
+use game::party;
+use game::paint;
+use game::paint::Button;
+use game::view;
+use menu::main_state;
+use menu::main_state::Mode;
+use menu::main_layout;
+use menu::system_state;
+use menu::captions;
+use menu::skin;
+use menu::paint::popup;
+use std::format;
+use std::math;
+use std::text;
+use std::text::literal;
+use std::text::Text;
+const Gold: i32 = 8;
+const White: i32 = 9;
+const Dim: i32 = 7;
+fn clock(seconds: i32) -> Text {
+    let hours = format::decimal(seconds / 3600);
+    let minutes = text::concat(format::decimal(seconds / 600 % 6), format::decimal(seconds / 60 % 10));
+    return text::concat(text::concat(hours, literal(":")), minutes);
+}
+fn header(context: ui::Context) {
+    style::diamond(28, 35, 7);
+    style::label(literal("Party"), 46, 16, 33, 99, White);
+    if context.has_party {
+        let summary = party::summary();
+        let mut section = literal("Active party");
+        if main_state::first > 0 {
+            section = literal("Reserve");
+        }
+        if summary.members > 4 {
+            paint::prompt(Button::Previous, 157.0, 27.0, 18.0, false);
+            style::label(section, 183, 25, 18, 123, White);
+            paint::prompt(Button::Next, 308.0, 27.0, 18.0, false);
+        } else {
+            style::label(section, 156, 25, 18, 160, White);
+        }
+        style::label(view::label(captions::Gald), 363, 27, 16, 50, Gold);
+        style::label(format::decimal(summary.gald), 415, 25, 18, 83, White);
+        style::label(view::label(captions::Time), 506, 27, 16, 48, Gold);
+        style::label(clock(party::play_time(false).seconds), 559, 25, 18, 60, White);
+    }
+    style::line(18, 56, 604);
+}
+fn commands(context: ui::Context, mode: Mode) {
+    let mut current = main_state::selected;
+    if mode == Mode::System {
+        current = math::max(0, context.parent);
+    }
+    let count = context.root_links;
+    let first = math::max(0, current - 9);
+    for row in 0 .. 10 {
+        let i = first + row;
+        if i >= count {
+            break;
+        }
+        let link = game::ui::root_link(i);
+        let y = 68 + row * 31;
+        let mut color = skin::pick(link.enabled, White, Dim);
+        if i == current && mode != Mode::Formation {
+            if mode == Mode::Commands {
+                style::focus(18, y, 128, 29);
+                style::diamond(29, y + 14, 4);
+            } else {
+                color = Gold;
+            }
+        }
+        style::label(link.label, 41, y + 4, 20, 102, color);
+    }
+    if count > 10 {
+        style::line(18, 380, 125);
+        style::fill(18 + first * 125 / count, 380, 1250 / count, 1, style::rgba(124, 234, 212, 255));
+    }
+}
+fn hint(action: Button, title: Text, x: i32, width: i32) {
+    paint::prompt(action, f32(x), 407.0, 18.0, false);
+    style::label(title, x + 23, 407, 16, width - 24, White);
+}
+fn footer(mode: Mode, has_party: bool) {
+    style::line(18, 393, 604);
+    if mode == Mode::Formation {
+        if main_state::swap >= 0 {
+            hint(Button::Confirm, literal("Move here"), 20, 154);
+        } else {
+            hint(Button::Confirm, literal("Set leader"), 20, 154);
+            hint(Button::Menu, literal("Swap"), 181, 111);
+        }
+    } else {
+        hint(Button::Confirm, skin::pick_text(mode == Mode::Character, literal("Choose member"), literal("Select")), 20, 165);
+        if mode == Mode::Commands && has_party {
+            hint(Button::Alternate, literal("Formation"), 181, 142);
+        }
+    }
+    if has_party && mode != Mode::System {
+        hint(Button::Start, skin::pick_text(main_state::statistics, literal("Vitals"), literal("Stats")), 345, 122);
+    }
+    hint(Button::Cancel, skin::pick_text(mode == Mode::Commands, literal("Close"), literal("Back")), 535, 86);
+}
+fn system(context: ui::Context) {
+    let opacity = system_state::opacity;
+    let choice = skin::pick(system_state::last < 0, main_state::selected, system_state::last);
+    paint::plane(2);
+    paint::opacity(opacity);
+    menu::widgets::dim(145, true);
+    paint::plane(3);
+    let x = 186 +(255 - opacity) / 5;
+    style::panel(x, 131, 268, 178);
+    style::diamond(x + 24, 156, 4);
+    style::label(literal("System"), x + 39, 141, 25, 178, White);
+    let names = [view::label(captions::Save), view::label(captions::Load), view::label(captions::Customize)];
+    let available = [context.at_save_point, true, context.has_data && context.has_party];
+    for row in 0 .. 3 {
+        let id = main_layout::system_choice(row);
+        let y = 181 + 38 * row;
+        if choice == id {
+            style::focus(x + 12, y, 244, 34);
+        }
+        style::label(names[id], x + 26, y + 5, 21, 217, skin::pick(available[id], White, Dim));
+    }
+    paint::opacity(255);
+}
+pub task run() {
+    menu::skin::background();
+    let context = ui::context();
+    let mode = main_state::mode;
+    let fade = main_state::fade;
+    paint::offset(0.0, f32(0 - fade / 5));
+    header(context);
+    paint::offset(f32(0 - fade / 2), 0.0);
+    commands(context, mode);
+    paint::offset(0.0, f32(fade / 5));
+    footer(mode, context.has_party);
+    paint::offset(0.0, 0.0);
+    if view::frame().system {
+        system(context);
+    }
+    paint::plane(1);
+    popup::draw();
+}

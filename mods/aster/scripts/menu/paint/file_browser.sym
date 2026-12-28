@@ -1,0 +1,161 @@
+script menu;
+use aster::style;
+use aster::style::label;
+use game::paint;
+use game::paint::Button;
+use game::slots;
+use game::slots::Status;
+use game::ui;
+use game::view;
+use menu::captions;
+use menu::file_list;
+use menu::layout;
+use menu::paint::popup;
+use menu::paint::typography;
+use menu::skin;
+use menu::slots_state;
+use menu::widgets;
+use menu::widgets::GaugeLayout;
+use std::format;
+use std::format::decimal;
+use std::text::concat;
+use std::text::literal;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+fn duration(time: game::party::PlayTime) -> Text {
+    let colon = skin::pick_text(time.minutes < 10, literal(":0"), literal(":"));
+    return concat(concat(time.hours, colon), decimal(time.minutes));
+}
+fn hint(action: Button, name: Text, x: i32) {
+    // At the title screen there is no party keymap.
+    paint::prompt(action, f32(x), 407.0, 18.0, !ui::context().has_party);
+    label(name, x + 23, 407, 16, 134, White);
+}
+fn card(x: i32, y: i32) {
+    let ink = style::rgba(11, 33, 47, 255);
+    let mint = style::rgba(118, 228, 213, 255);
+    style::wash(x - 31, y, 62, 70, mint, style::rgba(47, 137, 151, 255));
+    style::fill(x - 29, y + 2, 58, 66, ink);
+    style::fill(x - 29, y + 50, 58, 1, mint);
+    for i in 0 .. 7 {
+        style::fill(x - 26 + i * 8, y + 55, 4, 9, style::rgba(245, 205, 136, 255));
+    }
+    style::diamond(x, y + 26, 10);
+}
+fn banks(selected: i32, count: i32, names: [Text; 2]) {
+    layout::centered(literal("Choose a slot"), 320, 86, 22, 22, 460, 22, White);
+    for bank in 0 .. 2 {
+        let x = 172 + bank * 296;
+        style::panel(x - 140, 136, 280, 192);
+        if bank == selected {
+            style::focus(x - 140, 136, 280, 192);
+        }
+        card(x, 164);
+        layout::centered(names[bank], x, 248, 25, 25, 232, 25, White);
+        let mut used = 0;
+        for i in 0 .. count {
+            if slots::entry(bank, i).status != Status::Empty {
+                used += 1;
+            }
+        }
+        let usage = concat(format::ratio(used, count), literal(" files"));
+        layout::centered(skin::pick_text(used == 0, literal("Empty"), usage), x, 284, 16, 16, 232, 16, Gold);
+    }
+    hint(Button::Confirm, literal("Open slot"), 20);
+}
+fn preview(bank: i32, row: i32, entry: slots::Entry) {
+    for index in 0 .. entry.members {
+        let x = 158 + index / 4 * 230;
+        let y = 71 + index % 4 * 64;
+        let person = slots::saved_member(bank, row, index);
+        paint::portrait(paint::Portrait::Saved(bank, row, index), f32(x + 12), f32(y));
+        label(decimal(index + 1), x, y + 22, 15, 13, Gold);
+        if person.leader {
+            layout::scaled_sprite(paint::Sprite::Leader, 0, x, y + 3, 16, 16);
+        }
+        label(person.name, x + 80, y + 9, 18, 85, White);
+        label(view::label(captions::Level), x + 168, y + 12, 14, 22, Gold);
+        label(decimal(person.level), x + 191, y + 10, 16, 32, White);
+        widgets::gauge(false, f32(x + 80), f32(y + 33), 11.0, 19.0, person.hp, person.max_hp, GaugeLayout::Compact);
+        widgets::gauge(true, f32(x + 154), f32(y + 33), 11.0, 19.0, person.tp, person.max_tp, GaugeLayout::Compact);
+    }
+    style::line(162, 330, 448);
+    let names = [captions::Gald, captions::PlayTime, captions::Encounters, captions::MaxCombo];
+    let values = [decimal(entry.gald), duration(entry.time), decimal(entry.battles), decimal(entry.combo)];
+    for i in 0 .. 4 {
+        let x = 218 + i * 112;
+        layout::centered(view::label(names[i]), x, 336, 15, 15, 110, 15, Gold);
+        layout::centered(values[i], x, 356, 18, 18, 110, 18, White);
+    }
+}
+fn files(bank: i32, count: i32, title: Text, saving: bool) {
+    let row = slots_state::row;
+    let first = file_list::first(slots_state::first, row, count);
+    label(format::ratio(row + 1, count), 532, 24, 19, 84, White);
+    style::panel(18, 66, 124, 314);
+    for i in 0 .. file_list::rows() {
+        let slot = first + i;
+        let y = 73 + i * 50;
+        let entry = slots::entry(bank, slot);
+        if slot == row {
+            style::focus(22, y, 112, 48);
+        }
+        label(decimal(slot + 1), 28, y + 15, 17, 33, Gold);
+        if entry.status == Status::Saved {
+            label(duration(entry.time), 65, y + 15, 17, 66, White);
+        } else if entry.status == Status::Damaged {
+            label(literal("Error"), 65, y + 15, 17, 66, 2);
+        } else {
+            label(literal("Empty"), 65, y + 15, 17, 66, skin::pick(slot == row, White, 7));
+        }
+    }
+    style::fill(138, 73 + first * 300 / count, 2, 300 * file_list::rows() / count, style::rgba(143, 226, 218, 180));
+    let entry = slots::entry(bank, row);
+    style::panel(152, 66, 470, 314);
+    if entry.status == Status::Saved {
+        preview(bank, row, entry);
+    } else {
+        card(387, 149);
+        let damaged = entry.status == Status::Damaged;
+        let message = skin::pick_text(damaged, view::label(captions::SlotCannotLoad), literal("Empty file"));
+        layout::centered(message, 387, 242, 22, 22, 432, 22, skin::pick(damaged, 2, White));
+    }
+    if saving || entry.status == Status::Saved {
+        hint(Button::Confirm, title, 20);
+    } else if entry.status == Status::Damaged {
+        hint(Button::Confirm, literal("Details"), 20);
+    } else {
+        paint::prompt(Button::MoveUp, 20.0, 407.0, 18.0, !ui::context().has_party);
+        hint(Button::MoveDown, literal("Select file"), 40);
+    }
+    hint(Button::Previous, literal("Page up"), 180);
+    hint(Button::Next, literal("Page down"), 338);
+}
+pub task run() {
+    skin::background();
+    let info = slots::directory();
+    let title = skin::pick_text(info.saving, view::label(captions::Save), view::label(captions::Load));
+    typography::heading(title, 16, 16, 32);
+    style::line(18, 56, 604);
+    style::line(18, 393, 604);
+    let bank = slots_state::bank;
+    let names = [view::label(captions::SlotA), view::label(captions::SlotB)];
+    let busy = view::frame().busy;
+    if busy || info.count == 0 {
+        let message = skin::pick_text(busy, view::label(captions::SlotWait), view::label(captions::SlotRetry));
+        layout::centered(message, 320, 211, 23, 23, 572, 23, White);
+        if !busy {
+            hint(Button::Confirm, literal("Retry"), 20);
+        }
+    } else if slots_state::listed {
+        label(names[bank], 396, 24, 19, 126, Gold);
+        files(bank, info.count, title, info.saving);
+    } else {
+        banks(bank, info.count, names);
+    }
+    if !busy {
+        hint(Button::Cancel, literal("Back"), 535);
+    }
+    popup::draw();
+}

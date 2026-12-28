@@ -1,0 +1,177 @@
+script library;
+use aster::style;
+use game::characters::Character;
+use game::paint;
+use game::party;
+use game::party::Actor;
+use game::ui;
+use game::ui::Action;
+use menu::main_state;
+use std::format;
+use std::math;
+use std::text;
+use std::text::literal;
+use std::text::Text;
+// Native portrait roles, independent of formation order and character keys.
+// Guests without a native role use the centered pose and standard margin.
+const Lloyd: i32 = 0;
+const Colette: i32 = 1;
+const Genis: i32 = 2;
+const Sheena: i32 = 4;
+const Regal: i32 = 7;
+const Kratos: i32 = 8;
+const Left: i32 = 156;
+const Width: i32 = 466;
+const Gap: i32 = 6;
+const Active: i32 = 4;
+const Gold: i32 = 8;
+const White: i32 = 9;
+// Preserve the column when paging. A short last page lands on its final member.
+pub fn page(action: Action) -> bool {
+    let count = party::summary().members;
+    let selected = ui::context().character;
+    let mut next = selected;
+    if action == Action::NextTab || action == Action::PageDown {
+        if main_state::first + Active < count {
+            next = math::min(selected + Active, count - 1);
+        }
+    } else if action == Action::PreviousTab || action == Action::PageUp {
+        if main_state::first > 0 {
+            next -= Active;
+        }
+    } else {
+        return false;
+    }
+    if next != selected {
+        ui::select_character(next);
+        ui::cue(38);
+    }
+    return true;
+}
+pub fn navigation(action: Action) -> Action {
+    if page(action) {
+        return Action::Idle;
+    }
+    if action == Action::Left {
+        if ui::context().character == 0 {
+            return Action::Cancel;
+        }
+        return Action::Up;
+    }
+    if action == Action::Right {
+        return Action::Down;
+    }
+    return action;
+}
+fn center(index: i32, count: i32) -> i32 {
+    return(index * 2 + 1) *(Width + Gap) /(count * 2) - Gap / 2;
+}
+fn portrait(who: Character, role: i32, x: i32, w: i32) {
+    let width = math::min(205, w + 27);
+    // Align the faces despite the different headroom in the paintings.
+    let mut top = 71 - width * 34 / 328;
+    if role == Genis || role == Colette || role == Sheena {
+        top = 71 - width * 70 / 328;
+    } else if role == Regal || role == Kratos {
+        top = 71 - width * 18 / 328;
+    }
+    paint::clip(f32(x), 67.0, f32(w), 160.0);
+    paint::status_portrait(who, x +(w - width) / 2, top, width, width * 480 / 328, 116 - top, 210 - top, 211);
+    paint::end_clip();
+}
+fn lineup(first: i32, count: i32, w: i32, total: i32, selected: i32) {
+    for i in 0 .. count {
+        let slot = first + i;
+        let x = Left + center(i, count) - w / 2;
+        style::panel(x, 66, w, 313);
+        if slot == selected {
+            style::wash(x, 66, w, 216, style::rgba(23, 100, 114, 110), style::rgba(58, 149, 149, 106));
+        }
+        portrait(party::formation_at(slot), party::member(Actor::Formation(slot)).role, x, w);
+    }
+    paint::begin_scene("aster", Left, 153, Width, 125);
+    for slot in 0 .. total {
+        let who = party::formation_at(slot);
+        if slot >= first && slot < first + count {
+            let mut depth = 0;
+            if slot == selected {
+                depth = 20;
+            }
+            let mut x = center(slot - first, count);
+            // Give the extended blades room in front of the actor.
+            let role = party::member(Actor::Formation(slot)).role;
+            if role == Lloyd || role == Kratos {
+                x += 15;
+            }
+            paint::member(who, x, 110, depth, paint::Pose::Idle, paint::Facing::Camera);
+        } else {
+            paint::preload_member(who);
+        }
+    }
+    paint::end_scene();
+}
+fn right(value: Text, x: i32, y: i32, w: i32, size: i32, color: i32) {
+    let len = math::min(w, i32(paint::measure(value, f32(size))));
+    style::label(value, x - len, y, size, w, color);
+}
+fn meter(x: i32, y: i32, w: i32, value: i32, limit: i32, tp: bool) {
+    let mut name = literal("HP");
+    if tp {
+        name = literal("TP");
+    }
+    style::label(name, x, y, 14, 21, Gold);
+    let numbers = text::concat(text::concat(format::decimal(value), literal("/")), format::decimal(limit));
+    right(numbers, x + w, y, w - 24, 15, White);
+    style::bar(x, y + 17, w, 3, value, limit, tp);
+}
+fn details(x: i32, y: i32, w: i32, slot: i32) {
+    let stats = party::stats(Actor::Formation(slot));
+    let labels = [literal("ATK"), literal("DEF"), literal("ACC")];
+    let values = [stats.slash, stats.defense, stats.accuracy];
+    for i in 0 .. 3 {
+        style::label(labels[i], x, y + 18 * i, 15, 42, Gold);
+        right(format::decimal(values[i]), x + w, y + 18 * i, w - 44, 16, White);
+    }
+}
+fn vitals(x: i32, w: i32, slot: i32, selected: bool) {
+    let actor = party::member(Actor::Formation(slot));
+    if actor.leader {
+        style::fill(x, 66, 22, 23, style::rgba(9, 23, 38, 229));
+        style::diamond(x + 11, 77, 5);
+    }
+    let mut color = White;
+    if selected || main_state::swap == slot {
+        color = Gold;
+        style::fill(x, 66, w, 2, style::rgba(116, 255, 223, 255));
+        style::focus(x, 275, w, 30);
+    }
+    let level = text::concat(literal("Lv "), format::decimal(actor.level));
+    style::label(actor.name, x + 7, 279, 19, w - 54, color);
+    right(level, x + w - 7, 283, 37, 14, Gold);
+    style::line(x + 8, 307, w - 16);
+    if main_state::statistics {
+        details(x + 9, 315, w - 18, slot);
+    } else {
+        meter(x + 9, 316, w - 18, actor.hp, actor.max_hp, false);
+        meter(x + 9, 345, w - 18, actor.tp, actor.max_tp, true);
+    }
+}
+pub fn draw() {
+    let first = main_state::first;
+    let total = party::summary().members;
+    let count = math::min(Active, total - first);
+    if count <= 0 {
+        return;
+    }
+    let w =(Width + Gap) / count - Gap;
+    let mut selected = - 1;
+    if party::selecting() {
+        selected = ui::context().character;
+    }
+    paint::begin_panel(main_state::fade * 78 / 255, 0);
+    lineup(first, count, w, total, selected);
+    for i in 0 .. count {
+        vitals(Left + center(i, count) - w / 2, w, first + i, first + i == selected);
+    }
+    paint::end_panel();
+}

@@ -1,0 +1,11 @@
+script library;
+use aster::style;
+use game::paint;
+use std::text::Text;
+pub fn shadow(label: Text, x: i32, y: i32, w: i32, h: i32, offset: i32) {
+    paint::text(label, f32(x), f32(y), f32(w), f32(h), 9);
+}
+pub fn heading(label: Text, x: i32, y: i32, w: i32) {
+    style::diamond(x + 12, y + 19, 7);
+    shadow(label, x + 30, y, w, 33, 0);
+}

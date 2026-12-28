@@ -1,0 +1,11 @@
+script assets;
+use assets::MenuScreen;
+use std;
+
+pub fn patch(original: MenuScreen) -> MenuScreen {
+    let mut screen = original;
+    let mut link = original.entries["menus/main"];
+    link.label = "Unison";
+    screen.entries = std::map::insert(screen.entries, "menus/main", link);
+    return screen;
+}

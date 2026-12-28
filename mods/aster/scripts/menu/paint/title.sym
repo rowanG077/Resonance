@@ -1,0 +1,47 @@
+script menu;
+use game::paint;
+use game::paint::Texture;
+use game::view;
+use menu::title_state;
+// Keep the localized logo, credits and choice artwork on the live title field.
+// Slide the focused choice away from the left edge of the column as it grows.
+pub task run() {
+    let a = title_state::opacity;
+    let alpha = paint::prediction(true).alpha;
+    let b = title_state::opacity;
+    let next = title_state::growth;
+    paint::prediction(false);
+    let fade =(f32(a) + f32(b - a) * alpha) / 255.0;
+    for slot in 0 .. view::title_slot(0).count {
+        let art = view::title_slot(slot);
+        let mut variant = 0;
+        let mut opacity = fade;
+        let mut glow = 0.0;
+        let mut scale = 1.0;
+        let mut x = 320.0;
+        let normal = art.sizes[0];
+        let mut y = art.top + normal[1] / 2.0;
+        if art.row >= 0 {
+            let from = title_state::growth[art.row];
+            let pulse =(f32(from) + f32(next[art.row] - from) * alpha) / 60.0;
+            scale = 0.9 + 0.10 * pulse;
+            x = 66.0 + 8.0 * pulse;
+            y = 262.0 + f32(art.row) * 39.0;
+            if art.row == title_state::selected {
+                variant = 1;
+                scale += 0.16;
+                glow = fade *(0.32 + pulse * 0.24);
+                x += 12.0;
+            } else {
+                opacity *= 0.76;
+            }
+            let choice = art.sizes[variant];
+            x += choice[0] * scale / 2.0;
+        } else if art.top < 200.0 {
+            scale = 0.88;
+            x = 52.0 + normal[0] * scale / 2.0;
+        }
+        let size = art.sizes[variant];
+        paint::texture(Texture::Layer(slot, art.images[variant], opacity, glow), x, y, size[0] * scale, size[1] * scale);
+    }
+}

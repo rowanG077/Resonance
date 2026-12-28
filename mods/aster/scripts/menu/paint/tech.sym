@@ -1,0 +1,410 @@
+script menu;
+use aster::artes;
+use aster::artes::Command;
+use aster::style;
+use aster::style::label;
+use game::paint;
+use game::paint::Area;
+use game::paint::Brush;
+use game::paint::BindingSource;
+use game::paint::Button;
+use game::paint::Portrait;
+use game::paint::Sprite;
+use game::party;
+use game::party::Actor;
+use game::tech;
+use game::tech::Binding;
+use game::tech::Recording;
+use game::view;
+use menu::captions;
+use menu::layout;
+use menu::paint::popup;
+use menu::skin;
+use menu::tech_focus::Focus;
+use menu::tech_layout;
+use menu::tech_state;
+use menu::viewport::TechRows;
+use std::format;
+use std::math;
+use std::text;
+use std::text::Text;
+use std::text::literal;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Dim: i32 = 7;
+const Red: i32 = 2;
+const Pitch: i32 = 31;
+fn name(member: i32) -> Text {
+    return party::member(Actor::Member(member)).name;
+}
+fn hint(key: Button, title: Text, x: i32) {
+    paint::prompt(key, f32(x), 407.0, 18.0, false);
+    label(title, x + 23, 407, 16, 100, White);
+}
+fn selector(left: Button, right: Button, title: Text, x: i32, y: i32, width: i32) {
+    paint::prompt(left, f32(x), f32(y), 24.0, false);
+    layout::centered(title, x + width / 2, y + 1, 21, 22, width - 46, 22, White);
+    paint::prompt(right, f32(x + width - 24), f32(y), 24.0, false);
+}
+fn illustration(actor: tech::Roster) {
+    paint::status_portrait(party::formation_at(actor.formation), 337, - 17, 328, 480, 171, 235, 255);
+}
+fn status(owner: tech::Roster, actor: tech::Roster, binding: Binding) -> Text {
+    if binding == Binding::Conflict {
+        return literal("Input conflict");
+    }
+    if binding == Binding::Valid {
+        if !view::frame().battle &&(owner.formation >= 4 || actor.formation >= 4) {
+            return literal("In reserve");
+        }
+        if owner.mode == 2 {
+            return literal("Owner on Auto");
+        }
+        if actor.member != owner.member && actor.mode != 2 {
+            return literal("Ally needs Auto");
+        }
+    }
+    if tech_state::message != 0 {
+        return skin::pick_text(tech_state::message == 1, literal("Assigned"), literal("Cleared"));
+    }
+    return skin::pick_text(owner.member == actor.member, literal("Personal"), literal("Command"));
+}
+fn header(owner: tech::Roster, actor: tech::Roster, binding: Binding) {
+    style::diamond(28, 35, 7);
+    label(literal("Artes"), 46, 16, 33, 99, White);
+    label(status(owner, actor, binding), 46, 51, 15, 99, Gold);
+    paint::portrait(Portrait::Party(owner.formation), 151.0, 10.0);
+    layout::centered(literal("Button owner"), 297, 15, 15, 16, 150, 16, Gold);
+    selector(Button::Previous, Button::Next, name(owner.member), 219, 37, 156);
+    style::panel(20, 84, 356, 306);
+    label(literal("Performer"), 36, 99, 17, 85, Gold);
+    selector(Button::MoveLeft, Button::MoveRight, name(actor.member), 125, 95, 160);
+    let count = format::ratio(math::min(tech_state::row + 1, actor.count), actor.count);
+    layout::centered(count, 331, 99, 16, 17, 59, 18, White);
+    style::line(34, 128, 328);
+}
+fn rows(caster: i32, count: i32) {
+    // A forgotten path can remove more than one row from the final page.
+    let first = math::min(tech_state::first, math::max(0, count - TechRows));
+    let owner = tech_state::character;
+    if count == 0 {
+        label(literal("No artes available"), 40, 147, 18, 296, White);
+        return;
+    }
+    for row in first .. math::min(count, first + TechRows) {
+        let arte = tech::arte(caster, row);
+        let binding = tech::binding(owner, caster, arte.id);
+        let selected = row == tech_state::row;
+        let y = 135 +(row - first) * Pitch;
+        if selected {
+            style::glow(28, y, 338, Pitch - 2, skin::pick(artes::option < 0, 255, 75));
+        }
+        let width = skin::pick(binding == Binding::Empty && !selected, 304, 203);
+        label(tech::arte_text(arte.id).name, 41, y + 4, 20, width, skin::pick(artes::assignable(arte), White, Dim));
+        if binding != Binding::Empty {
+            paint::binding_icons(BindingSource::Arte(owner, caster, arte.id), literal("+"), 254.0, f32(y + 2), 90.0, 25.0);
+            if binding == Binding::Conflict {
+                label(literal("!"), 347, y + 4, 20, 12, Red);
+            }
+        } else if selected {
+            let empty = skin::pick_text(arte.available, literal("Unassigned"), literal("Unavailable"));
+            label(skin::pick_text(arte.learned, empty, literal("Unlearned")), 254, y + 7, 15, 100, Gold);
+        }
+    }
+    if count > TechRows {
+        let h = 244 * TechRows / count;
+        style::fill(369, 136 +(244 - h) * first /(count - TechRows), 2, h, style::rgba(143, 226, 218, 172));
+    }
+}
+fn relationship(owner: tech::Roster, actor: tech::Roster) -> Text {
+    if owner.member == actor.member {
+        return text::concat(name(actor.member), literal(" performs"));
+    }
+    return text::concat(text::concat(name(owner.member), literal(" commands ")), name(actor.member));
+}
+fn details(owner: tech::Roster, actor: tech::Roster, arte: tech::Arte) {
+    if arte.id == 0 {
+        return;
+    }
+    let info = tech::details(actor.member, arte.id);
+    let body = tech::arte_text(arte.id);
+    label(relationship(owner, actor), 396, 211, 16, 222, Gold);
+    label(body.name, 396, 232, 26, 222, White);
+    let mut x = 396;
+    if info.element != 0 {
+        layout::scaled_sprite(Sprite::Elements, info.element - 1, x, 264, 20, 20);
+        x += 24;
+    }
+    if info.cost >= 0 {
+        label(text::concat(format::decimal(info.cost), literal(" TP")), x, 265, 17, 466 - x, skin::pick(arte.ready, Gold, Red));
+    }
+    if arte.rank > 0 {
+        layout::scaled_sprite(Sprite::TechRanks, arte.rank - 1, 467, 264, 20, 20);
+    }
+    if info.uses > 0 || info.doll {
+        label(text::concat(literal("Uses "), format::decimal(info.uses)), 493, 265, 16, 68, White);
+    }
+    if arte.disabled {
+        label(view::label(captions::TechAiOff), 566, 265, 16, 52, Gold);
+    }
+    style::line(396, 292, 222);
+    let description = text::replace(body.description, "\n", literal(" "));
+    let mut width = 17;
+    while width > 12 && text::lines(paint::wrapped(description, f32(width), 222.0)) > 4 {
+        width -= 1;
+    }
+    layout::wrap(description, 396, 302, width, 18, 222, 21, 4, White);
+}
+fn hints(caster: i32, arte: tech::Arte, binding: Binding) {
+    style::line(18, 397, 604);
+    if artes::shortcut >= 0 {
+        if artes::assignable(arte) {
+            hint(Button::Confirm, literal("Set slot"), 24);
+        }
+        if tech::assignment(tech_state::character, artes::shortcut).arte != 0 {
+            hint(Button::Start, literal("Clear slot"), 165);
+        }
+    } else if artes::option >= 0 {
+        hint(Button::Confirm, literal("Select"), 24);
+    } else {
+        if artes::assignable(arte) {
+            hint(Button::Confirm, skin::pick_text(binding == Binding::Empty, literal("Assign"), literal("Change")), 24);
+        }
+        if artes::options(caster, arte).count > 0 {
+            hint(Button::Alternate, literal("Options"), 149);
+        }
+        if arte.cast != tech::Cast::Unavailable {
+            hint(Button::Menu, literal("Use now"), 276);
+        }
+        if binding != Binding::Empty {
+            hint(Button::Start, literal("Clear"), 408);
+        }
+    }
+    hint(Button::Cancel, literal("Back"), 535);
+}
+fn shortcut_rows(caster: i32) {
+    let first = artes::first_slot(caster);
+    let keys = [0, 1, 2, 4, 25, 26];
+    for slot in first .. artes::end_slot(caster) {
+        let y = 116 +(slot - first) * 42;
+        if slot == artes::shortcut {
+            style::focus(396, y, 216, 40);
+        }
+        paint::button(keys[slot], 403.0, f32(y + 8));
+        if slot == 3 {
+            paint::button(3, 425.0, f32(y + 8));
+        }
+        let saved = tech::assignment(tech_state::character, slot);
+        if saved.arte == 0 {
+            label(literal("Empty"), 454, y + 11, 17, 150, Dim);
+        } else {
+            if slot >= 4 {
+                label(name(saved.member), 454, y + 3, 14, 150, Gold);
+            }
+            label(tech::arte_text(saved.arte).name, 454, y + skin::pick(slot >= 4, 18, 11), 18, 150, White);
+        }
+    }
+}
+fn options(caster: i32, actor: tech::Roster, arte: tech::Arte) {
+    label(name(actor.member), 398, 17, 16, 212, Gold);
+    if arte.id != 0 {
+        label(tech::arte_text(arte.id).name, 398, 37, 24, 212, White);
+    }
+    style::panel(388, 84, 232, 306);
+    let shortcuts = artes::shortcut >= 0;
+    let slots = skin::pick_text(caster != tech_state::character, literal("Assist slots"), literal("Directional slots"));
+    label(skin::pick_text(shortcuts, slots, literal("Options")), 406, 96, 17, 200, Gold);
+    if shortcuts {
+        shortcut_rows(caster);
+        return;
+    }
+    let list = artes::options(caster, arte);
+    for i in 0 .. list.count {
+        let y = 131 + i * 44;
+        if i == artes::option {
+            style::focus(396, y, 216, 38);
+        }
+        let command = list.rows[i];
+        if command == Command::Ai {
+            label(literal("AI use"), 406, y + 8, 19, 92, White);
+            label(skin::pick_text(arte.disabled, literal("Off"), literal("On")), 514, y + 8, 19, 90, Gold);
+        } else if command == Command::Mode {
+            label(literal("Control"), 406, y + 8, 19, 92, White);
+            label(tech_layout::mode(actor.mode), 514, y + 8, 18, 90, Gold);
+        } else if command == Command::Shortcuts {
+            label(slots, 406, y + 8, 19, 192, White);
+        } else {
+            label(literal("Forget arte"), 406, y + 8, 19, 192, Red);
+        }
+    }
+}
+fn dialog(title: Text) {
+    paint::plane(5);
+    paint::quad(paint::Area::Screen, paint::Brush::Solid(0.01, 0.03, 0.07, 0.74), 0.0);
+    paint::plane(6);
+    style::panel(84, 123, 472, 202);
+    style::diamond(107, 151, 4);
+    label(title, 121, 138, 24, 412, Gold);
+    style::line(106, 175, 428);
+}
+fn recording(actor: tech::Roster, arte: tech::Arte) -> bool {
+    match tech::recording() {
+        Recording::Capturing => {
+            dialog(text::concat(literal("Assign "), tech::arte_text(arte.id).name));
+            label(literal("Hold one button or a combo, then release."), 106, 188, 19, 428, White);
+            style::glow(106, 219, 428, 49, 98);
+            label(literal("Input"), 120, 234, 17, 60, Gold);
+            paint::binding_icons(BindingSource::ArteCapture, literal("+"), 186.0, 224.0, 340.0, 40.0);
+            paint::prompt(Button::Confirm, 106.0, 282.0, 24.0, false);
+            label(literal("Release first to omit from combo"), 136, 285, 16, 277, White);
+            paint::prompt(Button::Menu, 445.0, 282.0, 24.0, false);
+            label(literal("Cancel"), 475, 285, 16, 59, White);
+        },
+        Recording::Conflict(member, previous) => {
+            dialog(literal("Reassign this input?"));
+            paint::binding_icons(BindingSource::ArteCapture, literal("+"), 380.0, 132.0, 150.0, 34.0);
+            let old = text::concat(name(member), literal("  /  "));
+            let new = text::concat(name(actor.member), literal("  /  "));
+            label(literal("From"), 106, 194, 17, 58, Gold);
+            label(text::concat(old, tech::arte_text(previous).name), 178, 191, 20, 356, White);
+            label(literal("To"), 106, 228, 17, 58, Gold);
+            label(text::concat(new, tech::arte_text(arte.id).name), 178, 225, 20, 356, White);
+            style::focus(skin::pick(tech_state::yes, 106, 326), 270, 208, 36);
+            layout::centered(literal("Reassign"), 210, 277, 20, 21, 190, 22, White);
+            layout::centered(literal("Keep current"), 430, 277, 20, 21, 190, 22, White);
+        },
+        Recording::Rejected(reason) => {
+            dialog(literal("Input unavailable"));
+            layout::wrap(reason, 106, 192, 18, 20, 428, 23, 3, White);
+            layout::hint(Button::Confirm, view::label(captions::ShopOk), 106, 282, 300, false);
+        },
+        _ => {
+            return false;
+        },
+    }
+    return true;
+}
+fn targets(count: i32, arte: tech::Arte) {
+    let all = tech_state::all;
+    label(tech::arte_text(arte.id).name, 26, 22, 30, 356, White);
+    label(skin::pick_text(all, literal("Entire party"), literal("Choose a target")), 416, 30, 20, 200, Gold);
+    for slot in 0 .. count {
+        let x = skin::pick(count <= 4, 174, 24 + slot / 4 * 300);
+        let y = 73 + slot % 4 * 80;
+        let member = tech::roster(slot).member;
+        let person = party::member(Actor::Member(member));
+        let mut source = Actor::Member(member);
+        if view::frame().battle {
+            source = Actor::BattleActor(slot);
+        }
+        let stats = party::stats(source);
+        style::panel(x, y, 292, 72);
+        if slot == tech_state::target || all {
+            style::focus(x, y, 292, 72);
+        }
+        paint::portrait(Portrait::Member(member), f32(x + 6), f32(y + 4));
+        label(person.name, x + 78, y + 6, 20, 202, White);
+        label(text::concat(literal("HP  "), format::ratio(person.hp, stats.max_hp)), x + 78, y + 31, 16, 104, White);
+        label(text::concat(literal("TP  "), format::ratio(person.tp, stats.max_tp)), x + 192, y + 31, 16, 88, White);
+        style::bar(x + 78, y + 55, 102, 4, person.hp, stats.max_hp, false);
+        style::bar(x + 192, y + 55, 84, 4, person.tp, stats.max_tp, true);
+    }
+    hint(Button::Confirm, literal("Use"), 24);
+    hint(Button::Cancel, literal("Back"), 535);
+}
+fn demonstration(stage: artes::Stage, actor: tech::Roster, arte: tech::Arte) {
+    paint::plane(1);
+    paint::opacity(255);
+    let deep = style::rgba(6, 14, 30, 255);
+    let horizon = style::rgba(22, 61, 77, 255);
+    let y = stage.y + 271 * stage.height / 448;
+    let floor = stage.height + stage.y - y;
+    let center = stage.x + stage.width / 2;
+    if stage.amount < 1000 {
+        paint::clip(f32(stage.x), f32(stage.y), f32(stage.width), f32(stage.height));
+    }
+    paint::quad(Area::Screen, Brush::Gradient(deep, deep, horizon, horizon), 0.0);
+    paint::quad(Area::Rect(- 640.0, f32(y), 1920.0, f32(floor + 1)), Brush::Gradient(horizon, horizon, deep, deep), 0.0);
+    for i in 0 .. 10 {
+        style::fill(- 640, y + 2 + i * i * 2 * stage.height / 448, 1920, 1, style::rgba(136, 220, 226, 10 + i));
+    }
+    for i in 0 .. 25 {
+        let lane =(i - 12) * stage.height;
+        paint::quad(Area::Rect(f32(center + lane * 115 / 448), f32(y), 1.0, f32(floor)), Brush::Solid(0.5, 0.84, 0.9, 0.07), f32(- lane * 76 / 448));
+    }
+    if stage.amount < 1000 {
+        paint::end_clip();
+    }
+    if stage.amount < 700 {
+        return;
+    }
+    paint::plane(3);
+    paint::opacity((stage.amount - 700) * 255 / 300);
+    let fade = style::rgba(6, 14, 30, 0);
+    paint::quad(Area::Rect(- 640.0, 334.0, 1920.0, 114.0), Brush::Gradient(fade, fade, deep, deep), 0.0);
+    style::diamond(28, 380, 5);
+    label(name(actor.member), 44, 369, 18, 245, Gold);
+    label(tech::arte_text(arte.id).name, 24, 390, 31, 460, White);
+    hint(Button::Cancel, literal("Back"), 535);
+    let playback = view::scene_actor(actor.formation);
+    if playback.period > 0 {
+        let width = 592 *(playback.tick % playback.period + 1) / playback.period;
+        style::fill(24, 433, 592, 2, style::rgba(132, 178, 200, 80));
+        style::wash(24, 433, width, 2, style::rgba(51, 185, 183, 255), style::rgba(125, 232, 210, 255));
+        style::fill(23 + width, 432, 2, 4, style::rgba(209, 255, 246, 255));
+    }
+}
+pub task run() {
+    if view::frame().battle {
+        paint::plane(0);
+        paint::opacity(255);
+        style::backdrop();
+        paint::plane(1);
+    } else {
+        skin::background();
+    }
+    let focus = tech_state::focus;
+    let caster = tech_layout::caster();
+    let owner = tech::roster(tech_state::character);
+    let actor = tech::roster(caster);
+    let arte = tech::arte(caster, tech_state::row);
+    let stage = artes::stage();
+    if focus == Focus::Target {
+        targets(actor.members, arte);
+    } else if stage.amount < 1000 {
+        if view::frame().panel && !artes::demo() {
+            paint::plane(1);
+            style::panel(386, 8, 236, 195);
+            if artes::hover > 0 {
+                style::fill(386, 201, 236 * artes::hover / artes::DemoDelay, 2, style::rgba(125, 232, 210, 190));
+            }
+        } else if artes::option < 0 && !artes::demo() {
+            illustration(actor);
+        }
+        if artes::demo() {
+            paint::plane(0);
+            paint::opacity((1000 - stage.amount) * 255 / 1000);
+        } else {
+            paint::plane(3);
+        }
+        let binding = tech::binding(tech_state::character, caster, arte.id);
+        header(owner, actor, binding);
+        rows(caster, actor.count);
+        if artes::option >= 0 {
+            options(caster, actor, arte);
+        } else {
+            details(owner, actor, arte);
+        }
+        if !recording(actor, arte) {
+            if focus == Focus::Forget || focus == Focus::CannotForget {
+                tech_layout::prompt(focus, arte.id);
+            } else {
+                hints(caster, arte, binding);
+            }
+        }
+    }
+    if artes::demo() {
+        demonstration(stage, actor, arte);
+    }
+    popup::draw();
+}

@@ -1,0 +1,107 @@
+script library;
+use aster::style;
+use game::paint;
+use game::paint::Area;
+use game::paint::Brush;
+use game::paint::Cursor;
+use game::paint::WindowStyle;
+use std::format;
+use std::text;
+use std::math;
+pub fn frame(x: f32, y: f32, w: f32, h: f32, ornament: bool, decorated_left: bool, window: WindowStyle) {
+    match window {
+        WindowStyle::Rgba(r, g, b, a) => {
+            style::fill(i32(x), i32(y), i32(w), i32(h), style::rgba(r, g, b, a));
+        },
+        WindowStyle::Backing(a) => {
+            style::fill(i32(x), i32(y), i32(w), i32(h), style::rgba(7, 16, 29, a));
+        },
+        WindowStyle::Dim => {
+            style::fill(i32(x), i32(y), i32(w), i32(h), style::rgba(6, 19, 34, 221));
+        },
+        WindowStyle::Normal => {
+            style::panel(i32(x), i32(y), i32(w), i32(h));
+        },
+        WindowStyle::Popup => {
+            style::panel(i32(x), i32(y), i32(w), i32(h));
+            style::fill(i32(x), i32(y), i32(w), 1, style::rgba(242, 195, 115, 255));
+        },
+    }
+}
+pub fn cursor(x: f32, y: f32, kind: Cursor) {
+    let mut alpha = 255;
+    match kind {
+        Cursor::Fixed(a) => {
+            alpha = a;
+        },
+        Cursor::Trail(a) => {
+            alpha = a;
+        },
+        Cursor::Animated => {
+        },
+    }
+    let color = style::rgba(130, 255, 215, alpha);
+    for i in 0 .. 5 {
+        style::fill(i32(x) - 7 + i, i32(y) - 1 + i, 2, 2, color);
+        style::fill(i32(x) - 7 + i, i32(y) + 7 - i, 2, 2, color);
+    }
+}
+pub fn arrow(down: bool, x: f32, y: f32) {
+    let mut step = 1;
+    if down {
+        step = - 1;
+    }
+    for i in 0 .. 6 {
+        let color = style::rgba(148, 232, 223, 235);
+        style::fill(i32(x) + 14 + i, i32(y) + 7 - step * i, 2, 2, color);
+        style::fill(i32(x) + 25 - i, i32(y) + 7 - step * i, 2, 2, color);
+    }
+}
+pub fn highlight(x: f32, y: f32, w: f32, h: f32, alpha: i32) {
+    style::glow(i32(x) - 3, i32(y), i32(w) + 6, i32(h), alpha);
+}
+pub enum GaugeLayout {
+    Full,
+    Compact,
+    Stacked,
+    Unlabelled }
+pub fn gauge(tp: bool, x: f32, y: f32, w: f32, h: f32, value: i32, maximum: i32, layout: GaugeLayout) {
+    let mut left = i32(x);
+    let mut width = i32(w * 4.0);
+    let top = i32(y);
+    let size = i32(h);
+    let mut digits = format::decimal(value);
+    if layout != GaugeLayout::Unlabelled {
+        let mut name = text::literal("HP");
+        if tp {
+            name = text::literal("TP");
+        }
+        style::label(name, left, top, size - 2, i32(w * 2.0), 8);
+        left += i32(w * 2.0);
+    }
+    if layout == GaugeLayout::Full {
+        width = i32(w * 9.0);
+        digits = text::concat(text::concat(digits, text::literal(" / ")), format::decimal(maximum));
+    }
+    let mut shift = 0;
+    if layout == GaugeLayout::Stacked {
+        shift = size / 2;
+    }
+    let length = math::min(width, i32(paint::measure(digits, h - 2.0)));
+    style::label(digits, left + width - length, top - shift, size - 2, width, 9);
+    style::bar(left, top + size - 3 - shift, width, 3, value, maximum, tp);
+    if layout == GaugeLayout::Stacked {
+        style::label(format::decimal(maximum), left, top + size - shift, size - 2, width, 7);
+    }
+}
+pub fn backdrop() {
+    style::backdrop();
+}
+pub fn dim(alpha: i32, foreground: bool) {
+    let a = f32(alpha) / 255.0;
+    let mut tint = Brush::Overlay(0.01, 0.03, 0.08, a);
+    if foreground {
+        tint = Brush::Solid(0.01, 0.03, 0.08, a);
+    }
+    paint::quad(Area::Screen, tint, 0.0);
+}

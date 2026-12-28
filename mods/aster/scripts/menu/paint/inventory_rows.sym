@@ -1,0 +1,42 @@
+script library;
+use aster::style;
+use game::paint;
+use game::paint::Caption;
+use game::view;
+use menu::inventory_window;
+use menu::items_state;
+use menu::layout;
+use menu::paint::items;
+use menu::skin;
+use std::format;
+use std::text::literal;
+pub fn header(row: i32, count: i32, selected: bool) {
+    style::line(28, 85, 580);
+    if count == 0 {
+        layout::centered(literal("No items in this category"), 318, 187, 19, 19, 430, 20, 7);
+    } else {
+        style::label(format::ratio(skin::pick(selected, row + 1, 0), count), 31, 64, 16, 76, 8);
+    }
+}
+pub fn entry(index: i32, x: i32, y: i32) {
+    let row = items_state::entry(index);
+    let item = game::items::info(row.id);
+    items::icon(item.icon, x, y, row.urgent);
+    style::label(item.name, x + 29, y + 2, 18, 176, skin::pick(row.recent, 8, 9));
+    if !item.key_item || row.quantity > 1 {
+        layout::centered(format::decimal(row.quantity), x + 222, y + 3, 17, 17, 34, 18, 8);
+    }
+}
+pub fn tabs(category: i32) {
+    style::label(view::label(Caption::InventoryTab(category)), 113, 63, 17, 191, 9);
+    for index in 0 .. inventory_window::TabCount {
+        let x = 330 + index * 32;
+        let active = index == category;
+        let color = skin::pick(active, 255, 139);
+        let tint = f32(color) / 255.0;
+        paint::sprite(paint::Sprite::ItemTabs, index,[f32(x + 4), 58.0, f32(x + 28), 82.0], paint::SpriteStyle::Whole([tint, tint, tint, 1.0]));
+        if active {
+            style::fill(x + 3, 84, 26, 2, style::rgba(131, 244, 215, 255));
+        }
+    }
+}

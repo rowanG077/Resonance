@@ -1,0 +1,213 @@
+script menu;
+use aster::artes;
+use aster::artes::Command;
+use game::page;
+use game::paint;
+use game::party;
+use game::tech;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::prompt;
+use menu::tech_editor;
+use menu::tech_focus::Focus;
+use menu::tech_state;
+asset Dummy: game::battle::Enemy = "battle/enemies/living-doll-0062";
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+// Let the cursor settle before starting a voice line.
+const PreviewDelay: i32 = 24;
+fn performer(slot: i32) {
+    tech_editor::position(0, 0);
+    tech_state::assist = slot;
+    if slot == tech_editor::owner() {
+        tech_editor::select(Focus::List);
+    } else {
+        tech_editor::select(Focus::AssistList);
+    }
+}
+fn shortcut(action: Action, caster: i32, arte: tech::Arte) {
+    let slot = artes::shortcut;
+    let first = artes::first_slot(caster);
+    if action == Action::Cancel {
+        artes::shortcut = - 1;
+        ui::cue(Cancel);
+    } else if common::delta(action) != 0 {
+        artes::shortcut = first + common::wrap(slot - first, artes::end_slot(caster) - first, common::delta(action));
+        ui::cue(Navigate);
+    } else if action == Action::Confirm || action == Action::Details {
+        let mut id = - 1;
+        if action == Action::Confirm {
+            id = arte.id;
+        }
+        if tech::shortcut(tech_editor::owner(), slot, caster, id) {
+            if action == Action::Confirm {
+                artes::shortcut = - 1;
+                artes::option = - 1;
+            }
+            ui::cue(Confirm);
+        } else {
+            ui::cue(Error);
+        }
+    }
+}
+fn options(action: Action, caster: i32, arte: tech::Arte) {
+    let menu = artes::options(caster, arte);
+    let row = artes::option;
+    let command = menu.rows[row];
+    if action == Action::Cancel || action == Action::Alternate {
+        artes::option = - 1;
+        ui::cue(Cancel);
+    } else if common::delta(action) != 0 {
+        artes::option = common::wrap(row, menu.count, common::delta(action));
+        ui::cue(Navigate);
+    } else if action == Action::Confirm || action == Action::Left || action == Action::Right {
+        if command == Command::Ai {
+            tech_editor::toggle_ai();
+        } else if command == Command::Mode {
+            // This layout always uses one column, including in Auto.
+            let first = tech_state::first;
+            tech_editor::control(action);
+            tech_state::first = first;
+        } else if action == Action::Confirm && command == Command::Shortcuts {
+            artes::shortcut = artes::first_slot(caster);
+            ui::cue(Confirm);
+        } else if action == Action::Confirm {
+            artes::option = - 1;
+            tech_editor::ask_forget();
+        }
+    }
+}
+fn list(action: Action) {
+    let caster = tech_editor::caster();
+    let arte = tech::arte(caster, tech_editor::row());
+    tech_state::message = 0;
+    if artes::shortcut >= 0 {
+        shortcut(action, caster, arte);
+    } else if artes::option >= 0 {
+        options(action, caster, arte);
+    } else if action == Action::Cancel {
+        tech_editor::leave();
+        ui::cue(Cancel);
+    } else if tech_editor::tab(action) {
+        tech_editor::cycle(action, false);
+        performer(tech_editor::owner());
+        ui::cue(Navigate);
+    } else if action == Action::Left || action == Action::Right {
+        performer(common::wrap(caster, tech::roster(caster).members, tech_editor::direction(action)));
+        ui::cue(Navigate);
+    } else if action == Action::Confirm {
+        if artes::assignable(arte) {
+            tech_editor::bind();
+        } else {
+            ui::cue(Error);
+        }
+    } else if action == Action::Alternate {
+        if artes::options(caster, arte).count > 0 {
+            artes::option = 0;
+            ui::cue(Confirm);
+        } else {
+            ui::cue(Error);
+        }
+    } else if action == Action::Details {
+        tech_editor::clear_binding();
+    } else if action == Action::Menu {
+        tech_editor::execute();
+    } else {
+        tech_editor::scroll(action, tech::roster(caster).count, false);
+    }
+}
+fn update(action: Action) {
+    if tech_editor::recording() || action == Action::Idle {
+        return;
+    }
+    let focus = tech_editor::focus();
+    if focus == Focus::List || focus == Focus::AssistList {
+        list(action);
+    } else if focus == Focus::Target {
+        tech_editor::target(action);
+    } else {
+        tech_editor::prompt(action, false);
+    }
+}
+fn preview(actor: tech::Roster, arte: tech::Arte, age: i32) {
+    let who = party::formation_at(actor.formation);
+    let stage = artes::stage();
+    let mut x = artes::mix(73, 294, stage.amount);
+    if arte.target != tech::Target::Enemy {
+        x = stage.width / 2;
+    }
+    let y = artes::mix(146, 314, stage.amount);
+    let yaw = artes::mix(56, 68, stage.amount);
+    let tick = age - PreviewDelay;
+    paint::begin_panel(0, 0);
+    paint::begin_scene("performance", stage.x, stage.y, stage.width, stage.height);
+    paint::member(who, x, y, 0, paint::Pose::Against(arte.id, tick, Dummy), paint::Facing::Yaw(yaw));
+    paint::end_scene();
+    paint::end_panel();
+}
+pub task run(request: Request) -> Result {
+    let mut first = true;
+    let mut start = 0;
+    let mut dismissed = false;
+    while true {
+        if await prompt::begin() {
+            let action = ui::action();
+            if action != Action::Idle {
+                start = ui::context().tick;
+                let moving = common::delta(action) != 0 || action == Action::Left || action == Action::Right || tech_editor::tab(action);
+                dismissed = artes::demo() && !moving;
+            }
+            // Navigation still moves one row. A button first dismisses the
+            // demo so it cannot start recording, cast or clear an assignment.
+            if !artes::demo() || !dismissed {
+                update(action);
+            }
+            if tech_editor::focus() == Focus::Closed {
+                return Result::Closed(ui::context().character);
+            }
+        } else {
+            if first {
+                tech_editor::open(request);
+                tech_state::columns = 1;
+                artes::option = - 1;
+                artes::shortcut = - 1;
+                performer(tech_editor::owner());
+                start = ui::context().tick;
+                first = false;
+            }
+            let caster = tech_editor::caster();
+            let arte = tech::arte(caster, tech_editor::row());
+            let focus = tech_editor::focus();
+            let list = focus == Focus::List || focus == Focus::AssistList;
+            match tech::recording() {
+                tech::Recording::Idle => {
+                    if !list || artes::option >= 0 || ui::context().notice {
+                        start = ui::context().tick;
+                    }
+                },
+                _ => {
+                    start = ui::context().tick;
+                },
+            }
+            artes::hover = 0;
+            let actor = tech::roster(caster);
+            // A doll grants another body's moves. Keep the illustration for that form.
+            if arte.learned && !tech::details(actor.member, arte.id).doll {
+                let age = ui::context().tick - start;
+                if !dismissed {
+                    artes::hover = age;
+                }
+                if age >= PreviewDelay {
+                    preview(actor, arte, age);
+                }
+            }
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

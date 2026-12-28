@@ -1,0 +1,60 @@
+script library;
+use game::paint;
+use game::paint::Area;
+use game::paint::Brush;
+use std::math;
+use std::text::Text;
+pub fn rgba(r: i32, g: i32, b: i32, a: i32) -> i32 {
+    return(r << 24) |(g << 16) |(b << 8) | a;
+}
+pub fn fill(x: i32, y: i32, w: i32, h: i32, color: i32) {
+    paint::quad(Area::Rect(f32(x), f32(y), f32(w), f32(h)), Brush::Gradient(color, color, color, color), 0.0);
+}
+pub fn wash(x: i32, y: i32, w: i32, h: i32, left: i32, right: i32) {
+    paint::quad(Area::Rect(f32(x), f32(y), f32(w), f32(h)), Brush::Gradient(left, right, left, right), 0.0);
+}
+pub fn backdrop() {
+    paint::quad(Area::Screen, Brush::Gradient(rgba(7, 17, 35, 241), rgba(11, 51, 65, 224), rgba(5, 12, 27, 247), rgba(8, 24, 41, 242)), 0.0);
+}
+pub fn line(x: i32, y: i32, w: i32) {
+    fill(x, y, w, 1, rgba(152, 210, 218, 50));
+}
+pub fn panel(x: i32, y: i32, w: i32, h: i32) {
+    paint::quad(Area::Rect(f32(x), f32(y), f32(w), f32(h)), Brush::Gradient(rgba(21, 48, 65, 246), rgba(17, 38, 57, 245), rgba(12, 28, 46, 247), rgba(12, 26, 43, 251)), 0.0);
+    line(x, y, w);
+}
+pub fn glow(x: i32, y: i32, w: i32, h: i32, alpha: i32) {
+    wash(x, y, w, h, rgba(38, 155, 159, alpha * 3 / 4), rgba(34, 127, 151, alpha / 4));
+    fill(x, y, 2, h, rgba(114, 255, 223, alpha));
+}
+pub fn focus(x: i32, y: i32, w: i32, h: i32) {
+    glow(x, y, w, h, 255);
+}
+pub fn diamond(x: i32, y: i32, size: i32) {
+    for i in 0 .. size {
+        fill(x - i, y - size + i, 2 * i + 1, 1, rgba(252, 216, 151, 255));
+        fill(x - i, y + size - 1 - i, 2 * i + 1, 1, rgba(226, 176, 100, 255));
+    }
+}
+pub fn bar(x: i32, y: i32, w: i32, h: i32, value: i32, limit: i32, tp: bool) {
+    fill(x, y, w, h, rgba(112, 145, 171, 75));
+    if value <= 0 || limit <= 0 {
+        return;
+    }
+    let width = math::clamp(i32(f32(value) * f32(w) / f32(limit)), 1, w);
+    if tp {
+        wash(x, y, width, h, rgba(74, 128, 233, 255), rgba(132, 196, 255, 255));
+    } else if value <= limit / 4 {
+        wash(x, y, width, h, rgba(202, 71, 74, 255), rgba(250, 140, 80, 255));
+    } else {
+        wash(x, y, width, h, rgba(30, 185, 164, 255), rgba(119, 239, 191, 255));
+    }
+}
+pub fn label(value: Text, x: i32, y: i32, size: i32, max_width: i32, color: i32) {
+    let mut width = f32(size);
+    let measured = paint::measure(value, width);
+    if measured > f32(max_width) {
+        width *= f32(max_width) / measured;
+    }
+    paint::text(value, f32(x), f32(y), width, f32(size), color);
+}

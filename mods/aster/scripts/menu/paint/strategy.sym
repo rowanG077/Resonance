@@ -1,0 +1,231 @@
+script menu;
+use aster::style;
+use aster::style::label;
+use game::paint;
+use game::paint::Button;
+use game::paint::Sprite;
+use game::party;
+use game::party::Actor;
+use game::strategy;
+use game::view;
+use menu::captions;
+use menu::layout;
+use menu::paint::popup;
+use menu::paint::strategy_layout;
+use menu::paint::strategy_layout::Focus;
+use menu::popup_state;
+use menu::skin;
+use menu::strategy_state;
+use menu::strategy_state::State;
+use std::format;
+use std::math;
+use std::text;
+use std::text::literal;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Dim: i32 = 7;
+const Pitch: i32 = 82;
+const Top: i32 = 60;
+fn header(s: State, alpha: i32) {
+    style::diamond(28, 34, 6);
+    label(view::label(captions::StrategyTitle), 46, 16, 32, 144, White);
+    if s.preset_opacity == 0 {
+        return;
+    }
+    let names = strategy::presets();
+    paint::opacity(math::min(alpha, s.preset_opacity));
+    for i in 0 .. 3 {
+        let x = 200 + i * 141;
+        if i == s.preset {
+            style::glow(x, 17, 136, 34, skin::pick(s.focus == Focus::Presets, 255, 116));
+        }
+        layout::centered(names[i], x + 68, 23, 19, 20, 128, 20, skin::pick(i == s.preset, White, Dim));
+    }
+    paint::opacity(alpha);
+}
+fn member(slot: i32, y: i32, s: State, preset: i32) {
+    let selected = slot == s.character && s.focus != Focus::Presets && s.focus != Focus::Rename;
+    let editing = strategy_layout::setting(s.focus) || strategy_layout::options(s.focus);
+    let active = slot < strategy_layout::Visible;
+    let person = party::member(Actor::Formation(slot));
+    layout::member_frame(16, y, 366, 78, active);
+    if selected {
+        style::glow(16, y, 366, 78, skin::pick(editing, 84, 255));
+    }
+    label(format::decimal(slot + 1), 28, y + 29, 18, 16, skin::pick(active, Gold, Dim));
+    paint::portrait(paint::Portrait::Party(slot), 47.0, f32(y + 7));
+    label(person.name, 120, y + 14, 22, 80, White);
+    label(view::label(captions::Level), 120, y + 43, 15, 30, Gold);
+    label(format::decimal(person.level), 153, y + 41, 17, 45, White);
+    for group in 0 .. 3 {
+        let row = y + 3 + group * 24;
+        if selected && editing && s.group == group {
+            style::glow(205, row, 171, 24, skin::pick(strategy_layout::setting(s.focus), 255, 110));
+        }
+        let id = strategy::choices(slot, group, preset).current;
+        label(strategy::option(group, id).label, 214, row + 2, 18, 158, White);
+    }
+}
+fn roster(s: State, count: i32, preset: i32) {
+    let time = paint::prediction(true);
+    let next = skin::sample(time, strategy_state::view.first, strategy_state::view.scroll);
+    paint::prediction(false);
+    let visible = strategy_layout::Visible;
+    let rows = skin::scroll(s.first, s.scroll, next, visible, 1, Pitch, strategy_layout::ScrollTicks);
+    paint::scroll(f32(Top), f32(Top + visible * Pitch), rows.shift);
+    for slot in rows.first .. math::min(count, rows.first + rows.count) {
+        member(slot, Top +(slot - rows.first) * Pitch - rows.offset, s, preset);
+    }
+    paint::end_clip();
+    if count > visible {
+        let height = 324 * visible / count;
+        style::fill(385, Top +(324 - height) * s.first /(count - visible), 2, height, style::rgba(134, 231, 210, 192));
+    }
+}
+fn formation(count: i32, selected: i32, preset: i32) {
+    label(literal("Formation"), 410, 69, 21, 196, White);
+    style::line(410, 98, 194);
+    let lanes = [literal("Front"), literal("Middle"), literal("Rear")];
+    let grid = style::rgba(134, 216, 218, 112);
+    for lane in 0 .. 3 {
+        let x = 573 - lane * 66;
+        layout::centered(lanes[lane], x, 107, 16, 16, 62, 16, Gold);
+        style::fill(x, 134, 1, 232, grid);
+    }
+    // One row per active slot keeps four portraits visible even in one lane.
+    for slot in 0 .. math::min(count, strategy_layout::Visible) {
+        let x = 573 - strategy::lane(slot, preset) * 66;
+        let y = 157 + slot * 62;
+        style::fill(414, y, 187, 1, grid);
+        if slot == selected {
+            style::glow(x - 25, y - 24, 50, 48, 196);
+        }
+        let role = party::member(Actor::Formation(slot)).role;
+        if role >= 0 {
+            let size = view::sprite_size(Sprite::StrategyCharacters, role);
+            layout::sprite(Sprite::StrategyCharacters, role, x - size.display_width / 2, y - size.display_height / 2);
+        } else {
+            layout::centered(format::decimal(slot + 1), x, y - 10, 20, 20, 40, 20, White);
+        }
+    }
+}
+fn describe(group: i32, id: i32, alpha: i32) {
+    if id < 0 || alpha == 0 {
+        return;
+    }
+    let option = strategy::option(group, id);
+    let mut body = option.first;
+    if text::is_present(option.second) {
+        body = text::concat(text::concat(text::trim(body), literal(" ")), text::trim(option.second));
+    }
+    paint::opacity(alpha);
+    let mut width = 16;
+    while width > 10 && text::lines(paint::wrapped(body, f32(width), 196.0)) > 4 {
+        width -= 1;
+    }
+    layout::wrap(body, 410, 307, width, 16, 196, 17, 4, White);
+}
+fn choices(s: State, preset: i32, alpha: i32) {
+    let rules = strategy::choices(s.character, s.group, preset);
+    let picking = strategy_layout::options(s.focus);
+    label(view::label(paint::Caption::StrategyGroup(s.group)), 410, 66, 21, 195, White);
+    for row in 0 .. rules.count {
+        let y = 92 + row * 23;
+        if picking && row == s.option {
+            style::focus(400, y, 212, 23);
+        }
+        if rules.ids[row] == rules.current {
+            style::diamond(412, y + 11, 4);
+        }
+        label(strategy::option(s.group, rules.ids[row]).label, 424, y + 2, 18, 184, White);
+    }
+    style::line(410, 301, 196);
+    describe(s.previous_group, s.previous, math::min(alpha, 255 - s.description_opacity));
+    describe(s.group, s.description, math::min(alpha, s.description_opacity));
+    paint::opacity(alpha);
+}
+fn hint(action: Button, value: Text, x: i32) {
+    paint::prompt(action, f32(x), 407.0, 18.0, false);
+    label(value, x + 23, 407, 16, 134, White);
+}
+fn footer(focus: Focus) {
+    style::line(18, 395, 604);
+    if focus == Focus::Rename {
+        hint(Button::Confirm, literal("Select"), 20);
+        hint(Button::Previous, literal("Previous letter"), 180);
+        hint(Button::Next, literal("Next letter"), 340);
+        hint(Button::Cancel, literal("Cancel"), 535);
+        return;
+    }
+    let picking = strategy_layout::options(focus);
+    hint(Button::Confirm, skin::pick_text(picking, literal("Apply"), literal("Edit")), 20);
+    if focus == Focus::Presets {
+        hint(Button::Alternate, view::label(captions::StrategyRename), 180);
+        hint(Button::Menu, view::label(captions::StrategyDefault), 340);
+    } else if focus == Focus::Character {
+        hint(Button::Alternate, view::label(captions::StrategyOrders), 180);
+    }
+    hint(Button::Cancel, literal("Back"), 535);
+}
+fn rename(s: State) {
+    let keyboard = strategy::keyboard();
+    paint::plane(2);
+    menu::widgets::dim(s.rename_opacity / 2, true);
+    paint::plane(3);
+    paint::opacity(s.rename_opacity);
+    style::panel(82, 45, 476, 350);
+    label(view::label(captions::StrategyRename), 104, 65, 22, 158, Gold);
+    let length = text::length(keyboard.buffer);
+    let pitch = 252 / math::max(length, strategy_layout::Cells);
+    style::focus(276 + s.position * pitch, 61, pitch, 32);
+    for i in 0 .. length {
+        layout::centered(text::char_at(keyboard.buffer, i), 276 + i * pitch + pitch / 2, 65, 23, 24, pitch, 24, White);
+    }
+    style::line(102, 106, 436);
+    let columns = strategy_layout::Columns;
+    let x = 102 + s.column * 31;
+    style::focus(x, 116 + s.row * 30, skin::pick(s.column == columns, 125, 29), 28);
+    for i in 0 .. text::length(keyboard.keys) {
+        layout::centered(text::char_at(keyboard.keys, i), 116 + i % columns * 31, 119 + i / columns * 30, 21, 22, 31, 22, White);
+    }
+    for row in 0 .. strategy_layout::Rows {
+        let mode = skin::pick(s.mode == row, Gold, Dim);
+        label(keyboard.commands[row], 422, 120 + row * 30, 19, 112, skin::pick(row < strategy_layout::Modes, mode, White));
+    }
+}
+pub task run() {
+    let s = strategy_state::view;
+    let alpha = 255 - s.fade;
+    if view::frame().battle {
+        paint::plane(0);
+        paint::opacity(alpha);
+        style::backdrop();
+        paint::plane(1);
+    } else {
+        skin::background();
+    }
+    let count = party::summary().members;
+    let named = strategy_layout::named(s.focus);
+    let preset = skin::pick(named, s.preset, - 1);
+    paint::opacity(alpha);
+    header(s, alpha);
+    paint::offset(f32(0 - s.fade / 3), 0.0);
+    roster(s, count, preset);
+    paint::offset(f32(s.fade / 3), 0.0);
+    style::panel(392, Top, 230, 324);
+    if s.character < count &&(strategy_layout::setting(s.focus) || strategy_layout::options(s.focus)) {
+        choices(s, preset, alpha);
+    } else {
+        let selecting = s.focus == Focus::Character || s.focus == Focus::PresetCharacter;
+        formation(count, skin::pick(selecting, s.character, - 1), preset);
+    }
+    paint::offset(0.0, 0.0);
+    if named && s.rename_opacity > 0 && popup_state::opacity == 0 {
+        rename(s);
+    }
+    footer(s.focus);
+    paint::plane(1);
+    paint::opacity(255);
+    popup::draw();
+}

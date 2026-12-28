@@ -1,0 +1,131 @@
+script menu;
+use aster::style;
+use game::paint;
+use game::party;
+use game::status;
+use game::view;
+use menu::captions;
+use menu::layout;
+use menu::paint::popup;
+use menu::paint::status_sheet;
+use menu::skin;
+use menu::status_state;
+use menu::title_list::Focus;
+use menu::title_list::Visible;
+use std::format;
+use std::math;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Top: i32 = 72;
+const Pitch: i32 = 34;
+fn choice(costumes: bool, row: i32) -> party::Title {
+    let mut entry = status::choice(costumes, row);
+    if !text::is_present(entry.name) {
+        entry.name = view::label(captions::StatusDefault);
+        entry.description = view::label(captions::StatusDefaultDescription);
+    }
+    return entry;
+}
+fn list(costumes: bool, selected: i32) {
+    let mut heading = captions::StatusTitles;
+    if costumes {
+        heading = captions::StatusCostumes;
+    }
+    status_sheet::heading(view::label(heading));
+    style::panel(20, 60, 250, 370);
+    let options = status::choices(costumes);
+    let first = status_state::first;
+    let end = math::min(options.count, first + Visible);
+    for row in first .. end {
+        let y = Top +(row - first) * Pitch;
+        if row == selected {
+            style::focus(28, y, 232, Pitch - 2);
+        }
+        let equipped = row == options.equipped;
+        style::label(choice(costumes, row).name, 40, y + 6, 20, 191, skin::pick(equipped, Gold, White));
+        if equipped {
+            style::diamond(244, y + 16, 4);
+        }
+    }
+    if options.count > Visible {
+        let track = Pitch * Visible;
+        let h = math::max(5, track * Visible / options.count);
+        style::fill(264, Top +(track - h) * first /(options.count - Visible), 2, h, style::rgba(143, 226, 218, 172));
+    }
+    style::line(36, 385, 218);
+    style::label(format::ratio(selected + 1, options.count), 39, 397, 17, 86, White);
+    if options.equipped >= 0 {
+        style::diamond(143, 405, 4);
+        style::label(view::label(captions::StatusEquipped), 155, 397, 16, 99, Gold);
+    }
+}
+// HP and TP are whole points. The other bonuses are stored in tenths.
+fn bonus(stat: i32, value: i32) -> Text {
+    let scale = skin::pick(stat < 2, 1, 10);
+    let amount = text::concat(text::literal("+"), format::decimal(value / scale));
+    if value % scale == 0 {
+        return amount;
+    }
+    return text::concat(amount, text::concat(text::literal("."), format::decimal(value % scale)));
+}
+fn growth(current: party::Title, selected: party::Title) {
+    style::label(view::label(captions::StatusBonusPerLevel), 302, 206, 17, 131, Gold);
+    layout::centered(view::label(captions::StatusCurrent), 478, 207, 16, 16, 80, 16, Gold);
+    layout::centered(view::label(captions::StatusSelected), 564, 207, 16, 16, 80, 16, Gold);
+    style::line(302, 231, 300);
+    let labels = [captions::GrowthHp, captions::GrowthTp, captions::GrowthStrength, captions::GrowthDefense, captions::GrowthIntelligence, captions::GrowthEvasion, captions::GrowthAccuracy,];
+    for stat in 0 .. 7 {
+        let y = 240 + stat * 25;
+        let before = current.growth[stat];
+        let after = selected.growth[stat];
+        let color = skin::pick(after > before, 4, skin::pick(after < before, 2, 7));
+        style::label(view::label(labels[stat]), 302, y, 18, 131, White);
+        layout::centered(bonus(stat, before), 478, y, 18, 18, 80, 18, White);
+        layout::centered(bonus(stat, after), 564, y, 18, 18, 80, 18, color);
+    }
+}
+fn card(costumes: bool, selected: party::Title, current: party::Title) {
+    let top = skin::pick(costumes, 278, 60);
+    style::panel(284, top, 336, 430 - top);
+    style::label(selected.name, 302, top + 16, 25, 300, White);
+    let body = text::replace(selected.description, "\n", text::literal(" "));
+    let mut width = 17;
+    while width > 1 && text::lines(paint::wrapped(body, f32(width), 300.0)) > 4 {
+        width -= 1;
+    }
+    layout::wrap(body, 302, top + 52, width, 18, 300, 20, 4, White);
+    if !costumes {
+        growth(current, selected);
+    }
+}
+pub task run() {
+    menu::skin::background();
+    let opacity = status_state::title_opacity;
+    let costumes = status_state::focus == Focus::Costume;
+    let fade = 255 - opacity;
+    let current = status_sheet::sheet(true, fade);
+    if opacity > 0 {
+        paint::plane(2);
+        paint::opacity(opacity);
+        let selected = status_state::row;
+        let shift = f32(fade * 36 / 255);
+        paint::offset(0.0 - shift, 0.0);
+        list(costumes, selected);
+        paint::offset(shift, 0.0);
+        if !costumes {
+            let actor = party::Actor::Formation(game::ui::context().character);
+            let member = party::member(actor);
+            let name = text::replace(party::profile(actor).name_template, "{name}", member.name);
+            style::label(name, 302, 23, 21, 262, Gold);
+            if member.role >= 0 {
+                layout::scaled_sprite(paint::Sprite::Portraits, member.role, 576, 16, 40, 40);
+            }
+        }
+        card(costumes, choice(costumes, selected), current);
+        paint::offset(0.0, 0.0);
+        paint::opacity(255);
+    }
+    popup::draw();
+}
