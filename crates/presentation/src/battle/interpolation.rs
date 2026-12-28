@@ -686,6 +686,34 @@ mod tests {
     }
 
     #[test]
+    fn visible_capture_and_release_keep_the_same_draw_height() {
+        let mut captor = model();
+        captor.sole_points = Some(Arc::from([(0, [0., -10., 0.])]));
+        captor.ground_soles();
+        let mut victim = model();
+        victim.actor = ActorId::from_index(1).unwrap();
+        victim.world[3][1] = 20.;
+        victim.sole_points = Some(Arc::from([(0, [0., -5., 0.])]));
+        let free = endpoint(BattleFrame {
+            weapons: vec![weapon(&victim)],
+            models: vec![captor, victim],
+            ..Default::default()
+        });
+        // The hand is ten units lower, but the captor's lift makes up the difference.
+        let mut held = endpoint(free.frame.clone());
+        held.frame.models[1].sole_points = None;
+        held.frame.models[1].grounded_host = Some(GroundedHost::Captor(free.frame.models[0].actor));
+        held.frame.models[1].sole_lift = free.frame.models[0].sole_lift;
+
+        for (from, to) in [(&free, &held), (&held, &free)] {
+            let mut cache = Cache::default();
+            let (drawn, _) = cache.sample((1, 1), &from.frame, &[], to, 0.5);
+            assert_eq!(drawn.models[1].world[3][1], 20.);
+            assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
+        }
+    }
+
+    #[test]
     fn switching_feet_recomputes_floor_contact_from_the_draw_position() {
         let frame = |y: f32, heights: [f32; 2]| {
             let mut owner = model();
