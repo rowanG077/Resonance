@@ -29,7 +29,7 @@ struct LearningData {
 struct LearningRow {
     learning: LearningRules<TechniqueId>,
     elemental: bool,
-    required_level: u16,
+    learning_level: Option<u8>,
     capabilities: resonance_content::arte::TechniqueCapabilities,
 }
 
@@ -53,7 +53,7 @@ impl LearningCatalogue {
                 let rule = &source.learning;
                 Ok(LearningRow {
                     elemental: entry.menu.elemental_base.is_some(),
-                    required_level: source.required_level,
+                    learning_level: entry.learning_level(),
                     capabilities: source.capabilities,
                     learning: LearningRules {
                         route: rule.route,
@@ -227,8 +227,9 @@ impl LearningMember {
         self.allowed.contains(&id)
             && !self.entry.current.contains(&id)
             && self.entry.angel_progress >= row.learning.minimum_angel_progress
-            && row.required_level != 0
-            && u16::from(self.entry.level) >= row.required_level
+            && row
+                .learning_level
+                .is_some_and(|level| self.entry.level >= level)
             && capabilities.spell == (attempt.mode == LearningMode::Casting)
             && (capabilities.regal_family == Some(crate::RegalArteFamily::Aerial))
                 == attempt.airborne

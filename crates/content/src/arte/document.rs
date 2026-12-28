@@ -32,6 +32,13 @@ impl crate::resources::Resource for Entry {
 }
 
 impl Entry {
+    /// Level for ordinary battle learning and automatic level-up grants.
+    pub fn learning_level(&self) -> Option<u8> {
+        let level = u8::try_from(self.rules.required_level).ok()?;
+        ((1..=250).contains(&level) && !self.menu.event_only && self.menu.elemental_base.is_none())
+            .then_some(level)
+    }
+
     fn validate_elemental_base(&self, base: &Entry) -> Result<()> {
         ensure!(
             base.menu.elemental_base.is_none(),
@@ -238,6 +245,30 @@ mod tests {
     use super::*;
     use crate::library::tests::Fixture;
     use serde_json::json;
+
+    #[test]
+    fn ordinary_learning_excludes_special_levels_and_acquisition_routes() -> Result<()> {
+        let mut arte: Entry = serde_json::from_value(json!({
+            "action":"battle/artes/thrust", "rules":{}
+        }))?;
+        for (level, expected) in [
+            (0, None),
+            (1, Some(1)),
+            (250, Some(250)),
+            (251, None),
+            (257, None),
+        ] {
+            arte.rules.required_level = level;
+            assert_eq!(arte.learning_level(), expected);
+        }
+        arte.rules.required_level = 6;
+        arte.menu.event_only = true;
+        assert_eq!(arte.learning_level(), None);
+        arte.menu.event_only = false;
+        arte.menu.elemental_base = Some(Key::new("battle/artes/thrust")?);
+        assert_eq!(arte.learning_level(), None);
+        Ok(())
+    }
 
     #[test]
     fn elemental_base_drives_menu_membership_and_checks_the_final_pair() -> Result<()> {

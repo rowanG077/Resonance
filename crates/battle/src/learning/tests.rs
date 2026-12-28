@@ -146,6 +146,8 @@ fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()
     use resonance_content::arte::elemental::{LEARNING_USES, LIGHTNING_TIGER};
     let mut data = learning_catalogue(usize::from(LIGHTNING_TIGER) + 1, &[6, LIGHTNING_TIGER]);
     data.rules[6].required_level = 1;
+    data.rules[6].learning.technical_successor = Some(key(LIGHTNING_TIGER));
+    data.rules[usize::from(LIGHTNING_TIGER)].required_level = 1;
     data.link_elemental(6, LIGHTNING_TIGER, crate::Element::Lightning);
     let data = Arc::new(data.build());
     for enabled in [false, true] {
@@ -163,6 +165,16 @@ fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()
                 ]
                 .into(),
             })?;
+        for current in [None, Some(6)] {
+            assert_eq!(
+                learner.select_after_count(
+                    attempt(current),
+                    |_| true,
+                    || panic!("elemental variants cannot enter ordinary learning rolls"),
+                )?,
+                None
+            );
+        }
         let select = |learner: &LearningMember| {
             learner.select_after_count(
                 attempt(Some(LIGHTNING_TIGER)),

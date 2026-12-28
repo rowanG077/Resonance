@@ -92,6 +92,9 @@ won't grant it.
 - For a level reward like Ghost Wolf, set `required_level` and
   `learn_on_level_up`. Leave `menu.event_only` off and omit a route,
   parent and prerequisite groups.
+- Set `menu.event_only` for scripted rewards. Both scripted rewards and
+  elemental variants skip regular level grants and combat learning rolls.
+  An elemental variant can still be learned through its own use count.
 - For a successor, study the parent's links and the child's
   `rules.learning` together. Each prerequisite group needs at least one
   learned arte from `any_of` with enough uses. Test the intended T/S path

@@ -44,6 +44,31 @@ fn prepared(initial: u16) -> PreparedBattle {
 }
 
 #[test]
+fn learning_rolls_wait_until_the_candidate_can_activate() -> Result<()> {
+    for (requires_overlimit, hp_below_percent) in [(true, None), (false, Some(50))] {
+        let mut setup = dormant_martial()?;
+        let caps = &mut setup.resources.actor_setup[0].techniques[0].capabilities;
+        caps.requires_overlimit = requires_overlimit;
+        caps.hp_below_percent = hp_below_percent;
+        let mut battle = setup.finish()?;
+        let before = battle.random;
+        let normal = crate::ActionKey(1);
+        assert_eq!(
+            battle.commit_martial_use(ActorId(0), normal, &mut vec![])?,
+            None
+        );
+        assert_eq!(battle.random, before);
+        assert!(battle.technique_acquisitions().is_empty());
+
+        battle.actors[0].overlimit = crate::OverLimit::active(60)?;
+        battle.actors[0].hp = 49;
+        battle.commit_martial_use(ActorId(0), normal, &mut vec![])?;
+        assert_ne!(battle.random, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn learning_during_normal_attacks_holds_then_releases_the_acquired_action_for_free() -> Result<()> {
     let mut battle = dormant_martial()?.finish()?;
     // One end-to-end scenario exercises actual learning; individual probability

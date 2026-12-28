@@ -331,15 +331,14 @@ pub(crate) fn prepare(
         character.allowed_techniques = allowed_techniques;
         for key in &character.allowed_techniques {
             let arte = artes.get(key)?;
-            if (1..=250).contains(&arte.rules.required_level)
+            if let Some(level) = arte.learning_level()
                 && arte.rules.learning.route.is_none()
-                && !arte.menu.event_only
                 && arte.rules.learning.parent.is_none()
                 && arte.rules.learning.prerequisites.is_empty()
             {
                 character
                     .level_techniques
-                    .entry(arte.rules.required_level as u8)
+                    .entry(level)
                     .or_default()
                     .push(key.clone());
             }

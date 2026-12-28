@@ -115,10 +115,11 @@ impl Battle {
         let Some(row) = self.learning_members.iter().find(|row| row.actor == actor) else {
             return Ok(None);
         };
+        let owner = &self.actors[actor.index()];
         let attempt = crate::learning::LearningAttempt {
             mode,
             current: current_catalogue,
-            airborne: self.actors[actor.index()].airborne(),
+            airborne: owner.airborne(),
         };
         let random = &mut self.random;
         let setup = &self.prepared.actor_setup[actor.index()];
@@ -127,10 +128,12 @@ impl Battle {
             |id| {
                 // A form already knows its base artes. Only variants can be learned by use.
                 (!setup.battle_form || self.prepared.elemental_base(id).is_some())
-                    && setup
-                        .techniques
-                        .iter()
-                        .any(|technique| technique.catalogue == id)
+                    && setup.techniques.iter().any(|&technique| {
+                        technique.catalogue == id
+                            && self
+                                .prepared
+                                .meets_activation_requirements(owner, technique)
+                    })
             },
             || u32::from(random.next_u16()),
         )?;
