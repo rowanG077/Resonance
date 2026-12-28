@@ -7,6 +7,32 @@ const ARTE: &str = "battle/artes/test/arte.jsonc";
 const ENEMY: &str = "battle/enemies/test/enemy.jsonc";
 
 #[test]
+fn timeline_feedback_must_start_by_the_last_update() -> Result<()> {
+    let fixture = Fixture::new();
+    for at in [10, 11] {
+        fixture.publish(
+            "base",
+            ACTION,
+            json!({"execution":{"kind":"normal","track":{
+                "duration":10,"recovery":3,"events":[[at,{"sound":{"cue":7,"priority":1}}]]
+            }}}),
+        );
+        if at == 10 {
+            fixture.open(&[])?;
+        } else {
+            let error = format!("{:#}", fixture.open(&[]).unwrap_err());
+            assert!(
+                error.contains(
+                    "execution.track.events[0] starts at tick 11 after the final tick 10"
+                ),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rejected_events_identify_the_action_and_index_at_load() {
     let fixture = Fixture::new();
     let projectile = json!({"projectile":{"member":1}});

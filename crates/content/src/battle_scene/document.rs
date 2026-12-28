@@ -63,9 +63,14 @@ impl<W> Scene<W> {
                 .all(|pulse| pulse.at <= track.duration),
             "Unison actions[{phase}].shockwaves contains a late release"
         );
-        crate::action::validate_track(
+        // A stored combination can have a trailing pose after its gameplay
+        // deadline, as in Lightning Tiger Blade. The scene owns recovery.
+        ensure!(
+            track.duration > 0,
+            "Unison actions[{phase}] requires a positive duration"
+        );
+        crate::action::validate_events(
             &format!("actions[{phase}].events"),
-            track.duration,
             &track.events,
             crate::battle_normal::Event::validate_unison,
         )?;

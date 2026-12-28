@@ -249,13 +249,29 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
     }
 }
 
-pub(crate) fn validate_track<E>(
+fn validate_track<E>(
     path: &str,
     duration: u16,
     events: &[(u16, E)],
     validate: impl Fn(&E) -> Result<()>,
 ) -> Result<()> {
     ensure!(duration > 0, "{path} requires a positive duration");
+    validate_events(path, events, validate)?;
+    if let Some((index, (at, _))) = events
+        .iter()
+        .enumerate()
+        .find(|(_, (at, _))| *at > duration)
+    {
+        bail!("{path}[{index}] starts at tick {at} after the final tick {duration}");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_events<E>(
+    path: &str,
+    events: &[(u16, E)],
+    validate: impl Fn(&E) -> Result<()>,
+) -> Result<()> {
     let mut previous = 0;
     for (index, (at, event)) in events.iter().enumerate() {
         ensure!(
