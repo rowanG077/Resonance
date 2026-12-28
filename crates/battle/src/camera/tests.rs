@@ -176,7 +176,7 @@ const ONE_TICK_SCENE: SpellCamera = SpellCamera {
     duration: 1,
 };
 
-fn battle_with_attack_shots() -> Result<crate::Battle> {
+fn prepare_attack_shots() -> Result<crate::PreparedBattle> {
     use crate::AttackEvent;
     use resonance_content::battle_normal::{CameraKey, CameraShot};
     use std::sync::Arc;
@@ -214,7 +214,11 @@ fn battle_with_attack_shots() -> Result<crate::Battle> {
         let key = prepared.resources.actions.insert(action);
         crate::tests::assign_action(&mut prepared, actor, key);
     }
-    prepared.with_camera(definition(true))?.finish()
+    prepared.with_camera(definition(true))
+}
+
+fn battle_with_attack_shots() -> Result<crate::Battle> {
+    prepare_attack_shots()?.finish()
 }
 
 fn start_shot(actor: u8) -> crate::ActionRequest {
@@ -248,10 +252,60 @@ fn command_strip_reframes_the_leader_without_spending_attack_shot_ticks() -> Res
 }
 
 #[test]
+fn overflowing_attack_shot_falls_back_to_tracking() -> Result<()> {
+    let mut prepared = prepare_attack_shots()?;
+    let action = std::sync::Arc::make_mut(&mut prepared.resources.actions.entries[0]);
+    let crate::AttackEvent::CameraShot(shot) = &mut crate::tests::attack_mut(action).events[0].1
+    else {
+        unreachable!()
+    };
+    // Both keys are finite, but their difference overflows during interpolation.
+    let keys = &mut std::sync::Arc::make_mut(shot).keys;
+    keys[0].yaw = f32::MAX;
+    keys[1].yaw = -f32::MAX;
+    let mut battle = prepared.finish()?;
+    let frame = battle.step(start_shot(0).into())?;
+    assert_eq!(frame.camera_fov_degrees, None);
+    assert_eq!(frame.camera, Some(battle.camera.as_ref().unwrap().frame()));
+    Ok(())
+}
+
+#[test]
+fn fixed_focus_from_another_action_suspends_an_ordinary_shot() -> Result<()> {
+    let mut prepared = prepare_attack_shots()?;
+    let action = std::sync::Arc::make_mut(&mut prepared.resources.actions.entries[1]);
+    crate::tests::attack_mut(action).events = vec![(
+        0,
+        crate::AttackEvent::CameraDistance {
+            distance: 2200.,
+            duration: 2,
+            focus_offset: Some([0., 270., 0.]),
+        },
+    )];
+    let mut battle = prepared.finish()?;
+    let start = battle.step(start_shot(0).into())?;
+    assert_eq!(start.camera_fov_degrees, Some(40.));
+    let fixed = battle.step(start_shot(1).into())?;
+    assert_eq!(fixed.camera_fov_degrees, None);
+    assert_eq!(battle.step(Default::default())?.camera_fov_degrees, None);
+    let resumed = battle.step(Default::default())?;
+    assert_eq!(resumed.camera_fov_degrees, Some(40.));
+    Ok(())
+}
+
+#[test]
 fn enemy_scene_has_priority_over_an_ordinary_attack_shot() -> Result<()> {
     let mut battle = battle_with_attack_shots()?;
     let start = battle.step(start_shot(0).into())?;
     assert_eq!(start.camera_fov_degrees, Some(40.));
+    for owner in [None, Some(start.actions[0].0)] {
+        battle
+            .camera
+            .as_mut()
+            .unwrap()
+            .request_distance(2200., 10, owner, None);
+        assert_eq!(battle.snapshot().camera_fov_degrees, Some(40.));
+    }
     let scene = battle.step(start_shot(1).into())?;
     assert_eq!(scene.camera_fov_degrees, Some(25.));
     // The action still owns the scene after its framing bounds expire.

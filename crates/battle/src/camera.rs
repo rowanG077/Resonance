@@ -187,6 +187,14 @@ impl crate::Battle {
 }
 
 impl CameraPose {
+    fn is_finite(self) -> bool {
+        self.eye
+            .into_iter()
+            .chain(self.focus)
+            .chain([self.radius])
+            .all(f32::is_finite)
+    }
+
     /// Rebuild all Cartesian coordinates from one current spherical pose.
     fn place_eye(&mut self) {
         let (pitch_sin, pitch_cos) = self.pitch.to_radians().sin_cos();
@@ -642,16 +650,7 @@ impl Camera {
     }
 
     fn validate_frame(&self) -> Result<()> {
-        let frame = self.frame();
-        ensure!(
-            frame
-                .eye
-                .into_iter()
-                .chain(frame.focus)
-                .chain([frame.radius])
-                .all(f32::is_finite),
-            "battle camera overflow"
-        );
+        ensure!(self.frame().is_finite(), "battle camera overflow");
         Ok(())
     }
 

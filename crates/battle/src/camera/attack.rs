@@ -72,7 +72,8 @@ impl AttackShot {
             radius: lerp(a.distance, b.distance),
         };
         pose.place_eye();
-        Some((pose, self.shot.vertical_fov_degrees))
+        pose.is_finite()
+            .then_some((pose, self.shot.vertical_fov_degrees))
     }
 }
 
@@ -99,9 +100,12 @@ impl Battle {
             {
                 return None;
             }
-            if !self.action_scenes.is_empty()
-                && !self.action_scenes.iter().any(|scene| scene.action == *id)
-            {
+            if self.action_scenes.is_empty() {
+                let owner = camera.distance_override.and_then(|request| request.action);
+                if owner.is_some_and(|owner| owner != *id) {
+                    return None;
+                }
+            } else if !self.action_scenes.iter().any(|scene| scene.action == *id) {
                 return None;
             }
             if self
