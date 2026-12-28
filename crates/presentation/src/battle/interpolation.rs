@@ -207,7 +207,7 @@ impl Cache {
                         scalar(a.world[3][1] - a.sole_lift, b.world[3][1] - b.sole_lift, t);
                     out.ground_soles();
                 }
-            } else if matches!(out.grounded_host, Some(GroundedHost::Captor(_))) {
+            } else if matches!(out.grounded_host, Some(GroundedHost::Lift(_))) {
                 out.sole_lift = scalar(a.sole_lift, b.sole_lift, t);
             }
             out.particle_world = particle_world.sample(t);
@@ -715,7 +715,7 @@ mod tests {
         held.frame.models[0].world[3][1] = 0.;
         held.frame.models[0].ground_soles();
         held.frame.models[1].sole_points = None;
-        held.frame.models[1].grounded_host = Some(GroundedHost::Captor(free.frame.models[0].actor));
+        held.frame.models[1].grounded_host = Some(GroundedHost::Lift(free.frame.models[0].actor));
         held.frame.models[1].sole_lift = held.frame.models[0].sole_lift;
 
         for (from, to) in [(&free, &held), (&held, &free)] {
@@ -804,7 +804,7 @@ mod tests {
             owner.ground_soles();
             let mut victim = ModelFrame {
                 actor: ActorId::from_index(1).unwrap(),
-                grounded_host: Some(GroundedHost::Captor(owner.actor)),
+                grounded_host: Some(GroundedHost::Lift(owner.actor)),
                 sole_lift: owner.sole_lift,
                 ..model()
             };

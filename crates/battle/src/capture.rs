@@ -433,10 +433,7 @@ mod tests {
                     if grounded {
                         // The grip takes precedence over the victim's deeper sole.
                         placement[3][1] += 5.;
-                        assert_eq!(
-                            body.grounded_host,
-                            Some(crate::GroundedHost::Captor(captor))
-                        );
+                        assert_eq!(body.grounded_host, Some(crate::GroundedHost::Lift(captor)));
                         assert_eq!(frame.weapons[0].world, placement);
                         let carried = crate::WeaponAttachment::Bone(1).world(body);
                         assert_eq!(frame.models[2].world, carried);

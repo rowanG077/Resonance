@@ -867,19 +867,23 @@ impl crate::Battle {
             model.visible &= !self.capture_hidden(model.actor);
         }
         for index in 0..frame.models.len() {
-            let captor = frame.models[index].actor;
-            if let Some(victim) = self.victim_at_hand(captor) {
+            let host = frame.models[index].actor;
+            for actor in self
+                .victim_at_hand(host)
+                .into_iter()
+                .chain(self.attached_defense_arms(host))
+            {
                 let grounded = frame.models[index].sole_points.is_some();
-                if let Some(body) = frame.models.iter_mut().find(|m| m.actor == victim)
+                if let Some(body) = frame.models.iter_mut().find(|m| m.actor == actor)
                     && (grounded || body.sole_points.is_some())
                 {
-                    body.grounded_host = Some(GroundedHost::Captor(captor));
+                    body.grounded_host = Some(GroundedHost::Lift(host));
                     body.sole_points = None;
                 }
             }
         }
         // Actors are ordered host first, even when the attachment list is not.
-        // A host can inherit a lift from a captor or another host.
+        // A host can itself inherit a lift.
         for index in 0..frame.models.len() {
             let (earlier, rest) = frame.models.split_at_mut(index);
             let body = &mut rest[0];
@@ -997,8 +1001,8 @@ pub enum ModelMaterial {
 pub enum GroundedHost {
     /// A hosted participant follows the complete rendered joint.
     Joint(ActorId, u16),
-    /// A captured victim already has its own placement at the hand.
-    Captor(ActorId),
+    /// Follow only the vertical correction, keeping the actor's own placement and heading.
+    Lift(ActorId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1036,18 +1040,18 @@ pub struct ModelFrame {
 impl crate::BattleFrame {
     /// Apply the committed attachments to the current draw pose before placing equipment.
     pub fn place_grounded_actors(&mut self) {
-        // A victim can precede its captor. Preserve the existing grip and orientation.
+        // Captured actors and Defense System arms can precede their hosts.
         for index in 0..self.models.len() {
-            if let Some(GroundedHost::Captor(actor)) = self.models[index].grounded_host
+            if let Some(GroundedHost::Lift(actor)) = self.models[index].grounded_host
                 && let Some(host) = self.models.iter().find(|m| m.actor == actor)
             {
                 let lift = host.sole_lift;
-                let victim = &mut self.models[index];
-                victim.world[3][1] += lift - victim.sole_lift;
-                victim.sole_lift = lift;
+                let body = &mut self.models[index];
+                body.world[3][1] += lift - body.sole_lift;
+                body.sole_lift = lift;
             }
         }
-        // Hosts precede their children and may themselves be held by a captor.
+        // Hosts precede their children and may themselves have inherited a lift.
         for index in 0..self.models.len() {
             let (earlier, rest) = self.models.split_at_mut(index);
             let child = &mut rest[0];
