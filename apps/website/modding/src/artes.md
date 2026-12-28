@@ -536,7 +536,9 @@ For `track_ground`, the interval includes `start` and stops before `end`.
 Set `start < end` and keep `end` within the scene duration. For
 `capture_recipient`, set `at` before the end of the scene. When a
 different actor is captured, subsequent aimed projectiles use the new
-target's position at capture.
+target's position at capture. An aim of `forward_cone` sets the launch
+velocity from the target direction. Omit the contact's `velocity` in
+that case.
 
 ## Edit a resident spell
 

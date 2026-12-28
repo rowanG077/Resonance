@@ -388,9 +388,8 @@ impl Projectile {
         draw: impl FnMut(usize, f32) -> Result<u16>,
         direction: Option<[f32; 3]>,
     ) -> Result<Option<crate::EffectRequest>> {
-        if direction.is_none() {
-            self.prepare_velocity(draw)?;
-        }
+        // Consume jitter in emission order even when cone aim overrides the result.
+        self.prepare_velocity(draw)?;
         Ok(self.finish_launch(cues, direction))
     }
 

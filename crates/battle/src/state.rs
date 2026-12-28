@@ -3898,7 +3898,9 @@ impl Battle {
         position: [f32; 3],
         heading: f32,
     ) -> Result<ProjectileId> {
-        self.emit_aimed(definition, action, owner, target, position, heading, None)
+        self.emit_aimed(
+            definition, action, owner, target, position, heading, None, None,
+        )
     }
 
     #[allow(
@@ -3914,6 +3916,7 @@ impl Battle {
         position: [f32; 3],
         heading: f32,
         aim: Option<[f32; 3]>,
+        world_direction: Option<[f32; 3]>,
     ) -> Result<ProjectileId> {
         let position = match definition.motion.origin {
             crate::ProjectileOrigin::ActorFloor => [position[0], 0., position[2]],
@@ -3981,10 +3984,12 @@ impl Battle {
             Ok(self.random.next_u16())
         };
         if deferred {
+            // Only spell volleys supply a world direction, after deferred launches finish.
+            debug_assert!(world_direction.is_none());
             projectile.prepare_velocity(draw)?;
             projectile.pending_launch = true;
         } else if let Some(birth) =
-            projectile.initialize(&mut self.pending_cues, draw, direction)?
+            projectile.initialize(&mut self.pending_cues, draw, world_direction.or(direction))?
         {
             self.pending_cues.push(Cue::InitializedEffect(birth));
         }

@@ -73,6 +73,7 @@ impl ResidentSpell {
             "invalid resident spell timeline"
         );
         for contact in &self.contacts {
+            contact.validate_aim()?;
             // Contact artwork plays at the callback, then the projectile visits one tick later.
             ensure!(
                 contact.tick < self.duration

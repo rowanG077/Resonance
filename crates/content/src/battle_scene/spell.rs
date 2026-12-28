@@ -242,6 +242,7 @@ pub struct PatternContact {
     pub offset: [f32; 3],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub height_offset: f32,
+    /// Overrides the projectile's velocity. Omit when using forward_cone aim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub velocity: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,6 +262,15 @@ impl PatternContact {
             velocity: None,
             departure_animation: None,
         }
+    }
+
+    pub(crate) fn validate_aim(&self) -> Result<()> {
+        ensure!(
+            self.velocity.is_none() || !matches!(self.aim, PatternAim::ForwardCone { .. }),
+            "spell contact at tick {} cannot set velocity with forward_cone aim",
+            self.tick
+        );
+        Ok(())
     }
 }
 
@@ -441,6 +451,7 @@ impl PatternSpell {
                 contact.tick < lifetime,
                 "pattern spell contact exceeds lifetime"
             );
+            contact.validate_aim()?;
             validate_point(contact.offset)?;
         }
         Ok(())
@@ -554,6 +565,33 @@ pub(crate) mod tests {
             recipe.policy = policy;
             assert!(recipe.validate(100).is_err(), "{policy:?}");
         }
+    }
+
+    #[test]
+    fn forward_cone_supplies_its_own_velocity_for_stored_and_resident_contacts() -> Result<()> {
+        let mut stored = pattern();
+        let mut resident: crate::battle_projectile::ResidentSpell =
+            serde_json::from_value(serde_json::json!({
+                "duration": 100, "origin": {"kind": "caster"}, "contacts": [],
+                "hits": [{"kind": "magic", "power": "normal"}]
+            }))?;
+        let cone = PatternAim::ForwardCone {
+            minimum_dot: 0.5,
+            vertical_limit: 0.35,
+        };
+        let velocity = Some([1., 0., 0.]);
+        for (aim, velocity, valid) in [
+            (cone, None, true),
+            (cone, velocity, false),
+            (PatternAim::Live, velocity, true),
+        ] {
+            stored.contacts[0].aim = aim;
+            stored.contacts[0].velocity = velocity;
+            resident.contacts.clone_from(&stored.contacts);
+            assert_eq!(stored.validate(100).is_ok(), valid);
+            assert_eq!(resident.validate().is_ok(), valid);
+        }
+        Ok(())
     }
 
     #[test]

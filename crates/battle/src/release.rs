@@ -1656,7 +1656,20 @@ impl Volley {
                 SpellLaunch::Captured(offset) => self.heading + offset,
                 _ => live_heading,
             };
-            let emitted = battle.emit_aimed(
+            let direction = match projectile.launch {
+                SpellLaunch::ForwardCone {
+                    minimum_dot,
+                    vertical_limit,
+                } => Some(cone_direction(
+                    position,
+                    self.projectile_target,
+                    live_heading,
+                    minimum_dot,
+                    vertical_limit,
+                )),
+                _ => None,
+            };
+            battle.emit_aimed(
                 Arc::clone(&projectile.definition),
                 id,
                 self.actor,
@@ -1667,33 +1680,8 @@ impl Volley {
                     SpellLaunch::AtHeight(height) => Some([origin[0], height, origin[2]]),
                     _ => Some(self.projectile_target),
                 },
+                direction,
             )?;
-            if let SpellLaunch::ForwardCone {
-                minimum_dot,
-                vertical_limit,
-            } = projectile.launch
-            {
-                let projectile = battle.projectiles.get_mut(&emitted).unwrap();
-                projectile.velocity = cone_direction(
-                    position,
-                    self.projectile_target,
-                    live_heading,
-                    minimum_dot,
-                    vertical_limit,
-                );
-                projectile.frame.velocity = projectile.velocity;
-                for cue in &mut battle.pending_cues {
-                    if let Cue::ProjectileStarted {
-                        projectile: id,
-                        velocity,
-                        ..
-                    } = cue
-                        && *id == emitted
-                    {
-                        *velocity = projectile.velocity;
-                    }
-                }
-            }
             if let Some(sound) = self.definition.sound {
                 cues.push(Cue::Sound {
                     actor: self.actor,
