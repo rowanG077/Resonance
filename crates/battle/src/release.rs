@@ -667,7 +667,6 @@ impl PreparedSpell {
             scene,
             at,
             duration,
-            hold_ticks,
             ref reveal,
             deferred_notice,
             ..
@@ -677,7 +676,7 @@ impl PreparedSpell {
                 at < self.duration
                     && duration > 0
                     && (matches!(scene, crate::ArteScene::Form { .. })
-                        || (at > self.transition_ticks && hold_ticks > 0))
+                        || at > self.transition_ticks)
                     && deferred_notice.is_none_or(|(tick, duration)| {
                         reveal.is_none()
                             && tick > self.transition_ticks
@@ -924,8 +923,8 @@ pub(crate) struct Volley {
     pub definition: Arc<PreparedSpell>,
     pub actor: ActorId,
     pub target: ActorId,
-    /// Recipient selected at dispatch, retained until each recovery pulse checks eligibility.
-    pub(crate) release_target: ActorId,
+    /// Ally selected at dispatch, retained independently of the spell's primary aim.
+    pub(crate) recovery_target: ActorId,
     /// Aim captured during the caster's visit, before later actors move.
     pub projectile_target: [f32; 3],
     pub slot: SpellSlot,
@@ -1695,12 +1694,9 @@ impl Volley {
         }) {
             let side = battle.actors[self.actor.index()].side;
             let recipient = matches!(recovery.targets, RecoveryTargets::Target).then(|| {
-                resolve_recipient(
-                    battle,
-                    self.recipient.unwrap_or(self.release_target),
-                    side,
-                    |actor| recovery.accepts(actor),
-                )
+                resolve_recipient(battle, self.recovery_target, side, |actor| {
+                    recovery.accepts(actor)
+                })
             });
             let targets: Vec<_> = battle
                 .actors
@@ -1892,7 +1888,12 @@ impl Battle {
             definition,
             actor,
             target,
-            release_target: target,
+            recovery_target: if self.actors[target.index()].side == self.actors[actor.index()].side
+            {
+                target
+            } else {
+                self.runtime[actor.index()].support_target
+            },
             projectile_target: self.actor_start_centers[target.index()],
             slot,
             age: 0,
@@ -2340,7 +2341,7 @@ mod advanced_tests {
                 definition: Arc::new(definition),
                 actor: ActorId(0),
                 target: ActorId(2),
-                release_target: ActorId(2),
+                recovery_target: ActorId(0),
                 projectile_target,
                 slot: SpellSlot::Primary,
                 age: 0,

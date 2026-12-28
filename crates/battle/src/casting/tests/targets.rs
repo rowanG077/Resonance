@@ -195,7 +195,7 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
     );
     crate::tests::step_idle(&mut battle, 7)?;
     let volley = battle.volleys.values().next().unwrap();
-    assert_eq!(volley.release_target, selected);
+    assert_eq!(volley.recovery_target, selected);
     assert_eq!(volley.target, fallen);
     // The selected ally falls after the scene has found a different body.
     battle.actors[selected.index()].hp = 0;

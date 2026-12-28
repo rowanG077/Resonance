@@ -58,6 +58,8 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     let path = "battle/scenes/indignation-judgment-0297/scene.jsonc";
     let mut scene = read(path)?;
     let cutin = &mut scene["spell_recipe"]["cutin"];
+    // A visible portrait can leave the battle clock running.
+    cutin.as_object_mut().unwrap().remove("hold_ticks");
     cutin["tick"] = 0.into();
     cutin["deferred_notice"] = serde_json::json!([0, 120]);
     write(path, scene)?;

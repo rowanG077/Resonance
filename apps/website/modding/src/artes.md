@@ -438,6 +438,9 @@ when protection starts. Active tick 0 follows on tick 62. Each contact's
 `effect_members` play on its launch tick and collision checks start one
 update later. Use `effects` for independent visuals such as early warnings.
 For a moving emitter, see [scene paths](effects.md#reuse-imported-artwork).
+For a portrait, `cutin.duration` controls how long the image appears.
+Set `cutin.hold_ticks` separately to pause combat, or omit it to keep
+the action moving.
 
 Other scene clocks have different starting points. For a healing spell,
 `recovery.ticks` counts initialization as 0. Each listed tick opens a

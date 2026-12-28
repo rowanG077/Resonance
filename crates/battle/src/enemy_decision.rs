@@ -975,6 +975,7 @@ mod tests {
                 Some(crate::SpellBenefit::Resurrect(30)),
             ),
             (TargetPolicy::SelfTarget, true, ActorId(1), None),
+            (TargetPolicy::LowestHp, true, ActorId(2), None),
         ] {
             let mut row = choice(crate::ActionKey(0), 1);
             row.target_allies = target_allies;
@@ -1017,6 +1018,7 @@ mod tests {
             battle.advance_enemy_ai(owner, &mut Vec::new())?;
             assert_eq!(battle.target(owner), Some(ActorId(0)));
             assert_eq!(battle.runtime[1].support_target, recipient);
+            let initial_hp = battle.actors[recipient.index()].hp;
             let mut released = false;
             for _ in 0..40 {
                 battle.step(crate::BattleInput::default())?;
@@ -1034,6 +1036,12 @@ mod tests {
                 }
             }
             assert!(released, "allied action did not release after approach");
+            if benefit.is_none() {
+                // Changing the next order cannot redirect an already released heal.
+                battle.runtime[1].support_target = owner;
+                crate::tests::step_idle(&mut battle, 2)?;
+                assert_eq!(battle.actors[recipient.index()].hp, initial_hp + 20);
+            }
         }
         Ok(())
     }

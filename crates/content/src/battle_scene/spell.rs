@@ -72,6 +72,7 @@ pub struct PatternSpell {
 pub struct PatternCutin {
     pub tick: u16,
     pub duration: u16,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hold_ticks: u16,
     /// Lines use the same active-scene clock as the portrait and contacts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -312,7 +313,7 @@ impl SpellRecipe {
 impl PatternCutin {
     fn validate(&self, lifetime: u16) -> Result<()> {
         ensure!(
-            lifetime <= 3600 && self.tick < lifetime && self.duration > 0 && self.hold_ticks > 0,
+            lifetime <= 3600 && self.tick < lifetime && self.duration > 0,
             "invalid spell portrait schedule"
         );
         ensure!(
