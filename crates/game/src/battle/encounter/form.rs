@@ -33,10 +33,7 @@ pub(super) fn apply_attack(
     }
 
     if let Some(entry) = &mut attack.entry {
-        for variant in &mut entry.variants {
-            apply_attack(track(variant)?, guard, cutin)?;
-        }
-        return Ok(());
+        apply_attack(track(&mut entry.alternate)?, guard, cutin)?;
     }
 
     if let Some(guard) = guard {
@@ -167,21 +164,25 @@ mod tests {
     use super::*;
     use resonance_battle::{ActionDefinition, AttackEntry, EntryCondition, StealDefinition};
 
+    fn attack(end: u16) -> PreparedAttack {
+        PreparedAttack {
+            events: vec![(
+                4,
+                AttackEvent::Cutin {
+                    scene: ArteScene::Skill(7),
+                    image: 0,
+                    duration: 44,
+                    hold_ticks: 30,
+                },
+            )],
+            ..PreparedAttack::new(end)
+        }
+    }
+
     fn track(end: u16) -> Arc<ActionDefinition> {
         Arc::new(ActionDefinition {
             normal: None,
-            execution: ActionExecution::Attack(PreparedAttack {
-                events: vec![(
-                    4,
-                    AttackEvent::Cutin {
-                        scene: ArteScene::Skill(7),
-                        image: 0,
-                        duration: 44,
-                        hold_ticks: 30,
-                    },
-                )],
-                ..PreparedAttack::new(end)
-            }),
+            execution: ActionExecution::Attack(attack(end)),
             tp_cost: 0,
         })
     }
@@ -202,9 +203,9 @@ mod tests {
 
     #[test]
     fn hammer_branches_receive_guard_and_check_their_own_cut_in_time() -> Result<()> {
-        let mut attack = PreparedAttack::new(10);
+        let mut attack = attack(10);
         attack.entry = Some(AttackEntry {
-            variants: [track(10), track(5)],
+            alternate: track(5),
             condition: EntryCondition::Lucky {
                 minimum_uses: 20,
                 luck_divisor: 8u16.try_into()?,
@@ -213,13 +214,12 @@ mod tests {
         assert!(apply_attack(&mut attack.clone(), None, Some((SCENE, &portrait(5)))).is_err());
         let guard = Guard::Profile(vec![AttackEvent::SpecialGuard, AttackEvent::sound(None)]);
         apply_attack(&mut attack, Some(&guard), Some((SCENE, &portrait(4))))?;
-        assert!(attack.events.is_empty());
-        let entry = attack.entry.unwrap();
+        let entry = attack.entry.as_ref().unwrap();
         assert!(matches!(entry.condition, EntryCondition::Lucky { .. }));
-        for variant in &entry.variants {
-            let ActionExecution::Attack(track) = &variant.execution else {
-                unreachable!()
-            };
+        let ActionExecution::Attack(alternate) = &entry.alternate.execution else {
+            unreachable!()
+        };
+        for track in [&attack, alternate] {
             assert!(matches!(
                 track.events.as_slice(),
                 [

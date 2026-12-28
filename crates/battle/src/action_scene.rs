@@ -136,7 +136,7 @@ mod tests {
     fn both_entry_choices_reserve_the_scene_before_competing_admissions() -> Result<()> {
         for lucky in [true, false] {
             let mut battle = fixture_with_entry(|entry| {
-                let variants = [entry.clone().into(), entry.clone().into()];
+                let alternate = entry.clone().into();
                 let condition = if lucky {
                     EntryCondition::Lucky {
                         minimum_uses: 0,
@@ -145,11 +145,9 @@ mod tests {
                 } else {
                     EntryCondition::Airborne
                 };
-                let attack = crate::tests::attack_mut(entry);
-                attack.events.clear();
-                attack.entry = Some(AttackEntry {
+                crate::tests::attack_mut(entry).entry = Some(AttackEntry {
                     condition,
-                    variants,
+                    alternate,
                 });
             })?;
             let frame = battle.step(BattleInput {
@@ -171,12 +169,9 @@ mod tests {
     #[test]
     fn inconsistent_scene_entries_fail_during_preparation() {
         let result = fixture_with_entry(|entry| {
-            let variants = [entry.clone().into(), crate::tests::action(6).into()];
-            let attack = crate::tests::attack_mut(entry);
-            attack.events.clear();
-            attack.entry = Some(AttackEntry {
+            crate::tests::attack_mut(entry).entry = Some(AttackEntry {
                 condition: EntryCondition::Airborne,
-                variants,
+                alternate: crate::tests::action(6).into(),
             });
         });
         let error = result.err().expect("expected incompatible tracks to fail");

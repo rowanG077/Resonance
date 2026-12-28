@@ -504,11 +504,11 @@ pub enum EntryCondition {
     },
 }
 
-/// Select the second track if the condition holds, otherwise the first.
+/// Replace the primary track once at action entry if the condition holds.
 #[derive(Debug, Clone)]
 pub struct AttackEntry {
     pub condition: EntryCondition,
-    pub variants: [Arc<crate::ActionDefinition>; 2],
+    pub alternate: Arc<crate::ActionDefinition>,
 }
 
 impl AttackEntry {
@@ -521,7 +521,7 @@ impl AttackEntry {
 
 #[derive(Debug, Clone)]
 pub struct PreparedAttack {
-    /// Resolve once before the first combo input. Only the branches have events.
+    /// Resolve once before the first combo input.
     pub entry: Option<AttackEntry>,
     /// Completing a pose blend lets an active contact hit the same target again.
     pub rearm_on_blend: bool,
@@ -546,11 +546,6 @@ impl PreparedAttack {
     // Admission precedes payment and the entry roll. Both variants must reserve
     // the same scene, so looking at the first track consumes no random draws.
     pub(crate) fn scene_protection(&self) -> Option<u16> {
-        if let Some(entry) = &self.entry
-            && let ActionExecution::Attack(first) = &entry.variants[0].execution
-        {
-            return first.scene_protection();
-        }
         self.events.iter().find_map(|(_, event)| match event {
             AttackEvent::ActionScene { party_protection } => Some(*party_protection),
             _ => None,
@@ -576,17 +571,13 @@ impl PreparedAttack {
 
     pub(crate) fn validate(&self) -> Result<()> {
         if let Some(entry) = &self.entry {
-            ensure!(self.events.is_empty(), "attack choice cannot have events");
-            let validate = |variant: &crate::ActionDefinition| -> Result<_> {
-                let ActionExecution::Attack(attack) = &variant.execution else {
-                    anyhow::bail!("attack choice requires attacks");
-                };
-                ensure!(attack.entry.is_none(), "nested attack choice");
-                attack.validate()?;
-                Ok(attack.scene_protection())
+            let ActionExecution::Attack(alternate) = &entry.alternate.execution else {
+                anyhow::bail!("attack choice requires attacks");
             };
+            ensure!(alternate.entry.is_none(), "nested attack choice");
+            alternate.validate()?;
             ensure!(
-                validate(&entry.variants[0])? == validate(&entry.variants[1])?,
+                self.scene_protection() == alternate.scene_protection(),
                 "attack choices must agree on scene protection"
             );
         }
@@ -920,8 +911,15 @@ fn roll_lucky_alternate(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttackRun {
     Starting,
-    Active { next_event: usize, delay: u32 },
-    Settling { recover_at: u32 },
+    /// Hit-stop or learning delayed playback after the entry choice.
+    WaitingToStart,
+    Active {
+        next_event: usize,
+        delay: u32,
+    },
+    Settling {
+        recover_at: u32,
+    },
 }
 
 impl Battle {
@@ -959,7 +957,7 @@ impl Battle {
                 return false;
             };
             let next = match sequence.execution {
-                Execution::Attack(AttackRun::Starting) => 0,
+                Execution::Attack(AttackRun::Starting | AttackRun::WaitingToStart) => 0,
                 Execution::Attack(AttackRun::Active { next_event, delay }) => {
                     if attack.rearm_on_blend
                         && let Some(window) = &sequence.melee
@@ -1090,7 +1088,9 @@ impl Battle {
                 &mut self.random,
             ),
         };
-        sequence.select_attack_track(Arc::clone(&entry.variants[usize::from(alternate)]));
+        if alternate {
+            sequence.select_attack_track(Arc::clone(&entry.alternate));
+        }
     }
 }
 
@@ -1150,7 +1150,7 @@ pub(crate) fn step(
         Some(&attack.events[terminal].1)
     };
     let (mut next_event, mut delay) = match run {
-        AttackRun::Starting => {
+        AttackRun::Starting | AttackRun::WaitingToStart => {
             let movement = &mut battle.actors[index].movement;
             movement.braking = ATTACK_BRAKING;
             movement.gravity = if movement.flying {
@@ -3214,15 +3214,12 @@ mod tests {
                     (0, AttackEvent::sound(Some(Sound::Cue(sound)))),
                     (1, AttackEvent::sound(Some(Sound::Cue(sound + 10)))),
                 ];
-                Arc::new(action)
+                action
             };
-            let mut entry = crate::tests::action(3);
-            entry.tp_cost = 7;
-            let attack = crate::tests::attack_mut(&mut entry);
-            attack.chain_at = Some(1);
-            attack.entry = Some(AttackEntry {
+            let mut entry = variant(1, false);
+            crate::tests::attack_mut(&mut entry).entry = Some(AttackEntry {
                 condition: EntryCondition::Airborne,
-                variants: [variant(1, false), variant(2, true)],
+                alternate: Arc::new(variant(2, true)),
             });
             let mut owner = crate::tests::actor(Side::Party);
             owner.position[1] = if airborne { 100. } else { 0. };

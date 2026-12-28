@@ -310,40 +310,48 @@ fn usage_totals_and_proficiency_are_bounded() -> Result<()> {
 
 #[test]
 fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result<()> {
-    for (prior, luck, toss) in [(15, 800, false), (16, 800, true), (16, 0, false)] {
+    for (prior, luck, toss, stop) in [
+        (15, 800, false, 0),
+        (16, 800, true, 0),
+        (16, 0, false, 0),
+        (16, 0, false, 2),
+    ] {
         let mut setup = prepared(prior);
         setup.actors[0].equipment.luck = luck;
-        let mut variants = [20, 40].map(|ticks| Arc::new(crate::tests::action(ticks)));
-        crate::tests::attack_mut(Arc::make_mut(&mut variants[1]))
-            .events
-            .push((
-                0,
-                crate::AttackEvent::EffectNotice {
-                    text: "Lucky Toss".into(),
-                    duration: 60,
-                },
-            ));
-        let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
-        crate::tests::attack_mut(action).entry = Some(crate::AttackEntry {
-            variants: variants.clone(),
+        let mut alternate = crate::tests::action(40);
+        crate::tests::attack_mut(&mut alternate).events.push((
+            0,
+            crate::AttackEvent::EffectNotice {
+                text: "Lucky Toss".into(),
+                duration: 60,
+            },
+        ));
+        let alternate = Arc::new(alternate);
+        let primary = &mut setup.resources.actions.entries[0];
+        crate::tests::attack_mut(Arc::make_mut(primary)).entry = Some(crate::AttackEntry {
+            alternate: Arc::clone(&alternate),
             condition: crate::EntryCondition::Lucky {
                 minimum_uses: 17,
                 luck_divisor: 8u16.try_into()?,
             },
         });
+        let expected = if toss { alternate } else { Arc::clone(primary) };
         let mut battle = setup.finish()?;
         battle.start(request(), &mut vec![])?;
+        battle.actors[0].hit_stop = stop;
         let mut expected_random = battle.random;
         if prior + 1 >= 17 {
             expected_random.next_u16();
         }
+        // A failed roll keeps the primary track without rerolling during hit stop.
+        for _ in 0..stop {
+            battle.step(BattleInput::default())?;
+            assert_eq!(battle.random, expected_random);
+        }
         let frame = battle.step(BattleInput::default())?;
         assert_eq!(battle.random, expected_random);
         let sequence = battle.sequences().next().unwrap().1;
-        assert!(Arc::ptr_eq(
-            &sequence.definition,
-            &variants[usize::from(toss)]
-        ));
+        assert!(Arc::ptr_eq(&sequence.definition, &expected));
         assert_eq!(
             frame.cues.iter().any(|cue| matches!(
                 cue,
@@ -378,7 +386,7 @@ fn toss_hammer_uses_its_own_combo_window_unless_unison_owns_the_action() -> Resu
         crate::tests::attack_mut(&mut toss).chain_at = Some(8);
         let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
         crate::tests::attack_mut(action).entry = Some(crate::AttackEntry {
-            variants: [Arc::new(crate::tests::action(20)), Arc::new(toss)],
+            alternate: Arc::new(toss),
             condition: crate::EntryCondition::Lucky {
                 minimum_uses: 17,
                 luck_divisor: 8u16.try_into()?,

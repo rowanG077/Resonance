@@ -7,22 +7,17 @@ use resonance_battle::{AttackEntry, EntryCondition, ModelDefinition};
 use resonance_content::battle_martial::Attack;
 use std::sync::Arc;
 
-/// Admission uses the first track's metadata until the actor selects a branch.
+/// The ordinary track remains playable when the entry condition fails.
 pub(super) fn entry_choice(
-    variants: [PreparedAttack; 2],
+    [mut primary, alternate]: [PreparedAttack; 2],
     tp_cost: u16,
     condition: EntryCondition,
 ) -> PreparedAttack {
-    let mut attack = PreparedAttack {
-        entry: None,
-        events: Vec::new(),
-        ..variants[0]
-    };
-    attack.entry = Some(AttackEntry {
+    primary.entry = Some(AttackEntry {
         condition,
-        variants: variants.map(|attack| Arc::new(super::attack_definition(attack, tp_cost))),
+        alternate: Arc::new(super::attack_definition(alternate, tp_cost)),
     });
-    attack
+    primary
 }
 
 impl Technique<'_> {

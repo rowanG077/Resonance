@@ -671,7 +671,6 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
         (false, true, 0, 80),
     ] {
         let mut battle = fixture(true);
-        let variants = [30, 80].map(|ticks| Arc::new(crate::tests::action(ticks)));
         let condition = if airborne {
             EntryCondition::Airborne
         } else {
@@ -683,7 +682,7 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
         let mut entry = crate::tests::action(30);
         crate::tests::attack_mut(&mut entry).entry = Some(AttackEntry {
             condition,
-            variants,
+            alternate: Arc::new(crate::tests::action(80)),
         });
         let ice = battle.prepared.actions.insert(entry);
         battle.prepared.actor_setup[0]
@@ -743,24 +742,20 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         );
         battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
         battle.actors[0].equipment.luck = luck;
-        let variants = [24, 30, 40].map(|duration| {
-            Arc::new(ActionDefinition {
-                normal: None,
-                tp_cost: 7,
-                execution: ActionExecution::Attack(crate::tests::attack(duration)),
-            })
+        let [mut hammer, ice, alternate] = [24, 30, 40].map(|duration| ActionDefinition {
+            normal: None,
+            tp_cost: 7,
+            execution: ActionExecution::Attack(crate::tests::attack(duration)),
         });
-        let ice = battle.prepared.actions.insert((*variants[1]).clone());
-        let attack =
-            crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0]));
-        attack.events.clear();
-        attack.entry = Some(AttackEntry {
-            variants: [variants[0].clone(), variants[2].clone()],
+        let ice = battle.prepared.actions.insert(ice);
+        crate::tests::attack_mut(&mut hammer).entry = Some(AttackEntry {
+            alternate: Arc::new(alternate),
             condition: EntryCondition::Lucky {
                 minimum_uses,
                 luck_divisor: 8u16.try_into().unwrap(),
             },
         });
+        battle.prepared.actions.entries[0] = Arc::new(hammer);
         battle.prepared.actor_setup[0].techniques = vec![
             offensive(ActionKey(0), 40),
             offensive(ice, elemental::ICE_HAMMER),

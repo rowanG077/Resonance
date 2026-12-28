@@ -488,7 +488,7 @@ the action moving.
 Other scene clocks have different starting points. For a healing spell,
 `recovery.ticks` counts initialization as 0. Each listed tick opens a
 window lasting `recovery.duration` updates. A `scene_target` stays bound
-to the original ally while an `area` checks current positions each update.
+to the ally selected at initialization while an `area` checks current positions each update.
 When mixing an attack and an area heal, give them the same anchor.
 For example, pair the pattern's `scene_caster_root` with `caster_root`
 on the recovery. A conflicting origin fails preparation.
@@ -508,9 +508,12 @@ Add or remove individual `stat` entries to choose the boosts. Holy Song's
 stat changes for `duration` updates. `cure` and `barrier` can be used
 independently. Set `defeat_caster` on the recovery to pay the caster's
 life before applying benefits, as in Sacrifice. Its `revive_by_distance`
-can also be used without this cost. A pulse containing `resurrect` only
-affects fallen allies. Companions check the entire pulse before choosing
-a heal or buff for a living ally.
+can also be used without this cost. A pulse containing `resurrect` seeks
+a fallen ally. With `scene_target`, a positive resurrection percentage
+keeps applying the whole pulse to that ally each update after revival.
+For example, a 30% resurrection over two updates can restore 60% of max HP.
+Use a duration of one for a single application. Companions check the
+entire pulse before choosing a heal or buff for a living ally.
 
 A scene with `spell_recipe.kind` set to `summon` starts its own clock
 after the spirit's entry animation. Schedule at least one contact. Tick

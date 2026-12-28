@@ -3068,10 +3068,10 @@ impl Battle {
         let index = sequence.actor.index();
         let waiting = actor_action && self.actors[index].hit_stop != 0
             || sequence.learning && self.timed_hold.is_some();
-        if matches!(
-            sequence.execution,
-            Execution::Attack(crate::attack::AttackRun::Starting)
-        ) {
+        use crate::attack::AttackRun;
+        if let Execution::Attack(run @ (AttackRun::Starting | AttackRun::WaitingToStart)) =
+            sequence.execution
+        {
             // Hit stop delays payment and playback, but the selected track already owns input.
             if !waiting && !sequence.learning && !sequence.unison {
                 let cost = self.action_quote(sequence.actor, sequence.tp_action);
@@ -3082,11 +3082,16 @@ impl Battle {
                     self.settle_arte_payment(sequence.actor, paid);
                 }
             }
-            self.choose_attack_entry(sequence);
-            if sequence.unison
-                && let crate::ActionExecution::Attack(attack) = &sequence.definition.execution
-            {
-                self.unison.attack_entry(id, attack.end_at);
+            if run == AttackRun::Starting {
+                self.choose_attack_entry(sequence);
+                if sequence.unison
+                    && let crate::ActionExecution::Attack(attack) = &sequence.definition.execution
+                {
+                    self.unison.attack_entry(id, attack.end_at);
+                }
+                if waiting {
+                    sequence.execution = Execution::Attack(AttackRun::WaitingToStart);
+                }
             }
         }
         if actor_action && self.action_substep.is_none() && !sequence.at_admission(self.update) {

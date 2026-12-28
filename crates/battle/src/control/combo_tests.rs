@@ -371,16 +371,25 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
 
 #[test]
 fn linked_arte_samples_its_first_input_against_the_selected_track() -> Result<()> {
-    for stop in [0, 2] {
+    for (stop, lucky) in [(0, false), (2, false), (0, true), (2, true)] {
         let mut prepared = shared_prepared(Control::Manual);
+        prepared.actors[0].equipment.luck = 800;
         let action = Arc::make_mut(&mut prepared.resources.actions.entries[7]);
-        let ground = Arc::new(action.clone());
-        let attack = crate::tests::attack_mut(action);
-        attack.chain_at = None;
-        attack.events.clear();
-        attack.entry = Some(crate::AttackEntry {
-            condition: crate::EntryCondition::Airborne,
-            variants: [ground, Arc::new(crate::tests::action(12))],
+        let mut alternate = action.clone();
+        // Only the selected track accepts the first combo input.
+        let condition = if lucky {
+            crate::tests::attack_mut(action).chain_at = None;
+            crate::EntryCondition::Lucky {
+                minimum_uses: 0,
+                luck_divisor: 8u16.try_into()?,
+            }
+        } else {
+            crate::tests::attack_mut(&mut alternate).chain_at = None;
+            crate::EntryCondition::Airborne
+        };
+        crate::tests::attack_mut(action).entry = Some(crate::AttackEntry {
+            condition,
+            alternate: Arc::new(alternate),
         });
         let mut battle = prepared.finish()?;
         normal(&mut battle)?;

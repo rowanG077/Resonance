@@ -289,7 +289,7 @@ impl Battle {
                 &mut self.random,
             )
         {
-            return (action, Some(std::sync::Arc::clone(&entry.variants[1])));
+            return (action, Some(std::sync::Arc::clone(&entry.alternate)));
         }
         (variant.action, None)
     }
