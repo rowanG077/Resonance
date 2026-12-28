@@ -866,26 +866,10 @@ impl crate::Battle {
         for model in &mut frame.models {
             model.visible &= !self.capture_hidden(model.actor);
         }
-        frame.bind_lifts(|actor| {
+        frame.bind_lifts(hosted, |actor| {
             self.placed_captor(actor)
                 .or_else(|| self.attached_defense_core(actor))
         });
-        // Actors are ordered host first, even when the attachment list is not.
-        // A host can itself inherit a lift.
-        for index in 0..frame.models.len() {
-            let (earlier, rest) = frame.models.split_at_mut(index);
-            let body = &mut rest[0];
-            let Some(child) = hosted.iter().find(|child| child.actor == body.actor) else {
-                continue;
-            };
-            let grounded = earlier.iter().any(|m| {
-                m.actor == child.host && (m.sole_points.is_some() || m.grounded_host.is_some())
-            });
-            if grounded || body.sole_points.is_some() {
-                body.grounded_host = Some(GroundedHost::Joint(child.host, child.anchor.bone));
-                body.sole_points = None;
-            }
-        }
         frame.place_grounded_actors();
         for weapon in &mut frame.weapons {
             if let Some(attachment) = weapon.attachment
@@ -1027,26 +1011,41 @@ pub struct ModelFrame {
 }
 
 impl crate::BattleFrame {
-    /// A captor can itself be attached, and either actor may be drawn first.
-    fn bind_lifts(&mut self, parent: impl Fn(ActorId) -> Option<ActorId>) {
-        let count = self.models.len();
-        let source_for = |mut actor| {
-            for _ in 0..count {
-                let Some(host) = parent(actor) else {
-                    return Some(actor);
+    /// Follow every attachment to the root, keeping the direct host for draw cuts.
+    fn bind_lifts(
+        &mut self,
+        hosted: &[crate::HostedParticipant],
+        lift_host: impl Fn(ActorId) -> Option<ActorId>,
+    ) {
+        let parent = |actor| {
+            hosted
+                .iter()
+                .find(|child| child.actor == actor)
+                .map(|child| (child.host, Some(child.anchor.bone)))
+                .or_else(|| lift_host(actor).map(|host| (host, None)))
+        };
+        let resolve = |body: &ModelFrame, models: &[ModelFrame]| {
+            let (host, bone) = parent(body.actor)?;
+            let mut source = host;
+            let mut grounded = body.sole_points.is_some();
+            for _ in 0..models.len() {
+                let owner = models.iter().find(|model| model.actor == source)?;
+                // An earlier binding may already have replaced this owner's soles.
+                grounded |= owner.sole_points.is_some() || owner.grounded_host.is_some();
+                let Some((next, _)) = parent(source) else {
+                    return grounded.then_some(match bone {
+                        Some(bone) => GroundedHost::Joint(host, bone),
+                        None => GroundedHost::Lift { host, source },
+                    });
                 };
-                actor = host;
+                source = next;
             }
             None
         };
-        for index in 0..count {
-            if let Some(host) = parent(self.models[index].actor)
-                && let Some(source) = source_for(host)
-                && let Some(root) = self.models.iter().find(|m| m.actor == source)
-                && (root.sole_points.is_some() || self.models[index].sole_points.is_some())
-            {
+        for index in 0..self.models.len() {
+            if let Some(binding) = resolve(&self.models[index], &self.models) {
                 let body = &mut self.models[index];
-                body.grounded_host = Some(GroundedHost::Lift { host, source });
+                body.grounded_host = Some(binding);
                 body.sole_points = None;
             }
         }

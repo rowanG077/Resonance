@@ -787,7 +787,7 @@ fn captured_actor_inherits_core_lift_before_the_arm_is_drawn() -> Result<()> {
             frame.models[0].sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
             frame.models[0].ground_soles();
         }
-        frame.bind_lifts(|id| parents[id.index()]);
+        frame.bind_lifts(&[], |id| parents[id.index()]);
         frame.place_grounded_actors();
         assert_eq!(
             frame.models[0].grounded_host,
@@ -800,6 +800,61 @@ fn captured_actor_inherits_core_lift_before_the_arm_is_drawn() -> Result<()> {
             assert_eq!(body.world[3][1], 5.);
             assert_eq!(body.sole_lift, 5.);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn hosted_captors_share_floor_lift_with_victims_in_both_draw_orders() -> Result<()> {
+    for (host, captor, victim) in [
+        (ActorId(1), ActorId(2), ActorId(0)),
+        (ActorId(0), ActorId(1), ActorId(2)),
+    ] {
+        let mut actors = vec![crate::tests::actor(Side::Enemy); 3];
+        actors[victim.index()] = actor();
+        let mut root = definition();
+        Arc::make_mut(&mut root).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
+        let link = hosted_link(captor.0, host.0, root.resource);
+        let mut definitions = vec![Some(definition()); 3];
+        definitions[host.index()] = Some(root);
+        definitions[victim.index()] = Some(Arc::new(body_with_component_and_carried_loop()?));
+        let models = models(&actors, definitions)?;
+        let mut prepared = prepare_actors(actors, 1).with_hosted_participants(vec![link])?;
+        let action = prepared.resources.actions.insert(crate::tests::action(30));
+        crate::tests::assign_action(&mut prepared, captor.index(), action);
+        let mut battle = prepared.finish()?;
+        battle.set_models(models);
+        let frame = battle.step(crate::BattleInput::from(crate::ActionRequest {
+            actor: captor,
+            target: victim,
+            action,
+        }))?;
+        battle.set_task(
+            victim.index(),
+            crate::state::ActorTask::Hurt { remaining: 12 },
+        );
+        battle.capture_contact(captor, victim, frame.actions[0].0, link.anchor)?;
+        let placements = battle.models().unwrap().body_placements();
+        battle.follow_capture(victim, &placements)?;
+
+        let mut frame = battle.snapshot();
+        battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+        let grip = &frame.models[captor.index()];
+        assert_eq!(grip.grounded_host, Some(GroundedHost::Joint(host, 1)));
+        let held = &frame.models[victim.index()];
+        assert_eq!(
+            held.grounded_host,
+            Some(GroundedHost::Lift {
+                host: captor,
+                source: host,
+            })
+        );
+        assert_eq!(held.sole_lift, 5.);
+        assert_eq!(
+            held.world[3][1],
+            frame.actors[victim.index()].position[1] + 5.
+        );
+        assert_eq!(frame.weapons[0].world, held.world);
     }
     Ok(())
 }
