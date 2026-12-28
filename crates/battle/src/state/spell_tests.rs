@@ -1126,6 +1126,67 @@ fn released_spell_survives_caster_interruption_hurt_and_death_then_cleans_up() {
     assert!(!battle.spell_active(ActorId(0), SpellSlot::Primary));
 }
 
+fn nurse_effect(member: u16) -> crate::EffectAppearance {
+    crate::EffectAppearance {
+        resource: ResourceId(2),
+        member,
+    }
+}
+
+fn nurse() -> crate::PreparedSpell {
+    let definition = crate::PreparedSpell {
+        recovery: vec![crate::SpellRecovery {
+            duration: 1,
+            effect_placement: Default::default(),
+            flash: None,
+            at: 182,
+            benefits: vec![crate::SpellBenefit::Hp(40)],
+            targets: crate::RecoveryTargets::LivingAllies,
+            effect: Some((nurse_effect(6), Default::default())),
+        }],
+        transition_ticks: 60,
+        startup: vec![
+            (61, crate::SpellStartup::Effect(nurse_effect(1))),
+            (
+                61,
+                crate::SpellStartup::AllyRing {
+                    effects: [2, 3, 4, 5].map(nurse_effect),
+                    first_heading: 15.,
+                    heading_step: 90.,
+                },
+            ),
+        ],
+        ..crate::PreparedSpell::new(crate::SpellOrigin::Caster, 313)
+    };
+    definition.validate().unwrap();
+    definition
+}
+
+#[test]
+fn enemy_nurse_heals_more_allies_than_the_ring_has_models() {
+    let mut actors = vec![actor(Side::Party)];
+    actors.extend((0..5).map(|_| actor(Side::Enemy)));
+    let mut battle = prepared(actors, 30).finish().unwrap();
+    release_primary(&mut battle, nurse(), ActorId(1), ActorId(1));
+    let mut cues = Vec::new();
+    for age in 0..=182 {
+        cues.clear();
+        battle.advance_volleys(&mut cues, VolleyPass::All).unwrap();
+        if age == 61 {
+            let ring: Vec<_> = cues
+                .iter()
+                .filter_map(|cue| match cue {
+                    Cue::DeferredEffect(request) => Some(request.appearance.member),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ring, [2, 3, 4, 5]);
+        }
+    }
+    assert_eq!(battle.actors[0].hp, 50);
+    assert!(battle.actors[1..].iter().all(|enemy| enemy.hp == 90));
+}
+
 #[test]
 fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
     let mut battle = prepared(
@@ -1150,36 +1211,7 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
     battle.actors[4].availability = crate::ActorAvailability::Petrified;
     battle.actors[2].availability = crate::ActorAvailability::Absent;
     battle.actors[0].heading = 90.;
-    let effect = |member| crate::EffectAppearance {
-        resource: ResourceId(2),
-        member,
-    };
-    let definition = crate::PreparedSpell {
-        recovery: vec![crate::SpellRecovery {
-            duration: 1,
-            effect_placement: Default::default(),
-            flash: None,
-            at: 182,
-            benefits: vec![crate::SpellBenefit::Hp(40)],
-            targets: crate::RecoveryTargets::LivingAllies,
-            effect: Some((effect(6), Default::default())),
-        }],
-        transition_ticks: 60,
-        startup: vec![
-            (61, crate::SpellStartup::Effect(effect(1))),
-            (
-                61,
-                crate::SpellStartup::AllyRing {
-                    effects: [effect(2), effect(3), effect(4), effect(5)],
-                    first_heading: 15.,
-                    heading_step: 90.,
-                },
-            ),
-        ],
-        ..crate::PreparedSpell::new(crate::SpellOrigin::Caster, 313)
-    };
-    definition.validate().unwrap();
-    release_primary(&mut battle, definition, ActorId(0), ActorId(0));
+    release_primary(&mut battle, nurse(), ActorId(0), ActorId(0));
     battle
         .advance_volleys(&mut vec![], VolleyPass::All)
         .unwrap();
@@ -1201,7 +1233,7 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
             .collect();
         if elapsed == 61 {
             assert_eq!(effects.len(), 4);
-            assert_eq!(effects[0].appearance, effect(1));
+            assert_eq!(effects[0].appearance, nurse_effect(1));
             assert_eq!(
                 frame
                     .cues
@@ -1211,7 +1243,7 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
                 3
             );
             for (slot, request) in effects[1..].iter().enumerate() {
-                assert_eq!(request.appearance, effect(2 + slot as u16));
+                assert_eq!(request.appearance, nurse_effect(2 + slot as u16));
                 assert_eq!(request.origin, [0.; 3]);
                 assert_eq!(request.heading, 105. + slot as f32 * 90.);
             }

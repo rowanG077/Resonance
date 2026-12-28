@@ -1464,10 +1464,8 @@ impl Volley {
                                 && other.availability != crate::ActorAvailability::Absent
                         })
                         .count();
-                    ensure!(
-                        count <= effects.len(),
-                        "spell ring exceeds its model roster"
-                    );
+                    // Enemy groups can outnumber the ring models. The recovery
+                    // pulse selects its own recipients independently of the art.
                     for (slot, appearance) in effects.into_iter().take(count).enumerate() {
                         cues.push(Cue::DeferredEffect(crate::EffectRequest {
                             appearance,
