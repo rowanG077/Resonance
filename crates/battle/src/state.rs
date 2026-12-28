@@ -3651,10 +3651,9 @@ impl Battle {
                     && self.actors[request.target.index()].side == self.actors[index].side
                 {
                     self.runtime[index].support_target = request.target;
-                } else if matches!(
-                    self.actors[index].control,
-                    crate::Control::Manual | crate::Control::SemiAuto
-                ) {
+                } else if self.actors[index].side == Side::Party {
+                    // A queued offensive spell can become an ally cast. Start
+                    // with the caster, even after a previous order healed an ally.
                     self.runtime[index].support_target = request.actor;
                 }
             }

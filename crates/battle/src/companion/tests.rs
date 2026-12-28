@@ -200,19 +200,30 @@ fn automatic_offensive_cast_replaced_by_an_ally_spell_targets_the_caster() -> Re
         required_uses: vec![(TechniqueId(65), 50)],
         trigger: crate::CastReplacementTrigger::Chance { one_in: 1 },
     });
-    let mut battle = prepared
+    let initial = prepared
         .with_technique_learning_members(vec![crate::tests::counted_techniques(
             owner,
             &[65],
             &[(65, 50), (66, 0)],
         )])?
         .finish()?;
-    battle.advance_companion_ai(owner, &mut Vec::new())?;
-    assert_eq!(battle.target(owner), Some(ActorId(3)));
-    assert_eq!(battle.runtime[owner.index()].support_target, owner);
-    crate::tests::step_idle(&mut battle, 45)?;
-    assert_eq!(battle.technique_uses(owner, TechniqueId(66)), Some(1));
-    assert_eq!(battle.actor(owner)?.hp, 80);
+    let previous = ActorId(0);
+    let enemy = ActorId(3);
+    for queued in [false, true] {
+        let mut battle = initial.clone();
+        battle.runtime[owner.index()].support_target = previous;
+        if queued {
+            assert!(battle.queue_technique_target(owner, input, enemy)?);
+        }
+        battle.advance_companion_ai(owner, &mut Vec::new())?;
+        assert_eq!(battle.target(owner), Some(enemy));
+        let support = battle.runtime[owner.index()].support_target;
+        assert_eq!(battle.actor(support)?.side, Side::Party);
+        crate::tests::step_idle(&mut battle, 45)?;
+        assert_eq!(battle.technique_uses(owner, TechniqueId(66)), Some(1));
+        assert_eq!(battle.actor(owner)?.hp, 80);
+        assert_eq!(battle.actor(previous)?.hp, 50);
+    }
     Ok(())
 }
 
