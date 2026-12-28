@@ -2,7 +2,7 @@
 use super::{PreparedAttack, Sound, Technique, attack::entry_choice};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, ensure};
-use resonance_battle::{AttackEvent, AttackPose, ModelDefinition};
+use resonance_battle::{AttackEvent, AttackPose, EntryCondition, ModelDefinition};
 use resonance_content::{
     battle_action::ActionHit,
     battle_martial::{Attack, Landing, LandingKind},
@@ -113,7 +113,7 @@ impl Technique<'_> {
             prepare(&mut timeline)?,
             prepare(&mut self.alternate(airborne)?)?,
         ];
-        Ok(entry_choice(variants, tp_cost, AttackEvent::ChooseAirborne))
+        Ok(entry_choice(variants, tp_cost, EntryCondition::Airborne))
     }
 }
 

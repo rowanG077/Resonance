@@ -17,8 +17,7 @@ use resonance_content::{
 use resonance_events::party::Member;
 use std::sync::Arc;
 
-/// Entry choices must remain the only event on their track. Each playable
-/// branch gets its own guard startup and checks its own cut-in deadline.
+/// Each playable branch gets its own guard startup and checks its own cut-in deadline.
 pub(super) fn apply_attack(
     attack: &mut PreparedAttack,
     guard: Option<&Guard>,
@@ -33,11 +32,8 @@ pub(super) fn apply_attack(
         }
     }
 
-    if let [
-        (0, AttackEvent::ChooseAirborne(variants) | AttackEvent::ChooseLucky { variants, .. }),
-    ] = attack.events.as_mut_slice()
-    {
-        for variant in variants {
+    if let Some(entry) = &mut attack.entry {
+        for variant in &mut entry.variants {
             apply_attack(track(variant)?, guard, cutin)?;
         }
         return Ok(());
@@ -169,7 +165,7 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{ActionDefinition, StealDefinition};
+    use resonance_battle::{ActionDefinition, AttackEntry, EntryCondition, StealDefinition};
 
     fn track(end: u16) -> Arc<ActionDefinition> {
         Arc::new(ActionDefinition {
@@ -207,21 +203,20 @@ mod tests {
     #[test]
     fn hammer_branches_receive_guard_and_check_their_own_cut_in_time() -> Result<()> {
         let mut attack = PreparedAttack::new(10);
-        attack.events.push((
-            0,
-            AttackEvent::ChooseLucky {
-                variants: [track(10), track(5)],
+        attack.entry = Some(AttackEntry {
+            variants: [track(10), track(5)],
+            condition: EntryCondition::Lucky {
                 minimum_uses: 20,
-                luck_divisor: 8,
+                luck_divisor: 8u16.try_into()?,
             },
-        ));
+        });
         assert!(apply_attack(&mut attack.clone(), None, Some((SCENE, &portrait(5)))).is_err());
         let guard = Guard::Profile(vec![AttackEvent::SpecialGuard, AttackEvent::sound(None)]);
         apply_attack(&mut attack, Some(&guard), Some((SCENE, &portrait(4))))?;
-        let [(0, AttackEvent::ChooseLucky { variants, .. })] = attack.events.as_slice() else {
-            panic!("the entry must remain a single choice")
-        };
-        for variant in variants {
+        assert!(attack.events.is_empty());
+        let entry = attack.entry.unwrap();
+        assert!(matches!(entry.condition, EntryCondition::Lucky { .. }));
+        for variant in &entry.variants {
             let ActionExecution::Attack(track) = &variant.execution else {
                 unreachable!()
             };

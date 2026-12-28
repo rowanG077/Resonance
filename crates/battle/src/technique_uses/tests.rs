@@ -324,14 +324,13 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
                 },
             ));
         let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
-        crate::tests::attack_mut(action).events = vec![(
-            0,
-            crate::AttackEvent::ChooseLucky {
-                variants: variants.clone(),
+        crate::tests::attack_mut(action).entry = Some(crate::AttackEntry {
+            variants: variants.clone(),
+            condition: crate::EntryCondition::Lucky {
                 minimum_uses: 17,
-                luck_divisor: 8,
+                luck_divisor: 8u16.try_into()?,
             },
-        )];
+        });
         let mut battle = setup.finish()?;
         battle.start(request(), &mut vec![])?;
         let mut expected_random = battle.random;
@@ -378,14 +377,13 @@ fn toss_hammer_uses_its_own_combo_window_unless_unison_owns_the_action() -> Resu
         let mut toss = crate::tests::action(40);
         crate::tests::attack_mut(&mut toss).chain_at = Some(8);
         let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
-        crate::tests::attack_mut(action).events = vec![(
-            0,
-            crate::AttackEvent::ChooseLucky {
-                variants: [Arc::new(crate::tests::action(20)), Arc::new(toss)],
+        crate::tests::attack_mut(action).entry = Some(crate::AttackEntry {
+            variants: [Arc::new(crate::tests::action(20)), Arc::new(toss)],
+            condition: crate::EntryCondition::Lucky {
                 minimum_uses: 17,
-                luck_divisor: 8,
+                luck_divisor: 8u16.try_into()?,
             },
-        )];
+        });
         let mut battle = setup.finish()?;
         let mut unison = battle.clone();
         battle.start(request(), &mut vec![])?;

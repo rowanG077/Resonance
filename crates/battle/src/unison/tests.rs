@@ -1,7 +1,8 @@
 use super::*;
 use crate::TechniqueId;
 use crate::{
-    ActorSetup, AttackEvent, BattleInput, Control, MeleeDefinition, MeleeVolume, ResourceId,
+    ActorSetup, AttackEntry, AttackEvent, BattleInput, Control, EntryCondition, MeleeDefinition,
+    MeleeVolume, ResourceId,
 };
 
 #[test]
@@ -671,17 +672,19 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
     ] {
         let mut battle = fixture(true);
         let variants = [30, 80].map(|ticks| Arc::new(crate::tests::action(ticks)));
-        let choice = if airborne {
-            AttackEvent::ChooseAirborne(variants)
+        let condition = if airborne {
+            EntryCondition::Airborne
         } else {
-            AttackEvent::ChooseLucky {
-                variants,
+            EntryCondition::Lucky {
                 minimum_uses: 0,
-                luck_divisor: 8,
+                luck_divisor: 8u16.try_into()?,
             }
         };
         let mut entry = crate::tests::action(30);
-        crate::tests::attack_mut(&mut entry).events = vec![(0, choice)];
+        crate::tests::attack_mut(&mut entry).entry = Some(AttackEntry {
+            condition,
+            variants,
+        });
         let ice = battle.prepared.actions.insert(entry);
         battle.prepared.actor_setup[0]
             .techniques
@@ -748,15 +751,16 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
             })
         });
         let ice = battle.prepared.actions.insert((*variants[1]).clone());
-        crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0])).events =
-            vec![(
-                0,
-                AttackEvent::ChooseLucky {
-                    variants: [variants[0].clone(), variants[2].clone()],
-                    minimum_uses,
-                    luck_divisor: 8,
-                },
-            )];
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0]));
+        attack.events.clear();
+        attack.entry = Some(AttackEntry {
+            variants: [variants[0].clone(), variants[2].clone()],
+            condition: EntryCondition::Lucky {
+                minimum_uses,
+                luck_divisor: 8u16.try_into().unwrap(),
+            },
+        });
         battle.prepared.actor_setup[0].techniques = vec![
             offensive(ActionKey(0), 40),
             offensive(ice, elemental::ICE_HAMMER),
@@ -789,12 +793,7 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
             unreachable!()
         };
         assert_eq!(attack.end_at, if toss { 40 } else { 30 });
-        assert!(
-            !attack
-                .events
-                .iter()
-                .any(|(_, event)| matches!(event, AttackEvent::ChooseLucky { .. }))
-        );
+        assert!(attack.entry.is_none());
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(40)),
             Some(uses)

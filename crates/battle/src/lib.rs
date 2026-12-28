@@ -80,8 +80,8 @@ mod body_push;
 mod melee;
 mod model;
 pub use attack::{
-    AttackEvent, AttackOrigin, AttackPose, HammerProjectile, HammerRing, PreparedAttack,
-    ProjectileScatter, ProjectileShot, StealDefinition,
+    AttackEntry, AttackEvent, AttackOrigin, AttackPose, EntryCondition, HammerProjectile,
+    HammerRing, PreparedAttack, ProjectileScatter, ProjectileShot, StealDefinition,
 };
 mod movement;
 mod outcome;

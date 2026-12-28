@@ -245,19 +245,11 @@ pub enum AttackEvent {
         scale: Option<f32>,
         follow: bool,
     },
-    /// Choose the alternate track on a successful luck roll.
-    ChooseLucky {
-        variants: [Arc<crate::ActionDefinition>; 2],
-        minimum_uses: u16,
-        luck_divisor: u16,
-    },
     /// Postpone the first follow-up for an actor below the specified proficiency.
     DelayChainBelowProficiency {
         minimum: u8,
         ticks: u16,
     },
-    /// Select ground or airborne entry once after payment.
-    ChooseAirborne([Arc<crate::ActionDefinition>; 2]),
     StealBonus {
         odds: StealBonusOdds,
         projectile: Arc<crate::ProjectileDefinition>,
@@ -503,8 +495,34 @@ pub struct StealDefinition {
     pub failure_voice: Option<Sound>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum EntryCondition {
+    Airborne,
+    Lucky {
+        minimum_uses: u16,
+        luck_divisor: NonZeroU16,
+    },
+}
+
+/// Select the second track if the condition holds, otherwise the first.
+#[derive(Debug, Clone)]
+pub struct AttackEntry {
+    pub condition: EntryCondition,
+    pub variants: [Arc<crate::ActionDefinition>; 2],
+}
+
+impl AttackEntry {
+    /// Only a lucky alternate can take precedence over an elemental substitution.
+    pub(crate) fn roll_lucky(&self, uses: u16, luck: u16, random: &mut crate::Random) -> bool {
+        matches!(self.condition, EntryCondition::Lucky { minimum_uses, luck_divisor }
+            if roll_lucky_alternate(uses, minimum_uses, luck, luck_divisor, random))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedAttack {
+    /// Resolve once before the first combo input. Only the branches have events.
+    pub entry: Option<AttackEntry>,
     /// Completing a pose blend lets an active contact hit the same target again.
     pub rearm_on_blend: bool,
     pub contact_recovery: Option<crate::ContactRecovery>,
@@ -528,14 +546,13 @@ impl PreparedAttack {
     // Admission precedes payment and the entry roll. Both variants must reserve
     // the same scene, so looking at the first track consumes no random draws.
     pub(crate) fn scene_protection(&self) -> Option<u16> {
+        if let Some(entry) = &self.entry
+            && let ActionExecution::Attack(first) = &entry.variants[0].execution
+        {
+            return first.scene_protection();
+        }
         self.events.iter().find_map(|(_, event)| match event {
             AttackEvent::ActionScene { party_protection } => Some(*party_protection),
-            AttackEvent::ChooseLucky { variants, .. } | AttackEvent::ChooseAirborne(variants) => {
-                let ActionExecution::Attack(first) = &variants[0].execution else {
-                    return None;
-                };
-                first.scene_protection()
-            }
             _ => None,
         })
     }
@@ -543,6 +560,7 @@ impl PreparedAttack {
     /// An attack with no events or recovery delay; callers supply its gameplay duration.
     pub fn new(end_at: u16) -> Self {
         Self {
+            entry: None,
             rearm_on_blend: true,
             contact_recovery: None,
             chain_at: None,
@@ -557,6 +575,21 @@ impl PreparedAttack {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        if let Some(entry) = &self.entry {
+            ensure!(self.events.is_empty(), "attack choice cannot have events");
+            let validate = |variant: &crate::ActionDefinition| -> Result<_> {
+                let ActionExecution::Attack(attack) = &variant.execution else {
+                    anyhow::bail!("attack choice requires attacks");
+                };
+                ensure!(attack.entry.is_none(), "nested attack choice");
+                attack.validate()?;
+                Ok(attack.scene_protection())
+            };
+            ensure!(
+                validate(&entry.variants[0])? == validate(&entry.variants[1])?,
+                "attack choices must agree on scene protection"
+            );
+        }
         if let Some(recovery) = self.contact_recovery {
             recovery.validate()?;
         }
@@ -626,47 +659,17 @@ impl PreparedAttack {
                     forward.is_none_or(f32::is_finite) && vertical.is_none_or(f32::is_finite),
                     "invalid attack movement"
                 ),
-                AttackEvent::ChooseLucky {
-                    luck_divisor: 0, ..
-                } => anyhow::bail!("invalid luck divisor"),
-                AttackEvent::ChooseLucky { variants, .. }
-                | AttackEvent::ChooseAirborne(variants) => {
-                    ensure!(
-                        *at == 0 && self.events.len() == 1,
-                        "attack choice must be the entry event"
-                    );
-                    let validate = |variant: &crate::ActionDefinition| -> Result<_> {
-                        let ActionExecution::Attack(attack) = &variant.execution else {
-                            anyhow::bail!("attack choice requires attacks");
-                        };
-                        ensure!(
-                            attack.events.iter().all(|(_, event)| !matches!(
-                                event,
-                                AttackEvent::ChooseLucky { .. } | AttackEvent::ChooseAirborne(_)
-                            )),
-                            "nested attack choice"
-                        );
-                        attack.validate()?;
-                        Ok(attack.scene_protection())
-                    };
-                    ensure!(
-                        validate(&variants[0])? == validate(&variants[1])?,
-                        "attack choices must agree on scene protection"
-                    );
-                }
                 AttackEvent::Steal(recipe) => {
                     let ActionExecution::Attack(success) = &recipe.success.execution else {
                         anyhow::bail!("steal success requires an attack");
                     };
                     ensure!(
-                        success.events.iter().all(|(age, event)| *age >= *at
-                            && !matches!(
-                                event,
-                                AttackEvent::Steal(_)
-                                    | AttackEvent::ActionScene { .. }
-                                    | AttackEvent::ChooseLucky { .. }
-                                    | AttackEvent::ChooseAirborne(_)
-                            )),
+                        success.entry.is_none()
+                            && success.events.iter().all(|(age, event)| *age >= *at
+                                && !matches!(
+                                    event,
+                                    AttackEvent::Steal(_) | AttackEvent::ActionScene { .. }
+                                )),
                         "invalid steal success continuation"
                     );
                     success.validate()?;
@@ -904,11 +907,11 @@ fn steal_bonus_count(
     }
 }
 
-pub(crate) fn roll_lucky_alternate(
+fn roll_lucky_alternate(
     uses: u16,
     minimum_uses: u16,
     luck: u16,
-    divisor: u16,
+    divisor: NonZeroU16,
     random: &mut crate::Random,
 ) -> bool {
     uses >= minimum_uses && random.next_u16() % 100 < luck / divisor
@@ -1075,31 +1078,19 @@ impl Battle {
         let ActionExecution::Attack(attack) = &sequence.definition.execution else {
             unreachable!("attack entry needs a prepared attack")
         };
-        let owner = &self.actors[sequence.actor.index()];
-        let variant = match attack.events.first() {
-            Some((0, AttackEvent::ChooseAirborne(variants))) => {
-                &variants[usize::from(owner.airborne())]
-            }
-            Some((
-                0,
-                AttackEvent::ChooseLucky {
-                    variants,
-                    minimum_uses,
-                    luck_divisor,
-                },
-            )) => {
-                let lucky = roll_lucky_alternate(
-                    self.action_uses(sequence),
-                    *minimum_uses,
-                    owner.equipment.luck,
-                    *luck_divisor,
-                    &mut self.random,
-                );
-                &variants[usize::from(lucky)]
-            }
-            _ => return,
+        let Some(entry) = &attack.entry else {
+            return;
         };
-        sequence.select_attack_track(Arc::clone(variant));
+        let owner = &self.actors[sequence.actor.index()];
+        let alternate = match entry.condition {
+            EntryCondition::Airborne => owner.airborne(),
+            EntryCondition::Lucky { .. } => entry.roll_lucky(
+                self.action_uses(sequence),
+                owner.equipment.luck,
+                &mut self.random,
+            ),
+        };
+        sequence.select_attack_track(Arc::clone(&entry.variants[usize::from(alternate)]));
     }
 }
 
@@ -1370,9 +1361,6 @@ pub(crate) fn step(
                     .context("contact continuation has no active window")?;
                 window.definition = Arc::clone(definition);
                 window.end_at = sequence.age + u32::from(*duration);
-            }
-            AttackEvent::ChooseLucky { .. } | AttackEvent::ChooseAirborne(_) => {
-                unreachable!("attack variant is selected before its event loop")
             }
             AttackEvent::SecondaryWind { enabled, duration } => {
                 battle.actors[index].secondary_wind.set(*enabled, *duration);
@@ -3232,10 +3220,10 @@ mod tests {
             entry.tp_cost = 7;
             let attack = crate::tests::attack_mut(&mut entry);
             attack.chain_at = Some(1);
-            attack.events = vec![(
-                0,
-                AttackEvent::ChooseAirborne([variant(1, false), variant(2, true)]),
-            )];
+            attack.entry = Some(AttackEntry {
+                condition: EntryCondition::Airborne,
+                variants: [variant(1, false), variant(2, true)],
+            });
             let mut owner = crate::tests::actor(Side::Party);
             owner.position[1] = if airborne { 100. } else { 0. };
             let mut battle = crate::PreparedBattle::new(

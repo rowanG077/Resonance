@@ -81,8 +81,8 @@ impl Battle {
 mod tests {
     use super::*;
     use crate::{
-        ActionKey, ActionRequest, ActorSetup, AttackEvent, BattleInput, Cue, PreparedBattle,
-        ProtectionMode, Rejection, Sound,
+        ActionKey, ActionRequest, ActorSetup, AttackEntry, AttackEvent, BattleInput, Cue,
+        EntryCondition, PreparedBattle, ProtectionMode, Rejection, Sound,
     };
     use anyhow::Result;
 
@@ -137,16 +137,20 @@ mod tests {
         for lucky in [true, false] {
             let mut battle = fixture_with_entry(|entry| {
                 let variants = [entry.clone().into(), entry.clone().into()];
-                let choice = if lucky {
-                    AttackEvent::ChooseLucky {
-                        variants,
+                let condition = if lucky {
+                    EntryCondition::Lucky {
                         minimum_uses: 0,
-                        luck_divisor: 1,
+                        luck_divisor: std::num::NonZeroU16::MIN,
                     }
                 } else {
-                    AttackEvent::ChooseAirborne(variants)
+                    EntryCondition::Airborne
                 };
-                crate::tests::attack_mut(entry).events = vec![(0, choice)];
+                let attack = crate::tests::attack_mut(entry);
+                attack.events.clear();
+                attack.entry = Some(AttackEntry {
+                    condition,
+                    variants,
+                });
             })?;
             let frame = battle.step(BattleInput {
                 actions: vec![request(0, 0, 2), request(1, 1, 2)],
@@ -168,8 +172,12 @@ mod tests {
     fn inconsistent_scene_entries_fail_during_preparation() {
         let result = fixture_with_entry(|entry| {
             let variants = [entry.clone().into(), crate::tests::action(6).into()];
-            crate::tests::attack_mut(entry).events =
-                vec![(0, AttackEvent::ChooseAirborne(variants))];
+            let attack = crate::tests::attack_mut(entry);
+            attack.events.clear();
+            attack.entry = Some(AttackEntry {
+                condition: EntryCondition::Airborne,
+                variants,
+            });
         });
         let error = result.err().expect("expected incompatible tracks to fail");
         assert!(format!("{error:#}").contains("agree on scene protection"));

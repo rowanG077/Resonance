@@ -3,7 +3,7 @@
 use super::{ActionDefinition, PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
-use resonance_battle::{AttackEvent, ModelDefinition};
+use resonance_battle::{AttackEntry, EntryCondition, ModelDefinition};
 use resonance_content::battle_martial::Attack;
 use std::sync::Arc;
 
@@ -11,15 +11,18 @@ use std::sync::Arc;
 pub(super) fn entry_choice(
     variants: [PreparedAttack; 2],
     tp_cost: u16,
-    choose: impl FnOnce([Arc<ActionDefinition>; 2]) -> AttackEvent,
+    condition: EntryCondition,
 ) -> PreparedAttack {
-    let mut entry = PreparedAttack {
-        events: Vec::with_capacity(1),
+    let mut attack = PreparedAttack {
+        entry: None,
+        events: Vec::new(),
         ..variants[0]
     };
-    let variants = variants.map(|attack| Arc::new(super::attack_definition(attack, tp_cost)));
-    entry.events.push((0, choose(variants)));
-    entry
+    attack.entry = Some(AttackEntry {
+        condition,
+        variants: variants.map(|attack| Arc::new(super::attack_definition(attack, tp_cost))),
+    });
+    attack
 }
 
 impl Technique<'_> {
@@ -39,11 +42,11 @@ impl Technique<'_> {
                     &mut self.alternate(choice.alternate)?,
                 )?,
             ];
-            entry_choice(variants, tp_cost, |variants| AttackEvent::ChooseLucky {
-                variants,
+            let condition = EntryCondition::Lucky {
                 minimum_uses: choice.minimum_uses,
-                luck_divisor: choice.luck_divisor.get(),
-            })
+                luck_divisor: choice.luck_divisor,
+            };
+            entry_choice(variants, tp_cost, condition)
         } else if let Some(steal) = track.steal.take() {
             self.prepare_steal(resources, model, tp_cost, track, steal)?
         } else if let Some(mut landing) = track.landing.take() {

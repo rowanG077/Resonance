@@ -68,13 +68,7 @@ impl HammerProjectile {
                 ProjectileCondition::Luck {
                     minimum_uses,
                     luck_divisor,
-                } => super::roll_lucky_alternate(
-                    uses,
-                    minimum_uses,
-                    luck,
-                    luck_divisor.get(),
-                    random,
-                ),
+                } => super::roll_lucky_alternate(uses, minimum_uses, luck, luck_divisor, random),
                 ProjectileCondition::Element {
                     minimum_uses,
                     element: required,

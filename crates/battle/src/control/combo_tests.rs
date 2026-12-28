@@ -375,12 +375,13 @@ fn linked_arte_samples_its_first_input_against_the_selected_track() -> Result<()
         let mut prepared = shared_prepared(Control::Manual);
         let action = Arc::make_mut(&mut prepared.resources.actions.entries[7]);
         let ground = Arc::new(action.clone());
-        let entry = crate::tests::attack_mut(action);
-        entry.chain_at = None;
-        entry.events = vec![(
-            0,
-            crate::AttackEvent::ChooseAirborne([ground, Arc::new(crate::tests::action(12))]),
-        )];
+        let attack = crate::tests::attack_mut(action);
+        attack.chain_at = None;
+        attack.events.clear();
+        attack.entry = Some(crate::AttackEntry {
+            condition: crate::EntryCondition::Airborne,
+            variants: [ground, Arc::new(crate::tests::action(12))],
+        });
         let mut battle = prepared.finish()?;
         normal(&mut battle)?;
         battle.step(player_buttons(false, true, false, [0; 2]))?;

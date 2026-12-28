@@ -282,23 +282,14 @@ impl Battle {
         // A lucky alternate takes precedence over the weapon element.
         // Select its existing inline track here so the luck roll happens once.
         if let crate::ActionExecution::Attack(attack) = &self.prepared.actions[action].execution
-            && let Some((
-                0,
-                crate::AttackEvent::ChooseLucky {
-                    variants,
-                    minimum_uses,
-                    luck_divisor,
-                },
-            )) = attack.events.first()
-            && crate::attack::roll_lucky_alternate(
+            && let Some(entry) = &attack.entry
+            && entry.roll_lucky(
                 uses,
-                *minimum_uses,
                 self.actors[actor.index()].equipment.luck,
-                *luck_divisor,
                 &mut self.random,
             )
         {
-            return (action, Some(std::sync::Arc::clone(&variants[1])));
+            return (action, Some(std::sync::Arc::clone(&entry.variants[1])));
         }
         (variant.action, None)
     }
