@@ -178,6 +178,12 @@ impl Args {
 }
 
 fn run(mut args: Args) -> anyhow::Result<()> {
+    // Background page collapse can stall both the game and render threads on the memory-map lock.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = rustix::thread::disable_transparent_huge_pages(true) {
+        bevy::log::warn!("Could not disable transparent huge pages for Resonance: {error}");
+    }
+
     bevy::log::info!(
         assets = ?args.assets, mods = ?args.mods,
         load = ?args.load, saves = ?args.save_directory, resolution = ?args.resolution,

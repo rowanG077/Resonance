@@ -17,6 +17,10 @@ wall time between frames, including VSync and stalls. To compare smoothing,
 disable experimental high FPS in Customize for the baseline, then repeat with
 `--speculative` and a new dump path. Use normal speed for timings.
 
+On Linux, Resonance opts out of transparent huge pages for its process to
+avoid stalls during page collapse. Check for `THP_enabled` set to `0` in
+`/proc/<pid>/status`. A rejected request logs a warning and play continues.
+
 For a repeatable windowed run, the classroom benchmark writes `frames.jsonl`
 and `probe.json` in a new directory. The last argument sets field time in seconds
 (minimum 30).
