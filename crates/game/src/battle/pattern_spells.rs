@@ -4,7 +4,7 @@ use super::{
     encounter::EncounterScene,
     stored_spells::{self, CONTACT_INITIALIZATION_TICKS, TRANSITION_TICKS},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     PreparedSpell, SpellEffect, SpellEffectPlacement, SpellLaunch, SpellOrigin,
 };
@@ -149,6 +149,12 @@ pub(super) fn place(
         {
             let projectile = std::sync::Arc::make_mut(&mut shot.definition);
             if let Some(velocity) = contact.velocity {
+                ensure!(
+                    !projectile.motion.aim_at_target && projectile.motion.bone_direction.is_none(),
+                    "spell contact at tick {} cannot set velocity for projectile {} with aim_at_target or bone_direction",
+                    contact.tick,
+                    contact.projectile
+                );
                 projectile.velocity = velocity;
             }
             projectile.offset[1] += contact.height_offset;
@@ -194,6 +200,51 @@ pub(crate) mod tests {
     use resonance_battle::ResourceId;
     use resonance_content::{battle_scene::SpellRecipe, prepared::Files};
     use std::{path::PathBuf, sync::Arc};
+
+    #[test]
+    fn contact_velocity_requires_a_projectile_that_uses_it() -> Result<()> {
+        use resonance_battle::{ProjectileBoneDirection, ProjectileDefinition, SpellProjectile};
+
+        let launch = |aim_at_target, bone_direction, velocity| -> Result<_> {
+            let mut projectile = ProjectileDefinition::default();
+            projectile.motion.aim_at_target = aim_at_target;
+            projectile.motion.bone_direction = bone_direction;
+            let mut spell = PreparedSpell::new(SpellOrigin::Caster, 10);
+            spell
+                .projectiles
+                .push(SpellProjectile::new(5, Arc::new(projectile)));
+            let mut contact = PatternContact::new(4, 2, None);
+            contact.velocity = velocity;
+            place(
+                &mut spell,
+                0,
+                0.,
+                &[contact],
+                &[],
+                &EffectResource {
+                    resource: ResourceId(1),
+                    bank: None,
+                    members: Vec::new(),
+                    models: Default::default(),
+                },
+                &mut ActionResources::default(),
+            )?;
+            Ok(spell.projectiles[0].definition.velocity)
+        };
+        let velocity = [1., 2., 3.];
+        assert_eq!(launch(false, None, Some(velocity))?, velocity);
+        let bones = ProjectileBoneDirection { from: 1, to: 2 };
+        for (target, direction) in [(true, None), (false, Some(bones))] {
+            launch(target, direction, None)?;
+            let error = launch(target, direction, Some(velocity)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("tick 4 cannot set velocity for projectile 2")
+            );
+        }
+        Ok(())
+    }
 
     fn prepare(
         files: &Files,

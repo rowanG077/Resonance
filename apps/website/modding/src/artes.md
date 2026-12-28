@@ -545,8 +545,9 @@ Set `start < end` and keep `end` within the scene duration. For
 different actor is captured, aimed projectiles follow that opponent's
 position on each launch. A `scene_target` heal still goes to the ally
 selected at initialization. An aim of `forward_cone` sets the launch
-velocity from the target direction. Omit the contact's `velocity` in
-that case.
+velocity from the target direction. Omit the contact's `velocity` for
+`forward_cone` and for projectiles that aim at a target or take their
+direction from a pair of bones.
 
 ## Edit a resident spell
 
