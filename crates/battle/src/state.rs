@@ -2517,7 +2517,7 @@ impl Battle {
         self.actor_emission_centers
             .clone_from(&self.actor_start_centers);
         for volley in self.volleys.values_mut() {
-            volley.projectile_target = self.actor_emission_centers[volley.target.index()];
+            volley.projectile_target = self.actor_emission_centers[volley.aim().index()];
         }
         let dead_at_start =
             self.actors

@@ -198,6 +198,8 @@ applies to regular fighters and Narikiri Doll wearers.
 
 The active profile supplies the sound, voice and effect when its
 `special_guard.arte` matches the guard, including a local action.
+Companions skip automatic Special Guard during Over Limit. If the guard
+requires Over Limit, the player must trigger it manually.
 
 - `alternates` holds tracks chosen during combat. A diving attack checks
   whether the actor is already airborne. Keep the referenced slots when
@@ -538,8 +540,9 @@ simultaneous hits.
 For `track_ground`, the interval includes `start` and stops before `end`.
 Set `start < end` and keep `end` within the scene duration. For
 `capture_recipient`, set `at` before the end of the scene. When a
-different actor is captured, subsequent aimed projectiles use the new
-target's position at capture. An aim of `forward_cone` sets the launch
+different actor is captured, aimed projectiles follow that opponent's
+position on each launch. A `scene_target` heal still goes to the ally
+selected at initialization. An aim of `forward_cone` sets the launch
 velocity from the target direction. Omit the contact's `velocity` in
 that case.
 

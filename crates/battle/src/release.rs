@@ -993,6 +993,11 @@ fn resolve_recipient(
 }
 
 impl Volley {
+    /// Capturing an opponent redirects the attack without displacing a scene's chosen ally.
+    pub(crate) fn aim(&self) -> ActorId {
+        self.recipient.unwrap_or(self.target)
+    }
+
     fn emit_sounds(&self, origin: [f32; 3], cues: &mut Vec<Cue>) {
         for &(at, sound) in &self.definition.sounds {
             if self.age == u32::from(at) {
@@ -1164,7 +1169,7 @@ impl Volley {
         }
         let following = self.definition.origin == SpellOrigin::FollowingTarget;
         let mut origin = if following && self.origin.is_some() {
-            battle.actors[self.target.index()].effect_origin()
+            battle.actors[self.aim().index()].effect_origin()
         } else if let Some(origin) = self.origin {
             origin
         } else {
@@ -1409,13 +1414,13 @@ impl Volley {
                 if let Some(target) = self.recipient
                     && self.target != target
                 {
-                    self.target = target;
                     self.projectile_target = battle.actor_start_centers[target.index()];
                 }
             }
             _ => {}
         }
         self.origin = Some(origin);
+        let aim = self.aim();
         let has_recipient = !matches!(self.definition.policy,
             SpellPolicy::CaptureRecipient { at, .. } if self.age >= u32::from(at) && self.recipient.is_none());
         if self.age == u32::from(self.definition.transition_ticks) + 1 {
@@ -1444,7 +1449,7 @@ impl Volley {
             let actor = &battle.actors[self.actor.index()];
             let request = crate::EffectRequest {
                 owner: self.actor,
-                target: self.target,
+                target: aim,
                 appearance: match startup {
                     SpellStartup::Effect(effect) | SpellStartup::DeferredEffect(effect) => effect,
                     SpellStartup::AllyRing { effects, .. } => effects[0],
@@ -1454,7 +1459,7 @@ impl Volley {
                 follow: if matches!(self.definition.policy, SpellPolicy::TrackGround { .. }) {
                     Some(crate::EffectFollow::Spell(id))
                 } else {
-                    following.then_some(crate::EffectFollow::Center(self.target))
+                    following.then_some(crate::EffectFollow::Center(aim))
                 },
                 scale: if self.definition.transition_ticks > 0 {
                     1.
@@ -1511,7 +1516,7 @@ impl Volley {
             if age == 0 {
                 cues.push(Cue::DeferredEffect(crate::EffectRequest {
                     owner: self.actor,
-                    target: self.target,
+                    target: aim,
                     appearance: path.appearance,
                     origin: position,
                     heading: self.heading,
@@ -1555,21 +1560,21 @@ impl Volley {
                             self.definition.policy,
                             SpellPolicy::CaptureRecipient { .. }
                         ) {
-                            battle.actors[self.target.index()].heading
+                            battle.actors[aim.index()].heading
                         } else {
                             effect
                                 .captured_heading_offset
                                 .map_or(0., |offset| self.heading + offset)
                         };
-                        emit(self.target, placed(origin, offset), heading, None);
+                        emit(aim, placed(origin, offset), heading, None);
                     }
                     SpellEffectPlacement::CasterRoot => {
                         let actor = &battle.actors[self.actor.index()];
                         emit(self.actor, actor.position, actor.heading, None);
                     }
                     SpellEffectPlacement::RecipientCenter => {
-                        let actor = &battle.actors[self.target.index()];
-                        emit(self.target, actor.effect_origin(), actor.heading, None);
+                        let actor = &battle.actors[aim.index()];
+                        emit(aim, actor.effect_origin(), actor.heading, None);
                     }
                     SpellEffectPlacement::CasterGround => {
                         let actor = &battle.actors[self.actor.index()];
@@ -1590,12 +1595,12 @@ impl Volley {
                         );
                     }
                     SpellEffectPlacement::TargetCenter => {
-                        let actor = &battle.actors[self.target.index()];
+                        let actor = &battle.actors[aim.index()];
                         emit(
-                            self.target,
+                            aim,
                             actor.effect_origin(),
                             actor.heading,
-                            Some(crate::EffectFollow::Center(self.target)),
+                            Some(crate::EffectFollow::Center(aim)),
                         );
                     }
                     SpellEffectPlacement::EnemyCenters => {
@@ -1673,7 +1678,7 @@ impl Volley {
                 Arc::clone(&projectile.definition),
                 id,
                 self.actor,
-                self.target,
+                aim,
                 position,
                 heading,
                 match projectile.launch {
@@ -1729,7 +1734,7 @@ impl Volley {
                         RecoveryTargets::Caster => id == self.actor && actor.side == side,
                         RecoveryTargets::Target => Some(id) == recipient && actor.side == side,
                         RecoveryTargets::SceneTarget => id == self.target && actor.side == side,
-                        RecoveryTargets::OpponentTarget => id == self.target && actor.side != side,
+                        RecoveryTargets::OpponentTarget => id == aim && actor.side != side,
                         RecoveryTargets::LivingAllies => actor.side == side,
                         RecoveryTargets::OtherAllies => id != self.actor && actor.side == side,
                         RecoveryTargets::LivingOpponents => actor.side != side,
@@ -2674,6 +2679,38 @@ mod advanced_tests {
                 .collect::<Vec<_>>(),
             [0, 0, 2]
         );
+    }
+
+    #[test]
+    fn capturing_an_opponent_keeps_the_ally_for_later_scene_heals() -> Result<()> {
+        let (mut battle, mut volley) =
+            fixture(SpellPolicy::CaptureRecipient { at: 3, radius: 10. });
+        battle.actors[1].position = [1., 0., 0.];
+        battle.actors[2].side = crate::Side::Party;
+        battle.actors[2].hp = 10;
+        let definition = Arc::make_mut(&mut volley.definition);
+        definition.recovery = vec![SpellRecovery {
+            at: 5,
+            duration: 1,
+            targets: RecoveryTargets::SceneTarget,
+            benefits: vec![SpellBenefit::Hp(15)],
+            effect: None,
+            flash: None,
+            effect_placement: Default::default(),
+        }];
+        definition.validate()?;
+        for _ in 0..6 {
+            volley.step(&mut battle, ActionId(401), &mut Vec::new())?;
+        }
+        assert_eq!(battle.actors[2].hp, 25);
+        assert_eq!(battle.projectiles.len(), 2);
+        assert!(
+            battle
+                .projectiles
+                .values()
+                .all(|shot| shot.frame.target == ActorId(1))
+        );
+        Ok(())
     }
 
     #[test]
