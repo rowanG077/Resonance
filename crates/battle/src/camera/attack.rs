@@ -81,6 +81,7 @@ impl Battle {
         let camera = self.camera.as_ref()?;
         if self.phase() != BattlePhase::Combat
             || self.unison.active()
+            || camera.paused_tracking
             || camera.spell.is_some()
             || camera.summon_focus.is_some()
             || self.target_selector_active()

@@ -82,6 +82,8 @@ pub(crate) struct Camera {
     pending_radius: f32,
     /// The last ordinary view used the leader's horizontal zoom and elevated eye.
     tracking_leader: bool,
+    /// The command strip can reframe the leader while attack clocks are held.
+    paused_tracking: bool,
     result: Option<result::ResultShot>,
     spell: Option<spell::Shot>,
     scene: Option<SpellCamera>,
@@ -322,6 +324,7 @@ impl Camera {
             base_radius,
             pending_radius: radius,
             tracking_leader,
+            paused_tracking: false,
             result: None,
             spell: None,
             scene: None,
@@ -418,6 +421,7 @@ impl Camera {
         target_settling: bool,
         update: Update,
     ) -> Result<()> {
+        self.paused_tracking = matches!(update, Update::PausedTracking);
         if matches!(update, Update::Held) {
             return Ok(());
         }

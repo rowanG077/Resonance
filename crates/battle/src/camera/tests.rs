@@ -226,6 +226,28 @@ fn start_shot(actor: u8) -> crate::ActionRequest {
 }
 
 #[test]
+fn command_strip_reframes_the_leader_without_spending_attack_shot_ticks() -> Result<()> {
+    let mut battle = battle_with_attack_shots()?;
+    let start = battle.step(start_shot(0).into())?;
+    let action = start.actions[0].0;
+    let age = battle.action_age(action);
+    let pause = || crate::BattleInput {
+        paused: true,
+        ..Default::default()
+    };
+    // Pausing alone holds the shot until the strip requests leader tracking.
+    assert_eq!(battle.step(pause())?.camera_fov_degrees, Some(40.));
+    battle.frame_command_menu()?;
+    let menu = battle.step(pause())?;
+    assert_eq!(menu.camera_fov_degrees, None);
+    assert_eq!(menu.camera, Some(battle.camera.as_ref().unwrap().frame()));
+    assert_eq!(battle.action_age(action), age);
+    let resumed = battle.step(Default::default())?;
+    assert_eq!(resumed.camera_fov_degrees, Some(40.));
+    Ok(())
+}
+
+#[test]
 fn enemy_scene_has_priority_over_an_ordinary_attack_shot() -> Result<()> {
     let mut battle = battle_with_attack_shots()?;
     let start = battle.step(start_shot(0).into())?;
