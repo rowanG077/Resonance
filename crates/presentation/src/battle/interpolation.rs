@@ -24,16 +24,9 @@ pub(crate) fn continuous_camera(
     a: resonance_battle::CameraPose,
     b: resonance_battle::CameraPose,
 ) -> bool {
-    // Even nearby eyes can cross directly over the focus and lose the screen's right axis.
-    let horizontal = |pose: resonance_battle::CameraPose| {
-        Vec2::new(pose.eye[0] - pose.focus[0], pose.eye[2] - pose.focus[2])
-    };
-    let (from, to) = (horizontal(a), horizontal(b));
-    // Opposite yaw angles can leave a small residual after sin_cos.
-    let dot = from.dot(to);
-    nearby(a.eye, b.eye)
-        && nearby(a.focus, b.focus)
-        && (dot >= 0. || from.perp_dot(to).abs() > -dot * (8. * f32::EPSILON))
+    // World-space rounding can hide a reversal that passes directly over the focus.
+    let yaw_delta = (b.yaw - a.yaw).rem_euclid(360.);
+    nearby(a.eye, b.eye) && nearby(a.focus, b.focus) && (yaw_delta - 180.).abs() > 0.0001
 }
 fn sample_camera(
     a: resonance_battle::CameraPose,
@@ -792,34 +785,31 @@ mod tests {
 
     #[test]
     fn steep_camera_reversal_holds_the_committed_view_at_midpoint() {
-        let eye = |yaw: f32| {
+        let pose = |yaw: f32| {
             let (sin, cos) = yaw.to_radians().sin_cos();
-            let (rise, run) = 85_f32.to_radians().sin_cos();
-            [500. * run * cos, 500. * rise, 500. * run * sin]
+            let (rise, run) = 87_f32.to_radians().sin_cos();
+            resonance_battle::CameraPose {
+                eye: [600. + 500. * run * cos, 500. * rise, 500. * run * sin],
+                focus: [600., 0., 0.],
+                pitch: 87.,
+                yaw,
+                radius: 500.,
+            }
         };
         let from = BattleFrame {
-            camera: Some(resonance_battle::CameraPose {
-                eye: eye(90.),
-                focus: [0.; 3],
-                pitch: 85.,
-                yaw: 90.,
-                radius: 500.,
-            }),
+            camera: Some(pose(146.)),
             ..Default::default()
         };
         let mut to = endpoint(from.clone());
-        let camera = to.frame.camera.as_mut().unwrap();
-        camera.eye = eye(-90.);
-        camera.yaw = -90.;
+        to.frame.camera = Some(pose(-34.));
         let mut cache = Cache::default();
         let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
         assert_eq!(frame.camera, from.camera);
 
         // A sweep past the side of the focus still interpolates.
-        to.frame.camera.as_mut().unwrap().eye[0] += 24.;
+        to.frame.camera = Some(pose(-4.));
         let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.5);
-        let [x, y, _] = eye(90.);
-        assert_eq!(frame.camera.unwrap().eye, [x + 12., y, 0.]);
+        assert_eq!(frame.camera.unwrap().yaw, 71.);
     }
 
     #[test]

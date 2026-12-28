@@ -1440,9 +1440,12 @@ fn advance(
         let camera = audio_camera(&frame)?;
         playback.update_scene_mix(scene.core.scene_owners())?;
         playback.dispatch(&frame.cues, |point| {
-            camera
-                .project_point(point, frame.camera_fov_degrees)
-                .map(|[x, _]| x)
+            // None selects the general effects volume. Keep off-camera battle sounds centered.
+            Some(
+                camera
+                    .project_point(point, frame.camera_fov_degrees)
+                    .map_or(320., |[x, _]| x),
+            )
         })?;
         scene
             .hud
