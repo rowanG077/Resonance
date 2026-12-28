@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     diagnostics::Diagnostics,
     library::Snapshot,
+    media::Reader,
     preparation::{ASSET_LIMIT, JSON_LIMIT},
 };
 use anyhow::{Context, Result, ensure};
@@ -37,29 +38,23 @@ impl TryFrom<ModelPart> for Model {
 }
 
 impl Model {
-    pub fn prepare(
-        mut self,
-        read: &mut impl FnMut(&str) -> Result<std::sync::Arc<[u8]>>,
-    ) -> Result<ModelPart> {
+    pub fn prepare(mut self, mut read: impl Reader) -> Result<ModelPart> {
         for layer in &mut self.layers {
-            prepare_part(layer, &mut *read)?;
+            prepare_part(layer, &mut read)?;
         }
         self.assemble(read)
     }
 
     /// Assemble only the rigs needed by these prepared layers. Geometry, rest
     /// transforms and attachment sampling have one editable owner: the GLB.
-    fn assemble(
-        self,
-        mut read: impl FnMut(&str) -> Result<std::sync::Arc<[u8]>>,
-    ) -> Result<ModelPart> {
+    fn assemble(self, mut read: impl Reader) -> Result<ModelPart> {
         ensure!(!self.layers.is_empty(), "empty battle model");
         let primary = &self.layers[0].scene;
         ensure!(
             !self.independent_layers.contains(&primary.resource),
             "primary layer cannot be independent"
         );
-        let rig = Rig::from_glb(&read(&primary.mesh)?, &self.attachment_nodes)?;
+        let rig = Rig::from_glb(&read.read(&primary.mesh)?, &self.attachment_nodes)?;
         let mut layer_skeletons = BTreeMap::new();
         for resource in self.independent_layers {
             let mut matching = self
@@ -68,7 +63,10 @@ impl Model {
                 .filter(|layer| layer.scene.resource == resource);
             let layer = matching.next().context("independent layer is absent")?;
             ensure!(matching.next().is_none(), "independent layer is ambiguous");
-            layer_skeletons.insert(resource, Skeleton::from_glb(&read(&layer.scene.mesh)?)?);
+            layer_skeletons.insert(
+                resource,
+                Skeleton::from_glb(&read.read(&layer.scene.mesh)?)?,
+            );
         }
         Ok(ModelPart {
             rig,
@@ -137,11 +135,8 @@ pub fn capture_equipment(
     ensure!(!cancelled(), "equipment preparation cancelled");
     let definition = snapshot.capture_resource(key)?;
     let path = key.entry_path();
-    let weapon = read_weapon(definition, diagnostics, &mut |resource| {
-        ensure!(!cancelled(), "equipment preparation cancelled");
-        snapshot.read(resource, ASSET_LIMIT)
-    })
-    .with_context(|| path.clone())?;
+    let weapon = read_weapon(definition, diagnostics, snapshot.reader(cancelled))
+        .with_context(|| path.clone())?;
     for model in weapon.parts.values() {
         for texture in model.layers.iter().flat_map(|layer| &layer.scene.textures) {
             ensure!(!cancelled(), "equipment preparation cancelled");
@@ -157,14 +152,16 @@ pub fn capture_equipment(
 pub fn read_weapon(
     definition: WeaponDefinition,
     diagnostics: &Diagnostics,
-    read: &mut impl FnMut(&str) -> Result<std::sync::Arc<[u8]>>,
+    mut read: impl Reader,
 ) -> Result<Weapon> {
     let parts = definition
         .parts
         .into_iter()
-        .map(|(slot, model)| Ok((slot, model.prepare(read)?)))
+        .map(|(slot, model)| Ok((slot, model.prepare(&mut read)?)))
         .collect::<Result<_>>()?;
-    let trails = trails::prepare_trails(definition.trails, &parts, diagnostics, read)?;
+    let trails = trails::prepare_trails(definition.trails, &parts, diagnostics, |path| {
+        read.read(path)
+    })?;
     Ok(Weapon {
         parts,
         trails,
@@ -176,10 +173,11 @@ pub fn read_weapon(
 /// attachment compatibility. Image payload errors remain independently optional.
 pub fn prepare_part(
     part: &mut crate::model_preview::PreviewPart,
-    mut read: impl FnMut(&str) -> Result<std::sync::Arc<[u8]>>,
+    mut read: impl Reader,
 ) -> Result<()> {
+    part.scene.validate_textures(&mut read)?;
     part.scene
-        .prepare_bones(&read(&part.scene.mesh)?)
+        .prepare_bones(&read.read(&part.scene.mesh)?)
         .with_context(|| part.scene.mesh.clone())?;
     part.scene.prepare_motions(read, "decode battle motion")?;
     part.scene.validate(|_| true)?;
@@ -404,6 +402,8 @@ fn capture_scene_assets(
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
+    part.validate_textures(snapshot.reader(cancelled))
+        .with_context(|| path.to_owned())?;
     part.validate(|_| true).with_context(|| path.to_owned())?;
     for texture in &part.textures {
         ensure!(!cancelled(), "battle model preparation cancelled");
@@ -418,9 +418,9 @@ fn capture_scene_assets(
             "duplicate battle motion slot in {path}"
         );
         ensure!(!cancelled(), "battle motion preparation cancelled");
-        let bound = snapshot
-            .read(&clip.motion, ASSET_LIMIT)
-            .and_then(|bytes| clip.bind_captured(bytes, &part.bone_names, &mut sources));
+        let bound = clip
+            .capture(snapshot.reader(cancelled))
+            .and_then(|input| clip.bind_captured(input, &part.bone_names, &mut sources));
         motions.push(diagnostics.attempt(&clip.motion, bound)?);
     }
     part.retain_motions(motions);

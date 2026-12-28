@@ -176,6 +176,7 @@ fn weapon_effect_layers_are_preserved() -> Result<()> {
         .translation = [3., 4., 5.];
     item.model = Some(model.clone());
     let layer = tempfile::tempdir()?;
+    resonance_content::library::init_mod(layer.path())?;
     for (path, value) in [
         (added.entry_path(), serde_json::to_vec(&item)?),
         (model.entry_path(), serde_json::to_vec(&definition)?),
@@ -359,7 +360,6 @@ fn fixture(
     ))
     .init_asset::<Image>()
     .init_asset::<bevy::gltf::Gltf>()
-    .init_asset::<crate::sparse_animation::Clip>()
     .init_resource::<Assets<TitleSurface>>()
     .init_resource::<crate::scene::SampledImages>()
     .init_resource::<EquipmentCache>();

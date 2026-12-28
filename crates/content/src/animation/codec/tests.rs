@@ -26,6 +26,49 @@ fn motion() -> (Skeleton, Motion) {
 }
 
 #[test]
+fn named_clips_share_a_rig_but_keep_their_own_curves_and_duration() -> Result<()> {
+    let (skeleton, run) = motion();
+    let idle = Motion {
+        duration_frames: 60.,
+        tracks: vec![],
+    };
+    let stop = Motion {
+        duration_frames: 45.,
+        ..run.clone()
+    };
+    let mut writer = BankWriter::default();
+    let group = writer.push("idle", &idle, &skeleton)?;
+    assert_eq!(writer.push("run", &run, &skeleton)?, group);
+    assert_eq!(writer.push("stop", &stop, &skeleton)?, group);
+    let other = writer.push("jump", &run, &Skeleton::single("hips"))?;
+    assert_ne!(other, group);
+    let files = writer.finish()?;
+    assert_eq!(files.len(), 2);
+    let bank = Bank::parse(&files[group])?;
+    assert_eq!(bank.motion(Some("idle"))?, idle);
+    assert_eq!(bank.for_skeleton(Some("stop"), &skeleton)?, stop);
+    let named = bank.named(Some("run"))?;
+    assert_eq!(named.bind(&["root".into()], &Default::default())?, run);
+    assert!(bank.motion(None).is_err());
+    assert!(bank.named(Some("jump")).is_err());
+    assert_eq!(Bank::parse(&files[other])?.motion(None)?, run);
+    #[cfg(feature = "media-export")]
+    {
+        // The last clip shares a timeline with run and adds its own hold.
+        let standalone = crate::media::export::clip(&files[group], "stop")?;
+        assert_eq!(Motion::decode(&standalone)?, stop);
+        assert!(Bank::parse(&standalone)?.named(Some("run")).is_err());
+        let binary = |bytes: &[u8]| -> Result<usize> {
+            Ok(resonance_asset_writer::gltf::Glb::read(bytes)?
+                .binary()?
+                .len())
+        };
+        assert!(binary(&standalone)? < binary(&files[group])?);
+    }
+    Ok(())
+}
+
+#[test]
 fn standard_channels_and_editor_node_reordering() -> Result<()> {
     let (skeleton, motion) = motion();
     let bytes = motion.encode(&skeleton)?;

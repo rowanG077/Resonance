@@ -62,6 +62,7 @@ impl From<Sampling> for Sampler {
 pub(super) struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sampler: Option<Sampling>,
+    #[asset_schema(as = "Vec<crate::media::links::ImageFile>")]
     images: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     size: Option<[u32; 2]>,
@@ -70,7 +71,7 @@ pub(super) struct Settings {
 #[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub(super) enum Image {
-    Path(String),
+    Path(#[asset_schema(as = "crate::media::links::ImageFile")] String),
     Settings(Settings),
 }
 impl Image {

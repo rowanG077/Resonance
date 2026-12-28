@@ -8,8 +8,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};
+use resonance_content::media::{self, Reader};
 use resonance_content::{
-    animation::{Motion, NamedMotion, Skeleton},
+    animation::{Motion, Skeleton},
     battle_effect::{
         EffectOperation, ParticleBirth, ParticleGeometry, declaration::Declaration,
         document::Definition,
@@ -19,15 +20,15 @@ use resonance_content::{
     battle_projectile::{Projectile, ProjectileBoneDirection, ProjectileMotion, ProjectileOrigin},
 };
 use std::{path::Path, sync::Arc};
-type Reader<'a> = dyn FnMut(&str) -> Result<Arc<[u8]>> + 'a;
 
 /// GameCube observations use curves from the package. Steam reads the
 /// motion already bound to the contact model when importing its artwork.
 pub fn inspect_enemy_projectiles(
     data: &[u8],
     original: u8,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    read: impl FnMut(&str) -> Result<Arc<[u8]>>,
 ) -> Result<Vec<Projectile>> {
+    let mut read = media::plain(read);
     let name = symphonia_constants::MonsterId::try_from(original)?
         .resource_name()
         .context("enemy has no source name")?;
@@ -190,7 +191,7 @@ fn record(
     row: &[u8; 400],
     missile: bool,
     package: Option<&[u8]>,
-    read: &mut Reader<'_>,
+    read: &mut dyn Reader,
     name: &str,
 ) -> Result<Projectile> {
     let flags = word(row, 8)? & !0x10;
@@ -287,7 +288,7 @@ fn model_contact_path(
     row: &[u8; 400],
     shot: &Projectile,
     package: Option<&[u8]>,
-    read: &mut Reader<'_>,
+    read: &mut dyn Reader,
     name: &str,
 ) -> Result<Vec<Vec<[f32; 3]>>> {
     let flags = word(row, 8)?;
@@ -308,7 +309,7 @@ fn model_contact_path(
     );
     let lifetime = shot.lifetime.context("model contact needs a lifetime")?;
     let effect_path = format!("battle/enemies/{name}/effects/effects.jsonc");
-    let effect: Definition = resonance_content::library::decode(&read(&effect_path)?)
+    let effect: Definition = resonance_content::library::decode(&read.read(&effect_path)?)
         .with_context(|| format!("missing native-cooked {effect_path}"))?;
     let program = effect
         .programs
@@ -389,7 +390,7 @@ fn model_contact_path(
         .context("contact model has no layers")?
         .scene;
     resonance_content::validate_asset_path(&scene.mesh)?;
-    let glb = read(&scene.mesh)?;
+    let glb = read.read(&scene.mesh)?;
     let skeleton = Skeleton::from_glb(&glb)?;
     let bones = skeleton
         .bones
@@ -430,8 +431,7 @@ fn model_contact_path(
             == 1,
         "ambiguous model-contact animation"
     );
-    resonance_content::validate_asset_path(&clip.motion)?;
-    let bytes = read(&clip.motion)?;
+    resonance_content::animation::validate_reference(&clip.motion)?;
     let positions = if let Some(data) = package {
         let source_model = battle_enemy_media::member(data, 0x180 + usize::from(binding.slot) * 4)?
             .context("missing fixture contact model")?;
@@ -441,12 +441,7 @@ fn model_contact_path(
         let bindings = world_gpl::animation_bindings(source_model)?;
         world_motion::sample_bound_points(source_motion, &skeleton, &bindings, &bones, lifetime)?
     } else {
-        let names = skeleton
-            .bones
-            .iter()
-            .map(|bone| bone.name.clone())
-            .collect::<Vec<_>>();
-        let motion = NamedMotion::decode(&bytes)?.bind(&names, &clip.joints)?;
+        let motion = clip.read_for_skeleton(read, &skeleton)?;
         contact_points(&skeleton, &motion, &bones, lifetime)?
     };
     let [x, y, z] = template.state.angles.map(f32::to_radians);
@@ -488,7 +483,7 @@ pub fn with_model_effect(
         &row,
         model_missile(&row)?,
         None,
-        &mut |path| Ok(crate::authoring::read_document(library, path)?.into()),
+        &mut crate::authoring::reader(library),
         name,
     )
 }
@@ -507,7 +502,7 @@ pub fn projectile(
         &row,
         missile,
         None,
-        &mut |path| Ok(crate::authoring::read_document(library, path)?.into()),
+        &mut crate::authoring::reader(library),
         name,
     )?;
     if definition.motion.origin != ProjectileOrigin::TargetFloor {

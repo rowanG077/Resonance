@@ -75,7 +75,7 @@
       "visual": {"blend": "alpha", "cull_back": true}
     }
   },
-  "programs": [[
+  "programs": {"main": [
     {"kind": "spawn", "particle": "outer", "birth": {"color": [255, 78, 185, 196]}},
     {"kind": "spawn", "particle": "drum", "birth": {"color": [255, 78, 185, 196]}},
     {"kind": "spawn", "particle": "spire", "at": 41, "birth": {"offset": [313, 0, 0], "angles": [-90, 0, 0], "color": [113, 33, 68, 227], "size": [0.88, 0.88, 0.02], "size_velocity": [0, 0, 0.172]}},
@@ -132,7 +132,7 @@
     {"kind": "spawn", "particle": "spire", "at": 181, "birth": {"offset": [-124, 0, 26], "angles": [-90, -168, 0], "color": [102, 65, 21, 228], "size": [0.72, 0.72, 0.02], "size_velocity": [0, 0, 0.172]}},
     {"kind": "spawn", "particle": "spire", "at": 181, "birth": {"offset": [-26, 0, -124], "angles": [-90, -160, 0], "color": [102, 65, 21, 228], "size": [0.72, 0.72, 0.02], "size_velocity": [0, 0, 0.172]}},
     {"kind": "spawn", "particle": "spire", "at": 181, "birth": {"offset": [124, 0, -26], "angles": [-90, -299, 0], "color": [102, 65, 21, 228], "size": [0.72, 0.72, 0.02], "size_velocity": [0, 0, 0.172]}}
-  ]],
+  ]},
   "artwork": {
     "models": {
       "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/cluster.glb", "materials": [{"meshes": [0]}]}]}

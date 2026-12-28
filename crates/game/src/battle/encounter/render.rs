@@ -3,10 +3,9 @@ use anyhow::{Context, Result, ensure};
 use resonance_battle::ResourceId;
 use resonance_content::{
     animation::Skeleton,
-    battle_effect::{SourceBank, Tints},
+    battle_effect::{EffectImage, SourceBank, Tints},
     battle_model::{Trail, TrailMaterial, TrailTexture},
     diagnostics::Diagnostics,
-    font::UiTexture,
     model_preview::PreviewPart,
     texture::Sampler,
 };
@@ -141,7 +140,7 @@ pub(super) fn wings(
         let page = sparkle_texture.palette_image(0, palette)?;
         let image = &sparkle_texture.images[page];
         ensure!(
-            image.width == 512 && image.height == 512,
+            image.size == [512, 512],
             "invalid wing sparkle atlas dimensions"
         );
     }
@@ -217,7 +216,7 @@ pub(super) fn prepare_accessory(
                     clip.animation_resource.is_none() && clip.resource_slot == u16::from(slot)
                 })
                 .context("attached model motion is missing")?;
-            let motion = clip.decode_for_skeleton(&files.read(&clip.motion)?, &skeleton)?;
+            let motion = clip.read_for_skeleton(files, &skeleton)?;
             motion.validate(&skeleton)?;
             ensure!(
                 motion.duration_frames > 0.,
@@ -454,7 +453,7 @@ pub struct RenderTrail {
     pub bones: Vec<u16>,
     pub material: TrailMaterial,
     /// Base texture, then party highlight and resident element pages in Element order.
-    pub textures: Vec<Option<(UiTexture, Sampler)>>,
+    pub textures: Vec<Option<(EffectImage, Sampler)>>,
 }
 
 pub fn effects(
@@ -603,6 +602,7 @@ mod tests {
     use resonance_content::{
         TextureWrap,
         battle_effect::{Art, EffectTexture},
+        font::UiTexture,
         texture::{Filter, TextureLod},
     };
 
@@ -619,6 +619,7 @@ mod tests {
                     width: 512,
                     height: 512,
                 })
+                .map(Into::into)
                 .collect(),
             sampler: Sampler {
                 wrap: [TextureWrap::Clamp; 2],
@@ -935,7 +936,10 @@ mod tests {
             (0, vec![texture("blade", true, 15)]),
             (2, vec![texture("common", true, 2)]),
         ]));
-        let enemy = bank(BTreeMap::from([(2, vec![texture("owner", true, 2)])]));
+        let mut owner = texture("owner", true, 2);
+        owner.images[1].path = "owner/sprites#trail".into();
+        owner.images[1].region = Some([16, 8, 128, 256]);
+        let enemy = bank(BTreeMap::from([(2, vec![owner])]));
         let material = TrailMaterial {
             smooth: false,
             texture: Some(TrailTexture::Enemy { slot: 2 }),
@@ -961,7 +965,10 @@ mod tests {
         };
         let render = prepare(&diagnostics, Some(&enemy))?.unwrap();
         assert_eq!(render.bones, [1, 0]);
-        assert_eq!(render.textures[0].as_ref().unwrap().0.path, "owner-1.ktx2");
+        let page = &render.textures[0].as_ref().unwrap().0;
+        assert_eq!(page.path, "owner/sprites#trail");
+        assert_eq!(page.size, [512, 512]);
+        assert_eq!(page.region, Some([16, 8, 128, 256]));
         assert!(prepare(&diagnostics, None)?.is_none());
         assert_eq!(diagnostics.entries().len(), 1);
         assert!(prepare(&Diagnostics::new(true), None).is_err());

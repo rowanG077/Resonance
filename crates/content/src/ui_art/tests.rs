@@ -23,6 +23,7 @@ fn named_battle_roles_mod_independently_and_bad_portraits_stay_optional() -> Res
         .as_str()
         .context("Lloyd portrait path")?;
     let overlay = tempfile::tempdir()?;
+    crate::library::init_mod(overlay.path())?;
     for (path, bytes) in [
         (battle_ui::document::PATH, serde_json::to_vec(&edited)?),
         (portrait, b"invalid portrait texture".to_vec()),

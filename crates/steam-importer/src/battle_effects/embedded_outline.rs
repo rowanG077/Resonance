@@ -1,7 +1,7 @@
 //! Some rigid effect models already contain an expanded, inward-facing shell.
 use super::*;
 use glam::Vec3;
-use resonance_content::animation::Motion;
+use resonance_content::animation::{Bank, Motion};
 
 fn volume(mesh: &model::Mesh) -> f32 {
     mesh.indices
@@ -186,9 +186,18 @@ pub(super) fn present_with_clips(
     }
     let names = model.rig.joint_names();
     let mut motions = Vec::new();
+    let mut banks = BTreeMap::new();
     for clip in &scene.clips {
-        let bytes = resonance_importer::authoring::read_document(library, &clip.motion)?;
-        let Ok(motion) = Motion::decode_world_nodes(&bytes, &names) else {
+        let selected = crate::animation::resolve(library, &clip.motion)?;
+        let bank = match banks.entry(selected.source) {
+            Entry::Occupied(slot) => slot.into_mut(),
+            Entry::Vacant(slot) => {
+                let bytes =
+                    resonance_importer::authoring::read_document(library, slot.key().as_str())?;
+                slot.insert(Bank::parse(&bytes)?)
+            }
+        };
+        let Ok(motion) = bank.world_nodes(selected.clip.as_deref(), &names) else {
             // An unbound or unsupported clip cannot prove shell correspondence.
             return Ok(false);
         };

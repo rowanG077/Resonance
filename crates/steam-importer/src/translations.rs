@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::{library, localization};
 use resonance_importer::output;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path};
+use std::path::Path;
 
 pub(crate) fn stage(
     language: Language,
@@ -44,13 +44,8 @@ fn publish(language: Language, root: &Path, stage: &Path) -> Result<()> {
         }
         let destination = root.join(localization::path(language, &path));
         if path.ends_with(".jsonc") {
-            let mut changes = BTreeMap::new();
-            difference(
-                &library::decode(&base)?,
-                &library::decode(&translated)?,
-                "",
-                &mut changes,
-            );
+            let changes =
+                localization::difference(&library::decode(&base)?, &library::decode(&translated)?);
             if changes.is_empty() {
                 continue;
             }
@@ -72,35 +67,6 @@ fn publish(language: Language, root: &Path, stage: &Path) -> Result<()> {
     Ok(())
 }
 
-// JSON Pointer addresses are relative to the English document. Replacing
-// variable-length collections as a unit also handles translated line wraps.
-fn difference(
-    base: &Value,
-    translated: &Value,
-    pointer: &str,
-    changes: &mut BTreeMap<String, Value>,
-) {
-    match (base, translated) {
-        (Value::Object(a), Value::Object(b))
-            if a.len() == b.len() && a.keys().all(|k| b.contains_key(k)) =>
-        {
-            for (key, value) in b {
-                let segment = key.replace('~', "~0").replace('/', "~1");
-                difference(&a[key], value, &format!("{pointer}/{segment}"), changes);
-            }
-        }
-        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
-            for (index, (old, new)) in a.iter().zip(b).enumerate() {
-                difference(old, new, &format!("{pointer}/{index}"), changes);
-            }
-        }
-        _ if base != translated => {
-            changes.insert(pointer.to_owned(), translated.clone());
-        }
-        _ => {}
-    }
-}
-
 /// When a changed value becomes identical to English, remove its old override.
 pub(crate) fn retire(inputs: &Path, stage: &Path, retired: &mut Vec<String>) -> Result<()> {
     let mut owners = files(stage)?;
@@ -115,7 +81,11 @@ pub(crate) fn retire(inputs: &Path, stage: &Path, retired: &mut Vec<String>) -> 
         };
         for language in Language::ALL {
             let translation = localization::path(language, &logical);
-            if !stage.join(&translation).try_exists()? && inputs.join(&translation).try_exists()? {
+            // JSONC translations can be rows of different collections. The
+            // publication step checks the admitted library for these rows.
+            if !stage.join(&translation).try_exists()?
+                && (translation.ends_with(".jsonc") || inputs.join(&translation).try_exists()?)
+            {
                 retired.push(translation);
             }
         }

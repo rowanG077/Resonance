@@ -167,7 +167,6 @@ impl Fixture {
         .init_asset::<Mesh>()
         .init_asset::<bevy::gltf::Gltf>()
         .init_asset::<WorldAsset>()
-        .init_asset::<crate::sparse_animation::Clip>()
         .init_asset::<crate::field_ui::Surface>()
         .init_resource::<crate::field_ui::Resident>()
         .init_asset::<crate::materials::TitleSurface>()

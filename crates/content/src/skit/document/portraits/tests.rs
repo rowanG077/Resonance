@@ -24,6 +24,7 @@ fn json(root: &std::path::Path, path: &str, value: &impl Serialize) -> Result<()
 fn portrait_dimensions_shared_selectors_and_mod_edits_follow_current_files() -> Result<()> {
     let base = tempfile::tempdir()?;
     let modification = tempfile::tempdir()?;
+    crate::library::init_mod(modification.path())?;
     json(
         base.path(),
         DESCRIPTOR,
@@ -33,15 +34,18 @@ fn portrait_dimensions_shared_selectors_and_mod_edits_follow_current_files() -> 
         },
     )?;
     let key = Key::new("portraits/lloyd/neutral")?;
-    let path = "portraits/lloyd/neutral/states/resting.ktx2";
-    let native = "portraits/lloyd/neutral/native/base.ktx2";
+    let face = "portraits/lloyd/neutral/base.ktx2";
+    let eyes = "portraits/lloyd/neutral/cutout-0001.ktx2";
     json(
         base.path(),
         &key.entry_path(),
-        &json!({"kind":"states","size":[16,16],"initial":"resting","states":{"resting":path}}),
+        &json!({"images":[
+            {"name":"base","image":face,"size":[16,16]},
+            {"name":"eyes","image":eyes,"size":[8,8]}
+        ]}),
     )?;
-    write(base.path(), path, &image(16)?)?;
-    write(base.path(), native, &image(16)?)?;
+    write(base.path(), face, &image(16)?)?;
+    write(base.path(), eyes, &image(8)?)?;
     json(
         base.path(),
         PATH,
@@ -52,7 +56,7 @@ fn portrait_dimensions_shared_selectors_and_mod_edits_follow_current_files() -> 
         tracks: [
             vec![PortraitFrame {
                 ticks: 180,
-                image: Some(0),
+                image: Some(1),
                 position: [0; 2],
             }],
             vec![],
@@ -68,81 +72,58 @@ fn portrait_dimensions_shared_selectors_and_mod_edits_follow_current_files() -> 
     ]
     .into();
     json(base.path(), TRACKS, &recipes)?;
-    json(
-        base.path(),
-        COPIES,
-        &BTreeMap::from([(
-            key.clone(),
-            CopySource {
-                images: vec![native.into()],
-                copy: NativeCopy::build([16; 2], vec![[16; 2]], recipes.values())?,
-            },
-        )]),
-    )?;
-    let library = Library::open_paths(base.path(), &[modification.path().to_owned()])?;
+    let open = || Library::open_paths(base.path(), &[modification.path().to_owned()]);
+    let prepare = |snapshot: &mut Snapshot| {
+        snapshot
+            .capture_resource(&key)?
+            .prepare(snapshot, &|| false)
+    };
+    let library = open()?;
+    library.check_media_references()?;
     let mut retained = library.snapshot();
-    let catalogue = retained.capture_catalogue::<Document>(&|| false)?;
     let bindings = Bindings::capture(&mut retained)?;
-    let handle = u32::try_from(catalogue.resolve(bindings.portraits.target(851968)?)?)?;
-    assert_eq!(
-        catalogue.resolve(bindings.portraits.target(851969)?)?,
-        handle as usize
-    );
-    let old_recipes = &bindings.recipes;
-    let before =
-        bindings.prepare_selected(&catalogue, [&key], &mut |p, l| retained.read_optional(p, l))?;
-    assert_eq!(before[&handle].size, [16; 2]);
-    assert_eq!(old_recipes[&0], old_recipes[&21]);
-    assert_eq!(old_recipes[&12], PortraitRecipe::default());
-    assert!(!old_recipes.contains_key(&1));
-    // A pure texture layer changes no metadata or native cutout source.
-    write(modification.path(), path, &image(31)?)?;
-    let mut fresh = Library::open_paths(base.path(), &[modification.path().to_owned()])?.snapshot();
-    let current = fresh.capture_catalogue::<Document>(&|| false)?;
-    assert_eq!(
-        serde_json::to_value(catalogue.get(&key)?)?,
-        serde_json::to_value(current.get(&key)?)?
-    );
-    let changed = Bindings::capture(&mut fresh)?;
-    let after =
-        changed.prepare_selected(&current, [&key], &mut |p, l| fresh.read_optional(p, l))?;
-    assert_eq!(after[&handle].states["resting"].size, [16; 2]);
-    assert_eq!(after[&handle].scale, [1; 2]);
-    assert_eq!(
-        resonance_asset_writer::texture::dimensions(&fresh.read(path, 1 << 20)?)?,
-        [31; 2]
-    );
-    assert_eq!(
-        resonance_asset_writer::texture::dimensions(&retained.read(path, 1 << 20)?)?,
-        [16; 2]
-    );
-    let mut edited_recipes = recipes.clone();
+    assert_eq!(bindings.portraits.target(851968)?, &key);
+    assert_eq!(bindings.portraits.target(851969)?, &key);
+    assert_eq!(bindings.recipes[&0], bindings.recipes[&21]);
+    let before = prepare(&mut retained)?;
+    assert_eq!(before.size, [16; 2]);
+    assert_eq!(before.images[1].image, eyes);
+
+    // Replacing one cutout leaves the base and the previous snapshot intact.
+    let replacement = resonance_asset_writer::ktx2::encode_rgba8(8, 8, &[10; 8 * 8 * 4])?;
+    write(modification.path(), eyes, &replacement)?;
+    let mut fresh = open()?.snapshot();
+    assert_eq!(prepare(&mut fresh)?.scale, [1; 2]);
+    assert_eq!(&*fresh.read(eyes, 1 << 20)?, replacement);
+    assert_eq!(&*retained.read(eyes, 1 << 20)?, image(8)?);
+    assert_eq!(fresh.read(face, 1 << 20)?, retained.read(face, 1 << 20)?);
+
+    // A higher density replacement needs matching cutouts for texture copies.
+    write(modification.path(), face, &image(32)?)?;
+    assert!(prepare(&mut open()?.snapshot()).is_err());
+    write(modification.path(), eyes, &image(16)?)?;
+    let mut edited_recipes = recipes;
     edited_recipes.get_mut(&0).unwrap().tracks[0][0].ticks = 8;
     json(modification.path(), TRACKS, &edited_recipes)?;
-    write(modification.path(), native, &image(32)?)?;
-    let mut edited =
-        Library::open_paths(base.path(), &[modification.path().to_owned()])?.snapshot();
-    let catalogue = edited.capture_catalogue::<Document>(&|| false)?;
-    let edited_bindings = Bindings::capture(&mut edited)?;
-    let scaled = edited_bindings
-        .prepare_selected(&catalogue, [&key], &mut |p, l| edited.read_optional(p, l))?;
-    let scaled = &scaled[&handle];
+    let mut edited = open()?.snapshot();
+    let scaled = prepare(&mut edited)?;
     assert_eq!(scaled.scale, [2; 2]);
     assert_eq!(scaled.size, [16; 2]);
-    assert_eq!(scaled.images[0].size, [16; 2]);
-    let edited_recipes = &edited_bindings.recipes;
-    assert_eq!(edited_recipes[&0].tracks[0][0].ticks, 8);
-    assert_eq!(edited_recipes[&21].tracks[0][0].ticks, 180);
-    assert_eq!(old_recipes[&0].tracks[0][0].ticks, 180);
-    write(modification.path(), path, b"invalid selected texture")?;
-    let mut invalid =
-        Library::open_paths(base.path(), &[modification.path().to_owned()])?.snapshot();
-    let catalogue = invalid.capture_catalogue::<Document>(&|| false)?;
-    assert!(
-        Bindings::capture(&mut invalid)?
-            .prepare_selected(&catalogue, [&key], &mut |p, l| invalid.read_optional(p, l))
-            .is_err()
+    assert_eq!(
+        Bindings::capture(&mut edited)?.recipes[&0].tracks[0][0].ticks,
+        8
     );
+    assert_eq!(bindings.recipes[&0].tracks[0][0].ticks, 180);
+
+    json(
+        modification.path(),
+        &key.entry_path(),
+        &json!({"images":[{"name":"base","image":"missing.ktx2","size":[16,16]}]}),
+    )?;
+    let library = open()?;
+    let error = format!("{:#}", library.check_media_references().unwrap_err());
+    assert!(error.contains("missing.ktx2"), "{error}");
+    assert!(prepare(&mut library.snapshot()).is_err());
     Ok(())
 }
 
@@ -150,15 +131,15 @@ fn portrait_dimensions_shared_selectors_and_mod_edits_follow_current_files() -> 
 fn portrait_tracks_reject_conflicting_selectors_and_invalid_durations() -> Result<()> {
     let document = |frames| {
         json!({
-            "kind":"states","size":[16,16],"initial":"resting",
-            "states":{"resting":"portraits/a/states/resting.ktx2"},
+            "images":[{"name":"base","image":"portraits/a/base.ktx2","size":[16,16]}],
             "tracks":{"blink":{"frames":frames}}
         })
     };
     for frames in [
         json!([]),
         json!([{"duration_ticks":0}]),
-        json!([{"duration_ticks":1,"action":{"state":"missing"}}]),
+        json!([{"duration_ticks":1,"layer":{"image":"missing","position":[0,0]}}]),
+        json!([{"duration_ticks":1,"layer":{"image":"base","position":[0,8]}}]),
     ] {
         assert!(
             serde_json::from_value::<Document>(document(frames))?
@@ -176,43 +157,7 @@ fn portrait_tracks_reject_conflicting_selectors_and_invalid_durations() -> Resul
         )
         .is_err()
     );
-    let invalid: Document = serde_json::from_value(
-        json!({"kind":"states","size":[16,16],"initial":"absent","states":{}}),
-    )?;
+    let invalid: Document = serde_json::from_value(json!({"images":[]}))?;
     assert!(invalid.validate().is_err());
-    let recipe = |image, position| PortraitRecipe {
-        tracks: [
-            vec![PortraitFrame {
-                ticks: 1,
-                image: Some(image),
-                position,
-            }],
-            vec![],
-            vec![],
-        ],
-        repeat: [false; 3],
-    };
-    let first = recipe(1, [0, 0]);
-    let second = recipe(2, [8, 8]);
-    let images = vec![[16, 16], [8, 8], [8, 8]];
-    let copy = NativeCopy::build([16, 16], images.clone(), [&first, &second])?;
-    assert_eq!(
-        copy.states.len(),
-        3,
-        "separate creations must not fabricate combined states"
-    );
-    let mut switched = initial_tiles([16, 16]);
-    for frame in [&first.tracks[0][0], &second.tracks[0][0]] {
-        copy_tiles([16, 16], &images, &mut switched, frame)?;
-    }
-    assert!(
-        switched.iter().any(|tile| tile.image == 1) && switched.iter().any(|tile| tile.image == 2)
-    );
-    assert!(
-        copy.states
-            .keys()
-            .all(|name| copy.tiles(name).unwrap() != switched),
-        "a valid native timeline change remains executable without an invented HD mapping"
-    );
     Ok(())
 }

@@ -8,6 +8,7 @@ pub const MAPPINGS: &str = "bindings/battle-events.jsonc";
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
+    #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blink: Option<crate::effect::BlinkCycle>,

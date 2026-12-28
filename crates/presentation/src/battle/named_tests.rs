@@ -305,13 +305,13 @@ fn victory_model(
                 .eq(part.bone_names.iter()),
             "party mesh bone indices differ"
         );
-        for clip in &part.clips {
-            let motion = clip.decode_for_skeleton(&files.read(&clip.motion)?, &skeleton)?;
+        for index in 0..part.clips.len() {
+            let motion = part.motion_for_skeleton(index, files, &skeleton)?;
             motion.validate(&skeleton)?;
         }
     }
-    for clip in &body.parts[0].clips {
-        let motion = clip.decode_for_skeleton(&files.read(&clip.motion)?, &body.body.skeleton)?;
+    for (index, clip) in body.parts[0].clips.iter().enumerate() {
+        let motion = body.parts[0].motion_for_skeleton(index, files, &body.body.skeleton)?;
         motion.validate(&body.body.skeleton)?;
         motions.insert(clip.resource_slot, motion);
     }
@@ -324,7 +324,7 @@ fn victory_model(
 
 fn victory_definition(
     skeleton: resonance_content::animation::Skeleton,
-    motions: std::collections::BTreeMap<u16, resonance_content::animation::Motion>,
+    motions: std::collections::BTreeMap<u16, Arc<resonance_content::animation::Motion>>,
     character: u8,
 ) -> resonance_battle::ModelDefinition {
     resonance_battle::ModelDefinition {
@@ -334,10 +334,7 @@ fn victory_definition(
         skeleton,
         body_spheres: vec![],
         reception_spheres: None,
-        motions: motions
-            .into_iter()
-            .map(|(clip, motion)| (clip, Arc::new(motion)))
-            .collect(),
+        motions,
         secondary_motion: vec![],
         pose_attractions: Default::default(),
         initial: resonance_battle::Playback {
@@ -430,10 +427,10 @@ fn named_victory_keeps_character_costume_scope_and_current_clip_bytes() -> Resul
         skeleton,
         [(
             0,
-            Motion {
+            Arc::new(Motion {
                 duration_frames: 30.,
                 tracks: vec![],
-            },
+            }),
         )]
         .into(),
         1,
@@ -586,7 +583,12 @@ fn named_arenas_prepare_native_rigs_and_poses() -> Result<()> {
         .iter()
         .map(|(id, _)| u16::try_from(id).map_err(Into::into))
         .collect::<Result<BTreeSet<_>>>()?;
-    ensure!(ids.len() == 86, "incomplete arena fixture");
+    // The Steam release has 84 packages in the 97 native arena slots.
+    let arena_count = ids.len();
+    ensure!(
+        arena_count == 84,
+        "expected 84 Steam arenas, got {arena_count}"
+    );
 
     for path in [
         resonance_content::battle_effect::document::COMMON,
@@ -644,6 +646,6 @@ fn named_arenas_prepare_native_rigs_and_poses() -> Result<()> {
         }
         assert!(!named.diagnostics().has_errors());
     }
-    eprintln!("verified 86 named arenas and {poses} native layer poses");
+    eprintln!("verified {arena_count} named arenas and {poses} native layer poses");
     Ok(())
 }

@@ -215,7 +215,7 @@ impl Plugin for FieldRendering {
         app.init_resource::<super::field_weapons::EquipmentCache>();
         super::field_ui::install(app);
         super::materials::install(app);
-        super::sparse_animation::install(app);
+        super::sparse_animation::affine::install(app);
         super::field_refraction::install(app);
         super::menu_backdrop::install(app);
         super::model_preview::install(app);

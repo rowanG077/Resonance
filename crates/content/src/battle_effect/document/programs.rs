@@ -69,11 +69,8 @@ impl<P> Entry<P> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(transparent)]
-pub(super) struct Programs(Vec<Vec<Entry<String>>>);
+pub(super) struct Programs(pub(super) Vec<Vec<Entry<String>>>);
 impl Programs {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
     pub fn from_runtime(programs: &[Vec<ScheduledEvent>], names: &[String]) -> Result<Self> {
         let mut result = Vec::new();
         for program in programs {

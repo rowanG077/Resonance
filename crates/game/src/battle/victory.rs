@@ -5,7 +5,8 @@ use resonance_battle::{
     ActorAvailability, ActorId, Battle, Cue, ModelDefinition, MotionBinding, Sound,
 };
 use resonance_content::{
-    animation::{Motion, Skeleton},
+    MotionSource, MotionSources,
+    animation::{Motion, MotionRef, Skeleton},
     battle_victory::{Event, Performances},
     prepared::Files,
 };
@@ -14,35 +15,51 @@ use std::{collections::BTreeMap, sync::Arc};
 const FIRST_VICTORY_CLIP: u16 = 0x100;
 const WEAK_HP_PERCENT: u8 = 25;
 
-fn prepared_motion(files: &Files, path: &str, skeleton: &Skeleton) -> Result<Arc<Motion>> {
-    let bytes = files.read(path)?;
-    let motion = Arc::new(Motion::decode_for_skeleton(&bytes, skeleton)?);
+fn motion_input(files: &Files, name: &str) -> Result<(MotionRef, Arc<[u8]>)> {
+    let selected = files.resolve(name)?.motion()?;
+    let bytes = files.read(name)?;
+    Ok((selected, bytes))
+}
+
+fn prepared_motion(
+    sources: &mut MotionSources,
+    selected: &MotionRef,
+    bytes: &Arc<[u8]>,
+    skeleton: &Skeleton,
+) -> Result<Arc<Motion>> {
+    let motion = Arc::new(
+        MotionSource::capture(sources, selected, bytes)?
+            .bank
+            .for_skeleton(selected.clip.as_deref(), skeleton)?,
+    );
     motion.validate(skeleton)?;
     Ok(motion)
 }
 
 /// Body-owned victory curves survive eviction from the general animation cache.
-/// Exact source bytes and joint order still govern reuse in fresh captures.
+/// The selected clip, exact source bytes and joint order must still match.
 pub(crate) struct PreparedMotions {
     bones: Vec<String>,
-    motions: BTreeMap<String, (Arc<[u8]>, Arc<Motion>)>,
+    motions: BTreeMap<MotionRef, (Arc<[u8]>, Arc<Motion>)>,
 }
 
 impl PreparedMotions {
-    fn get(&self, files: &Files, path: &str, skeleton: &Skeleton) -> Result<Option<Arc<Motion>>> {
-        let Some((source, motion)) = self.motions.get(path) else {
-            return Ok(None);
-        };
+    fn get(
+        &self,
+        selected: &MotionRef,
+        bytes: &Arc<[u8]>,
+        skeleton: &Skeleton,
+    ) -> Option<Arc<Motion>> {
+        let (source, motion) = self.motions.get(selected)?;
         if !self
             .bones
             .iter()
             .map(String::as_str)
             .eq(skeleton.bones.iter().map(|bone| bone.name.as_str()))
         {
-            return Ok(None);
+            return None;
         }
-        let bytes = files.read(path)?;
-        Ok(resonance_content::same_bytes(source, &bytes).then(|| motion.clone()))
+        resonance_content::same_bytes(source, bytes).then(|| motion.clone())
     }
 }
 
@@ -55,6 +72,7 @@ pub(crate) fn prepare_motions(
     skeleton: &Skeleton,
     cancelled: &impl Fn() -> bool,
 ) -> Result<PreparedMotions> {
+    let mut sources = MotionSources::new();
     let mut prepared = PreparedMotions {
         bones: skeleton
             .bones
@@ -70,11 +88,11 @@ pub(crate) fn prepare_motions(
     {
         ensure!(!cancelled(), "victory warmup cancelled");
         if row.unsupported_reason.is_none() {
-            let motion = prepared_motion(files, &row.motion, skeleton)
-                .with_context(|| format!("selected victory {}", row.motion))?;
-            prepared
-                .motions
-                .insert(row.motion.clone(), (files.read(&row.motion)?, motion));
+            let context = || format!("selected victory {}", row.motion);
+            let (selected, bytes) = motion_input(files, &row.motion).with_context(context)?;
+            let motion =
+                prepared_motion(&mut sources, &selected, &bytes, skeleton).with_context(context)?;
+            prepared.motions.insert(selected, (bytes, motion));
         }
     }
     ensure!(!cancelled(), "victory warmup cancelled");
@@ -323,6 +341,7 @@ pub(crate) fn prepare_with_motions(
     model: &ModelDefinition,
     retained: Option<&PreparedMotions>,
 ) -> Result<(Arc<ModelDefinition>, Vec<Performance>)> {
+    let mut sources = MotionSources::new();
     let mut candidate = model.clone();
     let mut result = Vec::new();
     let matches = |row: &&resonance_content::battle_victory::Ordinary| {
@@ -348,13 +367,12 @@ pub(crate) fn prepare_with_motions(
                     == 1,
                 "duplicate victory selector"
             );
+            let (selected, bytes) = motion_input(files, &row.motion)?;
             let motion = match retained
-                .map(|retained| retained.get(files, &row.motion, &candidate.skeleton))
-                .transpose()?
-                .flatten()
+                .and_then(|retained| retained.get(&selected, &bytes, &candidate.skeleton))
             {
                 Some(motion) => motion,
-                None => prepared_motion(files, &row.motion, &candidate.skeleton)?,
+                None => prepared_motion(&mut sources, &selected, &bytes, &candidate.skeleton)?,
             };
             if let Some(events) = &row.timeline {
                 ensure!(
@@ -470,8 +488,9 @@ mod tests {
             let bytes = encoded(9.)?;
             let mut files = Files::default();
             files.insert("victory.glb".into(), bytes.clone().into());
-            let cached = prepared_motion(&files, "victory.glb", &target)?;
-            let again = prepared_motion(&files, "victory.glb", &target)?;
+            let (selected, captured) = motion_input(&files, "victory.glb")?;
+            let cached = prepared_motion(&mut MotionSources::new(), &selected, &captured, &target)?;
+            let again = prepared_motion(&mut MotionSources::new(), &selected, &captured, &target)?;
             assert_eq!(*cached, *again);
             let performances = Performances {
                 ordinary: vec![resonance_content::battle_victory::Ordinary {
@@ -486,20 +505,29 @@ mod tests {
             };
             let resident =
                 prepare_motions(&files, &performances, &key(1), &key(0), &target, &|| false)?;
-            let cached = resident.get(&files, "victory.glb", &target)?.unwrap();
+            let cached = resident.get(&selected, &captured, &target).unwrap();
             assert!(Arc::ptr_eq(
                 &cached,
-                &resident.get(&files, "victory.glb", &target)?.unwrap()
+                &resident.get(&selected, &captured, &target).unwrap()
             ));
             assert!(
-                resident.get(&files, "victory.glb", &source)?.is_none(),
+                resident.get(&selected, &captured, &source).is_none(),
                 "a different joint order must rebind the motion"
             );
+            let other = MotionRef {
+                clip: Some("Other".into()),
+                ..selected.clone()
+            };
+            assert!(
+                resident.get(&other, &captured, &target).is_none(),
+                "changing only the clip selector must miss the resident binding"
+            );
             files.insert("victory.glb".into(), bytes.clone().into());
+            let captured = files.read("victory.glb")?;
             assert!(
                 Arc::ptr_eq(
                     &cached,
-                    &resident.get(&files, "victory.glb", &target)?.unwrap()
+                    &resident.get(&selected, &captured, &target).unwrap()
                 ),
                 "equal bytes from a fresh capture may reuse the resident binding"
             );
@@ -512,11 +540,13 @@ mod tests {
                 );
             }
             files.insert("victory.glb".into(), encoded(18.)?.into());
+            let captured = files.read("victory.glb")?;
             assert!(
-                resident.get(&files, "victory.glb", &target)?.is_none(),
+                resident.get(&selected, &captured, &target).is_none(),
                 "edited content must miss the resident binding"
             );
-            let changed = prepared_motion(&files, "victory.glb", &target)?;
+            let changed =
+                prepared_motion(&mut MotionSources::new(), &selected, &captured, &target)?;
             assert!(!Arc::ptr_eq(&cached, &changed));
             assert_ne!(
                 target.sample(&cached, 12.)?.global,

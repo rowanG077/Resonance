@@ -529,7 +529,9 @@ impl View {
         toon: Handle<Image>,
         effect_banks: Vec<RenderEffect>,
         trail_assets: Vec<RenderTrail>,
+        files: &resonance_content::prepared::Files,
         server: &AssetServer,
+        common: Option<&resonance_game::battle::encounter::Common>,
         diagnostics: Diagnostics,
         sampled: crate::scene::SampledImages,
     ) -> Result<Self> {
@@ -643,6 +645,7 @@ impl View {
                 .iter()
                 .find(|wing| wing.sparkle_texture().is_some()),
             server,
+            common,
             diagnostics.clone(),
         )?;
         Ok(Self {
@@ -660,7 +663,7 @@ impl View {
                 .map(accessories::State::new)
                 .collect(),
             effects,
-            trails: trails::Trails::load(trail_assets, server, diagnostics.clone())?,
+            trails: trails::Trails::load(trail_assets, files, server, common, diagnostics.clone())?,
             diagnostics,
             toon,
             sampled,
@@ -1536,7 +1539,7 @@ impl Part {
                     .with_settings(|s: &mut ImageLoaderSettings| {
                         s.sampler = ImageSampler::linear();
                     })
-                    .load(path.clone())
+                    .load(crate::texture::model_path(path))
             })
             .collect();
         Self::unbound(spec.into(), gltf, textures)

@@ -1,5 +1,7 @@
 //! Standard glTF animation tracks and renderer-independent skeletal poses.
 mod codec;
+pub use crate::media::validate_reference;
+pub use codec::{Bank, BankWriter};
 mod named;
 pub use named::NamedMotion;
 mod tracks;
@@ -14,6 +16,22 @@ pub(crate) use skeleton::{node_parents, rest_transform};
 
 /// The game animation clock. glTF timestamps are stored in seconds.
 pub const FRAME_HZ: f32 = 30.;
+
+/// A resolved motion selects a clip within the GLB supplied by its layer.
+#[derive(Debug, Clone, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub struct MotionRef {
+    pub source: crate::media::StorageKey,
+    pub clip: Option<String>,
+}
+
+/// Capture the binding and GLB without changing the authored reference.
+pub(crate) fn capture(snapshot: &mut crate::library::Snapshot, reference: &str) -> Result<()> {
+    snapshot.resolve(reference)?.motion()?;
+    snapshot
+        .read(reference, crate::preparation::ASSET_LIMIT)
+        .with_context(|| format!("capture motion {reference}"))?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Skeleton {

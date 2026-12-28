@@ -44,11 +44,14 @@ pub(super) fn append(
             }
         }
         let page = texture.images.len();
-        texture.images.push(crate::ui_images::write(
-            library,
-            &format!("{owner}/textures/wing-sparkle-{selector}.ktx2"),
-            &image,
-        )?);
+        texture.images.push(
+            crate::ui_images::write(
+                library,
+                &format!("{owner}/textures/wing-sparkle-{selector}.ktx2"),
+                &image,
+            )?
+            .into(),
+        );
         texture.palette_sets[0][usize::from(selector)] = Some(page);
     }
     Ok(())
@@ -72,11 +75,10 @@ fn trails(
         };
         let image = trail_page(pixels, table, selector)?;
         texture.palette_sets[0][usize::from(selector)] = Some(texture.images.len());
-        texture.images.push(crate::ui_images::write(
-            library,
-            &format!("{owner}/textures/{name}.ktx2"),
-            &image,
-        )?);
+        texture.images.push(
+            crate::ui_images::write(library, &format!("{owner}/textures/{name}.ktx2"), &image)?
+                .into(),
+        );
     }
     Ok(())
 }

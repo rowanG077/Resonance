@@ -342,6 +342,7 @@ mod tests {
         use std::fs;
         let root = tempfile::tempdir()?;
         let edit = tempfile::tempdir()?;
+        crate::library::init_mod(edit.path())?;
         fs::write(
             root.path().join(crate::library::DESCRIPTOR),
             serde_json::to_vec(&crate::library::Descriptor {

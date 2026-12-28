@@ -43,23 +43,8 @@ pub struct PortraitAsset {
     /// Stored pixels per tile coordinate, shared by every image of the portrait
     /// so that its tiles can be combined without resampling.
     pub scale: [u32; 2],
-    pub images: Vec<PortraitImage>,
-    #[serde(default)]
-    pub states: BTreeMap<String, PortraitImage>,
-    #[serde(skip)]
-    pub native_states: BTreeMap<Vec<PortraitTile>, String>,
-    #[serde(default)]
-    pub initial: String,
-    #[serde(default)]
+    pub images: Vec<document::portraits::Cutout>,
     pub tracks: BTreeMap<String, document::portraits::NamedTrack>,
-    #[serde(default)]
-    pub layers: BTreeMap<String, u16>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PortraitImage {
-    pub texture: String,
-    /// Original tile coordinates, independent of replacement resolution.
-    pub size: [u32; 2],
 }
 #[derive(
     symphonia_script::AssetSchema, Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize,
@@ -125,23 +110,10 @@ impl SkitCatalog {
                 .all(|key| self.definitions.get(key).is_ok()),
             "unavailable skit replay script"
         );
-        for portrait in self.portraits.values() {
-            ensure!(
-                portrait.size.iter().all(|&v| v > 0 && v <= 1024),
-                "invalid portrait dimensions"
-            );
-            for image in portrait.images.iter().chain(portrait.states.values()) {
-                crate::validate_asset_path(&image.texture)?;
-                ensure!(
-                    image.size.iter().all(|&v| v > 0 && v <= 1024),
-                    "invalid portrait image dimensions"
-                );
-            }
-        }
         ensure!(
             self.voices
                 .values()
-                .all(|m| m.frames > 0 && (8000..=96000).contains(&m.sample_rate)),
+                .all(|m| m.frames > 0 && crate::field_audio::VOICE_RATES.contains(&m.sample_rate)),
             "invalid skit media clock"
         );
         Ok(())

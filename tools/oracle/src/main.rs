@@ -32,7 +32,7 @@ struct Args {
 enum Command {
     /// Print the descriptor required by a synthetic content library.
     ContentDescriptor,
-    /// Inspect one admitted metadata document in its effective library generation.
+    /// Inspect a metadata document or bank#member binding in its effective library generation.
     ObserveDocument {
         #[arg(long)]
         assets: PathBuf,

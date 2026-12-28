@@ -741,15 +741,10 @@ fn enemy_hud(
             .and_then(|textures| textures.first())
             .and_then(|texture| texture.images.first())
             .map(|icon| {
-                let checked = (|| {
-                    icon.validate()?;
-                    ensure!(
-                        icon.width >= 32 && icon.height >= 32,
-                        "enemy HUD icon is too small"
-                    );
-                    assets.files.read(&icon.path)?;
-                    Ok(icon.clone())
-                })();
+                let checked = assets
+                    .files
+                    .read(&icon.path)
+                    .and_then(|bytes| super::field_ui::EnemyIcon::prepare(icon, &bytes));
                 assets
                     .files
                     .diagnostics()
@@ -958,6 +953,7 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
         .then(|| event_models::State::new(&assets.files, &mut prepared))
         .transpose()?;
 
+    let common = world.resource::<super::loading::Resident>().common.get();
     let view = super::battle_view::View::load_with_diagnostics(
         assets.stage.clone(),
         scenery_models,
@@ -966,7 +962,9 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
         toon,
         prepared.effects,
         prepared.trails,
+        &assets.files,
         &server,
+        common.as_ref().and_then(|c| c.battle.as_deref()),
         diagnostics.clone(),
         world.resource::<super::scene::SampledImages>().clone(),
     )?;

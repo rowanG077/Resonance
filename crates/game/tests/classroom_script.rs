@@ -63,8 +63,7 @@ fn classroom(mut entry: FieldEntry) -> FieldSession {
     entry.text = Arc::new(resonance_content::session::GameText::load(&entry.menu_files).unwrap());
     let assets: FieldAssets = entry.menu_files.field(&common::original(340)).unwrap();
     entry.attachments =
-        resonance_game::field::attachments::prepare(&assets, |path| entry.menu_files.read(path))
-            .unwrap();
+        resonance_game::field::attachments::prepare(&assets, &*entry.menu_files).unwrap();
     enter_scene(&assets, entry)
 }
 
@@ -4117,7 +4116,8 @@ fn original_chosen_answer_waits_for_its_complete_spoken_audio() {
         .iter()
         .filter_map(|(key, sound)| sound.voice().map(|voice| (key, voice)))
         .map(|(key, (source, sample_rate))| {
-            let (frames, rate) = match source {
+            let selected = source.resolve(&mut snapshot).unwrap();
+            let (frames, rate) = match &selected {
                 resonance_content::field_audio::speech::Source::Silence { silence } => {
                     (silence.frames, sample_rate.unwrap_or(silence.sample_rate))
                 }

@@ -23,15 +23,30 @@ pub struct Voice {
     pub source_sample_rate: u32,
     pub channels: u16,
 }
+/// Supported voice source and playback rates, including skit speed adjustments.
+pub const VOICE_RATES: std::ops::RangeInclusive<u32> = 8_000..=96_000;
+
+const MAX_VOICE_FRAMES: u32 = 32_000_000;
+
 impl Voice {
     pub fn validate(&self) -> Result<()> {
-        crate::validate_asset_path(&self.path)?;
+        crate::media::validate_reference(&self.path)?;
         ensure!(
-            (1..=2).contains(&self.channels)
-                && (8000..=96000).contains(&self.sample_rate)
-                && (8000..=96000).contains(&self.source_sample_rate)
-                && (1..=32_000_000).contains(&self.frames),
-            "invalid voice format or length"
+            VOICE_RATES.contains(&self.source_sample_rate),
+            "voice {} is {} Hz. Resample the recording to 8000–96000 Hz",
+            self.path,
+            self.source_sample_rate
+        );
+        ensure!(
+            VOICE_RATES.contains(&self.sample_rate),
+            "voice {} has playback rate {} Hz, expected 8000–96000 Hz",
+            self.path,
+            self.sample_rate
+        );
+        ensure!(
+            (1..=2).contains(&self.channels) && (1..=MAX_VOICE_FRAMES).contains(&self.frames),
+            "voice {} requires mono or stereo audio with 1–{MAX_VOICE_FRAMES} frames",
+            self.path
         );
         Ok(())
     }

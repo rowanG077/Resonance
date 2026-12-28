@@ -1,12 +1,16 @@
 # Ghost Wolf modding example
 
-Ghost Wolf is an additive arte for Lloyd. Full imports install it automatically
+Ghost Wolf adds a two-hit arte for Lloyd. Full imports install it automatically
 when the destination is missing or empty. To refresh the example, move the
 installed copy outside the mods directory before importing.
-To try edits in this source directory without loading the installed copy, run
+
+The editable `source/ghost-wolf.blend` and the scripts in `tools/` are in
+the Resonance source checkout. To try edits there, run this command from the
+repository root. Both copies use the manifest name `ghost-wolf`, so `--mod`
+replaces the installed copy for this run.
 
 ```sh
-cargo run --release -p resonance -- --assets local/steam-assets --no-default-mods --mod mods/ghost-wolf
+cargo run --release -p resonance -- --assets local/steam-assets --mod mods/ghost-wolf
 ```
 
 Edit the files and restart to prepare a new snapshot. Disabling the mod leaves
@@ -25,7 +29,7 @@ Artes command and Unison loadout.
 | `battle/artes/ghost-wolf/arte.jsonc` | Name, description, TP cost, family, range and learning rules. The directory is the arte's key. |
 | `battle/artes/ghost-wolf/action.jsonc` | Named motion and its reference pose, gameplay timing, movement, contacts and full sound/effect keys. |
 | `battle/artes/ghost-wolf/ghost-wolf.glb` | Exported motion deltas on named identity nodes. |
-| `battle/effects/ghost-wolf/*/effect.jsonc` | Independent launch, vapor, impact, release and finisher effects, each with one root program. |
+| `battle/effects/ghost-wolf/*/effect.jsonc` | Independent launch, vapor, impact, release and finisher effects, each with a `main` program. |
 | `characters/lloyd/learning.patch.sym` | Adds this arte to Lloyd's existing learning entries without replacing them. |
 | `battle/unison.patch.sym` | Adds Ghost Wolf’s placement for Unison Attacks. |
 | `source/ghost-wolf.blend` | Editable animation controls, with local links to the character and reference pose. |
@@ -36,7 +40,7 @@ Both patches preserve other entries.
 
 The effects use sprites from the imported common and technique textures
 and the Tethe’alla Base arena. Audio references Lloyd's voice at
-`audio/sounds/speech/english/btlstr/line-0094` and the sword sound at
+`audio/sounds/speech/btlstr/line-0094` and the sword sound at
 `audio/sounds/effects/btl/effect-058`. The chosen audio language determines
 the voice recording. All artwork and audio stay in your Steam library.
 
@@ -66,8 +70,9 @@ transferred to an editable Blender rig; further animation changes belong in this
 `.blend`. Blender constraints and ordinary keyframes drive the animation over a
 linked reference pose. The exported GLB stores only reference-relative changes:
 translation and scale differences, and rotations relative to that pose.
-The motion's explicit `reference` in `action.jsonc` selects the local idle GLB
-and frame zero. Encounter preparation captures that file and restores its pose
+The motion's explicit `reference` in `action.jsonc` selects frame zero of
+`battle/party/lloyd/default/motions#idle` on Lloyd's default battle rig.
+Encounter preparation captures the selected motion and restores its pose
 against the selected model's skeleton before installing the clip. Translation
 and scale offsets add to the reference, including a reference scale of zero;
 rotations compose with it. Ordinary motion entries without `reference` use

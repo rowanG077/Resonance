@@ -3,6 +3,7 @@ use super::Clip;
 use anyhow::{Context, Result};
 use resonance_content::{
     field_audio::{Voice as Metadata, speech::Source},
+    media::Reader,
     sound::Definition as Sound,
 };
 use std::{
@@ -11,64 +12,44 @@ use std::{
 };
 
 type Key = (String, Option<u32>);
-struct Entry {
-    clip: Weak<Clip>,
-    limit: usize,
-}
 
 #[derive(Default)]
 pub(super) struct Cache {
-    entries: BTreeMap<Key, Entry>,
+    entries: BTreeMap<Key, Weak<Clip>>,
     #[cfg(test)]
     hits: usize,
 }
 
 impl Cache {
-    pub(super) fn prepare(
-        &mut self,
-        voice: &Sound,
-        read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
-    ) -> Result<Arc<Clip>> {
+    pub(super) fn prepare(&mut self, voice: &Sound, mut reader: impl Reader) -> Result<Arc<Clip>> {
         let (source, sample_rate) = voice.voice().context("sound is not a recorded voice")?;
-        let path = match source {
-            Source::Silence { silence, .. } => {
-                return Ok(Arc::new(Clip::silence(*silence, sample_rate)?));
+        let path = match source.resolve(&mut reader)? {
+            Source::Silence { silence } => {
+                return Ok(Arc::new(Clip::silence(silence, sample_rate)?));
             }
             Source::Wave(path) => path,
         };
-        // Inspect the current source before reapplying the old, tighter bound:
-        // replacing a short recording with a longer valid FLAC must stay valid.
-        let bytes = read(path, 129 * 1024 * 1024)?;
-        let key = (path.clone(), sample_rate);
-        if let Some(entry) = self.entries.get(&key)
-            && let Some(clip) = entry.clip.upgrade()
+        // A replacement may be longer. Apply the tighter bound only after
+        // reading the current header, never from the previous recording.
+        let bytes = reader.read(&path)?;
+        let key = (path, sample_rate);
+        if let Some(clip) = self.entries.get(&key).and_then(Weak::upgrade)
             && resonance_content::same_bytes(&clip.bytes, &bytes)
         {
-            read(path, entry.limit)?;
             #[cfg(test)]
             {
                 self.hits += 1;
             }
             return Ok(clip);
         }
-        let metadata = Metadata::from_wave(path, sample_rate, &bytes)?;
-        let limit = metadata.frames as usize * usize::from(metadata.channels) * 2 + 1024 * 1024;
-        let clip = Clip::capture(&metadata, read)?;
-        {
-            self.entries.insert(
-                key,
-                Entry {
-                    clip: Arc::downgrade(&clip),
-                    limit,
-                },
-            );
-        }
+        let metadata = Metadata::from_wave(&key.0, sample_rate, &bytes)?;
+        let clip = Clip::capture(&metadata, bytes)?;
+        self.entries.insert(key, Arc::downgrade(&clip));
         Ok(clip)
     }
 
     pub(super) fn prune(&mut self) {
-        self.entries
-            .retain(|_, entry| entry.clip.strong_count() > 0);
+        self.entries.retain(|_, clip| clip.strong_count() > 0);
     }
     pub(super) fn adopt(&mut self, other: Self) {
         self.entries.extend(other.entries);
@@ -98,7 +79,7 @@ mod tests {
                 source: Source::Wave(PATH.into()),
                 sample_rate: rate,
             },
-            &mut |path, limit| snapshot.read(path, limit),
+            &mut snapshot,
         )?;
         Ok((
             clip,
@@ -140,8 +121,8 @@ mod tests {
         let (clocked_edit, _) = prepare(&mut cache, &library, Some(24000))?;
         assert_eq!(clocked_edit.rate, 24000);
         assert!(!Arc::ptr_eq(&clocked, &clocked_edit));
-        // Constant samples compress too well to exercise the cached read limit.
-        let previous_limit = cache.entries[&(PATH.to_owned(), None)].limit;
+        // Constant samples compress too well to exceed the shorter clip's size limit.
+        let previous_limit = edited.sample_count() * 2 + 1024 * 1024;
         let mut state = 1u32;
         let noise: Vec<_> = (0..550_000)
             .map(|_| {

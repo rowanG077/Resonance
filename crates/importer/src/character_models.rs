@@ -58,8 +58,8 @@ pub fn source_key(character: u8, variant: u8) -> Result<ModelKey> {
     ModelKey::new(format!("models/field/{base}/{field}"))
 }
 
-pub fn motion_path(base: &str, slot: u16, service: bool) -> String {
-    let name: String = match (slot, service) {
+pub fn motion_name(slot: u16, service: bool) -> String {
+    match (slot, service) {
         (12, false) => "idle".into(),
         (36, false) => "walk".into(),
         (40, false) => "run".into(),
@@ -70,8 +70,7 @@ pub fn motion_path(base: &str, slot: u16, service: bool) -> String {
         (40, true) => "field-service-pull-block".into(),
         (52, true) => "field-service-cast-ring".into(),
         _ => format!("motion-{slot}"),
-    };
-    format!("{base}/animations/{name}.glb")
+    }
 }
 
 pub fn pose_chains(

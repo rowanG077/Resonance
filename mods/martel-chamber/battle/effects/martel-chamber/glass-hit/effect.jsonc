@@ -29,14 +29,14 @@
       "visual": {"blend": "alpha", "cull_back": true}
     }
   },
-  "programs": [[
+  "programs": {"main": [
     {"kind": "spawn", "particle": "glint"},
     {"kind": "spawn", "particle": "chip", "birth": {"velocity": [6, 3, -2], "angles": [41, 53, 73]}},
     {"kind": "spawn", "particle": "chip", "birth": {"velocity": [-6, -1, 2], "angles": [82, 106, 146]}},
     {"kind": "spawn", "particle": "chip", "at": 1, "birth": {"velocity": [-4, 5, -2], "angles": [123, 159, 219]}},
     {"kind": "spawn", "particle": "chip", "at": 1, "birth": {"velocity": [4, -2, 2], "angles": [164, 212, 292]}},
     {"kind": "spawn", "particle": "chip", "at": 2, "birth": {"velocity": [2, 6, -2], "angles": [205, 265, 365]}}
-  ]],
+  ]},
   "artwork": {
     "models": {
       "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/shard.glb", "materials": [{"meshes": [0]}]}]}

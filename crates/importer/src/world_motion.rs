@@ -588,10 +588,18 @@ pub(crate) fn track_names(
     Ok(names)
 }
 
-/// Bind a motion to its reference body while retaining every native track.
-/// Joints absent from this body remain editable as additional named GLB nodes.
-pub fn encode_bound(bytes: &[u8], model_glb: &[u8], bindings: &[(u16, String)]) -> Result<Vec<u8>> {
+pub(crate) fn encode_bound(
+    bytes: &[u8],
+    model_glb: &[u8],
+    bindings: &[(u16, String)],
+) -> Result<Vec<u8>> {
     let mut skeleton = Skeleton::from_glb(model_glb)?;
+    bind(bytes, &mut skeleton, bindings)?.encode(&skeleton)
+}
+
+/// Bind every native track. Joints absent from this body become additional
+/// named GLB nodes, so only clips with the same resulting rig can share a bank.
+pub fn bind(bytes: &[u8], skeleton: &mut Skeleton, bindings: &[(u16, String)]) -> Result<Motion> {
     ensure!(
         bindings.len() == skeleton.bones.len(),
         "native model and GLB bone counts differ"
@@ -618,7 +626,7 @@ pub fn encode_bound(bytes: &[u8], model_glb: &[u8], bindings: &[(u16, String)]) 
         if let Some(bone) = track.bone
             && bound.insert(skeleton.bones[bone].name.clone())
         {
-            tracks.push(track.bake(&skeleton, bone, None)?);
+            tracks.push(track.bake(skeleton, bone, None)?);
             continue;
         }
         let base = track
@@ -638,11 +646,10 @@ pub fn encode_bound(bytes: &[u8], model_glb: &[u8], bindings: &[(u16, String)]) 
         }
         let bone = skeleton.bones.len();
         skeleton.bones.push(unbound_bone(name));
-        tracks.push(track.bake(&skeleton, bone, None)?);
+        tracks.push(track.bake(skeleton, bone, None)?);
     }
-    Motion {
+    Ok(Motion {
         duration_frames: motion.duration,
         tracks,
-    }
-    .encode(&skeleton)
+    })
 }

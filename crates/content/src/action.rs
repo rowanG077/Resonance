@@ -12,10 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Key = ResourceKey<Definition>;
 pub type EffectKey = ResourceKey<Effect>;
 pub type ProjectileKey = ResourceKey<Projectile>;
-pub type Hit = crate::battle_action::ActionHit<EffectKey, sound::Key>;
+pub type Hit = crate::battle_action::ActionHit<EffectRef, sound::Key>;
 pub type Event = crate::battle_normal::Event<
     Hit,
-    EffectKey,
+    EffectRef,
     sound::Key,
     sound::Key,
     ProjectileKey,
@@ -33,6 +33,7 @@ pub struct Definition {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Motion {
+    #[asset_schema(as = "crate::media::links::Motion")]
     pub file: String,
     #[serde(default)]
     pub joints: crate::JointMap,
@@ -42,6 +43,7 @@ pub struct Motion {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MotionReference {
+    #[asset_schema(as = "crate::media::links::Motion")]
     pub file: String,
     pub frame: f32,
 }
@@ -80,7 +82,7 @@ pub struct Martial {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Feedback {
-    pub effect: EffectKey,
+    pub effect: EffectRef,
     #[serde(default)]
     pub sound: Option<sound::Key>,
     #[serde(default)]
@@ -102,7 +104,7 @@ pub struct Spell {
     #[serde(default)]
     pub projectiles: Vec<Shot>,
     #[serde(default)]
-    pub effects: Vec<(u16, EffectKey)>,
+    pub effects: Vec<(u16, EffectRef)>,
     #[serde(default)]
     pub benefits: Vec<(u16, Benefit)>,
     #[serde(default)]
@@ -135,9 +137,7 @@ pub enum Benefit {
     CureAll,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(transparent)]
-pub struct Effect(pub crate::battle_effect::document::Definition);
+pub use crate::battle_effect::document::{Effect, EffectRef};
 pub type Projectile = crate::battle_projectile::Projectile<ProjectileBindings>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -146,11 +146,11 @@ pub struct ProjectileBindings {
     pub offset: [f32; 3],
     pub hit: Hit,
     #[serde(default)]
-    pub birth: Option<EffectKey>,
+    pub birth: Option<EffectRef>,
     #[serde(default)]
-    pub ground: Option<EffectKey>,
+    pub ground: Option<EffectRef>,
     #[serde(default)]
-    pub trail: Option<(EffectKey, u32)>,
+    pub trail: Option<(EffectRef, u32)>,
     #[serde(default)]
     pub feedback: Option<Feedback>,
     #[serde(default)]
@@ -163,9 +163,9 @@ impl Resource for Definition {
     fn validate(&self) -> Result<()> {
         for (name, motion) in &self.motions {
             ensure!(!name.is_empty(), "empty local motion name");
-            crate::library::validate_path(&motion.file)?;
+            crate::animation::validate_reference(&motion.file)?;
             if let Some(reference) = &motion.reference {
-                crate::library::validate_path(&reference.file)?;
+                crate::animation::validate_reference(&reference.file)?;
                 ensure!(
                     reference.frame.is_finite() && reference.frame >= 0.,
                     "invalid motion reference frame"
@@ -283,23 +283,6 @@ impl Resource for Definition {
         Ok(())
     }
 }
-impl Resource for Effect {
-    const FAMILY: &'static str = "battle_effect";
-    const ROOT: &'static str = "battle/effects";
-    const ENTRY: &'static str = "effect.jsonc";
-    fn validate(&self) -> Result<()> {
-        ensure!(!self.0.programs.is_empty(), "effect has no root program");
-        ensure!(
-            self.0.programs.iter().flatten().all(|event| !matches!(
-                event.operation,
-                crate::battle_effect::EffectOperation::Sound { .. }
-                    | crate::battle_effect::EffectOperation::Unsupported { .. }
-            )),
-            "named effects use action Sound events; native sound selectors and unsupported operations are not authored effects"
-        );
-        Ok(())
-    }
-}
 impl Projectile {
     /// The selected projectile followed by its successive contact ricochets.
     pub fn rebound_chain<'a>(
@@ -405,11 +388,22 @@ pub fn capture(
     key: &Key,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Captured> {
+    capture_additional(snapshot, key, cancelled, |_| false)
+}
+
+/// Capture another action into the same snapshot. Return only effect banks
+/// the caller has not already captured, including their shared artwork.
+pub fn capture_additional(
+    snapshot: &mut crate::library::Snapshot,
+    key: &Key,
+    cancelled: &impl Fn() -> bool,
+    has_bank: impl Fn(&EffectKey) -> bool,
+) -> Result<Captured> {
     let action: Definition = snapshot.capture_resource(key)?;
     for motion in action.motions.values() {
-        snapshot.read(&motion.file, crate::preparation::ASSET_LIMIT)?;
+        crate::animation::capture(snapshot, &motion.file)?;
         if let Some(reference) = &motion.reference {
-            snapshot.read(&reference.file, crate::preparation::ASSET_LIMIT)?;
+            crate::animation::capture(snapshot, &reference.file)?;
         }
     }
     let document = key.entry_path();
@@ -465,13 +459,10 @@ pub fn capture(
     let mut banks = BTreeMap::new();
     for key in effects {
         ensure!(!cancelled(), "action capture cancelled");
-        snapshot.resource(&key)?;
-        let bank = crate::battle_effect::document::capture(
-            snapshot,
-            &key.entry_path(),
-            &crate::diagnostics::Diagnostics::new(true),
-            cancelled,
-        )?;
+        if has_bank(&key) {
+            continue;
+        }
+        let bank = Effect::capture(snapshot, &key, cancelled)?;
         banks.insert(key, bank);
     }
     for key in &sounds {

@@ -361,7 +361,7 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
     );
     crate::field_ui::install(&mut app);
     crate::materials::install(&mut app);
-    sparse_animation::install(&mut app);
+    sparse_animation::affine::install(&mut app);
     crate::renderer::configure(&mut app);
     anyhow::ensure!(app.run() == AppExit::Success, "overworld capture failed");
     Ok(())

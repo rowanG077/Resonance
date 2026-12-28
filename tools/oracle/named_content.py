@@ -52,13 +52,16 @@ def stored(path, data):
 
 def same_evidence(first, second):
     """Compare identities while allowing independent copies of original evidence."""
+    def signatures(pins):
+        return {name: pin["sha256"] for name, pin in pins.items()}
+
     return (first["version"] == second["version"] == 1
             and first["entry"] == second["entry"]
             and first["source"]["sha256"] == second["source"]["sha256"]
             and first.get("effect_templates") == second.get("effect_templates")
             and first.get("source_inputs", {}) == second.get("source_inputs", {})
-            and {path: pin["sha256"] for path, pin in first["files"].items()}
-                == {path: pin["sha256"] for path, pin in second["files"].items()})
+            and signatures(first.get("media", {})) == signatures(second.get("media", {}))
+            and signatures(first["files"]) == signatures(second["files"]))
 
 
 class Snapshot:
@@ -68,18 +71,45 @@ class Snapshot:
         if self.evidence_directory is not None and self.evidence_directory.is_relative_to(self.root):
             raise ValueError("oracle evidence must be outside the editable library")
         self.files = {}
+        self.bindings = {}
+        self.media_pins = {}
         self.documents = {}
         self.enemies = {}
         self.observations = {}
         self.source_inputs = {}
         self.json("content.jsonc")  # The production decoder validates the descriptor.
 
+    def media(self, name):
+        _, marker, member = logical(name).partition("#")
+        if not marker:
+            return {"source": name}
+        if "/" in member or "#" in member:
+            raise ValueError(f"invalid media member: {name}")
+        if name not in self.bindings:
+            self.accept(resolved_content.command("observe-document", "--assets", self.root,
+                                                "--path", name))
+        return copy.deepcopy(self.bindings[name])
+
+    def physical(self, path):
+        file = resolved_content.regular(path)
+        if not file.is_relative_to(self.root) or not file.is_file():
+            raise ValueError(f"content resource escapes its library: {path}")
+        return file
+
     def read(self, path):
         logical(path)
+        if "#" in path:
+            selected = self.media(path)
+            if "silence" in selected:
+                raise ValueError(f"silent recording {path} has no file")
+            path = logical(selected["source"])
+        if path not in self.files and path.endswith(".jsonc"):
+            self.accept(resolved_content.command("observe-document", "--assets", self.root,
+                                                "--path", path))
+            if path not in self.files:
+                raise FileNotFoundError(path)
         if path not in self.files:
-            physical = resolved_content.regular(self.root / path)
-            if not physical.is_relative_to(self.root) or not physical.is_file():
-                raise ValueError(f"content resource escapes its library: {path}")
+            physical = self.physical(self.root / path)
             with physical.open("rb") as stream:
                 data = stream.read(256 * 1024 * 1024 + 1)
             if len(data) > 256 * 1024 * 1024:
@@ -95,17 +125,31 @@ class Snapshot:
             if resolved_content.digest(pin["path"]) != pin["sha256"]:
                 raise ValueError(f"metadata source changed: {pin['path']}")
         self.source_inputs = sources
+        for name, binding in observed["media"].items():
+            logical(name)
+            if name in self.bindings:
+                if self.bindings[name] != binding:
+                    raise ValueError(f"selected media binding changed during observation: {name}")
+                continue
+            if self.evidence_directory is not None:
+                data = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode()
+                self.media_pins[name] = stored(self.evidence_directory / "media" / f"{name}.json", data)
+            self.bindings[name] = copy.deepcopy(binding)
         for path, pin in observed["files"].items():
             logical(path)
-            if "text" in pin and self.evidence_directory is not None:
+            if "text" in pin:
                 data = pin["text"].encode()
                 if hashlib.sha256(data).hexdigest() != pin["sha256"]:
                     raise ValueError(f"invalid canonical metadata: {path}")
-                retained = stored(self.evidence_directory / "documents" / path, data)
+                if self.evidence_directory is not None:
+                    retained = stored(self.evidence_directory / "documents" / path, data)
+                else:
+                    retained = sources.get(pin["path"]) or resolved_content.pin(self.physical(pin["path"]))
             else:
-                data = resolved_content.read_bytes(self.root / path)
-                retained = dict(path=str(self.root / path), sha256=hashlib.sha256(data).hexdigest())
-                if "text" not in pin and retained["sha256"] != pin["sha256"]:
+                physical = self.physical(pin["path"])
+                data = physical.read_bytes()
+                retained = dict(path=str(physical), sha256=hashlib.sha256(data).hexdigest())
+                if retained["sha256"] != pin["sha256"]:
                     raise ValueError(f"selected media changed: {path}")
             if path in self.files and self.files[path][0] != data:
                 raise ValueError(f"selected input changed during observation: {path}")
@@ -125,9 +169,7 @@ class Snapshot:
         return copy.deepcopy(self.observations[key]["value"])
 
     def json(self, path):
-        logical(path)
-        if path not in self.documents:
-            self.accept(resolved_content.command("observe-document", "--assets", self.root, "--path", path))
+        self.read(path)
         return copy.deepcopy(self.documents[path])
 
     def dependency_hashes(self):
@@ -348,10 +390,12 @@ class Snapshot:
             raise ValueError(f"evidence entry was not captured: {entry}")
         signature = hashlib.sha256(original).hexdigest()
         source = stored(self.evidence_directory / "original" / f"{signature}.bin", original)
-        result = dict(version=1, entry=entry, files={path: pin for path, (_, pin) in sorted(self.files.items())},
-                    source=source, source_inputs=self.source_inputs)
+        result = dict(version=1, entry=entry, source=source, source_inputs=self.source_inputs)
         if original[:4] == b"ef1\0":
             result['effect_templates'] = effect_sources.members(original, self.effects(entry)['actors'])
+        result["files"] = {path: pin for path, (_, pin) in sorted(self.files.items())}
+        if self.media_pins:
+            result["media"] = self.media_pins.copy()
         return result
 
 

@@ -1,0 +1,7 @@
+{
+  "name": "echo-charm",
+  "version": "1.0.0",
+  "resonance": "0.7",
+  "title": "Echo Charm",
+  "description": "With the charm from Snow White equipped, each arte you pay for has a 20% chance to make your next arte free."
+}

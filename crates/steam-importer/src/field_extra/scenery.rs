@@ -1,6 +1,9 @@
 //! Script-selected scenery motions bind to the same native rig as its default clip.
 use super::*;
-use crate::{animation::Animation, model};
+use crate::{
+    animation::{Animation, Clips},
+    model,
+};
 use resonance_content::field::document::Scene;
 
 #[derive(Default)]
@@ -41,6 +44,7 @@ impl Scenery {
                 changed = true;
             }
         }
+        let mut clips = BTreeMap::new();
         for (&resource, name) in motions {
             let motion_key = name.to_ascii_lowercase();
             let Some(animation) = animations.get(&motion_key) else {
@@ -64,12 +68,11 @@ impl Scenery {
                 let motion = if let Some(path) = self.files.get(&key) {
                     path.clone()
                 } else {
-                    let path = format!(
-                        "{root}/animations/event-{resource:08x}-scenery-{}.glb",
-                        part.resource
-                    );
-                    let bytes = animation.bind_scenery(rig, skeleton)?.encode(skeleton)?;
-                    output::write(&library.join(&path), &bytes)?;
+                    let bank = clips.entry(part.resource).or_insert_with_key(|id| {
+                        Clips::new(format!("{root}/motions/scenery-{id}"))
+                    });
+                    let clip = animation.bind_scenery(rig, skeleton)?;
+                    let path = bank.push(&format!("event-{resource:08x}"), &clip, skeleton)?;
                     self.files.insert(key, path.clone());
                     path
                 };
@@ -82,6 +85,9 @@ impl Scenery {
                 self.added += 1;
             }
         }
+        for bank in clips.into_values() {
+            bank.write(library)?;
+        }
         if changed {
             output::json(&library.join(path), &scene)?;
         }
@@ -91,7 +97,7 @@ impl Scenery {
     pub fn report(self) {
         eprintln!("  Retained field motions: {} banks", self.retained);
         eprintln!(
-            "  Scenery event motions: {} bindings, {} shared GLBs",
+            "  Scenery event motions: {} bindings, {} shared clips",
             self.added,
             self.files.len()
         );

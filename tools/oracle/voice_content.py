@@ -97,16 +97,18 @@ def main():
             sound = snapshot.json(f"{key}/sound.jsonc")
             if sound["kind"] != "voice":
                 raise ValueError("recorded voice selection requires a Voice resource")
+            source = sound["source"]
+            selected = snapshot.media(source) if isinstance(source, str) else source
             for original, target in bindings.items():
                 if target != key:
                     continue
                 voice = int(original)
-                if not isinstance(sound["source"], str):
-                    silent[voice] = sound["source"]["silence"]
+                if "silence" in selected:
+                    silent[voice] = selected["silence"]
                     continue
                 if voice in available:
                     raise ValueError(f"duplicate recorded voice selection: {voice}")
-                available[voice] = sound["source"], group["sample_rate"] or sound["sample_rate"]
+                available[voice] = source, group.get("sample_rate") or sound.get("sample_rate")
     templates = {}
     for voice in (available if args.all else args.voice):
         if voice in silent:
@@ -122,7 +124,8 @@ def main():
         templates[voice] = (pcm, count, rate, hashlib.sha256(data).hexdigest())
     result = {"method": "PCM16 mono projection; normalized FFT registration at the original sample rate",
               "audio_device": False, "assets_modified": False,
-              "content": {path: pin for path, (_, pin) in snapshot.files.items()}, "declared_silence":silent, "source_inputs":snapshot.source_inputs,"recordings": []}
+              "content": {path: pin for path, (_, pin) in snapshot.files.items()},
+              "media": snapshot.bindings, "declared_silence":silent, "source_inputs":snapshot.source_inputs,"recordings": []}
     for path in args.recording:
         channels, rate = read_channels(path)
         pcm = channels.mean(axis=1)

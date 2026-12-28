@@ -217,10 +217,9 @@ fn publish_actions(
 /// owner's generated actions that disappeared or became references to spells.
 fn retired_actions(inputs: &Path, stage: &Path, id: u16, retired: &mut Vec<String>) -> Result<()> {
     let path = monsters::enemy_key(id)?.entry_path();
-    if !inputs.join(&path).try_exists()? {
+    let Some(previous) = authoring::optional_json::<Entry>(inputs, &path)? else {
         return Ok(());
-    }
-    let previous: Entry = authoring::read_json(inputs, &path)?;
+    };
     let prefix = format!("battle/artes/enemies/{}/", monsters::symbol(id));
     for key in previous
         .rules

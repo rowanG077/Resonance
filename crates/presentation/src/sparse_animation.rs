@@ -1,53 +1,8 @@
 //! Shared authored curves: loaded once, evaluated at the requested clip time.
 pub(crate) mod affine;
 use anyhow::{Context as ContextExt, Result, ensure};
-use bevy::{
-    asset::{AssetLoader, LoadContext, io::Reader},
-    prelude::*,
-};
-use resonance_content::animation::{FRAME_HZ, Motion, NamedMotion, Transform as PoseTransform};
-use std::sync::Arc;
-
-#[derive(Asset, TypePath, Debug)]
-pub(super) struct Clip(pub NamedMotion);
-
-impl Clip {
-    pub fn bind(
-        &self,
-        bones: &[String],
-        spec: &resonance_content::SceneClip,
-    ) -> Result<Arc<Motion>> {
-        self.0.bind_shared(bones, &spec.joints)
-    }
-}
-
-// Typed loads select this loader; leave `.glb` extension dispatch to Bevy's
-// scene loader so loading a model's #Scene0 never selects an animation clip.
-#[derive(Default, TypePath)]
-struct Loader;
-impl AssetLoader for Loader {
-    type Asset = Clip;
-    type Settings = ();
-    type Error = anyhow::Error;
-    async fn load(
-        &self,
-        reader: &mut dyn Reader,
-        _settings: &(),
-        _context: &mut LoadContext<'_>,
-    ) -> Result<Clip> {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await?;
-        Ok(Clip(NamedMotion::decode(&bytes)?))
-    }
-    fn extensions(&self) -> &[&str] {
-        &[]
-    }
-}
-
-pub(super) fn install(app: &mut App) {
-    affine::install(app);
-    app.init_asset::<Clip>().init_asset_loader::<Loader>();
-}
+use bevy::prelude::*;
+use resonance_content::animation::{FRAME_HZ, Motion, Transform as PoseTransform};
 
 /// Indexed model bindings retain separate transforms for body, outline and instances.
 #[derive(Default)]

@@ -4,7 +4,7 @@
     "ghost-wolf": {
       "file": "battle/artes/ghost-wolf/ghost-wolf.glb",
       "reference": {
-        "file": "battle/party/lloyd/default/animations/idle.glb",
+        "file": "battle/party/lloyd/default/motions#idle",
         "frame": 0.0
       }
     }
@@ -50,7 +50,7 @@
       [
         6,
         {
-          "voice": "audio/sounds/speech/english/btlstr/line-0094"
+          "voice": "audio/sounds/speech/btlstr/line-0094"
         }
       ],
       [
@@ -81,7 +81,7 @@
       [
         16,
         {
-          "effect": "battle/effects/ghost-wolf/launch"
+          "effect": "battle/effects/ghost-wolf/launch#main"
         }
       ],
       [
@@ -112,7 +112,7 @@
               "hitstun": 40,
               "cooldown": 255,
               "recoil": 0,
-              "effect": "battle/effects/ghost-wolf/impact"
+              "effect": "battle/effects/ghost-wolf/impact#main"
             }
           }
         }
@@ -132,7 +132,7 @@
       [
         26,
         {
-          "effect": "battle/effects/ghost-wolf/vapor"
+          "effect": "battle/effects/ghost-wolf/vapor#main"
         }
       ],
       [
@@ -208,7 +208,7 @@
               "hitstun": 32,
               "cooldown": 255,
               "recoil": 1,
-              "effect": "battle/effects/ghost-wolf/finisher"
+              "effect": "battle/effects/ghost-wolf/finisher#main"
             }
           }
         }

@@ -10,7 +10,7 @@ impl Snapshot {
 
     pub(super) fn with_shared_reader<T>(
         &mut self,
-        path: &str,
+        path: &StorageKey,
         operation: impl FnOnce(&mut Snapshot) -> Result<T>,
     ) -> Result<T> {
         let source = self.source.as_ref().unwrap().clone();
@@ -45,7 +45,7 @@ impl Snapshot {
         Ok(result)
     }
 
-    fn merge_reader_path(&mut self, path: &str, reader: &Snapshot, disk_bytes: u64) {
+    fn merge_reader_path(&mut self, path: &StorageKey, reader: &Snapshot, disk_bytes: u64) {
         self.captured.disk_bytes += disk_bytes;
         if let Some(bytes) = reader.captured.bytes.get(path) {
             self.captured.record(path, bytes.clone());
@@ -61,7 +61,7 @@ impl Snapshot {
         }
         self.captured
             .overrides
-            .record(path, reader.captured.overrides.get(path));
+            .record(path.as_str(), reader.captured.overrides.get(path.as_str()));
     }
 }
 
@@ -76,7 +76,10 @@ impl Capture {
             snapshot
                 .captured
                 .overrides
-                .include(&source.captured.overrides, |path| common.contains_key(path));
+                .include(&source.captured.overrides, |path| {
+                    common.bytes.contains_key(&StorageKey::from(path))
+                        || common.bindings.contains_key(path)
+                });
         }
         snapshot.source = Some(self.0.clone());
         snapshot
@@ -143,7 +146,10 @@ mod tests {
         let snapshot = capture.finish()?;
         assert_eq!(snapshot.captured.disk_bytes, 12);
         assert_eq!(snapshot.captured.bytes.len(), 2);
-        assert_eq!(snapshot.captured.bytes["first.bin"].as_ref(), b"before");
+        assert_eq!(
+            snapshot.captured.bytes[&StorageKey::from("first.bin")].as_ref(),
+            b"before"
+        );
         assert_eq!(library.snapshot().read("first.bin", 64)?.as_ref(), b"after");
         Ok(())
     }
@@ -226,8 +232,12 @@ mod tests {
         drop(first);
         drop(second);
         let snapshot = capture.finish()?;
-        assert!(snapshot.missing.contains("optional.bin"));
-        assert!(snapshot.streams.contains_key("stream.bin"));
+        assert!(snapshot.missing.contains(&StorageKey::from("optional.bin")));
+        assert!(
+            snapshot
+                .streams
+                .contains_key(&StorageKey::from("stream.bin"))
+        );
         assert_eq!(
             Library::open(dir.path(), &[])?
                 .snapshot()

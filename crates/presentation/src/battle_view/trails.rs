@@ -5,17 +5,41 @@ use crate::weapon_geometry::Vertices;
 use resonance_battle::WeaponSlot;
 use resonance_battle::{ActorId, Cue, ResourceId, WeaponFrame};
 use resonance_content::{
+    battle_effect::EffectImage,
     battle_model::TrailMaterial,
-    font::UiTexture,
     texture::{Filter, Sampler},
 };
 use resonance_events::effect::Blend;
 use std::collections::VecDeque;
 
+// Hardware wrapping and filtering must cross the page's own edges.
+// Clamped trails can share the sprite sheet.
+fn wrapped_page(
+    files: &resonance_content::prepared::Files,
+    image: &mut EffectImage,
+    sampler: &Sampler,
+) -> Result<Option<Image>> {
+    if sampler.wrap == [resonance_content::TextureWrap::Clamp; 2] {
+        return Ok(None);
+    }
+    let Some(region) = image.region.take() else {
+        return Ok(None);
+    };
+    let sheet = files.read(&image.path)?;
+    let page = resonance_asset_writer::texture::extract_page(&sheet, region)?;
+    crate::texture::decode(
+        &image.path,
+        &ImageLoaderSettings::default(),
+        bevy::image::CompressedImageFormats::NONE,
+        page,
+    )
+    .map(Some)
+}
+
 struct Ribbon {
     bones: Vec<u16>,
     material: TrailMaterial,
-    textures: Vec<Option<(Handle<Image>, UiTexture, Sampler)>>,
+    textures: Vec<Option<(Handle<Image>, EffectImage, Sampler)>>,
     draws: Vec<Draw>,
 }
 struct Draw {
@@ -32,7 +56,9 @@ pub(super) struct Trails {
 impl Trails {
     pub fn load(
         assets: Vec<RenderTrail>,
+        files: &resonance_content::prepared::Files,
         server: &AssetServer,
+        common: Option<&resonance_game::battle::encounter::Common>,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
         let mut ribbons = BTreeMap::new();
@@ -56,15 +82,13 @@ impl Trails {
                     .into_iter()
                     .map(|texture| {
                         texture
-                            .map(|(image, sampler)| -> Result<_> {
+                            .map(|(mut image, sampler)| -> Result<_> {
                                 image.validate()?;
                                 sampler.validate()?;
-                                let handle = server
-                                    .load_builder()
-                                    .with_settings(|s: &mut ImageLoaderSettings| {
-                                        s.sampler = ImageSampler::linear();
-                                    })
-                                    .load(image.path.clone());
+                                let handle = match wrapped_page(files, &mut image, &sampler)? {
+                                    Some(page) => server.add(page),
+                                    None => effects::load_sprite(server, common, &image),
+                                };
                                 Ok((handle, image, sampler))
                             })
                             .transpose()
@@ -152,6 +176,7 @@ impl Trails {
                     .unwrap()
                 });
                 let surface = assets.surfaces.add(TitleSurface {
+                    uv_regions: [texture.as_ref().and_then(|(_, page, _)| page.region), None],
                     blend: Some(if ribbon.material.additive {
                         Blend::Additive
                     } else {
@@ -220,7 +245,7 @@ impl Trails {
                     .get(variant)
                     .context("weapon trail material was not prepared")?
                     .as_ref()
-                    .map_or([1, 1], |(_, image, _)| [image.width, image.height]);
+                    .map_or([1, 1], |(_, image, _)| image.size);
                 let style = models
                     .get(&trail.resource)
                     .context("missing trail weapon model")?
@@ -947,6 +972,35 @@ mod tests {
     use super::*;
     use resonance_battle::{BattleResult, ModelMaterial, Side};
     use std::sync::Arc;
+
+    #[test]
+    fn only_wrapping_trails_need_a_standalone_page() -> Result<()> {
+        use resonance_content::{TextureWrap, prepared::Files};
+        let pixels: Vec<_> = (0..24).collect();
+        let sheet = resonance_asset_writer::ktx2::encode_rgba8(3, 2, &pixels)?;
+        let mut files = Files::new(Diagnostics::default());
+        let mut image = EffectImage {
+            path: "sheet.ktx2".into(),
+            size: [1, 2],
+            source: None,
+            region: Some([1, 0, 1, 2]),
+        };
+        files.insert(image.path.clone(), sheet.into());
+        let mut sampler = Sampler {
+            wrap: [TextureWrap::Clamp; 2],
+            ..default()
+        };
+        assert!(wrapped_page(&files, &mut image, &sampler)?.is_none());
+        sampler.wrap[1] = TextureWrap::Mirror;
+        let page = wrapped_page(&files, &mut image, &sampler)?.unwrap();
+        assert_eq!(
+            page.data.unwrap(),
+            [&pixels[4..8], &pixels[16..20]].concat()
+        );
+        assert_eq!(image.region, None);
+        assert!(wrapped_page(&files, &mut image, &sampler)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn weapon_ribbons_follow_equipment_hold_fade_and_omit_bad_art() -> Result<()> {

@@ -1,6 +1,7 @@
 //! The Steam archives retain a few actors in the same format as the disc wings.
 use crate::{dol, field_core, output, world_gpl, world_motion, world_texture};
 use anyhow::{Context, Result, ensure};
+use resonance_content::animation::Skeleton;
 use resonance_content::field::document::{Model, ModelKey};
 use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::FieldModelId;
@@ -45,21 +46,27 @@ pub(crate) fn convert_with_textures(
 
     // Several slots share the same motion, sometimes stored at different offsets.
     let bindings = world_gpl::animation_bindings(body)?;
-    let mut motions = BTreeMap::new();
+    let mut motions = BTreeMap::<_, String>::new();
+    let mut clips = output::Clips::new(format!("{base}/motions"));
     for index in 2..dol::u32(package, 0)? as usize {
         let Some(native) = field_core::optional_section(package, index)? else {
             continue;
         };
         let slot = 4 + index as u16 * 4;
-        let path = output::shared_path(&mut motions, native, |_| {
-            let path = crate::character_models::motion_path(base, slot, false);
-            let glb = world_motion::encode_bound(native, &mesh, &bindings)
+        let name = crate::character_models::motion_name(slot, false);
+        let path = if let Some(existing) = motions.get(native) {
+            clips.share(&name, existing)?
+        } else {
+            let mut skeleton = Skeleton::from_glb(&mesh)?;
+            let motion = world_motion::bind(native, &mut skeleton, &bindings)
                 .with_context(|| format!("{owner} motion slot {slot}"))?;
-            output::write(&library.join(&path), &glb)?;
-            Ok(path)
-        })?;
+            let path = clips.push(&name, &motion, &skeleton)?;
+            motions.insert(native, path.clone());
+            path
+        };
         part.clips.push(output::clip(path, slot, None));
     }
+    clips.write(library)?;
 
     let mut parts = vec![part];
     if let Some(outline) = field_core::optional_section(package, 1)? {

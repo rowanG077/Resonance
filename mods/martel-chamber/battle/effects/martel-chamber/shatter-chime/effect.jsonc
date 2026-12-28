@@ -100,7 +100,7 @@
       "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0" } }
     }
   },
-  "programs": [[
+  "programs": {"main": [
     {"kind": "spawn", "particle": "seal"},
     {"kind": "spawn", "particle": "focus", "at": 1},
     {"kind": "spawn", "particle": "star", "at": 6, "birth": {"offset": [-150, 43, 0], "velocity": [4, 2, 0]}},
@@ -141,7 +141,7 @@
     {"kind": "spawn", "particle": "splinter", "at": 52, "birth": {"offset": [53, 96, 164], "velocity": [1, 5, 4], "angles": [738, 954, 1314]}},
     {"kind": "spawn", "particle": "splinter", "at": 52, "birth": {"offset": [-172, 96, 0], "velocity": [-4, 5, 0], "angles": [779, 1007, 1387]}},
     {"kind": "spawn", "particle": "splinter", "at": 52, "birth": {"offset": [53, 96, -164], "velocity": [1, 5, -4], "angles": [820, 1060, 1460]}}
-  ]],
+  ]},
   "artwork": {
     "models": {
       "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/cluster.glb", "materials": [{"meshes": [0]}]}]},

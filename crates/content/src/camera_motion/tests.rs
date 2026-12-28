@@ -110,9 +110,8 @@ fn camera_mods_keep_captured_motion_and_follow_reordered_named_nodes() -> Result
     let root = tempfile::tempdir()?;
     let base = root.path().join("base");
     let modified = root.path().join("mod");
-    for p in [&base, &modified] {
-        std::fs::create_dir_all(p)?;
-    }
+    std::fs::create_dir_all(&base)?;
+    crate::library::init_mod(&modified)?;
     std::fs::write(
         base.join(DESCRIPTOR),
         serde_json::to_vec(&Descriptor {

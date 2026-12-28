@@ -164,6 +164,30 @@ fn cook_menu_text(
     menu_presentation::cook(source, output).context("Steam menu presentation")
 }
 
+fn cook_audio(
+    source: &source::Source,
+    output: &Path,
+    heading: &mut impl FnMut(&'static str),
+) -> Result<()> {
+    heading("music and speech recordings");
+    let (stream_effects, mut voices) =
+        audio_streams::cook(source, output).context("Steam stream audio")?;
+    heading("party battle speech");
+    battle_voices::cook(source, output, &mut voices).context("Steam party speech")?;
+    heading("enemy battle speech");
+    battle_voices::enemies(source, output, &mut voices).context("Steam enemy speech")?;
+    resonance_importer::output::json(
+        &output.join(resonance_content::field_audio::document::SPEECH),
+        &resonance_content::resources::NativeBindings::new(voices)?,
+    )
+    .context("Steam speech bindings")?;
+    heading("effect recordings and mappings");
+    audio_effects::cook(source, output, stream_effects).context("Steam effect audio")?;
+    heading("menu audio and mix settings");
+    audio_settings::cook(&source.executable, output).context("Steam audio settings")?;
+    Ok(())
+}
+
 fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     let start = Instant::now();
     let mut heading = crate::pass_logger(ALL_PASSES);
@@ -199,24 +223,13 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     field_actors::cook(source, output, &mut models, &fields).context("Steam field actors")?;
     heading("figurine previews");
     figurines::models(source, output, &models.resources).context("Steam figurine previews")?;
-    heading("music and speech recordings");
-    let (stream_effects, mut voices) =
-        audio_streams::cook(source, output).context("Steam stream audio")?;
-    heading("party battle speech");
-    battle_voices::cook(source, output, &mut voices).context("Steam party speech")?;
-    heading("enemy battle speech");
-    battle_voices::enemies(source, output, &mut voices).context("Steam enemy speech")?;
-    audio_streams::publish_voices(output, voices).context("Steam speech bindings")?;
-    heading("effect recordings and mappings");
-    audio_effects::cook(source, output, stream_effects).context("Steam effect audio")?;
-    heading("menu audio and mix settings");
-    audio_settings::cook(&source.executable, output).context("Steam audio settings")?;
+    cook_audio(source, output, &mut heading)?;
     heading("boot logos and title artwork");
     startup::cook(source, output).context("Steam startup artwork")?;
     heading("skit catalogue and scenarios");
-    let portraits = skits::cook(source, output).context("Steam skit catalogue")?;
+    skits::cook(source, output).context("Steam skit catalogue")?;
     heading("skit portrait images and tracks");
-    skit_portraits::cook(source, output, &portraits).context("Steam skit portraits")?;
+    skit_portraits::cook(source, output).context("Steam skit portraits")?;
     heading("movies and subtitles");
     movies::cook(source, output, &font).context("Steam movies")?;
     heading("ending artwork and credits");

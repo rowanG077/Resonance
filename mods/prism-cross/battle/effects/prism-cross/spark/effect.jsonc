@@ -15,7 +15,7 @@
       "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0", "dual": true } }
     }
   },
-  "programs": [[
+  "programs": {"main": [
     { "kind": "spawn", "particle": "glint", "birth": { "size": [34, 34, 0], "lifetime": 6 } },
     { "kind": "spawn", "particle": "glint", "birth": { "velocity": [-4, 2, 0] } },
     { "kind": "spawn", "particle": "glint", "birth": { "velocity": [4, -2, 0] } },
@@ -25,15 +25,15 @@
     { "kind": "spawn", "particle": "glint", "at": 3, "birth": { "velocity": [0, -3, 0] } },
     { "kind": "spawn", "particle": "glint", "at": 3, "birth": { "velocity": [3, 0, 0] } },
     { "kind": "spawn", "particle": "glint", "at": 3, "birth": { "velocity": [-3, 0, 0] } }
-  ]],
+  ]},
   "artwork": {
     "textures": {
       "bank-0": [{
-        "images": [{ "image": "battle/effects/techniques/textures/atlas-0-23.ktx2", "size": [32, 32] }],
+        "images": [{ "image": "battle/effects/techniques/sprites#glint", "size": [32, 32] }],
         "sampler": { "wrap": ["clamp", "clamp"] }
       }, {
         // The glint stores brightness in RGB. Use opaque alpha for additive blending.
-        "images": [{ "image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [32, 32] }],
+        "images": [{ "image": "battle/effects/common/sprites#opaque", "size": [32, 32] }],
         "sampler": { "wrap": ["clamp", "clamp"] }
       }]
     }

@@ -49,6 +49,24 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
             TextureFormat::Rgba8Unorm,
             RenderAssetUsages::default(),
         ));
+    // Sample the corner of one opaque mask surrounded by transparent pages.
+    // Every bilinear tap must stay inside the selected texel.
+    let mut pixels = vec![0; 4 * 3 * 4];
+    pixels[(4 + 2) * 4 + 3] = 255;
+    let sheet = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new(
+            Extent3d {
+                width: 4,
+                height: 3,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            pixels,
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::default(),
+        ));
     let shader = app
         .world_mut()
         .resource_mut::<Assets<Shader>>()
@@ -148,16 +166,18 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                     ..default()
                 })
         };
-        for (masked, depth_test, reversed) in [
-            (false, true, false),
-            (false, true, true),
-            (true, true, true),
-            (true, false, false),
+        for (mask, mask_region, depth_test, reversed) in [
+            (None, None, true, false),
+            (None, None, true, true),
+            (Some(&sheet), Some([2, 1, 1, 1]), true, true),
+            (Some(&white), None, false, false),
         ] {
+            let masked = mask.is_some();
             app.world_mut()
                 .entity_mut(entity)
                 .insert(super::super::SceneSample {
-                    mask: masked.then(|| white.clone()),
+                    mask: mask.cloned(),
+                    mask_region,
                     depth_test,
                     tint: Vec4::new(0., 0., 0., 1.),
                     ..default()
@@ -189,7 +209,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                                 .extend(1.)
                                 .to_array(),
                             normal: [0.; 4],
-                            uv: [0.5; 4],
+                            uv: [0., 1., 0., 1.],
                             color: [1.; 4],
                         }),
                 );
@@ -211,6 +231,7 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                         && frame.frame.draws.iter().any(|draw| draw.geometry.is_some() == masked)
                         && cache.get_render_pipeline(depth_pipeline).is_some()
                         && images.get(&white).is_some()
+                        && images.get(&sheet).is_some()
                         && images.get(&output).is_some()
                         && frame
                             .frame

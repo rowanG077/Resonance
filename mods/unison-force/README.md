@@ -1,7 +1,7 @@
 # Unison Force
 
 Enable this directory with `--mod mods/unison-force` or copy it into a numbered regular
-folder under `local/mods`. Its item is sold by **Marble S**.
+folder under `local/mods`. Its item is sold by **Marble's**.
 
 Fills the Unison gauge during battle after the story unlocks Unison Attacks.
 Using it earlier consumes the item and leaves the gauge unchanged.

@@ -16,7 +16,7 @@ pub(crate) use appearance::{npc_appearance, party_appearance};
 pub(super) use material::Materials;
 pub(super) use mesh::Mesh;
 pub(super) use skeleton::Node;
-pub(crate) use write::{cook, cook_on_rig, face_textures};
+pub(crate) use write::{cook, cook_on_rig, cook_with_textures, face_textures};
 
 #[derive(PartialEq)]
 pub struct Rig {

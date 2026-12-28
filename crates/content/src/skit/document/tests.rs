@@ -48,9 +48,9 @@ fn skit_availability_uses_names_and_omits_unconditional_defaults() -> Result<()>
 #[test]
 fn skit_speed_preserves_native_integer_timing_for_every_supported_source_rate() -> Result<()> {
     let media: Media = serde_json::from_str(r#"{"speed":1.000875}"#)?;
-    for source_rate in 8000..=96000 {
+    for source_rate in crate::field_audio::VOICE_RATES {
         let native = (u64::from(source_rate) * 32028 / 32000) as u32;
-        if native <= 96000 {
+        if crate::field_audio::VOICE_RATES.contains(&native) {
             assert_eq!(media.playback_rate(source_rate)?, native, "{source_rate}");
         } else {
             assert!(media.playback_rate(source_rate).is_err());
@@ -89,8 +89,7 @@ fn skit_media_defaults_to_source_speed_and_rejects_invalid_selection() -> Result
     json(
         &unrelated_portrait.entry_path(),
         &serde_json::json!({
-            "kind":"states","size":[16,16],"initial":"resting",
-            "states":{"resting":"absent/unrelated.ktx2"}
+            "images":[{"name":"base","image":"absent/unrelated.ktx2","size":[16,16]}]
         }),
     )?;
     json(
@@ -151,12 +150,14 @@ fn skit_media_defaults_to_source_speed_and_rejects_invalid_selection() -> Result
     }
     let sounds = library.catalogue::<crate::sound::Definition>()?;
     let mut invalid = BTreeSet::from([crate::sound::Key::new("audio/sounds/absent")?]);
-    assert!(resolve_voices(&invalid, sounds, &mut |_, _| Ok(None)).is_err());
+    assert!(resolve_voices(&invalid, sounds, &mut library.snapshot()).is_err());
     invalid.clear();
     assert!(
-        resolve_voices(&invalid, sounds, &mut |_, _| panic!(
-            "empty selection reads nothing"
-        ))?
+        resolve_voices(
+            &invalid,
+            sounds,
+            crate::media::plain(|_| panic!("empty selection reads nothing"))
+        )?
         .is_empty()
     );
     for speed in [0.0, -1.0, f64::NAN, f64::INFINITY, 0.001, 1000.0] {

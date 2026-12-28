@@ -23,15 +23,29 @@ use bevy::{
 use resonance_battle::{BattleFrame, ParticleFrame, ResourceId};
 use resonance_content::{
     TextureBinding, TextureWrap,
-    battle_effect::EffectTexture as Texture,
+    battle_effect::{EffectImage, EffectTexture as Texture},
     battle_effect::{
         declaration::Declaration,
         visual::{ModelVisual, ParticleTexture},
     },
     diagnostics::Diagnostics,
 };
-use resonance_game::battle::encounter::{ModelAccessory, RenderEffect};
+use resonance_game::battle::encounter::{Common, ModelAccessory, RenderEffect};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) fn load_sprite(
+    server: &AssetServer,
+    common: Option<&Common>,
+    page: &EffectImage,
+) -> Handle<Image> {
+    let path = common.map_or(page.path.as_str(), |battle| battle.sprite_path(page));
+    server
+        .load_builder()
+        .with_settings(|settings: &mut ImageLoaderSettings| {
+            settings.sampler = ImageSampler::linear();
+        })
+        .load(crate::texture::model_path(path))
+}
 
 struct LoadedTexture {
     spec: Texture,
@@ -41,7 +55,7 @@ impl LoadedTexture {
     fn load(
         spec: Texture,
         pages: impl IntoIterator<Item = usize>,
-        load_image: &mut impl FnMut(&str) -> Result<Handle<Image>>,
+        load_image: &mut impl FnMut(&EffectImage) -> Result<Handle<Image>>,
     ) -> Result<Self> {
         let images = pages
             .into_iter()
@@ -50,7 +64,7 @@ impl LoadedTexture {
                     .images
                     .get(page)
                     .context("particle texture page missing")?;
-                Ok((page, load_image(&image.path)?))
+                Ok((page, load_image(image)?))
             })
             .collect::<Result<_>>()?;
         Ok(Self { spec, images })
@@ -150,7 +164,7 @@ impl Bank {
                         color,
                         alpha,
                     }),
-                    [page.width, page.height],
+                    page.size,
                 )
             }
         };
@@ -251,15 +265,11 @@ impl Effects {
         banks: Vec<RenderEffect>,
         wings: Option<&ModelAccessory>,
         server: &AssetServer,
+        common: Option<&Common>,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
-        Self::load_with(banks, wings, diagnostics, |path| {
-            Ok(server
-                .load_builder()
-                .with_settings(|settings: &mut ImageLoaderSettings| {
-                    settings.sampler = ImageSampler::linear();
-                })
-                .load(path.to_owned()))
+        Self::load_with(banks, wings, diagnostics, |page| {
+            Ok(load_sprite(server, common, page))
         })
     }
 
@@ -267,8 +277,22 @@ impl Effects {
         banks: Vec<RenderEffect>,
         wings: Option<&ModelAccessory>,
         diagnostics: Diagnostics,
-        mut load_image: impl FnMut(&str) -> Result<Handle<Image>>,
+        mut load_image: impl FnMut(&EffectImage) -> Result<Handle<Image>>,
     ) -> Result<Self> {
+        // Each layer owns its sheets. All selected pages on a sheet share an upload.
+        let mut images = BTreeMap::<resonance_content::media::StorageKey, Handle<Image>>::new();
+        let mut load_image = |page: &EffectImage| {
+            let key = page
+                .source
+                .clone()
+                .unwrap_or_else(|| page.path.as_str().into());
+            if let Some(image) = images.get(&key) {
+                return Ok(image.clone());
+            }
+            let image = load_image(page)?;
+            images.insert(key, image.clone());
+            Ok(image)
+        };
         let mut prepared = BTreeMap::new();
         for bank in banks {
             if !bank
@@ -434,6 +458,8 @@ impl Effects {
             return Ok(());
         }
         self.prepare_bindings(surfaces, images, sampled, resident, false)?;
+        // Scene distortion samples its mask directly, outside the material list.
+        report.images.extend(self.images().map(Handle::id));
         self.mesh = mesh.clone();
         if let Some((_, surface)) = self.materials.first_key_value() {
             // Shadows and wing sparkles have fixed slots; particles grow after them.
@@ -483,8 +509,7 @@ impl Effects {
             }
         }
         for key in keys {
-            let (color, alpha) = self.sources(key);
-            let binding_key = resident::Key::new(key, color.as_ref(), alpha.as_ref());
+            let binding_key = self.binding_key(key);
             if let Some(surface) = resident.and_then(|resident| resident.get(&binding_key, warming))
             {
                 self.materials.insert(key, surface);
@@ -521,31 +546,36 @@ impl Effects {
                 .atlas
                 .and_then(|atlas| atlas.alpha)
                 .and_then(|page| texture(1, page, images, sampled));
-            let recipe = particle_surface(key, color, alpha);
+            let mut recipe = particle_surface(key, color, alpha);
+            recipe.uv_regions = binding_key.regions;
             let surface = surfaces.add(recipe);
             self.materials.insert(key, surface);
         }
         Ok(())
     }
 
-    fn sources(&self, key: MaterialKey) -> (Option<Handle<Image>>, Option<Handle<Image>>) {
+    fn binding_key(&self, key: MaterialKey) -> resident::Key {
         let Some(atlas) = key.atlas else {
-            return (None, None);
+            return resident::Key::new(key, None, None);
         };
         let textures = &self.banks[&atlas.resource].textures[&atlas.slot];
-        (
-            Some(textures[0].images[&atlas.color].clone()),
-            atlas.alpha.map(|page| textures[1].images[&page].clone()),
-        )
+        let mut binding = resident::Key::new(
+            key,
+            Some(&textures[0].images[&atlas.color]),
+            atlas.alpha.map(|page| &textures[1].images[&page]),
+        );
+        binding.regions = [
+            textures[0].spec.images[atlas.color].region,
+            atlas
+                .alpha
+                .and_then(|page| textures[1].spec.images[page].region),
+        ];
+        binding
     }
 
     pub(super) fn retain_bindings(&self, resident: &mut resident::ResidentBindings) {
         for (&key, surface) in &self.materials {
-            let (color, alpha) = self.sources(key);
-            resident.retain(
-                resident::Key::new(key, color.as_ref(), alpha.as_ref()),
-                surface.clone(),
-            );
+            resident.retain(self.binding_key(key), surface.clone());
         }
     }
 
@@ -681,6 +711,7 @@ impl Effects {
                     commands.entity(self.draws[count].entity).insert((
                         crate::native::SceneSample {
                             mask: Some(bank.textures[&atlas.slot][1].images[&alpha].clone()),
+                            mask_region: bank.textures[&atlas.slot][1].spec.images[alpha].region,
                             depth_test: declaration.particle_visual()?.depth_test,
                             ..default()
                         },
@@ -918,8 +949,7 @@ fn select_declaration(
                     validate_texture(alpha)?;
                     let alpha_page = alpha.palette_image(set, pair[1])?;
                     ensure!(
-                        color.images[page].width == alpha.images[alpha_page].width
-                            && color.images[page].height == alpha.images[alpha_page].height,
+                        color.images[page].size == alpha.images[alpha_page].size,
                         "particle color and alpha atlas dimensions differ"
                     );
                     selected_pages
@@ -1018,8 +1048,8 @@ fn material_keys(resource: ResourceId, bank: &Bank) -> Result<BTreeSet<MaterialK
 mod tests {
     use super::*;
     use resonance_content::{
+        battle_effect::EffectImage,
         battle_effect::visual::{ParticleShape, ParticleVisual},
-        font::UiTexture,
         texture::{Filter, Sampler, TextureLod},
     };
 
@@ -1080,6 +1110,7 @@ mod tests {
                 vec![bank],
                 None,
                 app.world().resource(),
+                None,
                 Diagnostics::default(),
             )
         };
@@ -1096,14 +1127,8 @@ mod tests {
         world.flush();
         startup.retain_bindings(&mut resident);
         for &key in startup.materials.keys() {
-            let (color, alpha) = startup.sources(key);
             assert!(
-                resident
-                    .get(
-                        &resident::Key::new(key, color.as_ref(), alpha.as_ref()),
-                        false
-                    )
-                    .is_none(),
+                resident.get(&startup.binding_key(key), false).is_none(),
                 "encounters cannot reuse bindings before the startup GPU fence"
             );
         }
@@ -1147,6 +1172,70 @@ mod tests {
         encounter.despawn(&mut world.commands());
         world.flush();
         assert!(bindings.values().all(|handle| surfaces.contains(handle)));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_sheet_preserves_independent_color_and_mask_pages() -> Result<()> {
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        let mut images = Assets::<Image>::default();
+        let sheet = images.add(Image::new(
+            Extent3d {
+                width: 3,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            (0..24).collect(),
+            TextureFormat::Rgba8Unorm,
+            default(),
+        ));
+        let mut sampled = SampledImages::default();
+        let mut resident = resident::ResidentBindings::default();
+        let mut surfaces = Assets::<TitleSurface>::default();
+        for id in [7, 77, 78] {
+            let mut input = mixed_bank();
+            input.resource = ResourceId(id);
+            input.members = BTreeSet::from([2]);
+            std::sync::Arc::make_mut(&mut input.source).actors[2] = masked_particle();
+            let mut pages = texture(true, 2);
+            for (x, page) in [1, 2].into_iter().zip(&mut pages.images) {
+                page.path = format!("sparks#page-{x}");
+                page.source = Some("_packed/sheet.ktx2".into());
+                page.region = Some([x, 0, 1, 2]);
+            }
+            if id == 78 {
+                // Same source and render state, different page selection.
+                pages.images.swap(0, 1);
+            }
+            input.textures.insert(0, vec![pages.clone(), pages]);
+            let mut loads = 0;
+            let mut effects =
+                Effects::load_with(vec![input], None, Diagnostics::new(true), |_| {
+                    loads += 1;
+                    Ok(sheet.clone())
+                })?;
+            assert_eq!(loads, 1);
+            effects.prepare_startup(&mut surfaces, &mut images, &mut sampled, &resident)?;
+            let pages = &effects.banks[&ResourceId(id)].textures[&0];
+            assert_eq!(pages[0].images[&0], sheet);
+            assert_eq!(pages[1].images[&1], sheet);
+            for (key, handle) in &effects.materials {
+                if let Some(atlas) = key.atlas {
+                    let recipe = surfaces.get(handle).unwrap();
+                    assert_eq!(recipe.color, recipe.multiply);
+                    assert_eq!(
+                        recipe.uv_regions,
+                        [
+                            pages[0].spec.images[atlas.color].region,
+                            pages[1].spec.images[atlas.alpha.unwrap()].region,
+                        ]
+                    );
+                }
+            }
+            effects.retain_bindings(&mut resident);
+        }
+        assert!(resident.textured_hits() > 0);
         Ok(())
     }
 
@@ -1209,6 +1298,7 @@ mod tests {
             vec![mixed_bank()],
             None,
             app.world().resource(),
+            None,
             diagnostics.clone(),
         )
         .unwrap();
@@ -1235,6 +1325,7 @@ mod tests {
             vec![mixed_bank()],
             None,
             app.world().resource(),
+            None,
             diagnostics.clone(),
         );
         assert!(format!("{:#}", result.err().unwrap()).contains("unsupported drawing geometry"));
@@ -1395,10 +1486,11 @@ mod tests {
                 lod: TextureLod::default(),
             },
             images: (0..pages)
-                .map(|i| UiTexture {
+                .map(|i| EffectImage {
                     path: format!("page-{i}.ktx2"),
-                    width: 512,
-                    height: 512,
+                    size: [512; 2],
+                    source: None,
+                    region: None,
                 })
                 .collect(),
         }

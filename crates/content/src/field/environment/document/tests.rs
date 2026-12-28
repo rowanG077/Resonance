@@ -87,6 +87,7 @@ fn atmosphere_uses_shared_mod_values_resolved_when_the_library_opens() -> Result
     use std::fs;
     let base = tempfile::tempdir()?;
     let modification = tempfile::tempdir()?;
+    crate::library::init_mod(modification.path())?;
     fs::write(
         base.path().join(crate::library::DESCRIPTOR),
         serde_json::to_vec(&Descriptor {

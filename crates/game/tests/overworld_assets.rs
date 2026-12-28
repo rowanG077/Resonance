@@ -116,30 +116,27 @@ fn world_package(root: &Path) -> Result<Package> {
 #[test]
 #[ignore = "requires Steam assets in local/steam-assets or RESONANCE_ASSETS"]
 fn original_worlds_prepare_every_base_and_alternate_tile() -> Result<()> {
-    let root = root();
-    let package = world_package(&root)?;
+    let library = Library::open(&root(), &[])?;
+    let (definition, package) = document::capture(&mut library.snapshot(), &|| false)?;
+    // Every authored tile slot remains independently replaceable. Prepared
+    // materials can then share a GPU texture across tiles and story variants.
+    let mut names = std::collections::BTreeSet::new();
+    for path in definition.continents.values() {
+        for tile in &library.document::<document::Continent>(path)?.terrain {
+            for path in std::iter::once(&tile.base).chain(&tile.alternate) {
+                let terrain = library.document::<document::Terrain>(path)?;
+                for image in terrain.parts.iter().flat_map(|part| &part.textures) {
+                    ensure!(names.insert(image), "terrain {path} reuses member {image}");
+                }
+            }
+        }
+    }
     let collision = &package.movement.collision;
     collision.validate()?;
     let mut variants = 0;
     for world in &package.worlds {
         let mut tiles = Vec::new();
         for tile in world {
-            if let Some(alternate) = &tile.alternate {
-                let base_images: std::collections::BTreeSet<_> = tile
-                    .base
-                    .parts
-                    .iter()
-                    .flat_map(|part| &part.textures)
-                    .collect();
-                for image in alternate.parts.iter().flat_map(|part| &part.textures) {
-                    ensure!(
-                        !base_images.contains(image),
-                        "terrain ({}, {}) shares {image} between base and alternate",
-                        tile.column,
-                        tile.row
-                    );
-                }
-            }
             for (variant, asset) in std::iter::once(&tile.base)
                 .chain(&tile.alternate)
                 .enumerate()

@@ -390,6 +390,26 @@ fn cooked_gameplay_definitions_initialize_and_save_party() -> Result<()> {
 #[test]
 #[ignore = "requires RESONANCE_TEST_LIBRARY pointing to the cooked Steam library"]
 fn cooked_audio_recordings_load_through_shared_players() -> Result<()> {
+    let root = PathBuf::from(
+        std::env::var_os("RESONANCE_TEST_LIBRARY").context("set RESONANCE_TEST_LIBRARY")?,
+    );
+    check_audio(cooked_library()?, &root)
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_STEAM and temporary space for both audio languages"]
+fn steam_audio_languages_share_one_voice_catalogue() -> Result<()> {
+    let source = english_source()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("audio-library");
+    resonance_importer::cook_library(&source.root, &root, |stage| {
+        resonance_importer::descriptor::cook(stage)?;
+        cook_audio(source, stage, &mut pass_logger(5))
+    })?;
+    check_audio(&Library::open(&root, &[])?, &root)
+}
+
+fn check_audio(library: &Library, root: &Path) -> Result<()> {
     use resonance_content::{
         battle_voice::Sound,
         field_audio::{document, mix::Mix, speech},
@@ -402,7 +422,6 @@ fn cooked_audio_recordings_load_through_shared_players() -> Result<()> {
         bindings.iter().map(|(_, key)| key).collect()
     }
 
-    let library = cooked_library()?;
     let mut snapshot = library.snapshot();
     let mix = Mix::read(&mut snapshot)?;
     mix.validate()?;
@@ -421,37 +440,38 @@ fn cooked_audio_recordings_load_through_shared_players() -> Result<()> {
         }
     }
     assert!(looping > 0);
-    let mut speech_count = 0;
-    let sounds = library.catalogue::<sound::Definition>()?;
-    for language in ["english", "japanese"] {
-        let mappings = library.document::<NativeBindings<sound::Definition>>(&format!(
-            "audio/speech/{language}/bindings.jsonc"
-        ))?;
-        assert!(mappings.iter().count() > 10000);
-        mappings.target(0)?;
-        // Native row 179 is also the shared theft selector. Arch Wind's
-        // recording is itself at the shared Sephie selector, row 1308.
-        let Some(Sound::Stream(authored)) = battle_voices::sound(179)? else {
-            anyhow::bail!("missing authored battle stream")
-        };
-        for (selector, row) in [
-            (BattleStream::ColetteStealSuccess.raw(), 132),
-            (authored, 179),
-            (BattleStream::SephieSummon.raw(), 955),
-            (BattleStream::ArchWindZelos.raw(), 1308),
-        ] {
-            assert_eq!(
-                mappings.target(u32::from(selector))?.as_str(),
-                format!("audio/sounds/speech/{language}/btlstr/line-{row:04}")
-            );
-        }
+    let mappings = &bindings.voices;
+    let speech_count = mappings.iter().count();
+    assert!(mappings.iter().count() > 10000);
+    mappings.target(0)?;
+    // Native row 179 is also the shared theft selector. Arch Wind's
+    // recording is itself at the shared Sephie selector, row 1308.
+    let Some(Sound::Stream(authored)) = battle_voices::sound(179)? else {
+        anyhow::bail!("missing authored battle stream")
+    };
+    for (selector, row) in [
+        (BattleStream::ColetteStealSuccess.raw(), 132),
+        (authored, 179),
+        (BattleStream::SephieSummon.raw(), 955),
+        (BattleStream::ArchWindZelos.raw(), 1308),
+    ] {
+        assert_eq!(
+            mappings.target(u32::from(selector))?.as_str(),
+            format!("audio/sounds/speech/btlstr/line-{row:04}")
+        );
+    }
+    let japanese = Library::open_with_languages(root, &[], "english", "japanese")?;
+    assert_eq!(japanese.audio_language(), "japanese");
+    for library in [library, &japanese] {
+        let sounds = library.catalogue::<sound::Definition>()?;
         for key in recording_keys(mappings) {
             let (source, _) = sounds.get(key)?.voice().context("expected a voice")?;
-            match source {
+            // Each snapshot pins its opened streams. Release each voice after reading it.
+            let mut voice = library.snapshot();
+            match source.resolve(&mut voice)? {
                 speech::Source::Wave(path) => {
-                    // Each snapshot pins its opened streams. Release each voice after reading it.
                     let recording = resonance_audio::recording::Prepared::from_source(
-                        library.snapshot().open_stream(path)?,
+                        voice.open_stream(&path)?,
                     )?;
                     assert!(recording.frames() > 0);
                 }
@@ -460,8 +480,8 @@ fn cooked_audio_recordings_load_through_shared_players() -> Result<()> {
                 }
             }
         }
-        speech_count += mappings.iter().count();
     }
+    let sounds = library.catalogue::<sound::Definition>()?;
     let count = bindings.sounds.iter().count();
     let mut cache = resonance_audio::package::SampleCache::default();
     let mut prepare = |key: &sound::Key| {
@@ -604,7 +624,7 @@ fn enemy_portrait_is_cooked_without_a_particle_reference() -> Result<()> {
             != Some(14)
     }));
     let icon = &effects.artwork.context("missing enemy artwork")?.textures[&14][0].images[0];
-    assert_eq!([icon.width, icon.height], [32, 32]);
+    assert_eq!(icon.size, [32, 32]);
     let bytes = resonance_importer::authoring::read_document(output.path(), &icon.path)?;
     assert_eq!(
         resonance_asset_writer::texture::dimensions(&bytes)?,

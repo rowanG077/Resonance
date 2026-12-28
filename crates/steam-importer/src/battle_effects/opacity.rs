@@ -58,11 +58,14 @@ mod tests {
             visual.scene_sample = None;
         }
         let texture = EffectTexture {
-            images: vec![UiTexture {
-                path: "mask.ktx2".into(),
-                width: 4,
-                height: 4,
-            }],
+            images: vec![
+                UiTexture {
+                    path: "mask.ktx2".into(),
+                    width: 4,
+                    height: 4,
+                }
+                .into(),
+            ],
             sampler: Default::default(),
             palette_sets: vec![vec![None; 256], vec![Some(0); 256]],
         };

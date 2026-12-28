@@ -66,6 +66,21 @@ impl Drop for Device {
     }
 }
 pub(super) fn install(app: &mut App, silent: bool) -> Result<()> {
+    app.insert_non_send(open_device(silent)?);
+    app.add_systems(Last, (update, super::movie::pacing::update).chain());
+    Ok(())
+}
+
+/// Standalone previews use the mixer directly, without movie pacing.
+pub(super) fn install_preview(app: &mut App) -> Result<Control> {
+    let device = open_device(false)?;
+    let control = device.control.clone();
+    app.insert_non_send(device);
+    app.add_systems(Last, update);
+    Ok(control)
+}
+
+fn open_device(silent: bool) -> Result<Device> {
     info!("Opening default audio output; silent={silent}");
     let device = resonance_audio_device::Device::default_output()
         .context("selecting default audio device")?;
@@ -87,7 +102,7 @@ pub(super) fn install(app: &mut App, silent: bool) -> Result<()> {
         .start(output.clone(), silent)
         .with_context(|| format!("starting audio stream {:?}", device.description))?;
     info!("Audio output: {:?}; silent={silent}", device.description);
-    app.insert_non_send(Device {
+    Ok(Device {
         stream: Some(stream),
         clocked_sink: None,
         worker: Some(worker),
@@ -100,9 +115,7 @@ pub(super) fn install(app: &mut App, silent: bool) -> Result<()> {
         control,
         output,
         report: Instant::now(),
-    });
-    app.add_systems(Last, (update, super::movie::pacing::update).chain());
-    Ok(())
+    })
 }
 
 /// Consume the real mixer output at wall-clock cadence without opening a host

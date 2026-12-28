@@ -1,8 +1,7 @@
-//! Skit resource keys and portrait bindings.
+//! Skit resource keys and native bindings.
 use anyhow::{Context, Result};
 use resonance_content::{resources::NativeBindings, skit::document};
-use std::collections::{BTreeMap, BTreeSet};
-use symphonia_script::{NativeCall, scenario};
+use std::collections::BTreeMap;
 
 pub(crate) fn skit_name(id: u16) -> Option<&'static str> {
     symphonia_constants::SkitId::try_from(id)
@@ -30,55 +29,4 @@ pub fn bindings(
         }
     }
     NativeBindings::new(mappings)
-}
-
-#[derive(Default)]
-pub struct PortraitRequests {
-    pub timelines: BTreeSet<u16>,
-    pub first_creation: Option<u16>,
-}
-
-pub fn collect_portrait_requests(
-    requests: &mut BTreeMap<u32, PortraitRequests>,
-    analysis: &scenario::Analysis,
-    messages: &[symphonia_script::message::Message],
-) -> Result<()> {
-    let [creates, properties] = scenario::calls::skit_calls(
-        analysis,
-        messages,
-        [NativeCall::CreatePortrait, NativeCall::SetActorProperty],
-    )?;
-    let unknown_actor = creates.values().any(|args| args[0].is_none());
-    let mut actors = BTreeMap::<i32, BTreeSet<Option<u32>>>::new();
-    for args in creates.values() {
-        let resource = args[1].map(|v| v as u32).filter(|v| v >> 16 == 13);
-        if let Some(actor) = args[0] {
-            actors.entry(actor).or_default().insert(resource);
-        }
-        if let Some(resource) = resource
-            && let Some(timeline) = args[12].map(|v| v as u32).filter(|v| v >> 16 == 13)
-        {
-            let request = requests.entry(resource).or_default();
-            request.timelines.insert(timeline as u16);
-            request.first_creation.get_or_insert(timeline as u16);
-        }
-    }
-    for args in properties.values() {
-        if unknown_actor || args[1] != Some(63) {
-            continue;
-        }
-        if let (Some(owners), Some(timeline)) = (
-            args[0].and_then(|id| actors.get(&id)),
-            args[2].map(|v| v as u32).filter(|v| v >> 16 == 13),
-        ) && owners.len() == 1
-            && let Some(&Some(owner)) = owners.first()
-        {
-            requests
-                .entry(owner)
-                .or_default()
-                .timelines
-                .insert(timeline as u16);
-        }
-    }
-    Ok(())
 }

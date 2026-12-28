@@ -61,7 +61,7 @@ impl AssetReader for Textures {
         self.reader.read(path).await
     }
     async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
-        if path.extension().is_some_and(|ext| ext == "ktx2") {
+        if is_texture(&path.to_string_lossy()) {
             static META: LazyLock<Vec<u8>> = LazyLock::new(|| {
                 Loader(CompressedImageFormats::NONE)
                     .default_meta()
@@ -96,6 +96,17 @@ pub(super) fn decoded_files(app: &mut App, root: impl AsRef<Path>) {
     );
 }
 
+/// Keep independent handles when two members currently share one image.
+/// A literal path prevents Bevy from treating '#' as a subasset label.
+pub(super) fn model_path(name: &str) -> bevy::asset::AssetPath<'static> {
+    std::path::PathBuf::from(name).into()
+}
+
+// Named images can be whole textures or sheets. Renderers handle page UVs.
+fn is_texture(path: &str) -> bool {
+    path.ends_with(".ktx2") || path.contains('#')
+}
+
 pub(super) fn decode(
     path: &str,
     settings: &ImageLoaderSettings,
@@ -103,7 +114,7 @@ pub(super) fn decode(
     bytes: Vec<u8>,
 ) -> Result<Image> {
     use resonance_asset_writer::{gpu, ktx2::Format};
-    ensure!(path.ends_with(".ktx2"), "textures must use KTX2: {path}");
+    ensure!(is_texture(path), "textures must use KTX2: {path}");
     let format = gpu::upload_format(&bytes, formats.contains(CompressedImageFormats::BC))?;
     let srgb = matches!(format, Format::BC7_SRGB_BLOCK | Format::R8G8B8A8_SRGB);
     let bytes = if matches!(format, Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB)

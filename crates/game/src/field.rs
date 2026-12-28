@@ -1648,10 +1648,7 @@ pub fn prepare_resource(
         assets,
         files.library().context("field namespace is missing")?,
     )?;
-    bind_attachments(
-        &mut prepared,
-        attachments::prepare(assets, |path| files.read(path))?,
-    )?;
+    bind_attachments(&mut prepared, attachments::prepare(assets, &*files)?)?;
     Ok(prepared)
 }
 

@@ -2,7 +2,7 @@
 //! original byte identities belong to independent evidence, never to mod files.
 use super::random_inputs::Pin;
 use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_content::{battle_effect, battle_scene, diagnostics::Diagnostics};
+use resonance_content::{battle_effect, battle_scene, diagnostics::Diagnostics, media};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -45,12 +45,25 @@ pub(super) struct Evidence {
     version: u32,
     pub entry: String,
     files: BTreeMap<String, Pin>,
+    /// The selected clip, sprite region or clock is pinned independently of shared bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    media: BTreeMap<String, Pin>,
     source: Pin,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     source_inputs: BTreeMap<String, Pin>,
     /// Observer-only original pool selections, indexed by the current prepared template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effect_templates: Option<Vec<Vec<usize>>>,
+}
+
+impl media::Reader for &Evidence {
+    fn read(&mut self, name: &str) -> Result<Arc<[u8]>> {
+        Evidence::read(self, name)
+    }
+
+    fn resolve(&mut self, name: &str) -> Result<media::Binding> {
+        Evidence::resolve(self, name)
+    }
 }
 
 impl Evidence {
@@ -80,17 +93,39 @@ impl Evidence {
         for path in evidence.files.keys() {
             resonance_content::library::validate_path(path)?;
         }
+        for name in evidence.media.keys() {
+            media::validate_name(name)?;
+        }
         for pin in evidence.source_inputs.values() {
             pin.read_bytes()?;
         }
         Ok(evidence)
     }
 
-    pub fn read(&self, path: &str) -> Result<Arc<[u8]>> {
+    fn resolve(&self, name: &str) -> Result<media::Binding> {
+        media::validate_reference(name)?;
+        if !name.contains('#') {
+            return Ok(media::Binding::file(name));
+        }
+        let pin = self
+            .media
+            .get(name)
+            .with_context(|| format!("unpinned media binding {name}"))?;
+        serde_json::from_slice(&pin.read_bytes()?)
+            .with_context(|| format!("decode media binding {name}"))
+    }
+
+    pub fn read(&self, name: &str) -> Result<Arc<[u8]>> {
         ensure!(
             self.version == 1 && self.files.contains_key(&self.entry),
             "invalid current content evidence"
         );
+        let binding = self.resolve(name)?;
+        ensure!(
+            binding.silence().is_none(),
+            "silent recording {name} has no file"
+        );
+        let path = binding.source.as_str();
         resonance_content::library::validate_path(path)?;
         Ok(self
             .files
@@ -115,9 +150,7 @@ impl Evidence {
 
     pub fn scene(&self) -> Result<(battle_scene::Scene, battle_effect::SourceBank)> {
         let (scene, bank) =
-            battle_scene::document::read(&self.entry, &Diagnostics::new(true), |path| {
-                self.read(path)
-            })?;
+            battle_scene::document::read(&self.entry, &Diagnostics::new(true), self)?;
         Ok((
             scene,
             bank.context("native scene evidence requires its declared effects bank")?,
@@ -149,7 +182,7 @@ impl Evidence {
     }
 
     pub fn effects(&self) -> Result<battle_effect::SourceBank> {
-        battle_effect::document::read(&self.entry, &Diagnostics::new(true), |path| self.read(path))
+        battle_effect::document::read(&self.entry, &Diagnostics::new(true), self)
     }
 
     pub fn registered_effect(
@@ -237,7 +270,7 @@ impl Evidence {
             actions.insert(key.clone(), action);
         }
         let mut preview = previews::read(&artwork.model.entry_path(), |path| self.read(path))?;
-        previews::prepare(&mut preview, |path| self.read(path))?;
+        previews::prepare(&mut preview, self)?;
         preview.validate()?;
         battle_model::Rig::from_glb(
             &self.read(&preview.parts[0].scene.mesh)?,
@@ -292,13 +325,14 @@ impl Evidence {
                 .is_some_and(|other| pin.sha256 == other.sha256)),
             "evidence metadata generations differ"
         );
-        for (path, pin) in &child.files {
-            ensure!(
-                self.files
-                    .get(path)
-                    .is_some_and(|parent| parent.sha256 == pin.sha256),
-                "evidence snapshots disagree at {path}"
-            );
+        for (pins, required) in [(&self.files, &child.files), (&self.media, &child.media)] {
+            for (name, pin) in required {
+                ensure!(
+                    pins.get(name)
+                        .is_some_and(|parent| parent.sha256 == pin.sha256),
+                    "evidence snapshots disagree at {name}"
+                );
+            }
         }
         Ok(())
     }

@@ -106,7 +106,7 @@ pub fn capture(
             layer.selected_clip()?;
         }
         let model = document
-            .assemble(|resource| snapshot.read(resource, ASSET_LIMIT))
+            .assemble(snapshot.reader(cancelled))
             .with_context(|| path.to_owned())?;
         for layer in &model.layers {
             let skeleton = model

@@ -25,6 +25,22 @@ pub(crate) fn cook_on_rig(
     label: &str,
     rig: Option<&Skeleton>,
 ) -> Result<(ScenePart, Model)> {
+    cook_with_textures(source, library, name, owner, label, rig, |index, bytes| {
+        let path = format!("{owner}/textures/{label}-texture-{index}.ktx2");
+        output::write(&library.join(&path), &bytes)?;
+        Ok(path)
+    })
+}
+
+pub(crate) fn cook_with_textures(
+    source: &Source,
+    library: &Path,
+    name: &str,
+    owner: &str,
+    label: &str,
+    rig: Option<&Skeleton>,
+    mut write_texture: impl FnMut(usize, Vec<u8>) -> Result<String>,
+) -> Result<(ScenePart, Model)> {
     let mut model = Model::read(source, name)?;
     // Asgard Ranch's switch was renamed in the port. Its field script still
     // addresses the original label. Its binding ID also drives the motion.
@@ -85,9 +101,7 @@ pub(crate) fn cook_on_rig(
         for pixel in image.levels[0].rgba.chunks_exact(4) {
             native.alpha[usize::from(pixel[3])] = true;
         }
-        let path = format!("{owner}/textures/{label}-texture-{index}.ktx2");
-        output::write(&library.join(&path), &image.ktx2()?)?;
-        textures.push(path);
+        textures.push(write_texture(index, image.ktx2()?)?);
     }
     let scenery = owner.starts_with("fields/") && label.starts_with("part-");
     texture_stages::combine(&mut model, scenery);

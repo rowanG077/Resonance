@@ -213,6 +213,9 @@ pub struct TitleSurface {
     pub multiply_alpha_only: bool,
     pub uv_offsets: Vec4,
     pub uv_scales: Vec4,
+    /// Optional pixel rectangles (left, top, width, height) in the two images.
+    /// A rectangle maps local UVs to its own texels instead of the usual scale and offset.
+    pub uv_regions: [Option<[u32; 4]>; 2],
     pub tint: Vec4,
     /// Native RGB ambient bytes (64 is neutral); W enables unlit actor modulation.
     pub ambient_color: Vec4,
@@ -260,6 +263,7 @@ impl Default for TitleSurface {
             toon_ramp: None,
             uv_offsets: Vec4::ZERO,
             uv_scales: Vec4::ONE,
+            uv_regions: [None; 2],
             tint: Vec4::ONE,
             ambient_color: Vec4::new(64., 64., 64., 0.),
             field_light: Vec4::ZERO,
@@ -315,7 +319,7 @@ pub struct SurfaceUniform {
 }
 impl From<&TitleSurface> for SurfaceUniform {
     fn from(value: &TitleSurface) -> Self {
-        Self {
+        let mut uniform = Self {
             uv_offsets: value.uv_offsets,
             uv_scales: value.uv_scales,
             tint: value.tint,
@@ -339,7 +343,19 @@ impl From<&TitleSurface> for SurfaceUniform {
             } else {
                 0.
             }),
+        };
+        // Keep the existing record layout. Region transforms use pixels so
+        // the shader can clamp exactly at the first and last texel centers.
+        for (i, region) in value.uv_regions.iter().enumerate() {
+            if let Some([x, y, w, h]) = region {
+                uniform.flags |= 1 << (7 + i);
+                uniform.uv_offsets[2 * i] = *x as f32;
+                uniform.uv_offsets[2 * i + 1] = *y as f32;
+                uniform.uv_scales[2 * i] = *w as f32;
+                uniform.uv_scales[2 * i + 1] = *h as f32;
+            }
         }
+        uniform
     }
 }
 

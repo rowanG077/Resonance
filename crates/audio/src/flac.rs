@@ -158,6 +158,10 @@ impl<'a> Reader<'a> {
 
     /// Append the block containing a particular frame and return its actual start.
     pub fn append_block(&mut self, frame: u32, pcm: &mut Vec<i16>) -> Result<u32> {
+        self.read_block(frame, Some(pcm))
+    }
+
+    fn read_block(&mut self, frame: u32, pcm: Option<&mut Vec<i16>>) -> Result<u32> {
         ensure!(frame < self.format.frames, "FLAC position beyond end");
         // An exact backward seek can leave Symphonia's packet parser checking
         // frame numbers against the previous loop's tail. Reset it before seeking.
@@ -195,14 +199,22 @@ impl<'a> Reader<'a> {
                 && block.spec().channels().count() == usize::from(self.format.channels),
             "inconsistent FLAC frame"
         );
-        let offset = pcm.len();
-        pcm.resize(offset + block.samples_interleaved(), 0);
-        block.copy_to_slice_interleaved(&mut pcm[offset..]);
+        if let Some(pcm) = pcm {
+            let offset = pcm.len();
+            pcm.resize(offset + block.samples_interleaved(), 0);
+            block.copy_to_slice_interleaved(&mut pcm[offset..]);
+        }
         Ok(start)
     }
 
+    /// Validate loop points and decode every remaining block without retaining PCM.
+    pub fn verify(mut self) -> Result<()> {
+        self.repeat()?;
+        self.decode_remaining(None)
+    }
+
     /// Resident clips are admitted only after the caller applies its decoded budget.
-    pub fn decode(mut self, max_samples: usize) -> Result<Vec<i16>> {
+    pub fn decode(self, max_samples: usize) -> Result<Vec<i16>> {
         let count = (self.format.frames as usize)
             .checked_mul(usize::from(self.format.channels))
             .context("FLAC sample count overflow")?;
@@ -211,13 +223,18 @@ impl<'a> Reader<'a> {
             "FLAC recording exceeds decoded sample budget"
         );
         let mut samples = Vec::with_capacity(count);
+        self.decode_remaining(Some(&mut samples))?;
+        Ok(samples)
+    }
+
+    fn decode_remaining(mut self, mut samples: Option<&mut Vec<i16>>) -> Result<()> {
         while self.next < self.format.frames {
-            self.append_block(self.next, &mut samples)?;
+            self.read_block(self.next, samples.as_deref_mut())?;
         }
         ensure!(
             self.input.next_packet()?.is_none(),
             "FLAC data exceeds declared length"
         );
-        Ok(samples)
+        Ok(())
     }
 }

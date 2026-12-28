@@ -38,10 +38,11 @@ pub(crate) fn localized(
     let image = source.executable.as_ref();
     for id in 0..u16::try_from(crate::monsters::count(image)?)? {
         let key = crate::monsters::native_actions_key(id)?;
-        if !authoring::document_exists(english, &key.entry_path()) {
+        let Some(mut actions) =
+            authoring::optional_json::<NativeActions>(english, &key.entry_path())?
+        else {
             continue;
-        }
-        let mut actions: NativeActions = authoring::read_json(english, &key.entry_path())?;
+        };
         let mut changed = false;
         for execution in actions.0.values_mut() {
             let EnemyExecution::Physical { technique, attack } =

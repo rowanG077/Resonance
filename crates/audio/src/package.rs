@@ -12,6 +12,24 @@ use std::{
 
 pub mod editable;
 
+/// A sample can omit its path when it provides an inline silence clock.
+pub struct RecordingReference<const SAMPLE: bool = false>;
+pub type SampleReference = RecordingReference<true>;
+
+impl<const SAMPLE: bool> symphonia_script::schema::AssetSchema for RecordingReference<SAMPLE> {
+    fn register(graph: &mut symphonia_script::schema::Graph) -> symphonia_script::schema::TypeId {
+        graph.declare::<Self>(|graph| symphonia_script::schema::Shape::StringReference {
+            string: graph.register::<String>(),
+            family: if SAMPLE {
+                "media:sample"
+            } else {
+                "media:recording"
+            }
+            .into(),
+        })
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -103,6 +121,24 @@ pub(crate) fn relative_path(path: &str) -> Result<()> {
                 .components()
                 .all(|part| matches!(part, Component::Normal(_))),
         "invalid music asset path"
+    );
+    Ok(())
+}
+
+/// Audio runs independently of the content library. A named take still has
+/// to be safe when a standalone reader is supplied by a tool.
+pub(crate) fn recording_path(path: &str) -> Result<()> {
+    let Some((bank, member)) = path.split_once('#') else {
+        return relative_path(path);
+    };
+    relative_path(bank)?;
+    ensure!(
+        !bank.contains('.')
+            && (1..=128).contains(&member.len())
+            && member
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+        "invalid recording name {path}"
     );
     Ok(())
 }

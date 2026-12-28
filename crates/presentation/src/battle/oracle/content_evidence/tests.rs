@@ -16,6 +16,9 @@ fn pin(root: &Path, path: &str, bytes: &[u8]) -> Result<Value> {
 fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Result<()> {
     let work = tempfile::tempdir()?;
     let root = work.path();
+    let artwork = json!({"programs":[],"artwork":{"textures":{"scene":[
+        {"images":[{"image":"sprites#rain","size":[128,128]}]}
+    ]}}});
     let documents = [
         (
             "battle/scenes/rain/scene.json",
@@ -24,10 +27,7 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
             "actions_error":null, "duration":120, "stage_color":null, "camera":null,
             "recovery":null, "spell_recipe":null}),
         ),
-        (
-            "battle/scenes/rain/effects/effects.json",
-            json!({"programs":[]}),
-        ),
+        ("battle/scenes/rain/effects/effects.json", artwork.clone()),
     ];
     let mut files = BTreeMap::new();
     for (path, value) in documents {
@@ -36,6 +36,13 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
             pin(root, path, &serde_json::to_vec(&value)?)?,
         );
     }
+    let sheet = "_packed/effects/rain.ktx2";
+    files.insert(
+        sheet.into(),
+        pin(root, sheet, crate::input_icons::test_image())?,
+    );
+    let binding = serde_json::to_vec(&json!({"source":sheet,"region":[1,2,128,128]}))?;
+    let media = json!({"sprites#rain":pin(root, "media/sprites#rain.json", &binding)?});
     let bank = b"ef1\0original effect evidence";
     let package = [b"header".as_slice(), bank.as_slice(), b"tail".as_slice()].concat();
     let source = pin(root, "evidence/package.bin", &package)?;
@@ -48,18 +55,34 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
     let mut registration = json!({
         "package_sha256":source["sha256"], "bank_sha256":bank_source["sha256"],
         "effects_range":[6, 6+bank.len()],
-        "scene":{"version":1,"entry":"battle/scenes/rain/scene.json","files":files,"source":source},
+        "scene":{"version":1,"entry":"battle/scenes/rain/scene.json","files":files,"media":media,"source":source},
         "effects":{"version":1,"entry":"battle/scenes/rain/effects/effects.json",
-            "files":effects,"source":bank_source},
+            "files":effects,"media":media,"source":bank_source},
     });
     let (scene, effects) = registered_scene(&registration)?;
     assert_eq!(scene.duration, 120);
     assert!(effects.programs.is_empty());
+    let image = &effects.art.unwrap().textures[&6][0].images[0];
+    assert_eq!(image.path, "sprites#rain");
+    assert_eq!(image.region, Some([1, 2, 128, 128]));
+    let evidence = Evidence::parse(&registration["scene"])?;
+    assert_eq!(
+        evidence.read(&image.path)?.as_ref(),
+        crate::input_icons::test_image()
+    );
+    assert!(evidence.read(sheet).is_err());
     assert!(serde_json::to_value(&scene)?.get("source_sha256").is_none());
 
     registration["effects_range"][0] = json!(5);
     assert!(registered_scene(&registration).is_err());
     registration["effects_range"][0] = json!(6);
+    fs::write(root.join("media/sprites#rain.json"), b"{}")?;
+    assert!(evidence.read(&image.path).is_err());
+    assert!(
+        registered_scene(&registration).is_err(),
+        "changed sprite selection must fail its pin"
+    );
+    fs::write(root.join("media/sprites#rain.json"), binding)?;
     fs::write(
         root.join("battle/scenes/rain/effects/effects.json"),
         br#"{"programs":[[]]}"#,
@@ -70,7 +93,7 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
     );
     fs::write(
         root.join("battle/scenes/rain/effects/effects.json"),
-        br#"{"programs":[]}"#,
+        serde_json::to_vec(&artwork)?,
     )?;
     fs::write(root.join("evidence/effects.bin"), b"changed original")?;
     assert!(
@@ -115,8 +138,20 @@ fn enemy_evidence_retains_named_rules_and_selected_native_actions() -> Result<()
     let expected = battle_enemy::document::capture(&mut snapshot, &key, &diagnostics, &|| false)?;
     let captured = Files::from_snapshot(snapshot, || false, diagnostics)?;
     let mut files = BTreeMap::new();
-    for (path, bytes) in captured.iter() {
-        files.insert(path, pin(work.path(), path, bytes)?);
+    for (name, bytes) in captured.iter() {
+        let binding = captured.resolve(name)?;
+        let path = binding.source.as_str();
+        if !files.contains_key(path) {
+            files.insert(path.to_owned(), pin(work.path(), path, bytes)?);
+        }
+    }
+    let mut media = BTreeMap::new();
+    for (name, binding) in captured.bindings() {
+        let path = format!("media/{name}.json");
+        media.insert(
+            name,
+            pin(work.path(), &path, &serde_json::to_vec(binding)?)?,
+        );
     }
     // Compare the actual selected inputs, without claiming native-byte parity.
     let source = pin(
@@ -125,7 +160,7 @@ fn enemy_evidence_retains_named_rules_and_selected_native_actions() -> Result<()
         b"enemy expansion fixture",
     )?;
     let evidence = Evidence::parse(&json!({
-        "version": 1, "entry": entry, "files": files, "source": source
+        "version": 1, "entry": entry, "files": files, "media": media, "source": source
     }))?;
     let (actual, _) = evidence.enemy(0)?;
     assert_eq!(

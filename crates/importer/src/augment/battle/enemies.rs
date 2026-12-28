@@ -73,12 +73,15 @@ pub(super) fn install(
         let package = compression::decode(&compressed)?;
         ensure!(package.starts_with(b"em8\0"), "invalid enemy package");
         if let Some((_, sprite)) = sprites::ENEMIES.iter().find(|(key, _)| key == id) {
-            sprite.restore(
+            if sprite.restore(
                 output,
+                &path,
                 &mut bank,
                 member(&package, 0x1cc)?,
                 member(&package, 0x1d0)?,
-            )?;
+            )? {
+                super::write_effects(assets, output, &path, &bank)?;
+            }
             count += 1;
         }
         let art = bank
@@ -145,8 +148,7 @@ pub(super) fn install(
             scene.clips.push(output::clip(path, slot, None));
         }
         *wing = battle_effect_media::effect_model([scene]);
-        output::json(&output.join(&path), &bank)?;
-        output::copy_localizations(assets, output, &path)?;
+        super::write_effects(assets, output, &path, &bank)?;
         count += 1;
     }
     Ok(count)

@@ -1001,7 +1001,6 @@ mod tests {
                 gltf: Default::default(),
                 layout: None,
                 scene: Default::default(),
-                clips: vec![],
                 motions: vec![],
                 materials: vec![],
             },

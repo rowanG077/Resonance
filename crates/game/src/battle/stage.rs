@@ -54,8 +54,7 @@ impl Model {
                     .model
                     .selected_clip()?
                     .map(|(_, clip)| {
-                        let motion =
-                            clip.decode_for_skeleton(&files.read(&clip.motion)?, &skeleton)?;
+                        let motion = clip.read_for_skeleton(files, &skeleton)?;
                         motion.validate(&skeleton)?;
                         Ok::<_, anyhow::Error>(motion)
                     })

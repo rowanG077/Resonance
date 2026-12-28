@@ -113,11 +113,8 @@ pub fn capture(
             "empty or duplicate arena layer name"
         );
         let context = format!("{path} layer {}", layer.name);
-        crate::battle_model::document::prepare_part(&mut layer.model, |resource| {
-            ensure!(!cancelled(), "arena preparation cancelled");
-            snapshot.read(resource, ASSET_LIMIT)
-        })
-        .with_context(|| context.clone())?;
+        crate::battle_model::document::prepare_part(&mut layer.model, snapshot.reader(cancelled))
+            .with_context(|| context.clone())?;
         for texture in &layer.model.scene.textures {
             ensure!(!cancelled(), "arena preparation cancelled");
             diagnostics.attempt(&context, snapshot.read(texture, ASSET_LIMIT))?;
@@ -139,9 +136,7 @@ pub fn capture(
         primary_joints.get_or_insert_with(|| layer.model.scene.bone_names.clone());
         Ok(layer)
     })?;
-    stage
-        .validate_content(crate::library::validate_path)
-        .with_context(|| path.clone())?;
+    stage.validate().with_context(|| path.clone())?;
     if let Some(effects) = &stage.effects {
         let result =
             crate::battle_effect::document::capture(snapshot, effects, diagnostics, cancelled);

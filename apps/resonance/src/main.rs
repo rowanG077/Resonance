@@ -1,6 +1,7 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+mod assets;
 mod crash_dumps;
 mod logging;
 
@@ -8,6 +9,8 @@ mod logging;
 #[command(version, about = "Resonance — Tales of Symphonia reimplementation")]
 #[command(group(clap::ArgGroup::new("checkpoint").args(["tick", "movie_frame", "boot_frame", "load", "test_overworld"]).multiple(false)))]
 struct Args {
+    #[command(subcommand)]
+    command: Option<assets::Command>,
     #[arg(long, default_value = "local/steam-assets")]
     assets: PathBuf,
     /// Automatic numbered mods, loaded before explicit --mod directories.
@@ -20,11 +23,17 @@ struct Args {
     #[arg(long = "mod", value_name = "PATH")]
     mods: Vec<PathBuf>,
     /// Check metadata, patch scripts and links without launching. Optionally explain one asset.
-    #[arg(long, value_name = "ASSET_PATH", conflicts_with_all = ["checkpoint", "record_music", "record_playthrough"])]
+    #[arg(long, value_name = "PATH_OR_NAME", conflicts_with_all = ["checkpoint", "record_music", "record_playthrough"])]
     check_mods: Option<Option<String>>,
-    /// Loop a battle particle effect by resource key. R reloads, Space pauses, arrows step.
-    #[arg(long, value_name = "KEY", conflicts_with_all = ["checkpoint", "check_mods", "record_music", "record_playthrough"])]
+    /// With --check-mods, try every installed text and voice language combination.
+    #[arg(long, requires = "check_mods")]
+    all_languages: bool,
+    /// Loop a named battle effect. R reloads, Space pauses, arrows step.
+    #[arg(long, value_name = "BANK#PROGRAM", conflicts_with_all = ["checkpoint", "check_mods", "record_music", "record_playthrough"])]
     preview_effect: Option<String>,
+    /// Play a skit without a save. R reloads, Space pauses, Left/Right step, I lists visible cutouts.
+    #[arg(long, value_name = "SKIT", conflicts_with_all = ["checkpoint", "check_mods", "preview_effect", "record_music", "record_playthrough"])]
+    preview_skit: Option<String>,
     /// Directory for player saves.
     #[arg(long)]
     save_directory: Option<PathBuf>,
@@ -125,8 +134,15 @@ fn main() -> anyhow::Result<()> {
     }
     let mut args = Args::parse();
     args.select_mods()?;
+    if let Some(command) = &args.command {
+        anyhow::ensure!(
+            args.check_mods.is_none(),
+            "choose either assets or --check-mods"
+        );
+        return command.run(&args);
+    }
     if let Some(path) = &args.check_mods {
-        return args.check_mods(path.as_deref());
+        return assets::check_mods(&args, path.as_deref());
     }
     let reports = logging::init();
     let _dumps = if args.no_crash_dumps {
@@ -146,94 +162,16 @@ fn main() -> anyhow::Result<()> {
 
 impl Args {
     fn select_mods(&mut self) -> anyhow::Result<()> {
-        if self.no_default_mods {
-            return Ok(());
-        }
-        let mut mods = resonance_content::library::discover_mods(&self.mods_directory)?;
-        // An explicitly enabled automatic mod keeps its command-line priority.
-        if !self.mods.is_empty() {
-            let explicit = self
-                .mods
-                .iter()
-                .map(|path| {
-                    use anyhow::Context;
-                    path.canonicalize()
-                        .with_context(|| format!("open mod {}", path.display()))
-                })
-                .collect::<anyhow::Result<std::collections::BTreeSet<_>>>()?;
-            mods.retain(|path| !path.canonicalize().is_ok_and(|p| explicit.contains(&p)));
-        }
-        mods.append(&mut self.mods);
-        self.mods = mods;
-        Ok(())
-    }
-
-    fn check_mods(&self, path: Option<&str>) -> anyhow::Result<()> {
-        use resonance_content::library::{DESCRIPTOR, Library};
-        use resonance_content::localization::{self, Language};
-        for (index, root) in self.mods.iter().enumerate() {
-            eprintln!("Mod {}  {}", index + 1, root.display());
-        }
-        // Metadata and media use the owner's key. Message tables have their own paths.
-        let localized = path
-            .and_then(|path| path.strip_prefix("localization/"))
-            .and_then(|relative| relative.split_once('/'))
-            .filter(|(_, owner)| {
-                !matches!(*owner, DESCRIPTOR | "language.jsonc")
-                    && !owner.ends_with(".messages")
-                    && !owner.ends_with(".sym")
-                    && !owner.ends_with(".patch")
-                    && !owner.starts_with("localization/")
-            });
-        let (library, path) = if let Some((id, owner)) = localized {
-            let english = Language::English.name();
-            let (text, audio, kind) = if localization::audio_resource(owner) {
-                (english, id, "audio")
-            } else {
-                (id, english, "text")
-            };
-            let library =
-                Library::open_paths_with_languages(&self.assets, &self.mods, text, audio)?;
-            anyhow::ensure!(
-                library.language() == text && library.audio_language() == audio,
-                "unknown {kind} language {id:?}"
-            );
-            eprintln!("Checking {owner} with {kind} language {id:?}");
-            (library, Some(owner))
-        } else {
-            (Library::open_paths(&self.assets, &self.mods)?, path)
-        };
-        eprintln!(
-            "Checked {} documents, {} layer overrides",
-            library.resolved_documents().count(),
-            library.overrides().count()
-        );
-        let Some(path) = path else { return Ok(()) };
-        let source = library
-            .provenance(path, "$")
-            .ok_or_else(|| anyhow::anyhow!("unknown asset {path}"))?;
-        if !library.contains_key(path) {
-            eprintln!("{path} was removed by {source}");
-            return Ok(());
-        }
-        // Script and message diffs are applied lazily during preparation.
-        if path.ends_with(".sym") || path.ends_with(".messages") {
-            library
-                .snapshot()
-                .read(path, resonance_content::preparation::JSON_LIMIT)?;
-        }
-        eprintln!("{path} supplied by {source}");
-        for entry in library.overrides().filter(|entry| entry.path == path) {
-            eprintln!("  {} -> {}", entry.previous, entry.replacement);
-        }
-        for (property, source) in library
-            .property_sources(path)
-            .filter(|(key, _)| *key != "$")
+        if !self.no_default_mods
+            && !matches!(
+                self.command,
+                Some(
+                    assets::Command::Mod(_)
+                        | assets::Command::Assets(assets::Operation::IndexGlb { .. })
+                )
+            )
         {
-            eprintln!("  {property} from {source}");
-        }
-        if let Some((_, bytes)) = library.resolved_documents().find(|(key, _)| *key == path) {
-            println!("{}", std::str::from_utf8(&bytes)?);
+            self.mods = resonance_content::library::select_mods(&self.mods_directory, &self.mods)?;
         }
         Ok(())
     }
@@ -248,6 +186,9 @@ fn run(mut args: Args) -> anyhow::Result<()> {
     );
     if let Some(key) = args.preview_effect {
         return resonance_presentation::preview_effect(args.assets, args.mods, key);
+    }
+    if let Some(key) = args.preview_skit {
+        return resonance_presentation::preview_skit(args.assets, args.mods, key, args.silent);
     }
     // Keep the fixture and default save slots alive for this run only. The
     // ordinary checkpoint loader then owns rendering, audio and flight input.

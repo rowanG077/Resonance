@@ -79,24 +79,26 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
         });
 
     let overlay = tempfile::tempdir()?;
+    resonance_content::library::init_mod(overlay.path())?;
     let first_item = overlay.path().join("items/aa-gel");
     std::fs::create_dir_all(&first_item)?;
-    std::fs::copy(
-        root.join("items/apple-gel/item.jsonc"),
+    let base = resonance_content::library::Library::open_paths(&root, &[])?;
+    std::fs::write(
         first_item.join("item.jsonc"),
+        base.snapshot().read(
+            "items/apple-gel/item.jsonc",
+            resonance_content::preparation::JSON_LIMIT,
+        )?,
     )?;
     for paranoid in [false, true] {
         let diagnostics = Diagnostics::new(paranoid);
-        let layers = paranoid
-            .then(|| overlay.path().to_owned())
-            .into_iter()
-            .collect::<Vec<_>>();
-        let files = resonance_content::preparation::capture(
-            &resonance_content::library::Library::open_paths(&root, &layers)?,
-            &[],
-            || false,
-            diagnostics.clone(),
-        )?;
+        let library = if paranoid {
+            resonance_content::library::Library::open_paths(&root, &[overlay.path().to_owned()])?
+        } else {
+            base.clone()
+        };
+        let files =
+            resonance_content::preparation::capture(&library, &[], || false, diagnostics.clone())?;
         let menus: MenuData = resonance_content::menu_data::MenuData::load(&files)?;
         let mut session: SessionData = resonance_content::session::SessionData::load(&files)?;
         session.rules = Some(Arc::new(menus.clone()));
@@ -927,6 +929,7 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
     ));
     attack.events.sort_by_key(|(at, _)| *at);
     let layer = tempfile::tempdir()?;
+    resonance_content::library::init_mod(layer.path())?;
     let action_key = action::Key::new("battle/artes/ghost-wolf")?;
     let publish = |path: &str, bytes: Vec<u8>| -> Result<()> {
         let path = layer.path().join(path);

@@ -98,6 +98,7 @@ mod tests {
         let root = installed.as_path();
         let work = tempfile::tempdir()?;
         let project = work.path().join("entry-mod");
+        resonance_content::library::init_mod(&project)?;
         let base = Library::open(root, &[])?;
         let field = base.native_key::<resonance_content::field::document::Definition>(330)?;
         let mut definition = base
@@ -114,7 +115,7 @@ mod tests {
         fs::create_dir(project.join("scripts"))?;
         fs::write(project.join("scripts/entry.sym"), source)?;
         let modification = work.path().join("mod");
-        fs::create_dir_all(&modification)?;
+        resonance_content::library::init_mod(&modification)?;
         fs::write(modification.join("layer.txt"), b"mod layer")?;
         let mods = [modification, project.clone()];
         let output = work.path().join("world.json");

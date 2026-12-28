@@ -210,10 +210,11 @@ impl State {
                         .parts
                         .first()
                         .context("battle event actor has no body")?;
-                    for clip in body
+                    for (index, clip) in body
                         .clips
                         .iter()
-                        .filter(|clip| clip.animation_resource.is_some() == external)
+                        .enumerate()
+                        .filter(|(_, clip)| clip.animation_resource.is_some() == external)
                     {
                         let key = match clip.animation_resource {
                             Some(resource) => {
@@ -224,10 +225,8 @@ impl State {
                         if clips.contains_key(&key) {
                             continue;
                         }
-                        let motion = clip.decode_for_skeleton(
-                            &files.read(&clip.motion)?,
-                            &definition.skeleton,
-                        )?;
+                        let motion =
+                            body.motion_for_skeleton(index, files, &definition.skeleton)?;
                         motion.validate(&definition.skeleton)?;
                         let slot = if key.0 == AnimationSource::Model {
                             clip.resource_slot
@@ -241,7 +240,7 @@ impl State {
                                 .checked_add(1)
                                 .context("event motion slots exhausted")?
                         };
-                        definition.motions.insert(slot, Arc::new(motion));
+                        definition.motions.insert(slot, motion);
                         definition.bind_pose_attractions(
                             slot,
                             &clip.pose_chains,

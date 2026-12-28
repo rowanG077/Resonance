@@ -4,7 +4,7 @@ use crate::test_support::{
 };
 use resonance_content::{
     diagnostics::Diagnostics,
-    library::{Library, Mod},
+    library::{Library, Mod, init_mod},
 };
 use std::fs;
 
@@ -177,6 +177,7 @@ fn original_named_field_prepares_and_restores_without_inventory() -> Result<()> 
     // An unrelated, missing field must not block loading this save. Only the
     // saved location's dependencies are prepared.
     let gameplay = work.path().join("gameplay");
+    init_mod(&gameplay)?;
     let unrelated = gameplay.join("fields/unrelated/field.jsonc");
     fs::create_dir_all(unrelated.parent().unwrap())?;
     let mut declaration = base
@@ -234,6 +235,9 @@ fn named_mod_layers_survive_worker_preparation_and_restore() -> Result<()> {
     let key = base.native_key(332)?;
     let work = tempfile::tempdir()?;
     let mods = [work.path().join("first"), work.path().join("second")];
+    for layer in &mods {
+        init_mod(layer)?;
+    }
     patch_iselia_line(&mods[0], "It's locked.", "First translation")?;
     let write = |text| patch_iselia_line(&mods[1], "First translation", text);
     write("Selected translation")?;
@@ -288,6 +292,7 @@ fn named_field_save_loads_after_authored_gameplay_edits() -> Result<()> {
     let key = base.native_key(332)?;
     let work = tempfile::tempdir()?;
     let layer = work.path().join("entry");
+    init_mod(&layer)?;
     let path = layer.join(key.entry_path());
     fs::create_dir_all(path.parent().unwrap())?;
     let mut declaration = base

@@ -145,6 +145,14 @@ impl Source {
         }
     }
 
+    /// Inspect a private file in an unpublished mod, with the same checks as gameplay.
+    #[cfg(feature = "media-export")]
+    pub(crate) fn read_media(&self, path: &str) -> Result<Arc<[u8]>> {
+        self.open(path)?
+            .with_context(|| format!("missing media file {path}"))?
+            .read(crate::preparation::ASSET_LIMIT)
+    }
+
     pub(super) fn open(&self, path: &str) -> Result<Option<Opened>> {
         validate_path(path)?;
         match &*self.0 {
@@ -155,7 +163,8 @@ impl Source {
     }
 }
 
-pub(super) fn reject_links(path: &Path) -> Result<()> {
+/// Check every existing component, including the ancestors of a new export.
+pub fn reject_links(path: &Path) -> Result<()> {
     let mut current = PathBuf::new();
     for part in std::path::absolute(path)?.components() {
         current.push(part);

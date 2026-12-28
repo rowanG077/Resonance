@@ -55,7 +55,6 @@ fn triet_barrier_stays_raised_between_its_open_and_close_animations() -> anyhow:
         gltf: default(),
         scene: default(),
         layout: None,
-        clips: vec![],
         materials: vec![],
     };
     let mut rig = rig(&skeleton);

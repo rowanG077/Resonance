@@ -1,6 +1,9 @@
 //! Travel actors reuse the character owner and ordinary model/motion writers.
 use super::*;
-use crate::{animation::Animation, model};
+use crate::{
+    animation::{Animation, Clips},
+    model,
+};
 use resonance_content::{
     AppearanceTextures, animation::Skeleton, field::document::Model as FieldModel,
 };
@@ -52,17 +55,16 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
             }
         }
         let mut mount_clips = Vec::new();
+        let mut clips = Clips::new(format!("{owner}/motions"));
         for slot in 0..2 {
             let name = mounts
                 .reference((usize::from(id) - 1) * 2 + slot)?
                 .context("missing party mount motion")?;
-            let animation = Animation::read(&source.require(name)?)?
-                .bind(&native, &skeleton)?
-                .encode(&skeleton)?;
-            let path = format!("{owner}/animations/motion-{}.glb", slot + 4);
-            output::write(&library.join(&path), &animation)?;
+            let animation = Animation::read(&source.require(name)?)?.bind(&native, &skeleton)?;
+            let path = clips.push(&format!("motion-{}", slot + 4), &animation, &skeleton)?;
             mount_clips.push(clip(path, (slot + 4) as u16, None));
         }
+        clips.write(library)?;
         for part in &mut model.parts {
             let shared = std::mem::take(&mut part.clips);
             for &(slot, shared_slot) in &selected {

@@ -62,19 +62,24 @@ class NamedContentTests(unittest.TestCase):
         placement = dict(distance=350, duration=65, altitude=0)
         with tempfile.TemporaryDirectory() as directory:
             root = library(directory)
-            write(root, f"{thrust}/action.jsonc", dict(execution=dict(kind="martial", duration=30, recovery=10, events=[])))
-            for key in (thrust, other, spell):
-                write(root, f"{key}/arte.jsonc", dict(action=thrust, rules={}))
+            artes = {f"{key}/arte.jsonc": dict(action=thrust, rules={}) for key in (thrust, other, spell)}
+            artes[f"{thrust}/action.jsonc"] = dict(execution=dict(kind="martial", duration=30, recovery=10, events=[]))
+            write(root, "battle/artes.collection.jsonc", artes)
             host = dict(placement=[[0,0,-1],[-1,0,0],[1,0,0],[0,0,1]], minimum_distance=25,
                         short_weapon_penalty=40, restore_height=0.1, windup_rate=0.5, windup_color=[16]*3,
-                        prelude=dict(first_x=-75, spacing=150, camera_eye=[0,200,1500],
+                        entry_recovery=30, combination_recovery=20,
+                        prelude=dict(duration=76, first_x=-75, spacing=150, camera_eye=[0,200,1500],
                                      camera_target=[0,75,0], color=[64]*3))
             write(root, "battle/unison.jsonc", dict(host=host, members={}, combinations=[], placements={
                 thrust:placement, other:dict(placement, matches=thrust), spell:dict(distance=400, duration=0, altitude=200)}))
             write(root, "bindings/artes.jsonc", {"1":thrust, "210":other, "9":spell})
             matching = {"10":thrust, "216":spell}
             write(root, "bindings/unison-artes.jsonc", matching)
-            placements = Snapshot(root).unison_placements()
+            snapshot = Snapshot(root)
+            placements = snapshot.unison_placements()
+            for path in (f"{thrust}/action.jsonc", f"{thrust}/arte.jsonc"):
+                self.assertEqual(json.loads(snapshot.read(path)), snapshot.json(path))
+                self.assertEqual(snapshot.files[path][1], resolved_content.pin(root / "battle/artes.collection.jsonc"))
             self.assertEqual(placements[1], dict(native_id=10, distance=350, duration=65, altitude=0))
             self.assertEqual(placements[1], placements[210])
             self.assertEqual(placements[9], dict(native_id=216, distance=400, duration=0, altitude=200))
@@ -122,10 +127,10 @@ class NamedContentTests(unittest.TestCase):
             write(root, "bindings/arenas.jsonc", {})
             write(root, "world/models/sky/model.jsonc", dict(parts=[dict(mesh="sky.glb")]))
             entry = "world/encounters.jsonc"
-            write(root, "world/world.jsonc", dict(
+            world = dict(
                 script="world/scenario.sym", movement="world/movement.jsonc", encounters=entry,
                 continents=dict(sylvarant="a.jsonc", tethe_alla="b.jsonc"),
-                dust=["dust.ktx2"] * 4, skies=["world/models/sky"] * 2))
+                dust=["dust.ktx2"] * 4, skies=["world/models/sky"] * 2, sky_fog_colors=[[0,0,0]] * 2)
             base, later = "battle/encounter-pools/ordinary", "battle/encounter-pools/late"
             formation = "battle/formations/empty"
             write(root, f"{formation}/formation.jsonc", dict(actors=[]))
@@ -133,11 +138,15 @@ class NamedContentTests(unittest.TestCase):
                 write(root, f"{pool}/pool.jsonc", dict(choices=[dict(formation=formation, weight=1)]))
             continent = dict(arenas={}, grid=[[0] * 24 for _ in range(18)])
             region = dict(id=0, groups={})
-            write(root, entry, dict(
+            encounters = dict(
                 default_group=base, surface_terrain={}, docks=[], later_story=100,
                 sylvarant=dict(continent, regions={"coast": region}),
-                tethe_alla=dict(continent, regions={"port": dict(region, later={"grassland": later})})))
-            path, observed = Snapshot(root).world_encounters()
+                tethe_alla=dict(continent, regions={"port": dict(region, later={"grassland": later})}))
+            write(root, "world.collection.jsonc", {"world/world.jsonc":world, entry:encounters})
+            snapshot = Snapshot(root)
+            path, observed = snapshot.world_encounters()
+            for key in ("world/world.jsonc", entry):
+                self.assertEqual(snapshot.files[key][1], resolved_content.pin(root / "world.collection.jsonc"))
             self.assertEqual(path, entry)
             self.assertEqual([row["kind"] for row in observed["worlds"]],
                              ["sylvarant", "tethe_alla", "tethe_alla_late"])
@@ -239,9 +248,17 @@ class NamedContentTests(unittest.TestCase):
             write(root, "bindings/scenes.jsonc", {"214": "battle/scenes/rain"})
             write(root, "battle/scenes/rain/scene.jsonc", dict(duration=120,
                 effects="battle/scenes/rain/effects.jsonc"))
-            (root / "atlas.ktx2").write_bytes((Path(__file__).resolve().parents[2] / "resources/input-prompts/atlas.ktx2").read_bytes())
+            atlas = root / "_packed/rain.ktx2"
+            atlas.parent.mkdir()
+            atlas.write_bytes((Path(__file__).resolve().parents[2] / "resources/input-prompts/atlas.ktx2").read_bytes())
+            pages = {
+                "sprites#rain": dict(source="_packed/rain.ktx2", region=[1, 2, 128, 128]),
+                "sprites#mist": dict(source="_packed/rain.ktx2", region=[0, 0, 128, 128]),
+            }
+            write(root, "sprites.collection.jsonc", pages)
+            images = [dict(image=name, size=[128, 128]) for name in pages]
             write(root, "battle/scenes/rain/effects.jsonc", dict(programs=[[]],
-                artwork=dict(textures={"scene":[dict(images=[dict(image="atlas.ktx2", size=[128,128])])]})))
+                artwork=dict(textures={"scene":[dict(images=images)]})))
             snapshot = Snapshot(root, evidence)
             path = snapshot.scene_path(214)
             self.assertEqual(path, "battle/scenes/rain/scene.jsonc")
@@ -250,7 +267,8 @@ class NamedContentTests(unittest.TestCase):
             self.assertEqual(scene["projectiles"], [])
             self.assertNotIn("battle/scenes/rain/rules.jsonc", snapshot.files)
             self.assertEqual(bank["programs"], [[]])
-            self.assertEqual(scene["textures"][0]["images"], [dict(image="atlas.ktx2", size=[128,128])])
+            self.assertEqual(scene["textures"][0]["images"], images)
+            self.assertEqual(snapshot.bindings, pages)
             self.assertNotIn("source_sha256", scene)
             self.assertNotIn("files", scene)
             original = b"original package bytes"
@@ -258,9 +276,18 @@ class NamedContentTests(unittest.TestCase):
             self.assertEqual(Path(proof["source"]["path"]).read_bytes(), original)
             self.assertEqual(proof["source"]["sha256"], hashlib.sha256(original).hexdigest())
             self.assertIn("battle/scenes/rain/effects.jsonc", proof["files"])
+            self.assertEqual({name: pin for name, pin in proof["files"].items() if not name.endswith(".jsonc")},
+                             {"_packed/rain.ktx2": resolved_content.pin(atlas)})
+            self.assertIs(snapshot.read("sprites#rain"), snapshot.read("sprites#mist"))
+            for name, page in pages.items():
+                self.assertEqual(json.loads(Path(proof["media"][name]["path"]).read_bytes()), page)
+            self.assertFalse(same_evidence(proof, dict(proof, media={})))
             write(root, "battle/scenes/rain/effects.jsonc", {})
             self.assertEqual(snapshot.effects(scene["effects"])["programs"], [[]])
             fresh = Snapshot(root, Path(directory) / "fresh-proof")
+            self.assertEqual(fresh.media("sprites#rain"), pages["sprites#rain"])
+            self.assertNotIn("_packed/rain.ktx2", fresh.files)
+            self.assertEqual(fresh.read("sprites#rain"), atlas.read_bytes())
             fresh.scene_path(214)
             fresh.scene(path)
             self.assertFalse(same_evidence(proof, fresh.evidence(path, original)))

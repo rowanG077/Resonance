@@ -285,7 +285,12 @@ impl Reader for SharedReader {
 impl AssetReader for Resident {
     async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
         let key = path.to_string_lossy();
-        resonance_content::validate_asset_path(&key).map_err(asset_error)?;
+        if key.contains('#') {
+            resonance_content::media::validate_name(&key)
+        } else {
+            resonance_content::validate_asset_path(&key)
+        }
+        .map_err(asset_error)?;
         let bytes = self
             .files
             .read()

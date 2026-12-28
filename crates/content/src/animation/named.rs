@@ -25,8 +25,10 @@ enum Source {
 
 impl NamedMotion {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let glb = super::codec::parse(bytes)?;
-        let decoded = super::codec::Nodes::decode(&glb)?;
+        Bank::parse(bytes)?.named(None)
+    }
+
+    pub(super) fn from_nodes(glb: &gltf::Gltf, decoded: super::codec::Nodes) -> Result<Self> {
         let skin = glb.skins().next();
         let nodes: Vec<_> = match skin.as_ref() {
             Some(skin) => skin.joints().collect(),

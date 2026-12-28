@@ -1649,7 +1649,7 @@ fn cinematic_completion_preserves_return_pose_and_publishes_each_destination_onc
                 root,
                 &cinematic_key(id).entry_path(),
                 &serde_json::json!({
-                    "world":"sylvarant", "camera":"world/test-camera.jsonc",
+                    "world":"sylvarant", "camera":"world/test-camera.glb",
                     "presentation":{"fade":{"white":false,"end_rate":8},"actors":{}},
                     "actors":{"1":super::super::landmarks::tests::marker(0, 1)},
                     "completion":completion(id)

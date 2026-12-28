@@ -1,31 +1,47 @@
 //! Fixed startup factories; dynamic models use the ordinary preparation path.
 use super::*;
 use resonance_battle::{PreparedEffectModel, ResourceId};
-use resonance_content::battle_model::ModelPart;
+use resonance_content::{battle_model::ModelPart, media};
 use sha2::{Digest, Sha256};
 
 type Key = ([u8; 32], bool);
 struct Factory {
     model: PreparedEffectModel,
     dependencies: BTreeMap<String, Arc<[u8]>>,
+    bindings: BTreeMap<String, media::Binding>,
 }
 
 impl Factory {
     fn capture(files: &Files, part: &ModelPart, animate: bool) -> Result<Self> {
         let mut dependencies = BTreeMap::new();
-        let model = super::effect_from(part, ResourceId(0), animate, |path| {
-            let bytes = files.read(path)?;
-            dependencies.insert(path.to_owned(), bytes.clone());
-            Ok(bytes)
-        })?;
+        let mut bindings = BTreeMap::new();
+        let reader = media::reader(
+            |path| {
+                let bytes = files.read(path)?;
+                dependencies.insert(path.to_owned(), bytes.clone());
+                Ok(bytes)
+            },
+            |name| {
+                let binding = files.resolve(name)?;
+                bindings.insert(name.to_owned(), binding.clone());
+                Ok(binding)
+            },
+        );
+        let model = super::effect_from(part, ResourceId(0), animate, reader)?;
         Ok(Self {
             model,
             dependencies,
+            bindings,
         })
     }
 
     fn matches(&self, files: &Files) -> bool {
-        self.dependencies.iter().all(|(path, previous)| {
+        // A new collection can select a different clip in the very same GLB.
+        self.bindings.iter().all(|(name, previous)| {
+            files
+                .resolve(name)
+                .is_ok_and(|current| &current == previous)
+        }) && self.dependencies.iter().all(|(path, previous)| {
             files
                 .read(path)
                 .is_ok_and(|current| resonance_content::same_bytes(previous, &current))
@@ -116,7 +132,7 @@ impl EffectCache {
         {
             return Ok(model.with_resource(resource));
         }
-        super::effect_from(part, resource, animate, |path| files.read(path))
+        super::effect_from(part, resource, animate, files)
     }
 }
 
@@ -160,6 +176,42 @@ mod tests {
                 layers: vec![layer],
             },
         ))
+    }
+
+    #[test]
+    fn factory_rechecks_the_clip_selection_even_when_glb_bytes_match() -> Result<()> {
+        use resonance_content::{diagnostics::Diagnostics, library};
+        use std::fs;
+
+        let (files, mut part) = fixture()?;
+        let member = "effects#burst";
+        part.layers[0].scene.clips[0].motion = member.into();
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join(library::DESCRIPTOR),
+            serde_json::to_vec(&json!({"version":library::VERSION,"game":library::GAME}))?,
+        )?;
+        fs::create_dir(root.path().join("_packed"))?;
+        let source = "_packed/effects.glb";
+        fs::write(root.path().join(source), files.read("motion.glb")?)?;
+        fs::write(root.path().join("mesh.glb"), files.read("mesh.glb")?)?;
+        let capture = |clip: Option<&str>| -> Result<Files> {
+            fs::write(
+                root.path().join("effects.collection.jsonc"),
+                serde_json::to_vec(&json!({(member):{"source":source,"clip":clip}}))?,
+            )?;
+            let mut snapshot = library::Library::open(root.path(), &[])?.snapshot();
+            snapshot.read(member, 4096)?;
+            snapshot.read("mesh.glb", 4096)?;
+            Ok(Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?.without_library())
+        };
+        let original = capture(None)?;
+        let factory = Factory::capture(&original, &part, true)?;
+        assert!(factory.matches(&original));
+        let changed = capture(Some("absent"))?;
+        assert_eq!(original.read(member)?, changed.read(member)?);
+        assert!(!factory.matches(&changed));
+        Ok(())
     }
 
     #[test]

@@ -137,12 +137,15 @@ impl Resources<'_> {
         };
         let effects = &self.authored_effects;
         let prepared = &mut self.prepared;
-        let mut bind_effect = |key: &resonance_content::action::EffectKey| {
+        let files = self.files;
+        let mut bind_effect = |reference: &action::EffectRef| {
+            let owner = &reference.bank;
+            let member = reference.member(files.catalogue()?)?;
             prepared.effect_member(
                 effects
-                    .get(key)
-                    .with_context(|| format!("uncaptured action effect {key}"))?,
-                0,
+                    .get(owner)
+                    .with_context(|| format!("uncaptured action effect {owner}"))?,
+                member,
             )
         };
         prepare(&mut battle::authored::Context {

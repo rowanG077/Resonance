@@ -42,6 +42,7 @@ pub const EDGES: [&str; 11] = [
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub image: String,
     pub size: [u32; 2],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]

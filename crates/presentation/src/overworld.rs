@@ -897,6 +897,33 @@ fn discard(art: Art, world: &mut World) {
     }
     art.particles.despawn(world);
 }
+
+pub(super) fn terrain_parts(world: &game::Prepared) -> impl Iterator<Item = &ScenePart> {
+    world
+        .definition
+        .worlds
+        .iter()
+        .flatten()
+        .flat_map(|tile| std::iter::once(&tile.base).chain(&tile.alternate))
+        .flat_map(|tile| &tile.parts)
+}
+
+/// Startup and live worlds must request the same page, even when only one
+/// continent is visible. Tile slots keep their own samplers and UV animations.
+pub(super) fn model_paths(
+    world: Option<&game::Prepared>,
+) -> impl Fn(&str) -> bevy::asset::AssetPath<'static> + '_ {
+    let aliases = world
+        .and_then(|world| {
+            let library = world.files.library()?;
+            let names =
+                terrain_parts(world).flat_map(|part| part.textures.iter().map(String::as_str));
+            Some(library.texture_aliases(names))
+        })
+        .unwrap_or_default();
+    move |name| crate::texture::model_path(aliases.get(name).copied().unwrap_or(name))
+}
+
 fn load(
     mut commands: Commands,
     owner: State,
@@ -956,6 +983,7 @@ fn load(
                 .map(|(&id, parts)| (Model::Cinematic(id), parts)),
         );
     }
+    let path = model_paths(Some(&scene.package));
     let loads = super::loading::LoadTasks::default();
     commands.insert_resource(Art {
         definition: scene.package.definition.clone(),
@@ -970,7 +998,7 @@ fn load(
                     key,
                     parts
                         .iter()
-                        .map(|p| Part::load(p.clone(), &server, &loads))
+                        .map(|p| Part::load_in(p.clone(), &server, &loads, &path))
                         .collect(),
                 )
             })

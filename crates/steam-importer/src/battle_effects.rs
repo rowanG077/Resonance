@@ -398,9 +398,12 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
             "battle/enemies/{}/effects/effects.jsonc",
             monsters::symbol(id)
         );
-        if !source.has_localized(package) || !authoring::document_exists(english, &path) {
+        if !source.has_localized(package) {
             continue;
         }
+        let Some(document) = authoring::optional_document(english, &path)? else {
+            continue;
+        };
         let bytes = source.require(package)?;
         let Some(bank) = preview_model::member(&bytes, 0x1cc)? else {
             continue;
@@ -445,7 +448,8 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
         if labels.is_empty() {
             continue;
         }
-        let mut effects: Definition = authoring::read_json(english, &path)?;
+        let mut effects: Definition = resonance_content::library::decode(&document)
+            .with_context(|| format!("decode cooked {path}"))?;
         for event in effects.programs.iter_mut().flatten() {
             if let EffectOperation::Notice { text } = &mut event.operation
                 && let Some(label) = labels.get(text.as_str())
@@ -458,37 +462,15 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     Ok(())
 }
 
-fn restore_ribbon(id: MonsterId, effects: &mut Definition) -> Result<()> {
+fn restore_boost(effects: &mut Definition) -> Result<()> {
     let index = effects
         .template_names
         .iter()
         .position(|key| key == "additive-billboard-ribbon")
         .context("missing enemy ribbon")?;
-    let Declaration::Particle { template, visual } = &mut effects.templates[index] else {
-        anyhow::bail!("expected a ribbon particle for {id}");
-    };
-    if id == MonsterId::LivingArmor {
-        // Selector 26 misses the stat boost ribbon. Selector 34 covers it in
-        // purple without recoloring the central glow or the ground effect.
-        template.state.palettes[0] = 34;
-        return Ok(());
-    }
-
-    // Commander Knight's Lightning Spear uses Kvar's purple-white fork.
-    // Each panel is 32 pixels tall and the three share a one-pixel border.
-    template.state.uv[3] = 32;
-    let slot = visual.texture.slot().context("missing ribbon texture")?;
-    let atlas = effects
-        .artwork
-        .as_mut()
-        .and_then(|art| art.textures.get_mut(&slot)?.first_mut())
-        .context("missing ribbon artwork")?;
-    let image = atlas.palette_image(visual.texture.palette_set(), template.state.palettes[0])?;
-    atlas.images[image] = resonance_content::font::UiTexture {
-        path: "battle/enemies/kvar-0217/effects/textures/atlas-2-0.ktx2".into(),
-        width: 64,
-        height: 98,
-    };
+    // Selector 26 misses the stat boost ribbon. Selector 34 covers it in
+    // purple without recoloring the central glow or the ground effect.
+    effects.templates[index].template_mut()?.state.palettes[0] = 34;
     Ok(())
 }
 
@@ -543,6 +525,7 @@ pub(crate) fn cook_enemies(
             // when none of this enemy's particle programs use that texture.
             slots.insert(14);
             let mut textures = BTreeMap::new();
+            let mut sheets = effect_atlas::Sheets::new(&owner);
             for slot in slots {
                 let name = if let Some(name) = residents.get(&slot) {
                     name.clone()
@@ -555,29 +538,29 @@ pub(crate) fn cook_enemies(
                     preview_model::reference(&bytes, field)?
                         .with_context(|| format!("missing enemy effect atlas {slot}"))?
                 };
-                let portrait = if slot == 14 {
+                let layer = if slot == 14 {
                     let path = format!("{owner}/textures/portrait.ktx2");
                     let icon = crate::ui_images::cook(source, library, &name, &path, false)?;
                     ensure!(
                         [icon.width, icon.height] == [32, 32],
                         "invalid enemy HUD portrait: {name}"
                     );
-                    Some(icon)
+                    effect_atlas::Layer::Portrait(icon)
                 } else {
-                    None
+                    effect_atlas::Layer::Color
                 };
-                let texture = effect_atlas::cook_with_fixed_image(
+                let texture = effect_atlas::cook(
                     source,
-                    library,
+                    &mut sheets,
                     &mut definition,
                     &name,
                     atlases.get(&name),
-                    &owner,
                     slot,
-                    portrait,
+                    layer,
                 )?;
                 textures.insert(slot, vec![texture]);
             }
+            sheets.write(library)?;
             let images = textures
                 .values()
                 .flatten()
@@ -596,9 +579,7 @@ pub(crate) fn cook_enemies(
             bind_scene_opacity(&mut definition)?;
             if let Some(enemy) = monsters::known(id) {
                 match enemy {
-                    MonsterId::LivingArmor | MonsterId::CommanderKnight => {
-                        restore_ribbon(enemy, &mut definition)?;
-                    }
+                    MonsterId::LivingArmor => restore_boost(&mut definition)?,
                     _ => crate::corrections::wings::enemy(inputs, library, enemy, &mut definition)?,
                 }
             }

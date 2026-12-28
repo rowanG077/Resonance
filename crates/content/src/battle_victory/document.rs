@@ -1,11 +1,7 @@
 //! Victory clips belong to a selected character/costume, independently of the
 //! bytes of its model. Group selection keeps its original gameplay identities.
 use super::*;
-use crate::{
-    diagnostics::Diagnostics,
-    library::Snapshot,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
-};
+use crate::{diagnostics::Diagnostics, library::Snapshot, preparation::JSON_LIMIT};
 use anyhow::Context;
 use std::collections::BTreeMap;
 
@@ -45,6 +41,7 @@ pub struct Definition<C = BTreeMap<String, Performance>, T = Timeline> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Performance {
+    #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
     pub timeline: String,
 }
@@ -129,7 +126,8 @@ pub fn capture<'a>(
                         })?
                         .clone(),
                 )?;
-                snapshot.read(&performance.motion, ASSET_LIMIT)?;
+                crate::animation::validate_reference(&performance.motion)?;
+                crate::animation::capture(snapshot, &performance.motion)?;
                 Ok(Ordinary {
                     character: character.clone(),
                     costume: Some(costume.clone()),

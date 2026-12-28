@@ -13,6 +13,7 @@ use nod::{
     common::PartitionKind,
     read::{DiscOptions, DiscReader, FileReader, PartitionMeta, PartitionOptions, PartitionReader},
 };
+use resonance_content::library::{MANIFEST, Manifest};
 use std::{io::Read, path::Path};
 
 const MOD: &str = "000001-gamecube-augmentation";
@@ -74,6 +75,17 @@ impl Disc {
     /// Replace only our own numbered layer after the merged library opens.
     pub fn install(mut self, assets: &Path, mods: &Path) -> Result<()> {
         publication::install_mod(assets, mods, MOD, MARKER, |stage| {
+            let manifest = Manifest::new(
+                "gamecube-augmentation",
+                "GameCube Augmentation",
+                "Adds GameCube terrain, scenery, angel wings and battle effects to the Steam library.",
+            );
+            output::json(&stage.join(MANIFEST), &manifest)?;
+            output::write(
+                &stage.join("README.md"),
+                include_bytes!("augment/README.md"),
+            )?;
+
             type Pass = fn(&mut Disc, &Path, &Path) -> Result<usize>;
             let passes: [(&str, Pass); 6] = [
                 ("terrain textures", terrain::install),

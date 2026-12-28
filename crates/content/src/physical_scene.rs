@@ -70,6 +70,7 @@ impl MaterialRecipe {
 
 #[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Scene {
+    #[asset_schema(as = "crate::media::links::MeshFile")]
     pub mesh: String,
     /// Prepared from the GLB, never duplicated in the material document.
     #[serde(skip)]

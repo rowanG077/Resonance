@@ -457,11 +457,11 @@ mod tests {
             super::super::document::read(
                 "scene.json",
                 &crate::diagnostics::Diagnostics::new(true),
-                |path| match path {
+                crate::media::plain(|path| match path {
                     "scene.json" => Ok(serde_json::to_vec(entry)?.into()),
                     "effects.json" => Ok(b"{}".as_slice().into()),
                     _ => anyhow::bail!("missing fixture document: {path}"),
-                },
+                }),
             )
         };
         assert!(read(&entry).is_ok());

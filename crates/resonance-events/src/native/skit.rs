@@ -1,6 +1,16 @@
 use super::*;
 use crate::skit::{Media, Portrait};
+use resonance_content::skit::SkitCatalog;
 use symphonia_constants::{ActorProperty, PortraitTalkMode, WaitCondition};
+
+fn native_timeline(catalog: &SkitCatalog, selector: i32) -> Result<Option<u16>, String> {
+    let timeline = (selector as u32 >> 16 == 13).then_some(selector as u16);
+    require(
+        timeline.is_none_or(|index| catalog.native_portraits.recipes.contains_key(&index)),
+        "portrait timeline is not cooked",
+    )?;
+    Ok(timeline)
+}
 
 impl ResourceLibrary {
     /// The native selector, when supplied, is also reported by the media clock.
@@ -177,11 +187,7 @@ impl NativeHost<'_> {
             .skits
             .as_ref()
             .ok_or("skit catalogue missing")?;
-        let random = [
-            (self.world.random() as u16 % 100) as i16,
-            (self.world.random() as u16 % 100) as i16,
-            0,
-        ];
+        let counters = self.world.portrait_counters();
         let scene = self
             .world
             .skit
@@ -191,11 +197,7 @@ impl NativeHost<'_> {
             .portraits
             .get(&resource)
             .ok_or("portrait handle is not loaded")?;
-        let timeline = ((a[12] as u32) >> 16 == 13).then_some((a[12] & 0xffff) as u16);
-        require(
-            timeline.is_none_or(|index| catalog.native_portraits.recipes.contains_key(&index)),
-            "portrait timeline is not cooked",
-        )?;
+        let timeline = native_timeline(catalog, a[12])?;
         let slot = scene.free_portrait_slot().ok_or("too many portraits")?;
         let color = std::array::from_fn(|i| a[7 + i] as u8 as f32 / 255.);
         let immediate = matches!(a[11], 0 | 1);
@@ -220,8 +222,8 @@ impl NativeHost<'_> {
                     f32::from(a[10] as u8) / a[11] as f32
                 },
                 timeline,
-                counters: random,
-                ..Portrait::from_tiles(a[0], resource, asset)
+                counters,
+                ..Portrait::new(a[0], resource, asset)
             },
         );
         Ok(NativeResult::Continue(None))
@@ -314,15 +316,7 @@ impl NativeHost<'_> {
                     }
                     if property == PortraitTimeline {
                         if op == NativeCall::SetActorProperty {
-                            let timeline =
-                                ((a[2] as u32) >> 16 == 13).then_some((a[2] & 0xffff) as u16);
-                            require(
-                                timeline.is_none_or(|index| {
-                                    catalog.native_portraits.recipes.contains_key(&index)
-                                }),
-                                "portrait timeline is not cooked",
-                            )?;
-                            portrait.timeline = timeline;
+                            portrait.timeline = native_timeline(catalog, a[2])?;
                         }
                         return Ok(NativeResult::Continue(Some(0)));
                     }
@@ -369,13 +363,13 @@ impl NativeHost<'_> {
                     Some(PortraitTalkMode::Exclusive | PortraitTalkMode::StopAll)
                 ) {
                     for portrait in scene.portraits.values_mut() {
-                        portrait.talking = false;
+                        portrait.set_talking(false);
                     }
                 }
                 if mode != Some(PortraitTalkMode::StopAll)
                     && let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0])
                 {
-                    portrait.talking = true;
+                    portrait.set_talking(true);
                 }
             }
             NativeCall::WaitMediaPosition => {

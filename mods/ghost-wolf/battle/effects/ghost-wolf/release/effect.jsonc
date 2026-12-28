@@ -1,4 +1,4 @@
-// Ghost Wolf release; the sole root program uses the named templates below.
+// Ghost Wolf release uses the templates below.
 {
   "templates": {
     "release-crescent": {
@@ -125,8 +125,8 @@
       }
     }
   },
-  "programs": [
-    [
+  "programs": {
+    "main": [
       {
         "kind": "spawn",
         "particle": "release-crescent"
@@ -136,14 +136,14 @@
         "particle": "release-thread"
       }
     ]
-  ],
+  },
   "artwork": {
     "textures": {
       "bank-0": [
         {
           "images": [
-            {"image": "battle/effects/common/textures/atlas-0-37.ktx2", "size": [66, 18]},
-            {"image": "battle/arenas/tethealla-base-2/effects/color/textures/atlas-9-0.ktx2", "size": [130, 50]}
+            {"image": "battle/effects/common/sprites#streak", "size": [66, 18]},
+            {"image": "battle/arenas/tethealla-base-2/effects/sprites#ray", "size": [130, 50]}
           ],
           "sampler": {"wrap": ["clamp", "clamp"]}
         }

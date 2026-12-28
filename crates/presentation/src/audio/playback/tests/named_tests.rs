@@ -1,6 +1,6 @@
 use super::*;
 use resonance_content::{
-    library::{Library, Mod},
+    library::{Library, Mod, init_mod},
     startup,
 };
 
@@ -64,6 +64,7 @@ fn recorded_music_uses_the_shared_mix_without_synthesis_tables() -> Result<()> {
     let original =
         crate::audio::Recording::capture(&mut library.snapshot(), "music.flac", &|| false)?;
     let modification = tempfile::tempdir()?;
+    init_mod(modification.path())?;
     let path = resonance_content::field_audio::mix::PATH;
     let mut mix: serde_json::Value = serde_json::from_slice(&fs::read(root.path().join(path))?)?;
     mix["music_gains"] = serde_json::to_value(original.gains.map(|gain| gain * gain).as_slice())?;
@@ -108,6 +109,7 @@ fn title_recording_command_uses_selected_mod_music() -> Result<()> {
     let root = disk_assets();
     definition(root.path())?;
     let modification = tempfile::tempdir()?;
+    init_mod(modification.path())?;
     write_music(
         &modification.path().join("music.flac"),
         16,

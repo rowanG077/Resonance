@@ -73,7 +73,46 @@ pub(crate) struct EnemyHud {
     pub actor: ActorId,
     pub group: u8,
     pub name: String,
-    pub icon: Option<resonance_content::font::UiTexture>,
+    pub icon: Option<EnemyIcon>,
+}
+
+#[derive(Clone)]
+pub(crate) struct EnemyIcon {
+    texture: resonance_content::font::UiTexture,
+    roster_uv: [f32; 4],
+    notice_uv: [f32; 4],
+}
+
+impl EnemyIcon {
+    pub(crate) fn prepare(
+        page: &resonance_content::battle_effect::EffectImage,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        page.validate()?;
+        let [w, h] = page.size;
+        ensure!(w >= 32 && h >= 32, "enemy HUD icon is too small");
+        // The roster uses the first 32×32 logical units. Action notices use
+        // the entire page, even when a replacement changes its resolution.
+        let [width, height] = if page.region.is_some() {
+            resonance_asset_writer::texture::dimensions(bytes)?
+        } else {
+            page.size
+        };
+        let [x, y, dx, dy] = page.region.unwrap_or([0, 0, w, h]).map(|v| v as f32);
+        Ok(Self {
+            texture: resonance_content::font::UiTexture {
+                path: page.path.clone(),
+                width,
+                height,
+            },
+            roster_uv: [x, y, x + dx * 32. / w as f32, y + dy * 32. / h as f32],
+            notice_uv: [x, y, x + dx, y + dy],
+        })
+    }
+
+    fn layer(&self, image: Handle<Image>, depth: Depth) -> LayerDefinition {
+        LayerDefinition::new(image, [self.texture.width, self.texture.height], depth).nearest()
+    }
 }
 
 fn enemy_group_count(enemies: &[EnemyHud]) -> usize {
@@ -748,7 +787,7 @@ impl Artwork {
             layers: &mut overlay.layers,
             head_heights: &mut overlay.head_heights,
             choice_trail: &mut overlay.choice_trail,
-            menu: &self.windows,
+            ui: DialogueUi::Menu(&self.windows),
         }
         .render(
             world,

@@ -1,7 +1,10 @@
 //! Native battle motion banks bind to the ordinary party bodies and GC documents.
 use crate::character_dynamics as dynamics;
 use crate::{
-    animation::Animation, battle_party_mappings, model, package::Package, preview_model,
+    animation::{Animation, Clips},
+    battle_party_mappings, model,
+    package::Package,
+    preview_model,
     source::Source,
 };
 use anyhow::{Context, Result, ensure};
@@ -134,7 +137,8 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
                 );
                 null_motions.remove(&100);
             }
-            let mut clips = Vec::new();
+            let mut bank = Clips::new(format!("{owner}/motions"));
+            let mut clips = Vec::with_capacity(selected.len());
             for (slot, name) in selected {
                 ensure!(
                     name.to_ascii_lowercase().ends_with(".toanmb"),
@@ -143,16 +147,17 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
                 let animation = Animation::read(&source.require(&name)?)?;
                 let pose_chains = dynamics::pose_chains(&animation, &rig, &dynamics);
                 let motion = animation.bind(&rig, &skeleton)?;
-                let path = format!(
-                    "{owner}/animations/{}.glb",
-                    resonance_content::battle_motion::name(slot)
-                );
-                output::write(&library.join(&path), &motion.encode(&skeleton)?)?;
+                let path = bank.push(
+                    &resonance_content::battle_motion::name(slot),
+                    &motion,
+                    &skeleton,
+                )?;
                 clips.push(SceneClip {
                     pose_chains,
                     ..output::clip(path, slot, None)
                 });
             }
+            bank.write(library)?;
             for part in &mut parts {
                 part.autoplay = false;
                 part.clips = clips.clone();

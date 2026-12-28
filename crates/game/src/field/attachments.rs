@@ -2,13 +2,13 @@
 use anyhow::{Context, Result};
 use resonance_content::field::{FieldAssets, attachments};
 use resonance_events::AttachmentPose;
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 pub type Attachments = BTreeMap<u32, resonance_events::ModelAttachments>;
 
 pub fn prepare(
     assets: &FieldAssets,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    mut read: impl resonance_content::media::Reader,
 ) -> Result<Attachments> {
     let mut poses = Attachments::new();
     let mut motions = BTreeMap::new();

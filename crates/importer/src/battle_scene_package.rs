@@ -4,7 +4,8 @@ use crate::battle_effect_media::{self, AtlasEntry, store};
 use crate::{character_models, dol, output, world_gpl, world_motion, world_texture};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    battle_effect::EffectTexture, battle_model::document::Model, font::UiTexture,
+    battle_effect::{EffectImage, EffectTexture},
+    battle_model::document::Model,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -119,7 +120,7 @@ pub(crate) fn atlas(
         } else {
             colors.div_ceil(capacity).max(1)
         };
-        let mut images = Vec::<UiTexture>::new();
+        let mut images = Vec::<EffectImage>::new();
         let mut offsets = BTreeMap::new();
         let mut extra_page = pages;
         let mut image_at = |offset, page: Option<usize>, explicit| -> Result<usize> {
@@ -139,10 +140,11 @@ pub(crate) fn atlas(
                 .iter()
                 .position(|image| image.path == path)
                 .unwrap_or_else(|| {
-                    images.push(UiTexture {
+                    images.push(EffectImage {
                         path,
-                        width,
-                        height,
+                        size: [width, height],
+                        source: None,
+                        region: None,
                     });
                     images.len() - 1
                 }))

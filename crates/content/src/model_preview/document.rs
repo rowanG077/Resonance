@@ -12,16 +12,14 @@ pub fn read(path: &str, mut read: impl FnMut(&str) -> Result<Arc<[u8]>>) -> Resu
 }
 
 /// Current motion data supplies duration; bone/cloth relationships remain explicit.
-pub fn prepare(
-    model: &mut ModelPreview,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
-) -> Result<()> {
+pub fn prepare(model: &mut ModelPreview, mut read: impl crate::media::Reader) -> Result<()> {
     for part in &mut model.parts {
+        part.scene.validate_textures(&mut read)?;
         part.scene
-            .prepare_bones(&read(&part.scene.mesh)?)
+            .prepare_bones(&read.read(&part.scene.mesh)?)
             .with_context(|| part.scene.mesh.clone())?;
         for texture in &part.scene.textures {
-            read(texture)?;
+            read.read(texture)?;
         }
         part.scene
             .prepare_motions(&mut read, "decode preview motion")?;
@@ -32,6 +30,7 @@ pub fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::plain;
     use anyhow::ensure;
     use serde_json::Value;
 
@@ -80,10 +79,13 @@ mod tests {
             }
             let mut model = declaration.clone();
             let bytes = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
-            prepare(&mut model, |path| {
-                assert!(["body.glb", "carried.glb"].contains(&path));
-                Ok(bytes.clone().into())
-            })?;
+            prepare(
+                &mut model,
+                plain(|path| {
+                    assert!(["body.glb", "carried.glb"].contains(&path));
+                    Ok(bytes.clone().into())
+                }),
+            )?;
             assert_eq!(model.parts[0].scene.bone_names, ["root", "hand"]);
             assert!(
                 serde_json::to_value(&model)?["parts"][0]
@@ -99,18 +101,18 @@ mod tests {
                     invalid.hidden_geometry = vec!["absent".into()];
                 }
                 invalid.validate_definition()?;
-                assert!(prepare(&mut invalid, |_| Ok(bytes.clone().into())).is_err());
+                assert!(prepare(&mut invalid, plain(|_| Ok(bytes.clone().into()))).is_err());
             }
 
             gltf["nodes"][0]["name"] = "finger".into();
             model.parts[1].attached_to = Some("finger".into());
             let edited = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
-            prepare(&mut model, |_| Ok(edited.clone().into()))?;
+            prepare(&mut model, plain(|_| Ok(edited.clone().into())))?;
             assert_eq!(model.parts[0].scene.bone_names, ["root", "finger"]);
 
             gltf["nodes"][0]["extras"]["resonance_bone"] = 2.into();
             let invalid = resonance_asset_writer::gltf::pack_glb(&gltf, &[])?;
-            assert!(prepare(&mut model, |_| Ok(invalid.clone().into())).is_err());
+            assert!(prepare(&mut model, plain(|_| Ok(invalid.clone().into()))).is_err());
         }
         Ok(())
     }

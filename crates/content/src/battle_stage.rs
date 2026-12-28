@@ -47,11 +47,6 @@ impl TextureAnimation {
 impl Stage {
     /// Validate the resource structure independently of runtime presentation support.
     pub fn validate(&self) -> Result<()> {
-        self.validate_content(crate::validate_asset_path)
-    }
-
-    /// Named preparation validates current references without a cook-time inventory.
-    pub fn validate_content(&self, mut require: impl FnMut(&str) -> Result<()>) -> Result<()> {
         self.validate_layers()?;
         ensure!(
             self.light_position
@@ -126,15 +121,15 @@ impl Stage {
                 "unexpected stage animation clips"
             );
             for clip in &scene.clips {
-                require(&clip.motion)?;
+                crate::animation::validate_reference(&clip.motion)?;
             }
-            require(&scene.mesh)?;
+            crate::library::validate_path(&scene.mesh)?;
             for texture in &scene.textures {
-                require(texture)?;
+                crate::media::validate_reference(texture)?;
             }
         }
         if let Some(effects) = &self.effects {
-            require(effects)?;
+            crate::library::validate_path(effects)?;
         }
         ensure!(
             self.recurring_interval

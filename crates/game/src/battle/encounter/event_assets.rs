@@ -47,9 +47,8 @@ pub fn load(files: &Files, scene: Arc<Scene>) -> Result<crate::battle::event::Pr
             ..Default::default()
         };
         prepared.attachments.skeleton = Some(skeleton.clone());
-        for clip in &part.clips {
-            let motion =
-                Arc::new(clip.decode_motion(&files.read(&clip.motion)?, &part.bone_names)?);
+        for (index, clip) in part.clips.iter().enumerate() {
+            let motion = part.motion_for_skeleton(index, files, &skeleton)?;
             let (source, source_resource) = clip
                 .animation_resource
                 .map_or((AnimationSource::Model, resource), |id| {

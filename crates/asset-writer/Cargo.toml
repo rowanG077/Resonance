@@ -19,8 +19,9 @@ texture-compressor = { git = "https://github.com/rowanG077/texture-compressor", 
 sha2.workspace = true
 
 [features]
-# Encoding is only needed by the importer and its tests.
+# GPU compression is only needed by the importer and its tests.
 encode = ["dep:texture-compressor", "flac-encode"]
+# The asset export command can also materialize a timed silent voice.
 flac-encode = ["dep:flacenc"]
 
 [dev-dependencies]

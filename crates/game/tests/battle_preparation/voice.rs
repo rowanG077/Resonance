@@ -148,11 +148,11 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
         }
         Ok(())
     })?;
-    let mut snapshot = library.snapshot();
-    for (path, _) in library.resolved_documents() {
-        snapshot.read(path, resonance_content::preparation::JSON_LIMIT)?;
-    }
-    let files = Files::from_snapshot(snapshot, || false, Diagnostics::new(paranoid))?;
+    let files = Files::from_snapshot(
+        library.metadata_snapshot()?,
+        || false,
+        Diagnostics::new(paranoid),
+    )?;
     let table = resonance_content::battle_rules::party(&files)?;
     Ok((files, table))
 }

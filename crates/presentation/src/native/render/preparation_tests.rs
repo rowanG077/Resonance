@@ -43,6 +43,10 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
         tint: Vec4::new(1., 0., 0., 1.),
         ..default()
     };
+    let mut sprite = TitleSurface {
+        multiply_alpha_only: true,
+        ..default()
+    };
     let world = WorldSurface {
         constant_color: true,
         tint: Vec4::new(0., 1., 0., 1.),
@@ -54,7 +58,8 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
         for view in [gpu_prepare::View::Field, gpu_prepare::View::Battle] {
             for samples in [1, 4] {
                 for (mesh, streamed) in [(&mesh, false), (&skinned, false), (&streamed, true)] {
-                    report.prepare(view, mesh.id(), &title, streamed, Some(samples));
+                    let surface = if streamed { &sprite } else { &title };
+                    report.prepare(view, mesh.id(), surface, streamed, Some(samples));
                 }
                 report.prepare(view, mesh.id(), &world, false, Some(samples));
                 report.prepare(view, mesh.id(), Prepare::Backdrop, false, Some(samples));
@@ -80,6 +85,29 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
         .world_mut()
         .resource_mut::<Assets<TitleSurface>>()
         .add(title);
+    // The streamed particle needs the red texel's RGB and the black texel's
+    // opacity. UVs beyond either edge must never pick up the green neighbours.
+    let sheet = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new(
+            Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            vec![0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0],
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::default(),
+        ));
+    sprite.color = Some(sheet.clone());
+    sprite.multiply = Some(sheet);
+    sprite.uv_regions = [Some([1, 0, 1, 1]), Some([0, 1, 1, 1])];
+    let sprite = app
+        .world_mut()
+        .resource_mut::<Assets<TitleSurface>>()
+        .add(sprite);
     let world = app
         .world_mut()
         .resource_scope(|world_mut, mut records: Mut<WorldRecords>| {
@@ -191,13 +219,13 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
                                 .map(|position| GeometryVertex {
                                     position,
                                     normal: [0., 0., 1., 0.],
-                                    uv: [0.; 4],
+                                    uv: [-1., 1., 2., 0.],
                                     color: [1.; 4],
                                 }),
                         );
                         draw.insert((
                             Mesh3d(streamed.clone()),
-                            MeshMaterial3d(title.clone()),
+                            MeshMaterial3d(sprite.clone()),
                             geometry,
                         ));
                     }

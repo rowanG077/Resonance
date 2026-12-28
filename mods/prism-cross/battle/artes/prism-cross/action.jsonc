@@ -3,7 +3,7 @@
     "cross": {
       "file": "battle/artes/prism-cross/cross.glb",
       "reference": {
-        "file": "battle/party/lloyd/default/animations/idle.glb",
+        "file": "battle/party/lloyd/default/motions#idle",
         "frame": 0.0
       }
     }
@@ -16,7 +16,7 @@
     "events": [
       [0, { "pose": { "clip": "cross", "end": 24.0, "rate": 0.5, "blend": 0 } }],
       [0, { "forward": 0.0 }],
-      [11, { "effect": "battle/effects/prism-cross/flare" }],
+      [11, { "effect": "battle/effects/prism-cross/flare#main" }],
       [14, { "trail": { "slot": 0, "duration": 10 } }],
       [14, { "trail": { "slot": 1, "duration": 10 } }],
       [17, { "sound": { "cue": "audio/sounds/effects/btl/effect-058", "priority": 1 } }],
@@ -33,7 +33,7 @@
             "arte": true,
             "hitstun": 24,
             "recoil": 1,
-            "effect": "battle/effects/prism-cross/spark"
+            "effect": "battle/effects/prism-cross/spark#main"
           }
         }
       }]

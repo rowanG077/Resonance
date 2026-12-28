@@ -2,11 +2,7 @@
 use crate::{audio_streams, pe, source::Source};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    arte,
-    battle_voice::Sound,
-    field_audio::{document::SPEECH, speech},
-    resources::NativeBindings,
-    sound,
+    arte, battle_voice::Sound, field_audio::document::SPEECH, resources::NativeBindings, sound,
 };
 use resonance_importer::authoring;
 use std::{
@@ -199,22 +195,21 @@ pub(crate) fn sound(id: u32) -> Result<Option<Sound>> {
 fn actor_line(
     library: &Path,
     bindings: &mut audio_streams::SoundBindings,
+    media: &mut audio_streams::Recordings,
     owner: &str,
     bank: u16,
     index: usize,
-    recording: &[u8],
+    takes: [&[u8]; 2],
 ) -> Result<()> {
     let id = u32::from(actor_selector(bank, index)?);
     let key = sound::Key::new(format!("audio/sounds/speech/{owner}/line-{index:03}"))?;
-    if recording.is_empty() {
-        let silence = speech::Clock {
-            frames: 1,
-            sample_rate: 48_000,
-            channels: 1,
-        };
-        audio_streams::publish_voice(library, &key, speech::Source::Silence { silence })?;
-    } else {
-        audio_streams::voice(library, &key, recording, false)?;
+    for (prefix, recording) in ["", audio_streams::JAPANESE].into_iter().zip(takes) {
+        let data = (!recording.is_empty()).then_some(recording);
+        media.clock(
+            prefix,
+            &key,
+            audio_streams::voice(library, prefix, &key, data, false)?,
+        )?;
     }
     if let Some(previous) = bindings.insert(id, key.clone()) {
         ensure!(previous == key, "actor voice collides with speech ID {id}");
@@ -225,9 +220,10 @@ fn actor_line(
 pub(crate) fn cook(
     source: &Source,
     library: &Path,
-    voices: &mut [audio_streams::SoundBindings; 2],
+    voices: &mut audio_streams::SoundBindings,
 ) -> Result<()> {
     let image = source.executable.as_ref();
+    let mut media = audio_streams::Recordings::default();
     ensure!(
         image.slice(0x428cc3, 7)? == [0x8b, 0x0c, 0x85, 0x20, 0x98, 0x8e, 0]
             && image.slice(0x428cd0, 7)? == [0x8b, 0x04, 0x95, 0x48, 0x98, 0x8e, 0],
@@ -238,31 +234,36 @@ pub(crate) fn cook(
         let name = character
             .resource_name()
             .context("unnamed voice character")?;
-        let mut count = None;
-        for ((language, table), bindings) in [("english", 0x8e9848), ("japanese", 0x8e9820)]
-            .into_iter()
-            .zip(voices.iter_mut())
-        {
+        let read = |table| -> Result<_> {
             let filename =
                 image.text(pe::word(image.slice(table + u32::from(bank) * 4, 4)?, 0)?)?;
             let bytes = source.require(filename)?;
             let slots = ranges(&bytes, bank)?;
-            if let Some(previous) = count.replace(slots.len()) {
-                ensure!(
-                    previous == slots.len(),
-                    "party voice languages have different slots"
-                );
-            }
-            eprintln!("  Party voices: {language}/{name} ({} slots)", slots.len());
-            let owner = format!("{language}/party/{name}");
-            for (index, range) in slots.into_iter().enumerate() {
-                if !range.is_empty() {
-                    actor_line(library, bindings, &owner, bank, index, &bytes[range])?;
-                }
+            Ok((bytes, slots))
+        };
+        let (english, slots) = read(0x8e9848)?;
+        let (japanese, paired) = read(0x8e9820)?;
+        ensure!(
+            slots.len() == paired.len(),
+            "party voice languages have different slots"
+        );
+        eprintln!("  Party voices: {name} ({} slots)", slots.len());
+        let owner = format!("party/{name}");
+        for (index, (en, jp)) in slots.into_iter().zip(paired).enumerate() {
+            if !en.is_empty() || !jp.is_empty() {
+                actor_line(
+                    library,
+                    voices,
+                    &mut media,
+                    &owner,
+                    bank,
+                    index,
+                    [&english[en], &japanese[jp]],
+                )?;
             }
         }
     }
-    Ok(())
+    media.write(library)
 }
 
 /// The English files override the ABNF member embedded in each enemy package.
@@ -286,7 +287,7 @@ fn embedded_enemy_banks(source: &Source, image: &pe::Image) -> Result<BTreeMap<u
 pub(crate) fn enemies(
     source: &Source,
     library: &Path,
-    voices: &mut [audio_streams::SoundBindings; 2],
+    voices: &mut audio_streams::SoundBindings,
 ) -> Result<()> {
     let image = source.executable.as_ref();
     ensure!(
@@ -298,6 +299,7 @@ pub(crate) fn enemies(
         "enemy voice directory changed"
     );
     let mut embedded = embedded_enemy_banks(source, image)?;
+    let mut media = audio_streams::Recordings::default();
     let mut names = BTreeSet::new();
     let mut recordings = 0;
     let mut empty = 0;
@@ -320,20 +322,17 @@ pub(crate) fn enemies(
             slots.len() == paired.len(),
             "enemy bank {bank} slot mismatch"
         );
-        for ((language, bytes, ranges), bindings) in
-            [("english", english, slots), ("japanese", japanese, paired)]
-                .into_iter()
-                .zip(voices.iter_mut())
-        {
-            let owner = format!("{language}/enemy-{bank:02}");
-            for (index, range) in ranges.into_iter().enumerate() {
-                if range.is_empty() {
+        let owner = format!("enemy-{bank:02}");
+        for (index, (en, jp)) in slots.into_iter().zip(paired).enumerate() {
+            let takes = [&english[en], &japanese[jp]];
+            for take in takes {
+                if take.is_empty() {
                     empty += 1;
                 } else {
                     recordings += 1;
                 }
-                actor_line(library, bindings, &owner, bank, index, &bytes[range])?;
             }
+            actor_line(library, voices, &mut media, &owner, bank, index, takes)?;
         }
     }
     ensure!(embedded.is_empty(), "unpaired embedded enemy voice banks");
@@ -348,7 +347,7 @@ pub(crate) fn enemies(
         "  Enemy voices: {} banks, {recordings} recordings, {empty} empty slots",
         names.len()
     );
-    Ok(())
+    media.write(library)
 }
 
 fn ranges(bytes: &[u8], character: u16) -> Result<Vec<Range<usize>>> {

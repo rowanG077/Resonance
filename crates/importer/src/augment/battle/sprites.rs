@@ -43,17 +43,19 @@ pub(super) fn resident(assets: &Path, output: &Path, usual: &[u8]) -> Result<usi
         (TECHNIQUES, 3, Sprite(137, "additive-billboard-quad-19")),
     ] {
         let mut effects = read_json(assets, path)?;
-        sprite.restore(output, &mut effects, member(bank)?, tpl)?;
+        if sprite.restore(output, path, &mut effects, member(bank)?, tpl)? {
+            super::write_effects(assets, output, path, &effects)?;
+        }
     }
     Ok(2)
 }
 
 impl Sprite {
-    /// Return whether the Steam document needs updated UV dimensions. All
-    /// other replacements use the existing page and include its pixel border.
+    /// Only changes to the logical UV dimensions require a document override.
     pub(super) fn restore(
         self,
         output: &Path,
+        path: &str,
         bank: &mut Definition,
         source: &[u8],
         tpl: &[u8],
@@ -75,22 +77,23 @@ impl Sprite {
             anyhow::bail!("missing atlas for {name}")
         };
         let target = &mut declaration.template_mut()?.state;
-        let atlas = &mut bank
-            .artwork
-            .as_mut()
-            .context("missing artwork")?
-            .textures
-            .get_mut(&slot)
-            .context("missing atlas")?[0];
+        let textures = &mut bank.artwork.as_mut().context("missing artwork")?.textures;
+        let atlas = textures
+            .get(&slot)
+            .and_then(|layers| layers.first())
+            .context("missing atlas")?;
         let page = atlas.palette_image(palette_set, target.palettes[0])?;
-        let image = &mut atlas.images[page];
+        let image = atlas.images[page].clone();
+        image.validate()?;
+        let destination = resonance_content::media::loose_path(&image.path, "ktx2")
+            .with_context(|| format!("{path}: invalid sprite binding for {name}"))?;
         let [x, y, width, height] = state.uv;
         let [u, v, w, h] = target.uv;
         // An orbit can choose any cell in a strip. Keep the whole strip.
         let left = u32::try_from(x - u)?;
         let top = u32::try_from(y - v)?;
-        image.width = u32::try_from(i64::from(image.width) + i64::from(width - w))?;
-        image.height = u32::try_from(i64::from(image.height) + i64::from(height - h))?;
+        let cols = u32::try_from(i64::from(image.size[0]) + i64::from(width - w))?;
+        let rows = u32::try_from(i64::from(image.size[1]) + i64::from(height - h))?;
         target.uv = [u, v, width, height];
 
         // The native shader takes RGB from the first palette and alpha
@@ -109,21 +112,29 @@ impl Sprite {
         ensure!(
             rgb.width == alpha.width
                 && rgb.height == alpha.height
-                && left + image.width <= rgb.width
-                && top + image.height <= rgb.height,
+                && left + cols <= rgb.width
+                && top + rows <= rgb.height,
             "sprite {name} exceeds atlas"
         );
         let mut pixels = Vec::new();
-        for row in top..top + image.height {
-            for col in left..left + image.width {
+        for row in top..top + rows {
+            for col in left..left + cols {
                 let at = ((row * rgb.width + col) * 4) as usize;
                 pixels.extend_from_slice(&rgb.rgba[at..at + 3]);
                 pixels.push(alpha.rgba[at + 3]);
             }
         }
-        let bytes = resonance_asset_writer::ktx2::encode_rgba8(image.width, image.height, &pixels)?;
-        resonance_content::library::validate_path(&image.path)?;
-        output::write(&output.join(&image.path), &bytes)?;
-        Ok((w, h) != (width, height))
+        let bytes = resonance_asset_writer::ktx2::encode_rgba8(cols, rows, &pixels)?;
+        output::write(&output.join(destination), &bytes)?;
+        if image.size == [cols, rows] {
+            return Ok(false);
+        }
+        // Keep any opacity layer bound to the same sprite in sync.
+        for binding in textures.values_mut().flatten().flat_map(|t| &mut t.images) {
+            if *binding == image {
+                binding.size = [cols, rows];
+            }
+        }
+        Ok(true)
     }
 }

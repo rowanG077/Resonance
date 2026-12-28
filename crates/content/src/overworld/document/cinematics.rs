@@ -20,6 +20,7 @@ pub struct Presentation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_state: Option<crate::overworld::TravelState>,
     pub presentation: CinematicPresentation,
+    #[asset_schema(as = "crate::media::links::CameraFile")]
     pub camera: String,
     pub actors: BTreeMap<u8, ModelKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

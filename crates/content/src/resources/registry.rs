@@ -72,6 +72,9 @@ pub(crate) struct Descriptor {
     pub family: Option<&'static str>,
     pub aliases: BTreeMap<String, Option<Predicate>>,
     pub pattern: Pattern,
+    // Different documents can export the same schema under distinct names.
+    #[cfg(feature = "media-export")]
+    pub script_type: String,
     pub schema: TypeId,
     pub collection: TypeId,
     pub rust_type: RustTypeId,
@@ -184,6 +187,8 @@ impl Registry {
                 root: T::ROOT,
                 entry: T::ENTRY,
             },
+            #[cfg(feature = "media-export")]
+            script_type: script_type.into(),
             schema,
             collection,
             rust_type: RustTypeId::of::<T>(),
@@ -322,6 +327,8 @@ impl Registry {
             family: None,
             aliases: BTreeMap::new(),
             pattern,
+            #[cfg(feature = "media-export")]
+            script_type: script_type.into(),
             schema,
             collection,
             rust_type: RustTypeId::of::<T>(),

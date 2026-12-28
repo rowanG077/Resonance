@@ -25,8 +25,10 @@ pub type Key = ResourceKey<Definition>;
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
+    #[asset_schema(as = "crate::media::links::VideoFile")]
     pub file: String,
     /// The selected audio language resolves this FLAC independently of subtitles.
+    #[asset_schema(as = "crate::media::links::AudioFile")]
     pub audio: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitles: Option<crate::font::MovieSubtitles>,

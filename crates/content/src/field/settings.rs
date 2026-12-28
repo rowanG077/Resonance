@@ -13,6 +13,7 @@ pub struct Settings {
     pub effects: FieldEffects,
     pub blink: BlinkCycle,
     pub contact_shadow: ContactShadow,
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub toon_ramp: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub particles: BTreeMap<i32, FlutterRecipe>,

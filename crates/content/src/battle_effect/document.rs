@@ -4,63 +4,71 @@ use super::{Art, EffectTexture, SourceBank};
 use crate::{
     diagnostics::Diagnostics,
     library::Snapshot,
+    media::Reader,
     preparation::{ASSET_LIMIT, JSON_LIMIT},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 pub const COMMON: &str = "battle/effects/common/effects.jsonc";
 pub const TECHNIQUES: &str = "battle/effects/techniques/effects.jsonc";
 
+mod action;
 mod programs;
+pub use action::{Effect, EffectRef};
 mod templates;
 #[cfg(test)]
 mod tests;
 pub use templates::STUN_BIRD;
 
-#[derive(Debug, Clone, Deserialize, symphonia_script::AssetSchema)]
-#[serde(try_from = "Authored")]
-pub struct Definition {
+#[derive(Debug, Clone, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap)]
+#[serde(try_from = "Authored<programs::Programs, Child>")]
+pub struct Definition<Child = u16> {
     pub programs: Vec<Vec<super::ScheduledEvent>>,
     pub template_names: Vec<String>,
-    pub templates: Vec<super::declaration::Declaration>,
+    pub templates: Vec<super::declaration::Declaration<Child>>,
     pub artwork: Option<Artwork>,
 }
 
 #[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-struct Authored {
-    #[serde(default, skip_serializing_if = "programs::Programs::is_empty")]
-    programs: programs::Programs,
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "P: Deserialize<'de> + Default, Child: Deserialize<'de>")
+)]
+struct Authored<P = programs::Programs, Child = u16> {
+    #[serde(default)]
+    programs: P,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    templates: BTreeMap<String, super::declaration::Declaration>,
+    templates: BTreeMap<String, super::declaration::Declaration<Child>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     artwork: Option<Artwork>,
 }
+impl<Child: Clone> Definition<Child> {
+    fn authored(&self) -> Result<Authored<programs::Programs, Child>> {
+        templates::validate(&self.template_names, self.templates.len())?;
+        Ok(Authored {
+            programs: programs::Programs::from_runtime(&self.programs, &self.template_names)?,
+            templates: self
+                .template_names
+                .iter()
+                .cloned()
+                .zip(self.templates.iter().cloned())
+                .collect(),
+            artwork: self.artwork.clone(),
+        })
+    }
+}
 impl Serialize for Definition {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let authored = || -> Result<Authored> {
-            templates::validate(&self.template_names, self.templates.len())?;
-            Ok(Authored {
-                programs: programs::Programs::from_runtime(&self.programs, &self.template_names)?,
-                templates: self
-                    .template_names
-                    .iter()
-                    .cloned()
-                    .zip(self.templates.iter().cloned())
-                    .collect(),
-                artwork: self.artwork.clone(),
-            })
-        };
-        authored()
+        self.authored()
             .map_err(serde::ser::Error::custom)?
             .serialize(serializer)
     }
 }
-impl TryFrom<Authored> for Definition {
+impl<Child> TryFrom<Authored<programs::Programs, Child>> for Definition<Child> {
     type Error = anyhow::Error;
-    fn try_from(authored: Authored) -> Result<Self> {
+    fn try_from(authored: Authored<programs::Programs, Child>) -> Result<Self> {
         let (template_names, templates): (Vec<_>, Vec<_>) = authored.templates.into_iter().unzip();
         templates::validate(&template_names, templates.len())?;
         Ok(Self {
@@ -92,15 +100,20 @@ impl Artwork {
 }
 
 /// Assemble a source bank from the captured documents.
-pub fn read(
+pub fn read(path: &str, diagnostics: &Diagnostics, mut read: impl Reader) -> Result<SourceBank> {
+    let definition: Definition = json(path, &mut read)?;
+    prepare(definition, path, diagnostics, read)
+}
+
+fn prepare(
+    definition: Definition,
     path: &str,
     diagnostics: &Diagnostics,
-    mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    mut read: impl Reader,
 ) -> Result<SourceBank> {
-    let definition: Definition = json(path, &mut read)?;
     let art = definition
         .artwork
-        .map(|artwork| -> Result<_> {
+        .map(|mut artwork| -> Result<_> {
             let mut models = BTreeMap::new();
             for (slot, model) in artwork.models {
                 let candidate = model.prepare(&mut read);
@@ -110,12 +123,9 @@ pub fn read(
                     models.insert(slot, model);
                 }
             }
-            for bank in artwork.textures.values() {
-                for texture in bank {
-                    for image in &texture.images {
-                        diagnostics
-                            .attempt(path, crate::ui_art::prepare_image(image, &mut read))?;
-                    }
+            for texture in artwork.textures.values_mut().flatten() {
+                for image in &mut texture.images {
+                    diagnostics.attempt(path, image.prepare(&mut read))?;
                 }
             }
             Ok(Art {
@@ -139,10 +149,18 @@ pub fn capture(
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<SourceBank> {
-    let result = read(path, diagnostics, |resource| {
-        ensure!(!cancelled(), "battle effect preparation cancelled");
-        snapshot.read(resource, ASSET_LIMIT)
-    });
+    let definition = json(path, &mut snapshot.reader(cancelled))?;
+    capture_definition(definition, snapshot, path, diagnostics, cancelled)
+}
+
+fn capture_definition(
+    definition: Definition,
+    snapshot: &mut Snapshot,
+    path: &str,
+    diagnostics: &Diagnostics,
+    cancelled: &impl Fn() -> bool,
+) -> Result<SourceBank> {
+    let result = prepare(definition, path, diagnostics, snapshot.reader(cancelled));
     ensure!(!cancelled(), "battle effect preparation cancelled");
     let bank = result?;
     if let Some(art) = &bank.art {
@@ -160,12 +178,9 @@ pub fn capture(
     Ok(bank)
 }
 
-fn json<T: serde::de::DeserializeOwned>(
-    path: &str,
-    read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
-) -> Result<T> {
+fn json<T: serde::de::DeserializeOwned>(path: &str, read: &mut impl Reader) -> Result<T> {
     crate::library::validate_path(path)?;
-    let bytes = read(path)?;
+    let bytes = read.read(path)?;
     ensure!(
         bytes.len() <= JSON_LIMIT,
         "battle document exceeds size limit: {path}"

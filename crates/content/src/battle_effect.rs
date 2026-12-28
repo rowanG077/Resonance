@@ -4,6 +4,7 @@ pub mod document;
 mod labels;
 mod range;
 mod texture;
+pub use texture::EffectImage;
 pub mod timeline;
 pub mod visual;
 use serde::{Deserialize, Serialize};
@@ -91,7 +92,7 @@ pub struct Art {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(try_from = "texture::Definition", into = "texture::Definition")]
 pub struct EffectTexture {
-    pub images: Vec<crate::font::UiTexture>,
+    pub images: Vec<EffectImage>,
     pub sampler: crate::texture::Sampler,
     /// A binding selects a set; each palette selector resolves to a prepared image.
     pub palette_sets: Vec<Vec<Option<usize>>>,
@@ -278,16 +279,32 @@ fn segment_offset_unset(value: &[Option<f32>; 3]) -> bool {
 
 /// Detached child emission driven by the parent particle's ordinary age.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+    symphonia_script::TryMap,
 )]
-pub struct PeriodicEffect {
-    pub member: u16,
+pub struct PeriodicEffect<Child = u16> {
+    pub member: Child,
     pub interval: u8,
 }
 
 /// Particle motion parameters; rendering resources are bound at loading.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct ParticleTemplate {
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+    symphonia_script::TryMap,
+)]
+pub struct ParticleTemplate<Child = u16> {
     /// Advance while a cinematic holds ordinary battle effects.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub during_pause: bool,
@@ -328,14 +345,14 @@ pub struct ParticleTemplate {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ground_clamp: bool,
     /// Emit this member from the same bank at each floor bounce.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bounce_effect: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bounce_effect: Option<Child>,
     /// Emit once on crossing the floor without reflecting or clamping motion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub floor_effect: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub floor_effect: Option<Child>,
     /// Emit a detached member on the first particle visit and each interval thereafter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub periodic_effect: Option<PeriodicEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub periodic_effect: Option<PeriodicEffect<Child>>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub element_tint: bool,
     pub state: ParticleState,
@@ -417,12 +434,14 @@ impl ParticleState {
     }
 }
 
-impl ParticleTemplate {
+impl<Child> ParticleTemplate<Child> {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.periodic_effect.is_none_or(|effect| effect.interval > 0
-                && self.bounce_effect.is_none()
-                && self.floor_effect.is_none()),
+            self.periodic_effect
+                .as_ref()
+                .is_none_or(|effect| effect.interval > 0
+                    && self.bounce_effect.is_none()
+                    && self.floor_effect.is_none()),
             "periodic effect requires a positive interval without floor emission"
         );
         ensure!(

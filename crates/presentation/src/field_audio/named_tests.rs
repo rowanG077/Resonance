@@ -73,7 +73,7 @@ pub(super) fn fixture() -> Result<tempfile::TempDir> {
             "fields/iselia/field.jsonc",
             json!({
                 "script":"fields/iselia/scenario.sym",
-                "scene":"fields/iselia/scene.jsonc", "collision":"fields/iselia/collision.jsonc",
+                "scene":"fields/iselia/scene.jsonc", "collision":"fields/iselia/collision.glb",
                 "actors":"fields/iselia/actors.jsonc", "audio":{
                     "music":["audio/music/test-song"], "effects":["audio/sounds/test-cue"],
                     "speech":[{"ids":["audio/sounds/archive-a"],"sample_rate":32028},{"ids":["audio/sounds/archive-b"]}]
@@ -270,7 +270,14 @@ fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_flac() -> Result<(
         root.path(),
         "audio/sounds/archive-a/sound.jsonc",
         &serde_json::to_vec(&json!({
-            "kind":"voice","source":{"silence":{"frames":64000,"sample_rate":32000,"channels":1}}
+            "kind":"voice","source":"audio/speech/archive-a#line"
+        }))?,
+    )?;
+    write(
+        root.path(),
+        "audio/speech/archive-a.collection.jsonc",
+        &serde_json::to_vec(&json!({
+            "audio/speech/archive-a#line":{"silence":{"frames":64000,"sample_rate":32000,"channels":1}}
         }))?,
     )?;
     fs::remove_file(root.path().join("audio/speech/archive-a/line.flac"))?;
@@ -292,12 +299,7 @@ fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_flac() -> Result<(
     let dub = tempfile::tempdir()?;
     write(
         dub.path(),
-        "audio/sounds/archive-a/sound.jsonc",
-        br#"{"kind":"voice","source":"audio/speech/dub.flac"}"#,
-    )?;
-    write(
-        dub.path(),
-        "audio/speech/dub.flac",
+        "media/audio/speech/archive-a/line.flac",
         &flac(&[12000; 8], 32000)?,
     )?;
     let modified = Library::open(

@@ -123,6 +123,8 @@ pub(crate) struct Panel {
 #[derive(Component, Clone)]
 pub(crate) struct SceneSample {
     pub mask: Option<Handle<Image>>,
+    /// Left, top, width and height in mask texels. None uses the whole image.
+    pub mask_region: Option<[u32; 4]>,
     pub tint: Vec4,
     pub vertex_color: bool,
     pub depth_test: bool,
@@ -131,6 +133,7 @@ impl Default for SceneSample {
     fn default() -> Self {
         Self {
             mask: None,
+            mask_region: None,
             tint: Vec4::ONE,
             vertex_color: true,
             depth_test: true,
@@ -841,7 +844,15 @@ fn collect_3d(
             continue;
         };
         let (ids, params) = match (sample, water_params) {
-            (Some(sample), _) => ([row, 0, 0, 0], sample.tint.to_array()),
+            (Some(sample), _) => {
+                // The validated mask rectangle fits in two words of the existing draw.
+                const { assert!(resonance_asset_writer::texture::MAX_DIMENSION <= u16::MAX as u32) };
+                let [x, y, w, h] = sample.mask_region.unwrap_or_default();
+                (
+                    [row, 0, x | (w << 16), y | (h << 16)],
+                    sample.tint.to_array(),
+                )
+            }
             (_, Some((tint, size))) => ([row, 0, size.x.to_bits(), size.y.to_bits()], tint),
             _ => ([row, 0, tag.map_or(0, |tag| tag.value), 0], [0.; 4]),
         };

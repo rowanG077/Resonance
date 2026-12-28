@@ -107,6 +107,11 @@ fn package<'a>(archive: &'a [u8], directory: &[u8], slot: usize) -> Result<&'a [
         .context("battle package exceeds archive")
 }
 
+fn write_effects(assets: &Path, output: &Path, path: &str, bank: &Definition) -> Result<()> {
+    output::json(&output.join(path), bank)?;
+    output::copy_localizations(assets, output, path)
+}
+
 fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> Result<usize> {
     let owner = format!("battle/scenes/{}", id.resource_name().unwrap());
     let path = format!("{owner}/effects.jsonc");
@@ -123,6 +128,7 @@ fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> 
     if let Some((_, sprite)) = sprites::SPELLS.iter().find(|(scene, _)| *scene == id) {
         changed |= sprite.restore(
             output,
+            &path,
             &mut bank,
             member(package, 4)?.context("missing spell programs")?,
             member(package, 8)?.context("missing spell atlas")?,
@@ -152,7 +158,7 @@ fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> 
     }
     output::write_files(output, files)?;
     if changed {
-        output::json(&output.join(path), &bank)?;
+        write_effects(assets, output, &path, &bank)?;
     }
     Ok(usize::from(changed) + textures)
 }

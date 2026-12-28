@@ -32,17 +32,30 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
         )?,
     )?;
     let bank_path = "battle/enemies/example/effects.jsonc";
-    let image_path = "battle/enemies/example/atlas.ktx2";
+    let sheet = "_packed/atlas.ktx2";
+    let replacement = "media/example/sprites/glint.ktx2";
     fs::create_dir_all(root.path().join("battle/enemies/example"))?;
-    fs::create_dir_all(modification.path().join("battle/enemies/example"))?;
-    let bank = json!({"templates":{"stun-bird":declaration},"artwork":{"textures":{"scene":[{"images":[{"image":image_path,"size":[2,1]}],"palette_sets":[[0,null],0]}]}}});
+    fs::create_dir_all(root.path().join("_packed"))?;
+    fs::create_dir_all(modification.path().join("media/example/sprites"))?;
+    let bank = json!({"templates":{"stun-bird":declaration},"artwork":{"textures":{"scene":[{
+        "images":[{"image":"example/sprites#glint","size":[2,1]},
+                  {"image":"example/sprites#spark","size":[2,1]}],
+        "palette_sets":[[0,null],0,1]
+    }]}}});
     fs::write(root.path().join(bank_path), serde_json::to_vec(&bank)?)?;
     fs::write(
-        root.path().join(image_path),
-        resonance_asset_writer::ktx2::encode_rgba8(2, 1, &[255; 8])?,
+        root.path().join("sprites.collection.jsonc"),
+        serde_json::to_vec(&json!({
+            "example/sprites#glint": {"source":sheet, "region":[0,0,2,1]},
+            "example/sprites#spark": {"source":sheet, "region":[2,0,2,1]}
+        }))?,
     )?;
     fs::write(
-        modification.path().join(image_path),
+        root.path().join(sheet),
+        resonance_asset_writer::ktx2::encode_rgba8(4, 1, &[255; 16])?,
+    )?;
+    fs::write(
+        modification.path().join(replacement),
         resonance_asset_writer::ktx2::encode_rgba8(4, 2, &[255; 32])?,
     )?;
     let library = Library::open(root.path(), &[])?;
@@ -56,19 +69,31 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
             root: modification.path().into(),
         }],
     )?;
-    let after = document::capture(&mut changed.snapshot(), bank_path, &diagnostics, &|| false)?;
+    let mut snapshot = changed.snapshot();
+    let after = document::capture(&mut snapshot, bank_path, &diagnostics, &|| false)?;
     let texture = |bank: &SourceBank| bank.art.as_ref().unwrap().textures[&6][0].clone();
     let a = texture(&before);
     let b = texture(&after);
-    assert_eq!((a.images[0].width, a.images[0].height), (2, 1));
-    assert_eq!((b.images[0].width, b.images[0].height), (2, 1));
+    assert_eq!(a.images[0].size, [2, 1]);
+    assert_eq!(b.images[0].size, [2, 1]);
+    assert_ne!(a.images[0].path, a.images[1].path);
+    assert_eq!(a.images[0].source, a.images[1].source);
+    assert_eq!(a.images[0].region, Some([0, 0, 2, 1]));
+    assert_eq!(b.images[0].region, None);
+    assert_eq!(a.images[0].path, b.images[0].path);
+    assert_ne!(b.images[0].source, b.images[1].source);
+    assert_eq!(a.images[1], b.images[1]);
+    assert_eq!(b.images[1].region, Some([2, 0, 2, 1]));
+    let files = crate::prepared::Files::from_snapshot(snapshot, || false, diagnostics.clone())?
+        .without_library();
     assert_eq!(
-        resonance_asset_writer::texture::dimensions(&changed.snapshot().read(image_path, 4096)?)?,
+        resonance_asset_writer::texture::dimensions(&files.read(&b.images[0].path)?)?,
         [4, 2]
     );
     assert!(b.palette_image(0, 1).is_err());
     assert_eq!(b.palette_image(1, 255)?, 0);
-    assert_eq!(serde_json::to_value(&a)?, serde_json::to_value(&b)?);
+    let replayed = document::read(bank_path, &diagnostics, &files)?;
+    assert_eq!(texture(&replayed), b);
     assert_eq!(
         texture(&document::capture(
             &mut retained,
@@ -77,8 +102,8 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
             &|| false
         )?)
         .images[0]
-            .width,
-        2
+            .size,
+        [2, 1]
     );
     let event: EffectOperation =
         serde_json::from_value(json!({"kind":"spawn","particle":0,"blend":"alpha"}))?;
@@ -95,12 +120,10 @@ fn installed_banks_and_scenes_roundtrip_current_metadata() -> Result<()> {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
     let library = Library::open(Path::new(&root), &[])?;
     let mut snapshot = library.snapshot();
-    // Resolved documents only: a granular owner may also be named effects.json
-    // or scene.json.
     let banks = library
-        .resolved_documents()
-        .map(|(path, _)| path.to_owned())
+        .document_paths()
         .filter(|path| path.starts_with("battle/") && path.ends_with("/effects.jsonc"))
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     let owned = |path: &str| {
         banks
@@ -113,7 +136,7 @@ fn installed_banks_and_scenes_roundtrip_current_metadata() -> Result<()> {
         .filter(|path| path.ends_with("/scene.jsonc") && !owned(path))
         .cloned()
         .collect::<Vec<_>>();
-    paths.extend(banks.iter().cloned());
+    paths.extend(banks);
     for required in [document::COMMON, document::TECHNIQUES] {
         ensure!(
             paths.iter().any(|path| path == required),

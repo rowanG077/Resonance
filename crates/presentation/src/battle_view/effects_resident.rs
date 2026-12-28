@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Key {
     color: Option<AssetId<Image>>,
     alpha: Option<AssetId<Image>>,
+    pub(super) regions: [Option<[u32; 4]>; 2],
     state: MaterialKey,
 }
 
@@ -20,6 +21,7 @@ impl Key {
         Self {
             color: color.map(Handle::id),
             alpha: alpha.map(Handle::id),
+            regions: [None; 2],
             state,
         }
     }

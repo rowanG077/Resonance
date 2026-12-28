@@ -9,6 +9,6 @@
     "recoil_direction": "away_from_contact",
     "survives_contact": true, "repeat_limit": 1
   },
-  "birth": "battle/effects/martel-chamber/fall",
-  "hit": {"kind": "slash", "power": {"percent": 88}, "arte": true, "hitstun": 14, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit", "sound": "audio/sounds/martel-chamber/cut"}
+  "birth": "battle/effects/martel-chamber/fall#main",
+  "hit": {"kind": "slash", "power": {"percent": 88}, "arte": true, "hitstun": 14, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit#main", "sound": "audio/sounds/martel-chamber/cut"}
 }

@@ -1,5 +1,12 @@
 //! Party bodies and field/service motions use the ordinary shared model documents.
-use crate::{actor_model, animation::Animation, output, package::Package, pe, source::Source};
+use crate::{
+    actor_model,
+    animation::{Animation, Clips},
+    output,
+    package::Package,
+    pe,
+    source::Source,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     animation::Skeleton,
@@ -12,7 +19,7 @@ use resonance_content::{
 };
 use resonance_importer::{
     authoring,
-    character_models::{self, motion_path},
+    character_models::{self, motion_name},
     output::{clip, read, resource},
 };
 use std::{
@@ -50,7 +57,7 @@ pub(crate) fn source_start_idle() -> Result<ServiceMotionBinding> {
     let base = source_key(PartyCharacterId::Lloyd.raw(), 0)?;
     let slot = 116;
     Ok(ServiceMotionBinding {
-        motion: motion_path(base.as_str(), slot, false),
+        motion: format!("{base}/motions#{}", motion_name(slot, false)),
         slot,
     })
 }
@@ -145,12 +152,10 @@ fn cook_body(
         let slot = role as u16;
         Some((slot, Some(role), services.get(&slot)?))
     });
+    let mut clips = Clips::new(format!("{target}/motions"));
     for (slot, role, animation) in ordinary.chain(service) {
-        let path = motion_path(target.as_str(), slot, role.is_some());
-        output::write(
-            &library.join(&path),
-            &animation.bind(&native.rig, &skeleton)?.encode(&skeleton)?,
-        )?;
+        let name = motion_name(slot, role.is_some());
+        let path = clips.push(&name, &animation.bind(&native.rig, &skeleton)?, &skeleton)?;
         if let Some(role) = role {
             document.service_motions.insert(
                 role,
@@ -166,6 +171,7 @@ fn cook_body(
             crate::character_dynamics::pose_chains(animation, &native.rig, &body.secondary_motion);
         body.clips.push(clip);
     }
+    clips.write(library)?;
     if character == PartyCharacterId::Lloyd && target == &source_key(id, 0)? {
         let initial = source_start_idle()?;
         ensure!(

@@ -700,6 +700,7 @@ mod tests {
             ("battle_tints", TINTS_PATH, "startup battle"),
         ] {
             let overlay = tempfile::tempdir()?;
+            library::init_mod(overlay.path())?;
             std::fs::write(
                 overlay.path().join("overlay.sym"),
                 format!(
@@ -789,8 +790,15 @@ mod tests {
             .find_map(|(source, _)| source.path())
             .context("common battle speech missing")?;
         let overlay = tempfile::tempdir()?;
+        library::init_mod(overlay.path())?;
         for path in [recipe_path, &recipe.audio, voice] {
-            let path = overlay.path().join(path);
+            let path = if path.contains('#') {
+                overlay
+                    .path()
+                    .join(resonance_content::media::loose_path(path, "flac")?)
+            } else {
+                overlay.path().join(path)
+            };
             std::fs::create_dir_all(path.parent().unwrap())?;
             std::fs::write(path, b"invalid audio preload")?;
         }

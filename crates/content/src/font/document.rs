@@ -7,6 +7,7 @@ mod tests;
 #[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Definition {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     texture: String,
     width: u32,
     height: u32,

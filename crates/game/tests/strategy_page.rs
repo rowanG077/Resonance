@@ -80,6 +80,7 @@ fn title_mod_orders_titles_and_uses_the_first_unlock_for_each_costume() -> anyho
         )
     })?;
     let edits = tempfile::tempdir()?;
+    resonance_content::library::init_mod(edits.path())?;
     let patch = edits.path().join(first.as_str());
     std::fs::create_dir_all(&patch)?;
     std::fs::write(

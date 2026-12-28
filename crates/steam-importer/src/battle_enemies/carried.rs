@@ -214,11 +214,14 @@ fn local_trail_images(
             &resonance_asset_writer::ktx2::encode_rgba8(512, 512, &pixels)?,
         )?;
         set[usize::from(selector)] = Some(texture.images.len());
-        texture.images.push(UiTexture {
-            path: relative,
-            width: 512,
-            height: 512,
-        });
+        texture.images.push(
+            UiTexture {
+                path: relative,
+                width: 512,
+                height: 512,
+            }
+            .into(),
+        );
     }
     Ok(())
 }

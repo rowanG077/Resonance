@@ -21,18 +21,51 @@ pub fn native_bindings<T: Resource, I: KnownId>() -> Result<NativeBindings<T>> {
     )
 }
 
-pub fn document_exists(library: &Path, path: &str) -> bool {
-    library.join(path).is_file()
+pub fn optional_document(library: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+    resonance_content::library::validate_path(path)?;
+    // Intermediate passes read staged files. Focused cooks read published banks.
+    let file = crate::output::checked(&library.join(path))?;
+    if file.try_exists()? {
+        return Ok(Some(std::fs::read(file)?));
+    }
+    Ok(crate::collections::member(library, path)?
+        .as_ref()
+        .map(resonance_asset_writer::json::to_vec)
+        .transpose()?)
+}
+
+pub fn reader(library: &Path) -> impl resonance_content::media::Reader {
+    resonance_content::media::reader(
+        |path| Ok(read_document(library, path)?.into()),
+        |name| crate::media::read(library, name),
+    )
 }
 
 pub fn read_document(library: &Path, path: &str) -> Result<Vec<u8>> {
-    resonance_content::library::validate_path(path)?;
-    crate::output::read(&library.join(path)).with_context(|| format!("read cooked {path}"))
+    if path.contains('#') {
+        let entry = crate::media::read(library, path)?;
+        anyhow::ensure!(
+            !entry.source.is_empty(),
+            "silent recording has no file: {path}"
+        );
+        return crate::output::read(&library.join(entry.source.as_str()));
+    }
+    optional_document(library, path)?.with_context(|| format!("missing cooked {path}"))
+}
+
+pub fn optional_json<T: serde::de::DeserializeOwned>(
+    library: &Path,
+    path: &str,
+) -> Result<Option<T>> {
+    optional_document(library, path)?
+        .as_deref()
+        .map(resonance_content::library::decode)
+        .transpose()
+        .with_context(|| format!("decode cooked {path}"))
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(library: &Path, path: &str) -> Result<T> {
-    resonance_content::library::decode(&read_document(library, path)?)
-        .with_context(|| format!("decode cooked {path}"))
+    optional_json(library, path)?.with_context(|| format!("missing cooked {path}"))
 }
 
 pub fn native_keys<T: Resource>(

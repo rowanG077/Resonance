@@ -208,6 +208,59 @@ pub fn dimensions(bytes: &[u8]) -> Result<[u32; 2]> {
     Ok([header.pixel_width, header.pixel_height])
 }
 
+/// Sprite sheets are split into independently sampled images after decoding.
+pub fn sheet_dimensions(bytes: &[u8]) -> Result<[u32; 2]> {
+    let size = dimensions(bytes)?;
+    let header = ktx2::Reader::new(bytes)?.header();
+    ensure!(
+        header.level_count == 1
+            && matches!(
+                header.format,
+                Some(ktx2::Format::R8G8B8A8_UNORM | ktx2::Format::R8G8B8A8_SRGB)
+            ),
+        "sprite sheets require a single RGBA8 level"
+    );
+    Ok(size)
+}
+
+/// Check a pixel rectangle in left, top, width, height order.
+pub fn validate_region([width, height]: [u32; 2], [x, y, w, h]: [u32; 4]) -> Result<()> {
+    ensure!(
+        w > 0
+            && h > 0
+            && x.checked_add(w).is_some_and(|right| right <= width)
+            && y.checked_add(h).is_some_and(|bottom| bottom <= height),
+        "sprite region [{x}, {y}, {w}, {h}] outside {width}×{height} sheet"
+    );
+    Ok(())
+}
+
+/// Extract just the selected texels from a tightly packed RGBA8 sheet.
+pub fn rgba_region(size: [u32; 2], rgba: &[u8], region: [u32; 4]) -> Result<Vec<u8>> {
+    validate_region(size, region)?;
+    ensure!(
+        byte_count(size[0], size[1])? == rgba.len(),
+        "atlas pixel count differs from its dimensions"
+    );
+    let [x, y, width, height] = region;
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for row in y..y + height {
+        let start = ((row * size[0] + x) * 4) as usize;
+        pixels.extend_from_slice(&rgba[start..start + width as usize * 4]);
+    }
+    Ok(pixels)
+}
+
+/// Write a standalone page with the original sheet's transfer and RGBA bytes.
+pub fn extract_page(bytes: &[u8], region: [u32; 4]) -> Result<Vec<u8>> {
+    let size = sheet_dimensions(bytes)?;
+    validate_region(size, region)?;
+    let srgb = ktx2::Reader::new(bytes)?.header().format == Some(ktx2::Format::R8G8B8A8_SRGB);
+    let pixels = rgba_region(size, &ktx2(bytes)?[0].rgba, region)?;
+    let page = crate::ktx2::encode_rgba8(region[2], region[3], &pixels)?;
+    Ok(crate::ktx2::with_transfer(page, srgb)?)
+}
+
 /// Recover RGBA pixels from lossless images or GPU blocks, including all mips.
 pub fn ktx2(bytes: &[u8]) -> Result<Vec<Pixels>> {
     use ktx2::Format;

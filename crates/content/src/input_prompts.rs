@@ -125,6 +125,7 @@ mod tests {
         std::fs::write(root.path().join(IMAGE_PATH), DEFAULT_KTX2)?;
         capture(&mut snapshot()?)?;
         let modification = tempfile::tempdir()?;
+        crate::library::init_mod(modification.path())?;
         std::fs::create_dir_all(modification.path().join("ui/controls"))?;
         let mut atlas = Atlas::default();
         atlas.icons.insert("key_z".into(), [0, 0, 512, 512]);

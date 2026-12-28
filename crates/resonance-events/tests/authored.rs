@@ -163,6 +163,95 @@ fn compiled_field_branch_and_wait_share_the_existing_event_dispatcher() {
 }
 
 #[test]
+fn authored_portraits_combine_imported_speech_named_blinks_and_manual_layers() -> anyhow::Result<()>
+{
+    use resonance_content::skit::{
+        PortraitAsset,
+        document::{self, portraits},
+    };
+    use serde_json::json;
+
+    let key = portraits::Key::new("portraits/test/idle")?;
+    let (_root, library) = source::library_with(|root| {
+        source::write(
+            root,
+            &key.entry_path(),
+            &json!({
+                "images":[
+                    {"name":"base", "image":"portraits/test/idle/base.ktx2", "size":[16,8]},
+                    {"name":"open", "image":"portraits/test/idle/open.ktx2", "size":[8,8]},
+                    {"name":"closed", "image":"portraits/test/idle/closed.ktx2", "size":[8,8]},
+                    {"name":"smile", "image":"portraits/test/idle/smile.ktx2", "size":[8,8]}
+                ],
+                "tracks":{"blink":{"frames":[
+                    {"duration_ticks":2,"layer":{"image":"closed","position":[0,0]}},
+                    {"duration_ticks":1,"layer":{"image":"open","position":[0,0]}}
+                ]}}
+            }),
+        )?;
+        source::write(root, portraits::PATH, &json!({"851968":key}))?;
+        source::write(
+            root,
+            portraits::TRACKS,
+            &json!({"0":{
+                "tracks":[
+                    [{"image":1,"position":[0,0],"ticks":0}],
+                    [{"image":2,"position":[8,0],"ticks":0},{"image":1,"position":[8,0],"ticks":0}],
+                    []
+                ],
+                "repeat":[true,true,false]
+            }}),
+        )
+    })?;
+    let mut catalog = document::capture(&mut library.snapshot(), &|| false)?;
+    let pose = catalog.portrait_catalogue.get(&key)?;
+    catalog.portraits.insert(
+        catalog.portrait_handle(&key)?,
+        PortraitAsset {
+            size: pose.images[0].size,
+            scale: [1; 2],
+            images: pose.images.clone(),
+            tracks: pose.tracks.clone(),
+        },
+    );
+    let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        skits: Some(Arc::new(catalog)),
+        ..Default::default()
+    });
+    runtime.world.skit = Some(Default::default());
+    let program = compile(
+        r#"
+        use game::field;
+        use game::portraits;
+        asset Face: portraits::Portrait = "portraits/test/idle";
+        pub task main() {
+            let left = portraits::create(Face, 100.0, 100.0);
+            let right = portraits::create(Face, 300.0, 100.0);
+            portraits::talking(left, true);
+            portraits::talking(right, true);
+            portraits::track(left, "blink");
+            await field::next_update();
+            portraits::layer(left, "smile", 8, 0);
+            await field::wait_ticks(2ticks);
+            portraits::talking(left, false);
+        }
+    "#,
+    );
+    runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    // The smile persists through the blink until talking releases the mouth.
+    for (eye, mouth, other) in [(2, 3, 2), (2, 3, 1), (1, 3, 2), (1, 1, 1), (1, 2, 2)] {
+        runtime.step()?;
+        let actors = &runtime.world.skit.as_ref().unwrap().portraits;
+        let left = &actors[&0].tiles;
+        assert_eq!((left[0].image, left[1].image), (eye, mouth));
+        assert_eq!(actors[&1].tiles[1].image, other);
+    }
+    Ok(())
+}
+
+#[test]
 fn authored_story_flags_reject_ids_outside_save_storage() {
     for id in [-1, 65536] {
         let program = compile(&format!(

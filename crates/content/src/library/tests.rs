@@ -429,7 +429,17 @@ fn directory_selection_preserves_order_and_allows_equal_folder_names() -> Result
         fixture.0.path().join("one/translation"),
         fixture.0.path().join("two/translation"),
     ];
-    let library = Library::open_paths(&fixture.0.path().join("base"), &mods)?;
+    for path in &mods {
+        init_mod(path)?;
+    }
+    let base = fixture.0.path().join("base");
+    assert!(
+        Library::open_paths(&base, &mods).is_err(),
+        "duplicate package name"
+    );
+    let corrected = Manifest::new("correction", "Correction", "Correct the translation.");
+    fs::write(mods[1].join(MANIFEST), serde_json::to_vec(&corrected)?)?;
+    let library = Library::open_paths(&base, &mods)?;
     let mut snapshot = library.snapshot();
     assert_eq!(snapshot.field(1)?, "fields/corrected/field.jsonc");
     assert_eq!(snapshot.field(2)?, "fields/second/field.jsonc");
@@ -574,8 +584,18 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
     fixture.write(&format!("mod/{script}.patch"), b"--- a/scenario.sym\n+++ b/scenario.sym\n@@ -5 +5 @@\n-    line_0000 = u\"Salut\\0\";\n+    line_0000 = u\"Coucou\\0\";\n");
     let base = fixture.0.path().join("base");
     let mods = [fixture.0.path().join("mod")];
+    init_mod(&mods[0])?;
+    init_mod(&fixture.0.path().join("other"))?;
     let fallback = Library::open_with_languages(&base, &[], "german", "english")?;
     assert_eq!(fallback.language(), "english");
+    #[cfg(feature = "media-export")]
+    {
+        let mut exported = String::new();
+        editable::Asset::open(&base, &[], script)?
+            .reader()?
+            .read_to_string(&mut exported)?;
+        assert_eq!(exported, common.trim_end());
+    }
     assert_eq!(&*fallback.snapshot().read("ui/sign.bin", 64)?, b"Shop");
     assert_eq!(
         fallback.languages(),
@@ -589,6 +609,8 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
         expected.as_bytes()
     );
     let selected = Library::open_paths_with_languages(&base, &mods, "french", "english")?;
+    #[cfg(feature = "media-export")]
+    assert!(selected.script_source(script).is_err());
     let capture = selected.snapshot().concurrent();
     assert_eq!(
         &*capture.view().read(script, 128)?,
@@ -652,6 +674,20 @@ fn localized_scripts_share_code_and_resolve_messages_before_mod_patches() -> Res
     next.reuse(seed)?;
     assert!(next.read(french, 128).is_err());
     assert!(next.read(script, 128).is_err());
+    #[cfg(feature = "media-export")]
+    {
+        // The script diff works in English, but fails with the base French table.
+        let source = format!("{common}{}", messages("Changed"));
+        let patch = diffy::create_patch(&source, &source.replace("Changed", "Hey")).to_string();
+        fixture.write(&format!("other/{script}.patch"), patch.as_bytes());
+        let error = editable::check_mods(&base, &[fixture.0.path().join("other")], false, |_| {})
+            .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("french") && error.contains(script),
+            "{error}"
+        );
+    }
     Ok(())
 }
 
@@ -1019,7 +1055,7 @@ fn bank_scopes_are_independent_and_missing_targets_name_the_mapping() -> Result<
     fixture.publish(
         "base",
         "audio/sounds/church/bell/sound.jsonc",
-        serde_json::json!({"kind":"effect","file":"bell.sfx"}),
+        serde_json::json!({"kind":"effect","file":"bell.flac"}),
     );
     fixture.publish(
         "base",
@@ -1196,11 +1232,14 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
         ("000020-b", b"b"),
         ("000020-a", b"a"),
     ] {
+        init_mod(&directory.join(name))?;
         fixture.write(&format!("mods/{name}/data.txt"), value);
     }
     fixture.write("mods/000010-pack.zip", b"uninstalled");
     assert!(Source::directory(&directory.join("000010-pack.zip")).is_err());
     fixture.write("mods/README.txt", b"instructions");
+    fixture.write("mods/unfinished/data.txt", b"unpublished");
+    fixture.write("mods/000020-b/screenshots/battle.png", b"screenshot");
     fixture.write("mods/.resonance-arte-building/data.txt", b"not published");
     let mods = discover_mods(&directory)?;
     assert_eq!(
@@ -1217,10 +1256,25 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
     );
     let library = Library::open_paths(&fixture.0.path().join("base"), &mods)?;
     assert_eq!(&*library.snapshot().read("data.txt", 64)?, b"last");
+    for path in [MANIFEST, "README.md", "screenshots/battle.png"] {
+        assert!(!library.contains_key(path));
+    }
+    let dev = fixture.0.path().join("last");
+    init_mod(&dev)?;
+    let selected = select_mods(&directory, std::slice::from_ref(&dev))?;
+    assert_eq!(selected.len(), mods.len());
+    assert_eq!(selected.last(), Some(&dev));
+    let mut incompatible = Manifest::new("last", "Last", "Development copy.");
+    incompatible.resonance = ">9999".parse()?;
+    fs::write(dev.join(MANIFEST), serde_json::to_vec(&incompatible)?)?;
+    let error = Library::open_paths(&fixture.0.path().join("base"), &selected).unwrap_err();
+    assert!(format!("{error:#}").contains("requires Resonance"));
     for name in ["12345-short", "abcdef-invalid", "123456xname"] {
         let path = directory.join(name);
         fs::create_dir(&path)?;
+        fs::write(path.join(MANIFEST), b"{}")?;
         assert!(discover_mods(&directory).is_err(), "accepted {name}");
+        fs::remove_file(path.join(MANIFEST))?;
         fs::remove_dir(path)?;
     }
     Ok(())

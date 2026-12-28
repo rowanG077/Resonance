@@ -8,6 +8,7 @@ mod effects;
 mod music;
 #[cfg(test)]
 mod named_tests;
+pub(crate) mod preview;
 mod voices;
 use music::MusicPlayer;
 #[path = "field_audio_record.rs"]
@@ -61,11 +62,15 @@ pub(super) struct Clip {
 impl Clip {
     fn capture(
         voice: &resonance_content::field_audio::Voice,
-        read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
+        bytes: Arc<[u8]>,
     ) -> Result<Arc<Self>> {
         voice.validate()?;
         let count = voice.frames as usize * usize::from(voice.channels);
-        let bytes = read(&voice.path, count * 2 + 1024 * 1024)?;
+        ensure!(
+            bytes.len() <= count * 2 + 1024 * 1024,
+            "voice exceeds size limit: {}",
+            voice.path
+        );
         Ok(Arc::new(Self::prepare(bytes, voice)?))
     }
 
@@ -76,7 +81,7 @@ impl Clip {
         clock.validate()?;
         let rate = rate.unwrap_or(clock.sample_rate);
         ensure!(
-            (8000..=96000).contains(&rate),
+            resonance_content::field_audio::VOICE_RATES.contains(&rate),
             "invalid silence playback rate"
         );
         Ok(Self {
@@ -413,7 +418,7 @@ impl Cache {
                 .with_context(|| format!("audio resource {key}: {file}")),
             sound::Definition::Voice { source, .. } => self
                 .voices
-                .prepare(sound, &mut read)
+                .prepare(sound, snapshot.reader(cancelled))
                 .map(PreparedSound::Stream)
                 .with_context(|| format!("speech {key}: {source:?}")),
         }
@@ -1304,7 +1309,10 @@ impl Frames {
                 let voice = match prepared {
                     PreparedSound::Stream(clip) => {
                         let clip = if let Some(rate) = sample_rate {
-                            ensure!((8000..=96000).contains(&rate), "invalid voice rate");
+                            ensure!(
+                                resonance_content::field_audio::VOICE_RATES.contains(&rate),
+                                "invalid voice rate"
+                            );
                             Arc::new(Clip {
                                 bytes: clip.bytes.clone(),
                                 pcm: clip.pcm.clone(),
@@ -3376,11 +3384,7 @@ pub(super) mod tests {
         files.insert(voice.path.clone(), bytes.clone());
         let load = |voice: &resonance_content::field_audio::Voice,
                     files: &resonance_content::prepared::Files| {
-            Clip::capture(voice, &mut |asset, limit| {
-                let bytes = files.read(asset)?;
-                ensure!(bytes.len() <= limit, "voice exceeds size limit");
-                Ok(bytes)
-            })
+            Clip::capture(voice, files.read(&voice.path)?)
         };
         let first = load(&voice, &files).unwrap();
         voice.sample_rate = 48000;
