@@ -132,13 +132,17 @@ impl MotionBindings {
                 .named(&selected)
         };
         for (name, motion) in &action.motions {
-            if let Some(slots) = &used
-                && !slots.contains(&resonance_content::battle_motion::slot(name)?)
-            {
-                continue;
-            }
+            let original = if let Some(slots) = &used {
+                let slot = resonance_content::battle_motion::slot(name)?;
+                if !slots.contains(&slot) {
+                    continue;
+                }
+                Some(slot)
+            } else {
+                None
+            };
             let key = (model.resource, owner.clone(), name.clone());
-            if let Some((slot, motion)) = self.0.get(&key) {
+            let (slot, prepared) = if let Some((slot, motion)) = self.0.get(&key) {
                 ensure!(
                     model
                         .motions
@@ -146,39 +150,43 @@ impl MotionBindings {
                         .is_none_or(|current| Arc::ptr_eq(current, motion)),
                     "action motion slot is occupied"
                 );
-                model.motions.insert(*slot, motion.clone());
-                continue;
-            }
-            let last = model
-                .motions
-                .keys()
-                .copied()
-                .chain(
-                    self.0
-                        .iter()
-                        .filter(|(key, _)| key.0 == model.resource)
-                        .map(|(_, (slot, _))| *slot),
-                )
-                .max();
-            let slot = next_motion_slot(last, null_motions)?;
-            let decoded = decode(&motion.file)
-                .with_context(|| format!("action {owner} motion {name} file {}", motion.file))?;
-            let mut prepared = decoded.bind_shared(&bones, &motion.joints)?;
-            if let Some(reference) = &motion.reference {
-                let reference_motion = decode(&reference.file)
+                (*slot, Arc::clone(motion))
+            } else {
+                let last = model
+                    .motions
+                    .keys()
+                    .copied()
+                    .chain(
+                        self.0
+                            .iter()
+                            .filter(|(key, _)| key.0 == model.resource)
+                            .map(|(_, (slot, _))| *slot),
+                    )
+                    .max();
+                let slot = next_motion_slot(last, null_motions)?;
+                let decoded = decode(&motion.file)
+                    .with_context(|| format!("action {owner} motion {name} file {}", motion.file))?;
+                let mut prepared = decoded.bind_shared(&bones, &motion.joints)?;
+                if let Some(reference) = &motion.reference {
+                    let reference_motion = decode(&reference.file)
                     .with_context(|| format!("decode reference motion {}", reference.file))?
                     .bind(&bones, &Default::default())?;
-                prepared = Arc::new(
-                    prepared
-                        .resolve_reference(&model.skeleton, &reference_motion, reference.frame)
-                        .with_context(|| {
-                            format!("action {owner} motion {name} reference {}", reference.file)
-                        })?,
-                );
+                    prepared = Arc::new(
+                        prepared
+                            .resolve_reference(&model.skeleton, &reference_motion, reference.frame)
+                            .with_context(|| {
+                                format!("action {owner} motion {name} reference {}", reference.file)
+                            })?,
+                    );
+                }
+                prepared.validate(&model.skeleton)?;
+                self.0.insert(key, (slot, Arc::clone(&prepared)));
+                (slot, prepared)
+            };
+            model.motions.insert(slot, prepared);
+            if let Some(original) = original {
+                model.weapon_motion_slots.insert(slot, original);
             }
-            prepared.validate(&model.skeleton)?;
-            model.motions.insert(slot, prepared.clone());
-            self.0.insert(key, (slot, prepared));
         }
         Ok(())
     }

@@ -179,7 +179,8 @@ To use a GLB on a copied technique, find the pose's `clip` and add it to
 the action's top-level `motions` map under that same name. For example,
 `"motions": {"slot-110": {"file": "battle/artes/echo-fang/swing.glb"}}`
 replaces that slot only for this action, including its alternate and
-success tracks. Other poses still use the character's model. Use the same
+success tracks. Linked weapons still use the animation for the original
+slot. Other poses still use the character's model. Use the same
 `joints` and `reference` options as Ghost Wolf. A standalone `martial`
 action can use arbitrary local clip names and named effects and sounds.
 

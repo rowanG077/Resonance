@@ -263,6 +263,7 @@ pub(super) fn body(
                 scale: shadow.scale,
                 color: shadow.color,
             }),
+        weapon_motion_slots: Default::default(),
         weapon_fallbacks: Default::default(),
         weapons: vec![],
         skeleton: rig.skeleton.clone(),

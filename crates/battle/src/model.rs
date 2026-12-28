@@ -456,6 +456,8 @@ pub struct ModelDefinition {
     /// Story-selected eyes take precedence over ordinary expressions and blinking.
     pub forced_eye_frame: Option<u8>,
     pub blinks: Vec<resonance_content::battle_profile::Blink>,
+    /// Action-local body clips keep the original slot for linked weapon animations.
+    pub weapon_motion_slots: BTreeMap<u16, u16>,
     /// Body attachment joints for slots that can equip a nonvisual weapon.
     pub weapon_fallbacks: BTreeMap<u8, u16>,
     pub weapons: Vec<Arc<WeaponDefinition>>,
@@ -1560,6 +1562,14 @@ impl Model {
         Ok(())
     }
 
+    fn weapon_motion_slot(&self, clip: u16) -> u16 {
+        self.definition
+            .weapon_motion_slots
+            .get(&clip)
+            .copied()
+            .unwrap_or(clip)
+    }
+
     pub(crate) fn prepare_play(
         &self,
         binding: MotionBinding,
@@ -1570,7 +1580,7 @@ impl Model {
     ) -> Result<PreparedPlay> {
         let duration = self.duration(binding)?;
         let playback = Playback {
-            clip: binding.clip,
+            clip: self.weapon_motion_slot(binding.clip),
             frame,
             rate,
             repeat,
@@ -1933,7 +1943,7 @@ impl Model {
             "duplicate weapon instance slot"
         );
         let body = Playback {
-            clip: self.clip,
+            clip: self.weapon_motion_slot(self.clip),
             frame: self.animation.clock.frame,
             rate: if self.animation.clock.stopped {
                 0.

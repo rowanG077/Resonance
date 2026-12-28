@@ -461,6 +461,7 @@ mod tests {
             active_expression: [0; 4],
             forced_eye_frame: None,
             blinks: vec![],
+            weapon_motion_slots: Default::default(),
             weapon_fallbacks: Default::default(),
             weapons: vec![],
             shadow: None,
