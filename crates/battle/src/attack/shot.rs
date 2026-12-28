@@ -24,7 +24,7 @@ pub struct ProjectileScatter {
 
 impl ProjectileShot {
     pub(super) fn validate(&self) -> Result<()> {
-        self.definition.validate()?;
+        self.definition.validate_independent_launch()?;
         ensure!(
             self.offset.iter().all(|value| value.is_finite()) && self.heading_offset.is_finite(),
             "invalid projectile placement"

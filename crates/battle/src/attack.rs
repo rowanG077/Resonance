@@ -207,11 +207,11 @@ pub enum AttackEvent {
         scale: Option<f32>,
         follow: bool,
     },
-    /// Choose the normal or lucky hammer. Ice has its own elemental action.
-    ChooseHammer {
+    /// Choose the alternate track on a successful luck roll.
+    ChooseLucky {
         variants: [Arc<crate::ActionDefinition>; 2],
         minimum_uses: u16,
-        toss_luck_divisor: u16,
+        luck_divisor: u16,
     },
     /// Postpone the first follow-up for an actor below the specified proficiency.
     DelayChainBelowProficiency {
@@ -485,6 +485,21 @@ pub struct PreparedAttack {
 }
 
 impl PreparedAttack {
+    // Admission precedes payment and the entry roll. Both variants must reserve
+    // the same scene, so looking at the first track consumes no random draws.
+    pub(crate) fn scene_protection(&self) -> Option<u16> {
+        self.events.iter().find_map(|(_, event)| match event {
+            AttackEvent::ActionScene { party_protection } => Some(*party_protection),
+            AttackEvent::ChooseLucky { variants, .. } | AttackEvent::ChooseAirborne(variants) => {
+                let ActionExecution::Attack(first) = &variants[0].execution else {
+                    return None;
+                };
+                first.scene_protection()
+            }
+            _ => None,
+        })
+    }
+
     /// An attack with no events or recovery delay; callers supply its gameplay duration.
     pub fn new(end_at: u16) -> Self {
         Self {
@@ -570,29 +585,33 @@ impl PreparedAttack {
                     forward.is_none_or(f32::is_finite) && vertical.is_none_or(f32::is_finite),
                     "invalid attack movement"
                 ),
-                AttackEvent::ChooseHammer {
-                    toss_luck_divisor: 0,
-                    ..
-                } => anyhow::bail!("invalid hammer luck divisor"),
-                AttackEvent::ChooseHammer { variants, .. }
+                AttackEvent::ChooseLucky {
+                    luck_divisor: 0, ..
+                } => anyhow::bail!("invalid luck divisor"),
+                AttackEvent::ChooseLucky { variants, .. }
                 | AttackEvent::ChooseAirborne(variants) => {
                     ensure!(
                         *at == 0 && self.events.len() == 1,
                         "attack choice must be the entry event"
                     );
-                    for variant in variants {
+                    let validate = |variant: &crate::ActionDefinition| -> Result<_> {
                         let ActionExecution::Attack(attack) = &variant.execution else {
                             anyhow::bail!("attack choice requires attacks");
                         };
                         ensure!(
                             attack.events.iter().all(|(_, event)| !matches!(
                                 event,
-                                AttackEvent::ChooseHammer { .. } | AttackEvent::ChooseAirborne(_)
+                                AttackEvent::ChooseLucky { .. } | AttackEvent::ChooseAirborne(_)
                             )),
                             "nested attack choice"
                         );
                         attack.validate()?;
-                    }
+                        Ok(attack.scene_protection())
+                    };
+                    ensure!(
+                        validate(&variants[0])? == validate(&variants[1])?,
+                        "attack choices must agree on scene protection"
+                    );
                 }
                 AttackEvent::Steal(recipe) => {
                     let ActionExecution::Attack(success) = &recipe.success.execution else {
@@ -603,8 +622,9 @@ impl PreparedAttack {
                             && !matches!(
                                 event,
                                 AttackEvent::Steal(_)
+                                    | AttackEvent::ActionScene { .. }
                                     | AttackEvent::StealBonus { .. }
-                                    | AttackEvent::ChooseHammer { .. }
+                                    | AttackEvent::ChooseLucky { .. }
                                     | AttackEvent::ChooseAirborne(_)
                             )),
                         "invalid steal success continuation"
@@ -613,17 +633,14 @@ impl PreparedAttack {
                 }
                 AttackEvent::StealBonus { odds, projectile } => {
                     ensure!(odds.base_percent <= 100, "invalid steal bonus chance");
-                    projectile.validate()?;
+                    projectile.validate_independent_launch()?;
                 }
+                AttackEvent::ContactBurst { definition, .. } => definition.validate()?,
                 AttackEvent::Projectile(projectile)
-                | AttackEvent::ContactBurst {
-                    definition: projectile,
-                    ..
-                }
                 | AttackEvent::CycloneContact {
                     definition: projectile,
                     ..
-                } => projectile.validate()?,
+                } => projectile.validate_independent_launch()?,
                 AttackEvent::GroundProjectiles {
                     definitions,
                     retreat,
@@ -633,7 +650,7 @@ impl PreparedAttack {
                         "invalid ground projectile retreat"
                     );
                     for definition in definitions {
-                        definition.validate()?;
+                        definition.validate_independent_launch()?;
                     }
                 }
                 AttackEvent::ReleaseSpell { definition, .. } => definition.validate()?,
@@ -667,7 +684,7 @@ impl PreparedAttack {
                     height,
                     ..
                 } => {
-                    definition.validate()?;
+                    definition.validate_independent_launch()?;
                     ensure!(
                         heading.is_none_or(f32::is_finite) && height.is_none_or(f32::is_finite),
                         "invalid targeted projectile transform"
@@ -678,7 +695,7 @@ impl PreparedAttack {
                     radius,
                     directions,
                 } => {
-                    definition.validate()?;
+                    definition.validate_independent_launch()?;
                     ensure!(
                         radius.is_finite() && *radius > 0. && *directions > 0,
                         "invalid projectile ring"
@@ -697,7 +714,7 @@ impl PreparedAttack {
                         "invalid projectile scatter"
                     );
                     for definition in choices.iter() {
-                        definition.validate()?;
+                        definition.validate_independent_launch()?;
                     }
                 }
                 AttackEvent::EffectAt { heading, scale, .. } => {
@@ -847,7 +864,7 @@ fn steal_bonus_count(
     }
 }
 
-pub(crate) fn toss_hammer(
+pub(crate) fn roll_lucky_alternate(
     uses: u16,
     minimum_uses: u16,
     luck: u16,
@@ -1011,20 +1028,20 @@ impl Battle {
             }
             Some((
                 0,
-                AttackEvent::ChooseHammer {
+                AttackEvent::ChooseLucky {
                     variants,
                     minimum_uses,
-                    toss_luck_divisor,
+                    luck_divisor,
                 },
             )) => {
-                let toss = toss_hammer(
+                let lucky = roll_lucky_alternate(
                     self.action_uses(sequence),
                     *minimum_uses,
                     owner.equipment.luck,
-                    *toss_luck_divisor,
+                    *luck_divisor,
                     &mut self.random,
                 );
-                &variants[usize::from(toss)]
+                &variants[usize::from(lucky)]
             }
             _ => return,
         };
@@ -1302,7 +1319,7 @@ pub(crate) fn step(
                 window.definition = Arc::clone(definition);
                 window.remaining = *duration;
             }
-            AttackEvent::ChooseHammer { .. } | AttackEvent::ChooseAirborne(_) => {
+            AttackEvent::ChooseLucky { .. } | AttackEvent::ChooseAirborne(_) => {
                 unreachable!("attack variant is selected before its event loop")
             }
             AttackEvent::SecondaryWind { enabled, duration } => {

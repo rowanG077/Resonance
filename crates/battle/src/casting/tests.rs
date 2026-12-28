@@ -128,11 +128,11 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
                 effect_placement: Default::default(),
                 flash: None,
                 at: 0,
-                benefit: crate::SpellBenefit::Stat {
+                benefits: vec![crate::SpellBenefit::Stat {
                     condition: crate::conditions::Condition::AttackUp,
                     percent: 15,
                     duration: Some(30),
-                },
+                }],
                 targets: crate::RecoveryTargets::Target,
                 effect: None,
             }];
@@ -729,7 +729,7 @@ fn zero_hp_revival_waits_for_cast_pose_completion() -> anyhow::Result<()> {
         effect_placement: Default::default(),
         flash: None,
         at: 1,
-        benefit: crate::SpellBenefit::Resurrect(0),
+        benefits: vec![crate::SpellBenefit::Resurrect(0)],
         targets: crate::RecoveryTargets::Target,
         effect: None,
     }];

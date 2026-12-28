@@ -36,19 +36,11 @@ pub(crate) fn enemy_finisher(
     }
     let script = Callback::read(image, member)?;
     let (portrait, image, line) = script.portrait(Some(enemy))?;
-    let binding = Binding::enemy(member);
-    let attack = catalogue.variant(binding)?;
-    let skill = catalogue
-        .bindings
-        .iter()
-        .find(|(_, roles)| roles.values().any(|row| *row == binding))
-        .map(|(&skill, _)| skill)
-        .context("enemy finisher has no stored skill")?;
-    let skill = crate::techniques::logical_key(skill.into())?;
+    let attack = catalogue.variant(Binding::enemy(member))?;
     let mut events = Vec::new();
     let mut ages = script.launches()?.into_iter();
     let callback = |event| EnemyEvent::AuthoredCallback {
-        skill: skill.clone(),
+        skill: None,
         event: Box::new(event),
     };
     for (_, event) in &attack.events {
@@ -98,13 +90,7 @@ pub(crate) fn enemy_finisher(
             _ if *at == 0 => (0, event.clone()),
             _ => continue,
         };
-        events.push((
-            at,
-            EnemyEvent::SkillPresentation {
-                skill: skill.clone(),
-                event,
-            },
-        ));
+        events.push((at, EnemyEvent::SkillPresentation { skill: None, event }));
     }
     Ok(events)
 }

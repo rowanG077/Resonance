@@ -82,51 +82,22 @@ impl crate::resources::Resource for Definition {
         if let Some(path) = &self.effects {
             crate::library::validate_path(path)?;
         }
+        if let Some(recovery) = &self.recovery {
+            ensure!(
+                !recovery.benefits.is_empty(),
+                "recovery needs at least one benefit"
+            );
+            ensure!(
+                !recovery.ticks.is_empty() && recovery.duration > 0,
+                "empty recovery schedule"
+            );
+        }
         if let Some(camera) = self.camera {
             camera.validate()?;
         }
-        if let Some(performance) = &self.unison {
-            ensure!(
-                self.duration > 0
-                    && performance.roles.iter().all(|roles| !roles.is_empty()
-                        && roles
-                            .iter()
-                            .map(|role| role.participant)
-                            .collect::<std::collections::BTreeSet<_>>()
-                            .len()
-                            == roles.len()),
-                "Unison choreography needs two nonempty roles with distinct local participants"
-            );
-            for (group, roles) in performance.roles.iter().enumerate() {
-                ensure!(
-                    roles
-                        .iter()
-                        .all(|role| usize::from(role.participant) == group),
-                    "Unison choreography supports the matching ingredient role only"
-                );
-            }
-            for role in performance.roles.iter().flatten() {
-                if let Some(p) = role.placement {
-                    ensure!(
-                        p.direction
-                            .iter()
-                            .chain([&p.distance])
-                            .all(|v| v.is_finite()),
-                        "invalid Unison placement"
-                    );
-                }
-            }
-            ensure!(
-                performance
-                    .voices
-                    .iter()
-                    .all(|voice| voice.speaker < 2 && voice.participants == [0, 1]),
-                "invalid Unison voice participants"
-            );
-        }
         Ok(())
     }
-    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
+    fn validate_links(&self, _owner: &Key, library: &crate::library::Library) -> Result<()> {
         if let Some(cutin) = self.spell_recipe.as_ref().and_then(SpellRecipe::cutin) {
             for (_, voice) in &cutin.voices {
                 crate::sound::require_role(library, voice, crate::sound::Role::ActionVoice)?;
@@ -140,20 +111,6 @@ impl crate::resources::Resource for Definition {
                 library
                     .catalogue::<crate::battle_enemy::document::Entry>()?
                     .get(except)?;
-            }
-        }
-        if let Some(performance) = &self.unison {
-            for role in performance.roles.iter().flatten() {
-                ensure!(
-                    matches!(
-                        library
-                            .catalogue::<crate::action::Definition>()?
-                            .get(&role.action)?
-                            .execution,
-                        crate::action::Execution::Martial(_)
-                    ),
-                    "scene {owner} requires an ordinary martial action for a Unison role"
-                );
             }
         }
         Ok(())

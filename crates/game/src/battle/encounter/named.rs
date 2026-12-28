@@ -589,6 +589,17 @@ impl Assets {
             selected.actions.insert(key.clone());
             selected.enemy(snapshot.library(), &catalogue, &action.definition)?;
         }
+        let unison_keys = crate::battle::unison::select(
+            &rules.unison,
+            &catalogue,
+            party_actors.iter_mut().filter_map(|input| {
+                Some((
+                    party.member(&input.character)?,
+                    input.form_unison.as_ref(),
+                    &mut input.actions,
+                ))
+            }),
+        )?;
         let mut action_keys = selected.actions;
         for input in &mut party_actors {
             let profile = rules.party.member(&input.character)?;
@@ -598,30 +609,13 @@ impl Assets {
                     .values()
                     .map(|normal| normal.action.clone()),
             );
-            if let Some(member) = rules.unison.members.get(&input.character) {
-                input.actions.insert(member.opener.clone());
-            }
             action_keys.extend(input.actions.iter().cloned());
         }
-        let unison_keys = crate::battle::unison::scene_keys(
-            &rules.unison,
-            &catalogue,
-            party_actors
-                .iter()
-                .filter_map(|input| party.member(&input.character)),
-        )?;
         let scene_keys: BTreeSet<_> = unison_keys
             .iter()
             .chain(selected.scenes.values())
             .cloned()
             .collect();
-        let native_unison_scenes = rules
-            .unison
-            .combinations
-            .iter()
-            .filter(|row| row.execution.is_some())
-            .map(|row| &row.scene)
-            .collect::<BTreeSet<_>>();
         let mut scenes = BTreeMap::new();
         for key in scene_keys {
             let mut scene = match common.and_then(|common| common.scenes.get(&key)) {
@@ -629,22 +623,10 @@ impl Assets {
                 None => EncounterScene::capture(snapshot, &key, &diagnostics, cancelled)?,
             };
             // Model-slot tracks share the resident texture namespace.
-            if native_unison_scenes.contains(&key)
+            if unison_keys.contains(&key)
                 && let Some(bank) = &mut scene.bank
             {
                 super::super::common::inherit_textures(bank, common_effects.as_deref());
-            }
-            if let Some(performance) = &scene.choreography.unison {
-                action_keys.extend(
-                    performance
-                        .roles
-                        .iter()
-                        .flatten()
-                        .map(|role| role.action.clone()),
-                );
-                for voice in &performance.voices {
-                    audio.select_key(&mut event_audio, &voice.sound, Role::ActionVoice)?;
-                }
             }
             scenes.insert(key, scene);
         }
@@ -696,16 +678,6 @@ impl Assets {
             arte_scenes.insert(id, scene.clone());
         }
         scenes.retain(|key, _| unison_keys.contains(key));
-        for input in &mut party_actors {
-            input.actions.extend(crate::battle::unison::scene_actions(
-                &rules.unison,
-                &scenes,
-                &catalogue,
-                party
-                    .member(&input.character)
-                    .context("missing battle member")?,
-            )?);
-        }
         for bank in stage_effects.iter_mut().chain(enemy_effects.values_mut()) {
             super::super::common::inherit_textures(bank, common_effects.as_deref());
         }

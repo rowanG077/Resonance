@@ -28,7 +28,7 @@ fn lance(image: &pe::Image) -> Result<PatternSpell> {
     let mut pattern = PatternSpell::new(PatternOrigin::SceneGround { toward_caster: 1. });
     pattern.startup_member = byte(0x415fa2)?;
     let effect = |tick, member, offset| PatternEffect {
-        tick,
+        tick: Some(tick),
         member,
         placement: PatternPlacement::Scene(offset),
         heading_offset: None,

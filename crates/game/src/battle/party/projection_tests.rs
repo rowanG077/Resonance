@@ -417,7 +417,6 @@ fn caption_suppression_does_not_remove_equipment_gameplay() -> Result<()> {
         Technique {
             target: Default::default(),
             tp: 12,
-            tp_percent: false,
             unison_usable: false,
             rank: 0,
             element: 0,

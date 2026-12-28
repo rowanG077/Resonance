@@ -5,7 +5,7 @@ use crate::{
     ActionId, ActorId, Battle, Cue, EffectAppearance, ProjectileDefinition, Sound, SpellSlot,
 };
 use anyhow::{Result, ensure};
-use resonance_content::battle_scene::SacrificeRecovery;
+use resonance_content::battle_scene::DistanceRecovery;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -20,6 +20,8 @@ pub struct PreparedSpell {
     pub effects: Vec<SpellEffect>,
     pub effect_paths: Vec<SpellEffectPath>,
     pub recovery: Vec<SpellRecovery>,
+    /// Pay the caster's life once, just before the first recovery window opens.
+    pub defeat_caster_at: Option<u16>,
     /// One-shot support spells can request a recipient's response at impact.
     pub aid_response: bool,
     pub origin: SpellOrigin,
@@ -185,7 +187,6 @@ pub enum SpellStartup {
     Effect(EffectAppearance),
     /// Create particles after this update's particle visit.
     DeferredEffect(EffectAppearance),
-    CasterGroundEffect(EffectAppearance),
     AllyRing {
         effects: [EffectAppearance; 4],
         first_heading: f32,
@@ -195,12 +196,12 @@ pub enum SpellStartup {
 
 pub use resonance_content::battle_scene::{RecoveryEffectPlacement, RecoveryTargets};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SpellRecovery {
     pub at: u16,
     /// Number of consecutive updates during which recipients are reconsidered.
     pub duration: u16,
-    pub benefit: SpellBenefit,
+    pub benefits: Vec<SpellBenefit>,
     pub targets: RecoveryTargets,
     pub effect: Option<(EffectAppearance, crate::effect::EffectTint)>,
     pub effect_placement: RecoveryEffectPlacement,
@@ -231,17 +232,11 @@ pub enum SpellBenefit {
     },
     Cure(crate::conditions::Cure),
     Buff(crate::conditions::Buff),
-    /// One heal, ailment cure and three stat boosts share the recipient's feedback.
-    FairyCircle {
-        percent: u8,
-        stats: [(crate::conditions::Condition, u8, u16); 3],
-    },
     Resurrect(u8),
     Revive {
         fallen_hp: u8,
     },
-    Sacrifice,
-    ReviveByDistance(SacrificeRecovery),
+    ReviveByDistance(DistanceRecovery),
     Stat {
         condition: crate::conditions::Condition,
         percent: u8,
@@ -258,10 +253,82 @@ pub enum SpellBenefit {
     },
 }
 
+impl SpellRecovery {
+    fn resurrection(&self) -> Option<u8> {
+        self.benefits.iter().find_map(|benefit| match benefit {
+            SpellBenefit::Resurrect(percent) => Some(*percent),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn accepts(&self, actor: &crate::Actor) -> bool {
+        // Adding a buff must not redirect a resurrection to a living ally.
+        if let Some(percent) = self.resurrection() {
+            return SpellBenefit::Resurrect(percent).accepts(actor);
+        }
+        self.benefits.iter().any(|benefit| benefit.accepts(actor))
+    }
+
+    fn apply(
+        &self,
+        battle: &mut Battle,
+        caster: ActorId,
+        target: ActorId,
+        cues: &mut Vec<Cue>,
+    ) -> Result<()> {
+        // Select the recipient once. A heal can precede a cure of Weak or Petrify.
+        let mut group_label = false;
+        for &benefit in &self.benefits {
+            if let SpellBenefit::Stat {
+                condition,
+                percent,
+                duration,
+            } = benefit
+                && self.benefits.len() > 1
+            {
+                apply_stat(
+                    &mut battle.actors[target.index()],
+                    condition,
+                    percent,
+                    duration,
+                );
+                group_label = true;
+            } else {
+                benefit.apply(battle, caster, target, cues)?;
+            }
+        }
+        if group_label {
+            cues.push(Cue::ConditionLabel {
+                actor: target,
+                kind: crate::conditions::ConditionLabel::Applied,
+                position: battle.actors[target.index()].condition_label_origin(),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn apply_stat(
+    actor: &mut crate::Actor,
+    condition: crate::conditions::Condition,
+    percent: u8,
+    duration: Option<u16>,
+) {
+    actor.conditions.apply_stat(
+        condition,
+        i16::from(percent),
+        duration.map(u32::from),
+        actor.equipment.recovery.boost,
+    );
+}
+
 impl SpellBenefit {
     fn valid(self) -> bool {
         match self {
             Self::Stop(ticks) => ticks > 0,
+            Self::Buff(crate::conditions::Buff::PhysicalBoost { percent, duration }) => {
+                percent > 0 && duration > 0
+            }
             Self::ReviveByDistance(rule) => rule.distance_step > 0,
             Self::HpByDistance {
                 percent,
@@ -270,11 +337,7 @@ impl SpellBenefit {
                 maximum_penalty,
             } => percent > 0 && distance_step > 0 && penalty_per_step > 0 && maximum_penalty > 0,
             Self::Hp(_) | Self::HpWithoutLuck(_) | Self::Tp(_) | Self::Haste { .. } => true,
-            Self::Scan { .. }
-            | Self::Cure(_)
-            | Self::Buff(_)
-            | Self::FairyCircle { .. }
-            | Self::Sacrifice => true,
+            Self::Scan { .. } | Self::Cure(_) | Self::Buff(_) => true,
             Self::DefenseDown { duration, .. } => duration != Some(0),
             Self::Resurrect(percent) | Self::Revive { fallen_hp: percent } => percent <= 100,
             Self::Stat {
@@ -304,8 +367,7 @@ impl SpellBenefit {
         actor.available()
             || (actor.hp > 0
                 && actor.is_petrified()
-                && (matches!(self, Self::FairyCircle { .. } | Self::ReviveByDistance(_))
-                    || matches!(self, Self::Cure(cure) if cure.thaws_petrify())))
+                && matches!(self, Self::Cure(cure) if cure.thaws_petrify()))
     }
 
     fn apply(
@@ -364,26 +426,6 @@ impl SpellBenefit {
             }
             Self::Cure(cure) => battle.apply_cure(target, cure, cues),
             Self::Buff(buff) => apply_buff(battle, caster, target, buff, cues),
-            Self::FairyCircle { percent, stats } => {
-                use crate::conditions::{ConditionLabel, Cure};
-                // Weak still caps the heal. Cure before applying the three boosts.
-                battle.recover(target, i16::from(percent), cues)?;
-                battle.apply_cure(target, Cure::Ailments, cues);
-                let actor = &mut battle.actors[target.index()];
-                for (condition, amount, duration) in stats {
-                    actor.conditions.apply_stat_condition(
-                        condition,
-                        i16::from(amount),
-                        u32::from(duration),
-                        actor.equipment.recovery.boost,
-                    );
-                }
-                cues.push(Cue::ConditionLabel {
-                    actor: target,
-                    kind: ConditionLabel::Applied,
-                    position: actor.condition_label_origin(),
-                });
-            }
             Self::Revive { .. } if battle.actors[target.index()].available() => {
                 apply_buff(
                     battle,
@@ -402,16 +444,6 @@ impl SpellBenefit {
                     battle.recover_vitals(target, i16::from(percent), false, true, cues)?;
                 }
             }
-            Self::Sacrifice => {
-                let actor = &mut battle.actors[caster.index()];
-                let amount = actor.hp;
-                actor.hp = 0;
-                cues.push(Cue::IncidentalDamage {
-                    actor: caster,
-                    amount,
-                });
-                battle.enter_death(caster, cues);
-            }
             Self::ReviveByDistance(rule) => {
                 let origin = battle.actors[caster.index()].position;
                 let point = battle.actors[target.index()].position;
@@ -421,7 +453,6 @@ impl SpellBenefit {
                 if percent < i32::from(rule.threshold) {
                     percent = i32::from(rule.far_percent);
                 }
-                battle.apply_cure(target, crate::conditions::Cure::All, cues);
                 if battle.actors[target.index()].availability == crate::ActorAvailability::Dead {
                     battle.enter_revival(target, cues);
                 }
@@ -434,12 +465,7 @@ impl SpellBenefit {
             } => {
                 let actor = &mut battle.actors[target.index()];
                 if !actor.conditions.rejects(condition) {
-                    actor.conditions.apply_stat(
-                        condition,
-                        i16::from(percent),
-                        duration.map(u32::from),
-                        actor.equipment.recovery.boost,
-                    );
+                    apply_stat(actor, condition, percent, duration);
                     cues.push(Cue::ConditionLabel {
                         actor: target,
                         kind: crate::conditions::ConditionLabel::StatUp(condition),
@@ -535,6 +561,7 @@ impl PreparedSpell {
             effects: vec![],
             effect_paths: vec![],
             recovery: vec![],
+            defeat_caster_at: None,
             aid_response: false,
             origin,
             transition_ticks: 0,
@@ -692,13 +719,15 @@ impl PreparedSpell {
                     .recovery
                     .windows(2)
                     .all(|pulses| pulses[0].at <= pulses[1].at)
+                && self
+                    .defeat_caster_at
+                    .is_none_or(|at| { self.recovery.iter().any(|pulse| pulse.at == at) })
                 && self.recovery.iter().all(|recovery| {
                     recovery.duration > 0
                         && u32::from(recovery.at) + u32::from(recovery.duration) - 1
                             <= u32::from(self.duration)
-                        && recovery.benefit.valid()
-                        && (!matches!(recovery.benefit, SpellBenefit::Sacrifice)
-                            || recovery.targets == RecoveryTargets::Caster)
+                        && !recovery.benefits.is_empty()
+                        && recovery.benefits.iter().all(|benefit| benefit.valid())
                         && match recovery.targets {
                             RecoveryTargets::Area { radius, .. } => {
                                 radius.is_finite() && radius > 0.
@@ -818,7 +847,7 @@ impl PreparedSpell {
                     },
                 "invalid spell projectile placement"
             );
-            projectile.definition.validate()?;
+            projectile.definition.validate_independent_launch()?;
         }
         ensure!(
             self.effects.iter().all(|effect| {
@@ -1106,15 +1135,14 @@ impl Volley {
                 SpellPolicy::TransferRecovery { .. } => true,
                 _ => self.definition.recovery.first().map_or_else(
                     || actor.available(),
-                    |pulse| match (pulse.targets, pulse.benefit) {
+                    |pulse| match (pulse.targets, pulse.benefits.as_slice()) {
                         // A cure seeks an afflicted ally. Healing areas remain centered
                         // on the selected position even when that ally has fallen.
-                        (RecoveryTargets::Area { .. }, SpellBenefit::Cure(cure)) => {
-                            pulse.benefit.accepts(actor)
-                                && cure.eligible_base(actor.conditions.effective())
+                        (RecoveryTargets::Area { .. }, [SpellBenefit::Cure(cure)]) => {
+                            pulse.accepts(actor) && cure.eligible_base(actor.conditions.effective())
                         }
                         (RecoveryTargets::Area { .. }, _) => true,
-                        _ => pulse.benefit.accepts(actor),
+                        _ => pulse.accepts(actor),
                     },
                 ),
             };
@@ -1374,9 +1402,7 @@ impl Volley {
                 owner: self.actor,
                 target: self.target,
                 appearance: match startup {
-                    SpellStartup::Effect(effect)
-                    | SpellStartup::DeferredEffect(effect)
-                    | SpellStartup::CasterGroundEffect(effect) => effect,
+                    SpellStartup::Effect(effect) | SpellStartup::DeferredEffect(effect) => effect,
                     SpellStartup::AllyRing { effects, .. } => effects[0],
                 },
                 origin,
@@ -1396,13 +1422,6 @@ impl Volley {
             match startup {
                 SpellStartup::Effect(_) => cues.push(Cue::Effect(request)),
                 SpellStartup::DeferredEffect(_) => cues.push(Cue::DeferredEffect(request)),
-                SpellStartup::CasterGroundEffect(_) => {
-                    cues.push(Cue::Effect(crate::EffectRequest {
-                        origin: [actor.position[0], 0., actor.position[2]],
-                        follow: None,
-                        ..request
-                    }))
-                }
                 SpellStartup::AllyRing {
                     effects,
                     first_heading,
@@ -1559,6 +1578,7 @@ impl Volley {
         if has_recipient && let Some((sound, priority)) = self.definition.contact_sound {
             for _ in self.definition.projectiles[self.emitted..]
                 .iter()
+                .skip_while(|shot| u32::from(shot.at) <= self.age)
                 .take_while(|shot| u32::from(shot.at) == self.age + 1)
             {
                 cues.push(Cue::Sound {
@@ -1640,6 +1660,18 @@ impl Volley {
                 });
             }
         }
+        if self.definition.defeat_caster_at.map(u32::from) == Some(self.age)
+            && battle.actors[self.actor.index()].available()
+        {
+            let actor = &mut battle.actors[self.actor.index()];
+            let amount = actor.hp;
+            actor.hp = 0;
+            cues.push(Cue::IncidentalDamage {
+                actor: self.actor,
+                amount,
+            });
+            battle.enter_death(self.actor, cues);
+        }
         for recovery in self.definition.recovery.iter().filter(|pulse| {
             (u32::from(pulse.at)..u32::from(pulse.at) + u32::from(pulse.duration))
                 .contains(&self.age)
@@ -1650,7 +1682,7 @@ impl Volley {
                     battle,
                     self.recipient.unwrap_or(self.release_target),
                     side,
-                    |actor| recovery.benefit.accepts(actor),
+                    |actor| recovery.accepts(actor),
                 )
             });
             let targets: Vec<_> = battle
@@ -1659,9 +1691,9 @@ impl Volley {
                 .enumerate()
                 .filter_map(|(index, actor)| {
                     let revived = recovery.targets == RecoveryTargets::SceneTarget
-                        && matches!(recovery.benefit, SpellBenefit::Resurrect(1..))
+                        && recovery.resurrection().is_some_and(|percent| percent > 0)
                         && actor.available();
-                    if !revived && !recovery.benefit.accepts(actor) {
+                    if !revived && !recovery.accepts(actor) {
                         return None;
                     }
                     let id = ActorId(index as u8);
@@ -1677,8 +1709,8 @@ impl Volley {
                             let distance = (actor.position[0] - origin[0])
                                 .hypot(actor.position[2] - origin[2]);
                             actor.side == side
-                                && match recovery.benefit {
-                                    SpellBenefit::Cure(cure) => {
+                                && match recovery.benefits.as_slice() {
+                                    [SpellBenefit::Cure(cure)] => {
                                         cure.eligible_base(actor.conditions.effective())
                                     }
                                     _ => true,
@@ -1694,20 +1726,23 @@ impl Volley {
                 })
                 .collect();
             for target in targets {
-                let flash = recovery.flash.filter(|_| match recovery.benefit {
-                    SpellBenefit::Stat { condition, .. } => {
-                        !battle.actors[target.index()].conditions.rejects(condition)
-                    }
-                    _ => true,
-                });
-                let already_alive = matches!(recovery.benefit, SpellBenefit::Resurrect(_))
-                    && battle.actors[target.index()].available();
-                recovery.benefit.apply(battle, self.actor, target, cues)?;
+                let flash = recovery
+                    .flash
+                    .filter(|_| match recovery.benefits.as_slice() {
+                        [SpellBenefit::Stat { condition, .. }] => {
+                            !battle.actors[target.index()].conditions.rejects(*condition)
+                        }
+                        _ => true,
+                    });
+                let already_alive =
+                    recovery.resurrection().is_some() && battle.actors[target.index()].available();
+                recovery.apply(battle, self.actor, target, cues)?;
                 // Recover and Dispel also request a response on self. Direct
                 // healing and party-wide heals skip the caster.
                 if self.definition.aid_response
                     && side == crate::Side::Party
-                    && (target != self.actor || matches!(recovery.benefit, SpellBenefit::Cure(_)))
+                    && (target != self.actor
+                        || matches!(recovery.benefits.first(), Some(SpellBenefit::Cure(_))))
                 {
                     cues.push(Cue::AidReceived { actor: target });
                 }
@@ -1773,7 +1808,7 @@ impl Volley {
                     scale,
                     tint,
                 };
-                cues.push(if matches!(recovery.benefit, SpellBenefit::Resurrect(_)) {
+                cues.push(if recovery.resurrection().is_some() {
                     Cue::AfterParticlesEffect(request)
                 } else {
                     Cue::DeferredEffect(request)
@@ -1956,12 +1991,12 @@ mod advanced_tests {
                 effect_placement: Default::default(),
                 flash: None,
                 at: 3,
-                benefit: SpellBenefit::DefenseDown {
+                benefits: vec![SpellBenefit::DefenseDown {
                     chance: 100,
                     amount: 15,
                     duration: None,
                     tint: [32; 3],
-                },
+                }],
                 targets: RecoveryTargets::LivingOpponents,
                 effect: None,
             }];
@@ -2029,6 +2064,55 @@ mod advanced_tests {
     }
 
     #[test]
+    fn recovery_captures_the_fallen_ally_and_charges_the_caster_only_once() -> Result<()> {
+        let (mut battle, mut volley) = fixture(SpellPolicy::Static);
+        let caster = volley.actor;
+        let ally = ActorId(1);
+        battle.actors[ally.index()].side = crate::Side::Party;
+        battle.actors[ally.index()].hp = 0;
+        battle.actors[ally.index()].availability = crate::ActorAvailability::Dead;
+        volley.target = caster;
+        let definition = Arc::make_mut(&mut volley.definition);
+        definition.projectiles.clear();
+        definition.defeat_caster_at = Some(3);
+        definition.recovery = vec![SpellRecovery {
+            at: 3,
+            duration: 2,
+            benefits: vec![
+                SpellBenefit::Resurrect(30),
+                SpellBenefit::Stat {
+                    condition: crate::conditions::Condition::AttackUp,
+                    percent: 5,
+                    duration: None,
+                },
+            ],
+            targets: RecoveryTargets::SceneTarget,
+            effect: None,
+            effect_placement: Default::default(),
+            flash: None,
+        }];
+        definition.validate()?;
+        let mut cues = Vec::new();
+        for _ in 0..3 {
+            volley.step(&mut battle, ActionId(1), &mut cues)?;
+        }
+        assert_eq!(volley.target, ally);
+        assert!(battle.actors[caster.index()].available());
+        volley.step(&mut battle, ActionId(1), &mut cues)?;
+        assert_eq!(
+            battle.actors[caster.index()].availability,
+            crate::ActorAvailability::Dead
+        );
+        assert_eq!(battle.actors[ally.index()].hp, 30);
+        crate::tests::revive(&mut battle, caster, 25, &mut cues)?;
+        volley.step(&mut battle, ActionId(1), &mut cues)?;
+        assert!(battle.actors[caster.index()].available());
+        assert_eq!(battle.actors[caster.index()].hp, 25);
+        assert_eq!(battle.actors[ally.index()].hp, 60);
+        Ok(())
+    }
+
+    #[test]
     fn sacrifice_revives_allies_and_keeps_the_later_contact() {
         let (_, mut volley) = fixture(SpellPolicy::Static);
         let mut actors = vec![
@@ -2056,14 +2140,8 @@ mod advanced_tests {
             .collect::<Vec<_>>();
         volley.target = ActorId(3);
         let definition = Arc::make_mut(&mut volley.definition);
-        definition.startup = Some((
-            2,
-            SpellStartup::CasterGroundEffect(EffectAppearance {
-                resource: ResourceId(2),
-                member: 1,
-            }),
-        ));
         definition.effects = [
+            SpellEffectPlacement::CasterGround,
             SpellEffectPlacement::CasterCenter,
             SpellEffectPlacement::EnemyCenters,
         ]
@@ -2079,31 +2157,27 @@ mod advanced_tests {
             captured_heading_offset: None,
         })
         .collect();
-        let sacrifice = |at| {
-            let cost = SpellRecovery {
+        let sacrifice = |definition: &mut PreparedSpell, at| {
+            definition.defeat_caster_at = Some(at);
+            definition.recovery = vec![SpellRecovery {
                 at,
                 duration: 1,
                 effect_placement: Default::default(),
                 flash: None,
-                benefit: SpellBenefit::Sacrifice,
-                targets: RecoveryTargets::Caster,
-                effect: None,
-            };
-            vec![
-                cost,
-                SpellRecovery {
-                    targets: RecoveryTargets::OtherAllies,
-                    benefit: SpellBenefit::ReviveByDistance(SacrificeRecovery {
+                benefits: vec![
+                    SpellBenefit::Cure(crate::conditions::Cure::All),
+                    SpellBenefit::ReviveByDistance(DistanceRecovery {
                         percent: 50,
                         distance_step: 36,
                         threshold: 25,
                         far_percent: 30,
                     }),
-                    ..cost
-                },
-            ]
+                ],
+                targets: RecoveryTargets::OtherAllies,
+                effect: None,
+            }];
         };
-        definition.recovery = sacrifice(3);
+        sacrifice(definition, 3);
         let mut cues = Vec::new();
         for _ in 0..=5 {
             assert!(!volley.step(&mut battle, ActionId(1), &mut cues).unwrap());
@@ -2131,7 +2205,7 @@ mod advanced_tests {
         );
         assert_eq!(battle.projectiles.len(), 2);
         assert!(cues.iter().any(|cue| matches!(cue, Cue::Effect(effect)
-            if effect.appearance.member == 1 && effect.origin == [0.; 3] && effect.follow.is_none())));
+            if effect.appearance.member == 3 && effect.origin == [0.; 3] && effect.follow.is_none())));
         for actor in [ActorId(0), ActorId(3)] {
             assert!(cues.iter().any(|cue| matches!(cue, Cue::Effect(effect)
                 if effect.follow == Some(crate::EffectFollow::Center(actor)))));
@@ -2189,7 +2263,7 @@ mod advanced_tests {
         });
         let definition = Arc::make_mut(&mut volley.definition);
         definition.projectiles.clear();
-        definition.recovery = sacrifice(4);
+        sacrifice(definition, 4);
         battle
             .release_volley(
                 volley.definition,
@@ -2268,6 +2342,34 @@ mod advanced_tests {
     }
 
     #[test]
+    fn consecutive_and_simultaneous_contacts_each_sound_one_tick_before_launch() {
+        let (mut battle, mut volley) = fixture(SpellPolicy::Static);
+        let definition = Arc::make_mut(&mut volley.definition);
+        definition.contact_sound = Some((Sound::Named(7), 3));
+        definition.projectiles[1].at = 4;
+        definition
+            .projectiles
+            .push(definition.projectiles[1].clone());
+        definition.validate().unwrap();
+        let expected = Cue::Sound {
+            actor: volley.actor,
+            sound: Sound::Named(7),
+            position: battle.actors[volley.actor.index()].position,
+            priority: 3,
+        };
+        for (age, count) in [0, 0, 1, 2, 0, 0].into_iter().enumerate() {
+            let mut cues = Vec::new();
+            volley.step(&mut battle, ActionId(400), &mut cues).unwrap();
+            assert_eq!(
+                cues.iter().filter(|cue| **cue == expected).count(),
+                count,
+                "age {age}"
+            );
+        }
+        assert_eq!(battle.projectiles.len(), 3);
+    }
+
+    #[test]
     fn tracking_moves_the_anchor_and_existing_contacts_only_inside_its_window() {
         let (mut battle, mut volley) = fixture(SpellPolicy::TrackGround {
             start: 4,
@@ -2342,6 +2444,38 @@ mod advanced_tests {
     }
 
     #[test]
+    fn recovery_order_and_optional_cure_change_the_healing_cap() -> Result<()> {
+        use crate::conditions::{Condition::Weak, Conditions, Cure, Layers};
+        let heal = SpellBenefit::Hp(75);
+        let cleanse = SpellBenefit::Cure(Cure::Ailments);
+        for (benefits, hp, weak) in [
+            (vec![heal], 50, true),
+            (vec![heal, cleanse], 50, false),
+            (vec![cleanse, heal], 100, false),
+        ] {
+            let (mut battle, _) = fixture(SpellPolicy::Static);
+            battle.actors[0].hp = 25;
+            battle.actors[0].conditions = Conditions::new(Layers {
+                base: Weak.into(),
+                ..Default::default()
+            });
+            let recovery = SpellRecovery {
+                at: 1,
+                duration: 1,
+                targets: RecoveryTargets::Caster,
+                benefits,
+                effect: None,
+                effect_placement: Default::default(),
+                flash: None,
+            };
+            recovery.apply(&mut battle, ActorId(0), ActorId(0), &mut Vec::new())?;
+            assert_eq!(battle.actors[0].hp, hp);
+            assert_eq!(battle.actors[0].conditions.effective().contains(Weak), weak);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fairy_circle_heals_before_curing_and_shows_one_label_per_recipient() {
         use crate::conditions::{Condition::*, ConditionLabel, Conditions, Layers};
         let (mut battle, mut volley) = fixture(SpellPolicy::Static);
@@ -2362,14 +2496,25 @@ mod advanced_tests {
         Arc::make_mut(&mut volley.definition).recovery = vec![SpellRecovery {
             at: 3,
             duration: 1,
-            benefit: SpellBenefit::FairyCircle {
-                percent: 75,
-                stats: [
-                    (AttackUp, 10, 1800),
-                    (DefenseUp, 15, 1800),
-                    (MagicAttackUp, 10, 1800),
-                ],
-            },
+            benefits: vec![
+                SpellBenefit::Hp(75),
+                SpellBenefit::Cure(crate::conditions::Cure::Ailments),
+                SpellBenefit::Stat {
+                    condition: AttackUp,
+                    percent: 10,
+                    duration: Some(1800),
+                },
+                SpellBenefit::Stat {
+                    condition: DefenseUp,
+                    percent: 15,
+                    duration: Some(1800),
+                },
+                SpellBenefit::Stat {
+                    condition: MagicAttackUp,
+                    percent: 10,
+                    duration: Some(1800),
+                },
+            ],
             targets: RecoveryTargets::LivingAllies,
             effect: None,
             effect_placement: Default::default(),
@@ -2416,7 +2561,7 @@ mod advanced_tests {
         definition.recovery = vec![SpellRecovery {
             at: 0,
             duration: 1,
-            benefit: SpellBenefit::Scan { location: true },
+            benefits: vec![SpellBenefit::Scan { location: true }],
             targets: RecoveryTargets::OpponentTarget,
             effect: None,
             effect_placement: Default::default(),
@@ -2450,7 +2595,7 @@ mod advanced_tests {
         definition.recovery = vec![SpellRecovery {
             at: 0,
             duration: 1,
-            benefit: SpellBenefit::Stop(3),
+            benefits: vec![SpellBenefit::Stop(3)],
             targets: RecoveryTargets::LivingOpponents,
             effect: None,
             effect_placement: Default::default(),
@@ -2556,7 +2701,7 @@ mod advanced_tests {
                 effect_placement: Default::default(),
                 flash: None,
                 at,
-                benefit: SpellBenefit::Hp(15),
+                benefits: vec![SpellBenefit::Hp(15)],
                 targets: RecoveryTargets::Area {
                     radius: 10.,
                     inclusive: false,
@@ -2592,7 +2737,7 @@ mod advanced_tests {
         definition.recovery = vec![SpellRecovery {
             at: 3,
             duration: 3,
-            benefit: SpellBenefit::Cure(Cure::Physical),
+            benefits: vec![SpellBenefit::Cure(Cure::Physical)],
             targets: RecoveryTargets::Area {
                 radius: 10.,
                 inclusive: true,
@@ -2723,7 +2868,7 @@ mod advanced_tests {
             definition.recovery = vec![SpellRecovery {
                 at: 2,
                 duration: 1,
-                benefit: SpellBenefit::Revive { fallen_hp: 75 },
+                benefits: vec![SpellBenefit::Revive { fallen_hp: 75 }],
                 targets: RecoveryTargets::SceneTarget,
                 effect: None,
                 effect_placement: Default::default(),

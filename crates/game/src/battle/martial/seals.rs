@@ -52,7 +52,7 @@ impl Resources<'_> {
                 if let Some(shot) = pinion {
                     let mut projectile = projectile(self, shot)?;
                     Arc::make_mut(&mut projectile).effects.seal = Some(definition);
-                    events.push((release(1)?, AttackEvent::Projectile(projectile)));
+                    events.push((release(1)?, AttackEvent::projectile(projectile)));
                 }
             }
             Seal::Drain {

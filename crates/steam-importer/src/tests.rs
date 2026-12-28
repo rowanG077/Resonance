@@ -707,44 +707,65 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     assert_eq!(bonus.odds.max_count.get(), 3);
                 }
                 if id == 257 {
-                    use resonance_content::battle_normal::Event;
-                    assert!(track.hammer.is_none() && track.launches.is_empty());
+                    use resonance_content::{
+                        battle_action::HitElement, battle_normal::Event, menu_data::Element,
+                    };
                     let pow: arte::document::Entry =
                         json(base.path(), &bindings.target(40)?.entry_path())?;
                     let action: Definition = json(base.path(), &pow.action.entry_path())?;
-                    let Execution::Technique { track: pow, .. } = action.execution else {
+                    let Execution::Technique {
+                        track: pow,
+                        alternates,
+                        ..
+                    } = action.execution
+                    else {
                         anyhow::bail!("missing Pow Hammer technique");
                     };
-                    let hammer = pow.hammer.context("missing Pow Hammer callback")?;
-                    let resonance_content::battle_martial::HammerPattern::Single {
-                        minimum_uses,
-                        ..
-                    } = hammer.pattern
-                    else {
-                        anyhow::bail!("missing single hammer pattern");
-                    };
-                    assert_eq!(minimum_uses, 200);
-                    assert_eq!(minimum_uses, entry.menu.elemental_uses);
-                    let (definition, hit, feedback) = track
-                        .events
-                        .iter()
-                        .find_map(|(_, event)| match event {
+                    let choice = pow.lucky_alternate.context("missing Toss Hammer roll")?;
+                    assert_eq!(choice.minimum_uses, 200);
+                    assert_eq!(choice.minimum_uses, entry.menu.elemental_uses);
+                    assert_eq!(
+                        choice.luck_divisor.get(),
+                        1u16 << english.executable.byte(0x408417)?
+                    );
+                    let toss = &alternates[&choice.alternate];
+                    assert!(track.lucky_alternate.is_none() && toss.lucky_alternate.is_none());
+                    let birth = english.executable.byte(0x4085b7)?;
+                    let mut impact = None;
+                    for (index, row) in [(0, pow.as_ref()), (1, track.as_ref()), (2, toss)] {
+                        assert!(row.hammer.is_none() && row.launches.is_empty());
+                        let mut throws = row.events.iter().filter_map(|(_, event)| match event {
                             Event::EmitProjectile {
                                 definition,
                                 hit,
-                                feedback: Some(feedback),
+                                feedback,
                             } => Some((definition, hit, feedback)),
                             _ => None,
-                        })
-                        .context("missing Ice Hammer projectile")?;
-                    assert_eq!(
-                        definition.bindings.birth_effect.member,
-                        hammer.birth_effects[1]
-                    );
-                    assert_eq!(*hit, hammer.hits[1]);
-                    assert_eq!(feedback.effect, hammer.impact_effect);
-                    assert_eq!(feedback.sound, hammer.impact_sound);
-                    assert!(feedback.on_guard);
+                        });
+                        let (definition, hit, feedback) =
+                            throws.next().context("missing single hammer throw")?;
+                        assert!(throws.next().is_none());
+                        assert_eq!(
+                            definition.bindings.birth_effect.member,
+                            birth.wrapping_add(index)
+                        );
+                        if index == 1 {
+                            assert_eq!(hit.element, HitElement::Element(Element::Ice));
+                        }
+                        assert!(hit.sound.is_none() && hit.effect.is_none());
+                        let feedback = feedback.context("missing hammer feedback")?;
+                        assert!(feedback.on_guard);
+                        assert_eq!(*impact.get_or_insert(feedback), feedback);
+                    }
+                }
+                if matches!(id, 41 | 42) {
+                    use resonance_content::battle_martial::HammerPattern;
+                    let hammer = track.hammer.as_ref().context("missing repeated hammers")?;
+                    assert!(track.lucky_alternate.is_none() && track.launches.len() >= 2);
+                    assert!(matches!(
+                        (id, &hammer.pattern),
+                        (41, HammerPattern::Volley { .. }) | (42, HammerPattern::Ring { .. })
+                    ));
                 }
                 if matches!(id, 4 | 209 | 255 | 256) {
                     use resonance_content::{

@@ -440,12 +440,20 @@ fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
     profile.special_guard.as_mut().unwrap().arte = hammer.clone();
     common::write_mod(layer.path(), path, &profile)?;
     let library = common::mod_library("hammer guard", layer.path())?;
+    let resources = common::menu_resources(common::gameplay(&library, true)?)?;
+    let mut party = Party::new(&resources.session, Default::default())?;
+    let colette = common::original::<characters::Entry>(2);
+    let slot = party
+        .acquire_member(&resources.session, &colette)
+        .map_err(anyhow::Error::msg)?;
+    let member = &mut party.members[slot];
+    member.techniques.insert(hammer.clone());
+    member.base_stats[1] = 999;
+    let field_cost = member.technique_cost(&resources.data, &hammer, false);
+    assert_eq!(field_cost, 99);
     let prepared = encounter(
         &library,
-        vec![
-            common::original::<characters::Entry>(2),
-            common::original::<characters::Entry>(1),
-        ],
+        vec![colette, common::original::<characters::Entry>(1)],
     )?;
     let actor = prepared.results.actors[0].0;
     let mut battle = prepared.core;
@@ -454,6 +462,10 @@ fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
         library.catalogue::<arte::Entry>()?.resolve(&hammer)?,
     )?);
     let action = battle.record_technique_acquisition(actor, id)?;
+    assert_eq!(
+        battle.technique_tp_cost(actor, action),
+        Some(u32::from(field_cost))
+    );
     assert!(battle.technique_target_eligible(actor, action, actor));
     assert!(!battle.can_assign_unison_arte(actor, id));
     assert_ne!(battle.unison_arte(actor), Some(id));
@@ -469,6 +481,7 @@ fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
         battle.actors()[0].guard.kind,
         resonance_battle::GuardKind::Special
     );
+    assert_eq!(battle.actors()[0].tp, 999 - field_cost);
     for _ in 0..47 {
         let frame = battle.step(Default::default())?;
         if frame

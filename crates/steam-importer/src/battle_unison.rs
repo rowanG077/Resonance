@@ -6,7 +6,7 @@ use resonance_content::{
     battle_scene::document as scene,
     battle_unison::{
         Callback, Execution, Feedback, Host, NativeCatalogue, NativeCombination, NativeOpener,
-        NativePlacement, Origin, PairVoice, Prelude, Role, RolePlacement,
+        NativePlacement, Origin, PairVoice, Prelude, Role, RolePlacement, RoleSource,
     },
     resources::NativeBindings,
 };
@@ -231,10 +231,12 @@ fn owner(name: &str) -> resonance_content::characters::Key {
 fn role(phases: &[(&str, u8)], angle: f32, distance: f32) -> Role {
     let (sin, cos) = angle.sin_cos();
     Role {
-        phases: phases
-            .iter()
-            .map(|&(name, variant)| (owner(name), variant))
-            .collect(),
+        source: RoleSource::Phases(
+            phases
+                .iter()
+                .map(|&(name, variant)| (owner(name), variant))
+                .collect(),
+        ),
         placement: Some(RolePlacement {
             direction: [cos, 0., sin],
             distance,

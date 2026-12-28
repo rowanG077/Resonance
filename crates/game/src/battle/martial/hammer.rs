@@ -1,7 +1,7 @@
-//! Choose Toss Hammer or roll a separate projectile for each repeated hammer.
+//! Roll a separate projectile for each repeated hammer.
 use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use resonance_battle::{AttackEvent, HammerProjectile, HammerRing};
 use resonance_content::battle_martial::{Attack, Hammer, HammerPattern, ProjectileFeedback};
 use std::sync::Arc;
@@ -11,7 +11,6 @@ impl Technique<'_> {
         self,
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
-        tp_cost: u16,
         mut source: Attack,
         hammer: Hammer,
     ) -> Result<PreparedAttack> {
@@ -66,60 +65,14 @@ impl Technique<'_> {
                     Some(opening),
                 )
             }
-            HammerPattern::Single {
-                toss,
-                minimum_uses,
-                toss_luck_divisor,
-            } => {
-                let mut prepare = |timeline: Attack, index: usize| -> Result<PreparedAttack> {
-                    let release = timeline
-                        .launches
-                        .first()
-                        .context("missing Pow Hammer launch")?
-                        .at;
-                    let mut definition =
-                        self.prepare_authored_attack(resources, model, timeline)?;
-                    row.bindings.birth_effect.member = hammer.birth_effects[index];
-                    let projectile = super::projectile::prepare(
-                        resources,
-                        &row,
-                        &hammer.hits[index],
-                        feedback,
-                        recoil,
-                    )?;
-                    definition
-                        .events
-                        .push((release, AttackEvent::Projectile(projectile)));
-                    definition.events.sort_by_key(|(at, _)| *at);
-                    Ok(definition)
-                };
-                let plain = prepare(source, 0)?;
-                let toss = prepare(self.alternate(*toss)?, 2)?;
-                let mut definition = plain.clone();
-                definition.events = vec![(
-                    0,
-                    AttackEvent::ChooseHammer {
-                        variants: [plain, toss]
-                            .map(|attack| Arc::new(super::attack_definition(attack, tp_cost))),
-                        minimum_uses: *minimum_uses,
-                        toss_luck_divisor: *toss_luck_divisor,
-                    },
-                )];
-                return Ok(definition);
-            }
         };
-        let mut choices = Vec::with_capacity(3);
-        for (hit, birth) in hammer.hits.iter().zip(hammer.birth_effects) {
-            row.bindings.birth_effect.member = birth;
-            choices.push(super::projectile::prepare(
-                resources, &row, hit, feedback, recoil,
-            )?);
-        }
+        let mut choice = |index: usize| {
+            row.bindings.birth_effect.member = hammer.birth_effects[index];
+            super::projectile::prepare(resources, &row, &hammer.hits[index], feedback, recoil)
+        };
         let shots = Arc::new(HammerProjectile {
             odds,
-            choices: choices
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("missing hammer variant"))?,
+            choices: [choice(0)?, choice(1)?, choice(2)?],
             ring,
         });
         let launches = std::mem::take(&mut source.launches);
@@ -129,7 +82,7 @@ impl Technique<'_> {
                 anyhow::bail!("missing Hammer Rain launches");
             };
             definition.events.extend([
-                (start.at, AttackEvent::Projectile(opening)),
+                (start.at, AttackEvent::projectile(opening)),
                 (rain.at, AttackEvent::HammerProjectile(shots)),
             ]);
         } else {

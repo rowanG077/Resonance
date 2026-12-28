@@ -7,45 +7,34 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SpellRecipe {
     FixedPattern(PatternSpell),
-    Prayer {
-        tick: u16,
-        gesture: crate::battle_action::ActionPose,
-        startup_member: u16,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sacrifice: Option<SacrificeAttack>,
-    },
     Summon(super::SummonSpell),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SacrificeAttack {
-    pub caster_member: u16,
+pub struct CasterLift {
     /// World units per active tick. The descent uses the same speed.
     pub rise_speed: f32,
-    pub burst_tick: u16,
-    pub burst_member: u16,
-    pub enemy_member: u16,
+    pub rise_until: u16,
     pub fall_tick: u16,
-    pub contacts: Vec<PatternContact>,
 }
 
-impl SacrificeAttack {
+impl CasterLift {
     pub fn lift_height(&self, gesture_tick: u16) -> f32 {
-        self.rise_speed * (f32::from(self.burst_tick) - f32::from(gesture_tick))
+        self.rise_speed * (f32::from(self.rise_until) - f32::from(gesture_tick))
     }
 
     fn validate(&self, gesture_tick: u16, lifetime: u16) -> Result<()> {
-        let rise = self.burst_tick.saturating_sub(gesture_tick);
+        let rise = self.rise_until.saturating_sub(gesture_tick);
         ensure!(
             rise > 0
-                && self.fall_tick >= self.burst_tick
+                && self.fall_tick >= self.rise_until
                 && u32::from(self.fall_tick) + u32::from(rise) <= u32::from(lifetime)
                 && self.rise_speed > 0.
                 && self.lift_height(gesture_tick).is_finite(),
-            "invalid sacrifice lift"
+            "invalid caster lift"
         );
-        validate_contacts(&self.contacts, lifetime)
+        Ok(())
     }
 }
 
@@ -210,6 +199,12 @@ pub enum PatternPolicy {
         end: u16,
         speed: f32,
     },
+    CasterPose {
+        tick: u16,
+        gesture: crate::battle_action::ActionPose,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lift: Option<CasterLift>,
+    },
     CaptureRecipient {
         at: u16,
         radius: f32,
@@ -219,7 +214,9 @@ pub enum PatternPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PatternEffect {
-    pub tick: u16,
+    /// Omit for initialization, one update before active tick zero in a stored scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick: Option<u16>,
     pub member: u16,
     pub placement: PatternPlacement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -289,7 +286,6 @@ impl SpellRecipe {
     pub fn cutin(&self) -> Option<&PatternCutin> {
         match self {
             Self::FixedPattern(pattern) => pattern.cutin.as_ref(),
-            Self::Prayer { .. } => None,
             Self::Summon(_) => None,
         }
     }
@@ -308,16 +304,6 @@ impl SpellRecipe {
         }
         match self {
             Self::FixedPattern(pattern) => pattern.validate_scene(scene),
-            Self::Prayer {
-                tick, sacrifice, ..
-            } => {
-                ensure!(*tick < scene.duration, "prayer gesture exceeds lifetime");
-                if let Some(attack) = sacrifice {
-                    attack.validate(*tick, scene.duration)?;
-                    validate_projectiles(&attack.contacts, scene)?;
-                }
-                Ok(())
-            }
             Self::Summon(_) => Ok(()),
         }
     }
@@ -397,8 +383,22 @@ impl PatternSpell {
         if let Some(cutin) = &self.cutin {
             cutin.validate(lifetime)?;
         }
+        if let PatternPolicy::CasterPose { tick, lift, .. } = self.policy {
+            ensure!(tick < lifetime, "caster gesture exceeds lifetime");
+            if let Some(lift) = lift {
+                lift.validate(tick, lifetime)?;
+            }
+        }
         ensure!(
-            !self.contacts.is_empty() || self.opponent_stop_ticks > 0,
+            self.effects
+                .iter()
+                .all(|effect| effect.tick.is_none_or(|tick| tick < lifetime)),
+            "pattern effect exceeds lifetime"
+        );
+        ensure!(
+            !self.contacts.is_empty()
+                || self.opponent_stop_ticks > 0
+                || matches!(self.policy, PatternPolicy::CasterPose { .. }),
             "invalid pattern spell contact count"
         );
         ensure!(
@@ -407,24 +407,25 @@ impl PatternSpell {
                 && (self.opponent_stop_at == 0 || self.opponent_stop_ticks > 0),
             "invalid opponent stop schedule"
         );
-        validate_contacts(&self.contacts, lifetime)
-    }
-}
-
-fn validate_contacts(contacts: &[PatternContact], lifetime: u16) -> Result<()> {
-    ensure!(contacts.len() <= 64, "invalid pattern spell contact count");
-    ensure!(
-        contacts.windows(2).all(|pair| pair[0].tick < pair[1].tick),
-        "pattern spell contacts are not strictly ordered"
-    );
-    for contact in contacts {
         ensure!(
-            contact.tick < lifetime,
-            "pattern spell contact exceeds lifetime"
+            self.contacts.len() <= 64,
+            "invalid pattern spell contact count"
         );
-        validate_point(contact.offset)?;
+        ensure!(
+            self.contacts
+                .windows(2)
+                .all(|pair| pair[0].tick <= pair[1].tick),
+            "spell contacts are out of order"
+        );
+        for contact in &self.contacts {
+            ensure!(
+                contact.tick < lifetime,
+                "pattern spell contact exceeds lifetime"
+            );
+            validate_point(contact.offset)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn validate_projectiles(contacts: &[PatternContact], scene: &Scene) -> Result<()> {
@@ -468,15 +469,14 @@ mod tests {
     }
 
     #[test]
-    fn sacrifice_requires_a_finite_lift_and_room_to_land() -> Result<()> {
-        let mut attack: SacrificeAttack = serde_json::from_value(serde_json::json!({
-            "caster_member": 3, "burst_member": 4, "enemy_member": 5,
-            "rise_speed": 1.5, "burst_tick": 40, "fall_tick": 70,
-            "contacts": [{"tick": 99, "projectile": 3, "hit_variant": 1}]
-        }))?;
+    fn caster_lift_requires_finite_speed_and_room_to_land() -> Result<()> {
+        let mut attack = CasterLift {
+            rise_speed: 1.5,
+            rise_until: 40,
+            fall_tick: 70,
+        };
         attack.validate(10, 100)?;
         assert_eq!(attack.lift_height(10), 45.);
-        assert_eq!(attack.contacts, [PatternContact::new(99, 3, Some(1))]);
         assert!(attack.validate(9, 100).is_err());
         assert!(attack.validate(40, 100).is_err());
         for speed in [0., -1., f32::NAN, f32::MAX] {
@@ -491,6 +491,8 @@ mod tests {
         let mut recipe = pattern();
         assert!(recipe.validate(100).is_ok());
         recipe.contacts.push(recipe.contacts[0].clone());
+        assert!(recipe.validate(100).is_ok());
+        recipe.contacts[1].tick -= 1;
         assert!(recipe.validate(100).is_err());
         recipe.contacts[1].tick = 100;
         assert!(recipe.validate(100).is_err());

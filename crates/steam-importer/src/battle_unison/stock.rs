@@ -91,7 +91,7 @@ pub(super) fn read(row: &NativeCombination) -> Result<Option<Execution>> {
             ] {
                 for characters in [[owner(a), owner(b)], [owner(b), owner(a)]] {
                     voices.push(PairVoice {
-                        characters,
+                        characters: Some(characters),
                         speaker: 0,
                         sound: sound.into(),
                     });
@@ -160,7 +160,7 @@ pub(super) fn read(row: &NativeCombination) -> Result<Option<Execution>> {
                     ("kratos", BattleStream::ArchWindKratos),
                 ] {
                     voices.push(PairVoice {
-                        characters: [owner(first), owner("presea")],
+                        characters: Some([owner(first), owner("presea")]),
                         speaker: 1,
                         sound: sound.into(),
                     });

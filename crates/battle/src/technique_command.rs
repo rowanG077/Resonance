@@ -252,22 +252,22 @@ impl Battle {
         else {
             return (action, None);
         };
-        // Pow Hammer's lucky Toss Hammer takes precedence over its ice variant.
+        // A lucky alternate takes precedence over the weapon element.
         // Select its existing inline track here so the luck roll happens once.
         if let crate::ActionExecution::Attack(attack) = &self.prepared.actions[action].execution
             && let Some((
                 0,
-                crate::AttackEvent::ChooseHammer {
+                crate::AttackEvent::ChooseLucky {
                     variants,
                     minimum_uses,
-                    toss_luck_divisor,
+                    luck_divisor,
                 },
             )) = attack.events.first()
-            && crate::attack::toss_hammer(
+            && crate::attack::roll_lucky_alternate(
                 uses,
                 *minimum_uses,
                 self.actors[actor.index()].equipment.luck,
-                *toss_luck_divisor,
+                *luck_divisor,
                 &mut self.random,
             )
         {
@@ -325,7 +325,7 @@ impl Battle {
                         cast.release
                             .recovery
                             .iter()
-                            .any(|pulse| pulse.benefit.accepts(recipient))
+                            .any(|pulse| pulse.accepts(recipient))
                     })
             }
     }

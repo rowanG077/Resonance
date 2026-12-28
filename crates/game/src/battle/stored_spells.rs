@@ -1,7 +1,7 @@
 //! Stored spells share scene preparation and independent release timing.
 use super::{ActionResources, EffectResource, encounter::EncounterScene, recoil};
 use anyhow::{Context, Result};
-use resonance_battle::{PreparedSpell, SpellOrigin};
+use resonance_battle::{PreparedSpell, Sound, SpellOrigin};
 use resonance_content::{battle_scene, prepared::Files};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -33,22 +33,30 @@ pub(super) fn scene_spell(
     })
 }
 
-impl ActionResources {
-    /// Bind authored contact artwork and cooldown to a scene's projectile.
-    pub(super) fn scene_projectile(
+pub(super) struct SpellResources<'a> {
+    pub files: &'a Files,
+    pub recoil: &'a recoil::Parameters,
+    pub effects: &'a mut ActionResources,
+    pub sound: &'a mut dyn FnMut(Sound) -> Result<Option<Sound>>,
+}
+
+impl SpellResources<'_> {
+    /// Bind the selected hit once, before sharing this projectile across launches.
+    pub(super) fn projectile(
         &mut self,
-        files: &Files,
         source: &resonance_content::battle_projectile::Projectile,
         rule: &resonance_content::battle_action::ActionHit,
-        recoil: &recoil::Parameters,
         bank: &EffectResource,
         banks: &[(u8, &EffectResource)],
     ) -> Result<Arc<resonance_battle::ProjectileDefinition>> {
-        let mut hit = super::hit::authored(rule, recoil)?;
-        if let Some(member) = rule.effect {
-            hit.effect = Some(self.effect_member(bank, member)?);
+        let mut hit = super::hit::authored(rule, self.recoil)?;
+        if let Some(cue) = hit.sound {
+            hit.sound = (self.sound)(cue)?;
         }
-        let mut projectile = self.projectile(files, source, hit, banks)?;
+        if let Some(member) = rule.effect {
+            hit.effect = Some(self.effects.effect_member(bank, member)?);
+        }
+        let mut projectile = self.effects.projectile(self.files, source, hit, banks)?;
         Arc::make_mut(&mut projectile)
             .contact
             .as_mut()
@@ -87,9 +95,7 @@ pub(super) fn schedule(
 impl EncounterScene<EffectResource> {
     pub(super) fn scheduled_projectiles(
         &self,
-        files: &Files,
-        recoil: &recoil::Parameters,
-        resources: &mut ActionResources,
+        resources: &mut SpellResources<'_>,
         contacts: impl Iterator<Item = (u16, usize, Option<usize>)>,
         banks: &[(u8, &EffectResource)],
     ) -> Result<Vec<resonance_battle::SpellProjectile>> {
@@ -106,14 +112,7 @@ impl EncounterScene<EffectResource> {
                     Some(index) => source.hit_variant(index)?,
                     None => source.hit()?,
                 };
-                resources.scene_projectile(
-                    files,
-                    &source.projectile,
-                    hit,
-                    recoil,
-                    &self.bank,
-                    banks,
-                )
+                resources.projectile(&source.projectile, hit, &self.bank, banks)
             },
         )
     }
@@ -126,10 +125,17 @@ pub fn prepare(
     common: &EffectResource,
     techniques: &EffectResource,
     resources: &mut ActionResources,
+    sound: &mut dyn FnMut(Sound) -> Result<Option<Sound>>,
 ) -> Result<PreparedSpell> {
     let scene = selected.choreography.as_ref();
     let bank = &selected.bank;
     scene.validate()?;
+    let mut bindings = SpellResources {
+        files,
+        recoil,
+        effects: resources,
+        sound,
+    };
     use battle_scene::SpellRecipe;
     let mut spell = match &scene.spell_recipe {
         Some(SpellRecipe::FixedPattern(pattern)) => {
@@ -138,22 +144,8 @@ pub fn prepare(
             } else {
                 &[(0, bank), (2, bank), (6, bank)][..]
             };
-            super::pattern_spells::prepare(files, recoil, selected, pattern, banks, resources)?
+            super::pattern_spells::prepare(selected, pattern, banks, &mut bindings)?
         }
-        Some(SpellRecipe::Prayer {
-            tick,
-            startup_member,
-            sacrifice,
-            ..
-        }) => super::colette_spells::prayer(
-            files,
-            recoil,
-            selected,
-            *tick,
-            *startup_member,
-            sacrifice.as_ref(),
-            resources,
-        )?,
         Some(SpellRecipe::Summon(_)) => anyhow::bail!("summon requires its arrival sequence"),
         None => {
             let recovery = scene

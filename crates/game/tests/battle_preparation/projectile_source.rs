@@ -147,10 +147,71 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
         (Power::Fixed(12), 8, 17.)
     );
     assert_eq!(table.records[0].contact.radius, 10.);
+    rule.sound = Some(Sound::Stream(42));
+    assert!(rule.validate().is_err());
+    rule.sound = None;
     rule.contacts[1].hit_variant = Some(2);
     assert!(prepare(&rule).is_err());
     rule.contacts[1].hit_variant = None;
     rule.contacts[2].tick = u16::MAX;
     assert!(prepare(&rule).is_err());
+    Ok(())
+}
+
+#[test]
+fn stored_pattern_binds_only_selected_hit_sounds_before_launch() -> Result<()> {
+    use resonance_battle::Sound;
+    use resonance_content::battle_scene::document;
+    let files = files();
+    let table = resonance_content::battle_rules::projectiles(&files)?;
+    let scene = serde_json::json!({
+        "duration": 60, "stage_color": [64, 64, 64],
+        "camera": {"minimum_distance": 10, "minimum_elevation": 1},
+        "spell_recipe": {
+            "kind": "fixed_pattern", "origin": {"kind": "scene_caster_root"},
+            "heading_offset": 0, "startup_member": 0, "startup_deferred": false,
+            "resident_banks": true,
+            "contacts": [
+                {"tick": 1, "projectile": 0},
+                {"tick": 2, "projectile": 0, "hit_variant": 1},
+                {"tick": 3, "projectile": 0}
+            ]
+        },
+        "projectiles": [{
+            "projectile": table.records[0],
+            "hit": {"kind": "magic", "power": {"fixed": 7}, "sound": 64000},
+            "hits": [
+                {"kind": "magic", "power": {"fixed": 10}, "sound": 64001},
+                {"kind": "magic", "power": {"fixed": 12}, "sound": 64002}
+            ]
+        }]
+    });
+    let (choreography, _) = document::read("scene.jsonc", files.diagnostics(), |_| {
+        Ok(serde_json::to_vec(&scene)?.into())
+    })?;
+    let selected = battle::encounter::EncounterScene {
+        bank: fixture_effect(&files, Vec::new())?,
+        choreography: Arc::new(choreography),
+    };
+    let mut resolved = Vec::new();
+    let spell = battle::stored_spells::prepare(
+        &files,
+        &battle::recoil::Parameters::load(&files)?,
+        &selected,
+        &selected.bank,
+        &selected.bank,
+        &mut ActionResources::default(),
+        &mut |cue| {
+            resolved.push(cue);
+            Ok((cue == Sound::Cue(64000)).then_some(Sound::Named(7)))
+        },
+    )?;
+    assert_eq!(resolved, [Sound::Cue(64000), Sound::Cue(64002)]);
+    let sounds: Vec<_> = spell
+        .projectiles
+        .iter()
+        .map(|shot| shot.definition.contact.as_ref().unwrap().hit.sound)
+        .collect();
+    assert_eq!(sounds, [Some(Sound::Named(7)), None, Some(Sound::Named(7))]);
     Ok(())
 }

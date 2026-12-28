@@ -265,7 +265,7 @@ fn resident_spell(
                 recoil_direction: RecoilDirection::AwayFromOwner,
             });
             spell.effects.push(PatternEffect {
-                tick: 0,
+                tick: Some(0),
                 member: operand(effect)?,
                 placement: PatternPlacement::Scene([0.; 3]),
                 deferred: true,

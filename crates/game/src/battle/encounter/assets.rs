@@ -221,24 +221,22 @@ impl SelectedArtes {
     ) -> Result<()> {
         use resonance_content::battle_action::EnemyEvent;
         if let Some(track) = definition.enemy() {
+            let mut skills = BTreeSet::from_iter(track.effect_skill());
             for (_, event) in track.events() {
-                match event {
-                    EnemyEvent::AuthoredCallback { skill, .. }
-                    | EnemyEvent::SkillPresentation { skill, .. } => {
-                        let index = u16::try_from(catalogue.entries().resolve(skill)?)?;
-                        let scene = catalogue
-                            .entries()
-                            .get(skill)?
-                            .skill
-                            .as_ref()
-                            .with_context(|| format!("missing skill artwork for {skill}"))?;
-                        self.scenes.insert(ArteScene::Skill(index), scene.clone());
-                    }
-                    EnemyEvent::ReleaseSpell { technique, .. } => {
-                        self.select(library, catalogue, technique)?
-                    }
-                    _ => {}
+                skills.extend(track.event_skill(event)?);
+                if let EnemyEvent::ReleaseSpell { technique, .. } = event {
+                    self.select(library, catalogue, technique)?;
                 }
+            }
+            for skill in skills {
+                let index = u16::try_from(catalogue.entries().resolve(skill)?)?;
+                let scene = catalogue
+                    .entries()
+                    .get(skill)?
+                    .skill
+                    .as_ref()
+                    .with_context(|| format!("missing skill artwork for {skill}"))?;
+                self.scenes.insert(ArteScene::Skill(index), scene.clone());
             }
         }
         Ok(())

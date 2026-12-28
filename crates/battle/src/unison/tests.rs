@@ -628,10 +628,10 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0])).events =
             vec![(
                 0,
-                AttackEvent::ChooseHammer {
+                AttackEvent::ChooseLucky {
                     variants: [variants[0].clone(), variants[2].clone()],
                     minimum_uses,
-                    toss_luck_divisor: 8,
+                    luck_divisor: 8,
                 },
             )];
         battle.prepared.actor_setup[0].techniques = vec![
@@ -670,7 +670,7 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
             !attack
                 .events
                 .iter()
-                .any(|(_, event)| matches!(event, AttackEvent::ChooseHammer { .. }))
+                .any(|(_, event)| matches!(event, AttackEvent::ChooseLucky { .. }))
         );
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(40)),

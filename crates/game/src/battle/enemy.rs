@@ -204,22 +204,10 @@ impl super::encounter::resources::Resources<'_> {
                 .get(key)
                 .with_context(|| format!("uncaptured enemy action {key}"))?;
             self.current_arte = execution.spell().cloned();
-            let mut cost = metadata.tp;
-            if let Some(arte) = execution.spell() {
-                let rules = self.catalogue.definition(arte)?;
-                anyhow::ensure!(
-                    rules.capabilities.spell
-                        && matches!(
-                            selected.execution,
-                            Execution::Cast { .. } | Execution::Spell(_)
-                        ),
-                    "enemy spell {arte} must select a casting action"
-                );
-                if cost == 0 {
-                    cost = rules.tp_cost;
-                }
-            }
-            let cost = u16::from(cost);
+            let cost = u16::from(match execution.spell() {
+                Some(arte) if metadata.tp == 0 => self.catalogue.definition(arte)?.tp_cost,
+                _ => metadata.tp,
+            });
             let input = EnemyAction {
                 enemy,
                 model,
@@ -377,31 +365,14 @@ impl super::encounter::resources::Resources<'_> {
         };
         let mut events = vec![(0, Event::Armor(attack.armor))];
         let mut dive_landing = None;
-        let mut callback_bank = None;
+        let attack_bank = execution
+            .effect_skill()
+            .map(|skill| self.enemy_skill_bank(skill))
+            .transpose()?;
         if let EnemyExecution::Physical {
             physical: common, ..
         } = execution
         {
-            if common.skill_effects {
-                let skill = attack
-                    .events
-                    .iter()
-                    .find_map(|(_, event)| match event {
-                        EnemyEvent::AuthoredCallback { skill, .. } => Some(skill),
-                        _ => None,
-                    })
-                    .context("enemy physical action has no stored skill binding")?;
-                callback_bank = Some(
-                    self.arte_scenes
-                        .get(&resonance_battle::ArteScene::Skill(
-                            self.arte_handle(skill)?,
-                        ))
-                        .context("enemy action has no stored skill artwork")?
-                        .bank
-                        .clone(),
-                );
-            }
-            let effect = common.effect;
             // These callbacks run after the opening blend. The shared launch
             // includes the party pose's blend, but enemy poses can differ.
             let release = |mut at: u16| {
@@ -439,13 +410,13 @@ impl super::encounter::resources::Resources<'_> {
             };
             const ARTE_BRAKING: f32 = 0.55;
             events.push((0, Event::Braking(ARTE_BRAKING)));
-            if let Some(member) = effect {
-                let bank = callback_bank.as_ref().unwrap_or(&self.techniques);
+            if let Some(member) = common.effect {
+                let bank = attack_bank.as_ref().unwrap_or(&self.techniques);
                 let appearance = self.prepared.effect_member(bank, member)?;
                 let origin = resonance_battle::AttackOrigin::ActorRoot;
                 events.push((
                     0,
-                    if callback_bank.is_some() {
+                    if attack_bank.is_some() {
                         Event::InitializedActionEffect { appearance, origin }
                     } else {
                         Event::ActionEffect { appearance, origin }
@@ -506,24 +477,22 @@ impl super::encounter::resources::Resources<'_> {
                 // An authored empty visual slot keeps the current pose.
                 continue;
             }
+            let skill = || {
+                execution
+                    .event_skill(event)?
+                    .context("missing enemy event skill")
+            };
             let event = match event {
-                EnemyEvent::SkillPresentation { skill, event } => {
-                    self.skill_presentation(self.arte_handle(skill)?, model, event.clone())?
+                EnemyEvent::SkillPresentation { event, .. } => {
+                    self.skill_presentation(self.arte_handle(skill()?)?, model, event.clone())?
                 }
-                EnemyEvent::AuthoredCallback { skill, event } => match event.as_ref() {
+                EnemyEvent::AuthoredCallback { event, .. } => match event.as_ref() {
                     resonance_content::battle_normal::Event::EmitProjectile {
                         definition,
                         hit,
                         feedback,
                     } => {
-                        let local = self
-                            .arte_scenes
-                            .get(&resonance_battle::ArteScene::Skill(
-                                self.arte_handle(skill)?,
-                            ))
-                            .context("enemy callback has no stored skill artwork")?
-                            .bank
-                            .clone();
+                        let local = self.enemy_skill_bank(skill()?)?;
                         Event::projectile(super::martial::projectile_with_local(
                             self,
                             definition,
@@ -713,7 +682,7 @@ impl super::encounter::resources::Resources<'_> {
                     let duration = contact.duration;
                     let definition = Arc::new(resonance_battle::MeleeDefinition {
                         hit: self.native_hit(&contact.hit, |resources, member| {
-                            if let Some(bank) = &callback_bank {
+                            if let Some(bank) = &attack_bank {
                                 resources.prepared.effect_member(bank, member)
                             } else {
                                 resources.enemy_effect(enemy, member)
@@ -1003,6 +972,17 @@ impl super::encounter::resources::Resources<'_> {
         self.native_hit(source, |resources, member| {
             resources.enemy_effect(enemy, member)
         })
+    }
+
+    fn enemy_skill_bank(
+        &self,
+        skill: &resonance_content::arte::document::Key,
+    ) -> Result<super::EffectResource> {
+        let scene = resonance_battle::ArteScene::Skill(self.arte_handle(skill)?);
+        self.arte_scenes
+            .get(&scene)
+            .map(|scene| scene.bank.clone())
+            .with_context(|| format!("missing enemy skill artwork for {skill}"))
     }
 
     fn enemy_effect(

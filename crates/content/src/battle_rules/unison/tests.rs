@@ -55,11 +55,12 @@ fn fixture() -> Result<(Unison, tempfile::TempDir)> {
     write(
         root.path(),
         "battle/scenes/duet/scene.jsonc",
-        json!({"duration":100,"unison":{"roles":[
-            [{"participant":0,"action":"battle/artes/strike","visible":true}],
-            [{"participant":1,"action":"battle/artes/strike","visible":true}]
-        ]}}),
+        json!({"duration":100,"actions":{
+            "1":{"status":"prepared","duration":80,"recovery":0,"events":[]}
+        }}),
     )?;
+    let action = json!({"source":{"action":"battle/artes/strike"},"visible":true});
+    let phase = json!({"source":{"phases":{"characters/second":1}},"visible":true});
     let document = serde_json::from_value(json!({
         "host":{"placement":[[0,0,-1],[-1,0,0],[1,0,0],[0,0,1]],
             "minimum_distance":25,"short_weapon_penalty":40,"restore_height":0.1,
@@ -76,8 +77,10 @@ fn fixture() -> Result<(Unison, tempfile::TempDir)> {
             "battle/artes/other-thrust":{"matches":"battle/artes/thrust","distance":350,"duration":65},
             "battle/artes/lightning":{"altitude":200,"distance":400,"duration":0}},
         "combinations":[
-            {"name":"Duet","scene":"battle/scenes/duet","participants":2,"recipes":[["battle/artes/thrust","battle/artes/lightning"]],"duration":100},
-            {"name":"Reverse Duet","scene":"battle/scenes/duet","participants":2,"recipes":[["battle/artes/lightning","battle/artes/thrust"]],"duration":120}]
+            {"name":"Duet","scene":"battle/scenes/duet","recipes":[["battle/artes/thrust","battle/artes/lightning"]],"duration":100,
+                "execution":{"roles":[action,action],"voices":[{"speaker":0,"sound":"audio/sounds/voice"}]}},
+            {"name":"Reverse Duet","scene":"battle/scenes/duet","recipes":[["battle/artes/lightning","battle/artes/thrust"]],"duration":120,
+                "execution":{"roles":[phase,action],"voices":[{"characters":["characters/second","characters/first"],"speaker":1,"sound":"audio/sounds/voice"}]}}]
     }))?;
     Ok((document, root))
 }
@@ -89,6 +92,25 @@ fn admit(root: &Path, document: &Unison) -> Result<crate::library::Library> {
     )?;
     crate::library::Library::open(root, &[])
 }
+#[test]
+fn elemental_placement_can_override_the_base_ingredient_and_timing() -> Result<()> {
+    let (mut document, _root) = fixture()?;
+    let base = arte::document::Key::new("battle/artes/thrust")?;
+    let variant = arte::document::Key::new("battle/artes/lightning")?;
+    let mut entry: arte::document::Entry = serde_json::from_value(json!({
+        "action": "battle/artes/strike", "rules": {}
+    }))?;
+    entry.menu.elemental_base = Some(base.clone());
+    entry.rules.capabilities.offensive = true;
+    entry.rules.capabilities.target = arte::TechniqueTarget::Enemy;
+    let (key, placement) = document.eligible_ingredient(&variant, &entry).unwrap();
+    assert_eq!((key, placement.distance), (&variant, 400));
+    document.placements.remove(&variant);
+    let (key, placement) = document.eligible_ingredient(&variant, &entry).unwrap();
+    assert_eq!((key, placement.distance), (&base, 350));
+    Ok(())
+}
+
 #[test]
 fn named_groups_preserve_shared_matching_and_order_without_native_table_sizes() -> Result<()> {
     let (document, root) = fixture()?;
@@ -111,7 +133,17 @@ fn named_groups_preserve_shared_matching_and_order_without_native_table_sizes() 
         document.combinations[0].recipes,
         [[key("thrust")?, key("lightning")?]]
     );
-    assert_eq!(document.combinations[1].participants, 2);
+    let [first, second] = &document.combinations[1].execution.roles;
+    assert!(matches!(first.source, RoleSource::Phases(_)));
+    assert_eq!(
+        second.source.action(),
+        Some(&action::Key::new("battle/artes/strike")?)
+    );
+    assert!(
+        document.combinations[0].execution.voices[0]
+            .characters
+            .is_none()
+    );
     assert_eq!(
         document.combinations[1].recipes,
         [[key("lightning")?, key("thrust")?]]
@@ -244,6 +276,15 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
                 arte::document::Key::new("battle/artes/missing").unwrap()
         },
         |d: &mut Unison| {
+            d.combinations[0].execution.roles[0].source =
+                RoleSource::Action(action::Key::new("battle/artes/neutral").unwrap())
+        },
+        |d: &mut Unison| d.combinations[0].execution.roles[0].form_phase = Some(1),
+        |d: &mut Unison| {
+            d.combinations[0].execution.voices[0].sound =
+                sound::Key::new("audio/sounds/missing").unwrap()
+        },
+        |d: &mut Unison| {
             d.combinations[0].scene =
                 crate::battle_scene::document::Key::new("battle/scenes/missing").unwrap()
         },
@@ -256,16 +297,20 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
 }
 
 #[test]
-fn ordinary_recipes_require_two_participants_and_two_ingredients() -> Result<()> {
-    let (mut document, _) = fixture()?;
-    let row = &mut document.combinations[0];
+fn recipes_require_two_roles_and_two_ingredients() -> Result<()> {
+    let (document, _) = fixture()?;
+    let row = serde_json::to_value(&document.combinations[0])?;
     for count in [1, 3, 4] {
-        let mut edited = serde_json::to_value(&*row)?;
+        let mut edited = row.clone();
         edited["recipes"][0] = json!(vec!["battle/artes/thrust"; count]);
         assert!(serde_json::from_value::<Combination>(edited).is_err());
+        let mut edited = row.clone();
+        edited["execution"]["roles"] = json!(vec![&row["execution"]["roles"][0]; count]);
+        assert!(serde_json::from_value::<Combination>(edited).is_err());
     }
-    row.participants = 3;
-    assert!(document.validate().is_err());
+    let mut edited = row.clone();
+    edited["execution"]["roles"][0]["source"]["phases"] = json!({"characters/first":1});
+    assert!(serde_json::from_value::<Combination>(edited).is_err());
     Ok(())
 }
 
@@ -301,15 +346,15 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
     )?;
     let row = &mut document.combinations[0];
     row.scene = crate::battle_scene::document::Key::new("battle/scenes/pair")?;
-    row.execution = Some(serde_json::from_value(json!({
+    row.execution = serde_json::from_value(json!({
         "roles":[
-            {"phases":{"characters/first":7},"visible":true,"form_phase":7,
+            {"source":{"phases":{"characters/first":7}},"visible":true,"form_phase":7,
              "events":[[8,{"feedback":{"duration":12,"limit":3}}]]},
-            {"phases":{"characters/second":2},"visible":false}
+            {"source":{"phases":{"characters/second":2}},"visible":false}
         ],
         "voices":[{"characters":["characters/first","characters/second"],
-                   "speaker":1,"sound":{"stream":8}}]
-    }))?);
+                   "speaker":1,"sound":"audio/sounds/voice"}]
+    }))?;
     let admitted = admit(root.path(), &document)?;
     let saved = admitted.document::<Unison>(crate::battle_unison::PATH)?;
     assert_eq!(
@@ -317,12 +362,10 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
         document.combinations[0].execution
     );
     let mut invalid_pair = document.clone();
-    invalid_pair.combinations[0]
-        .execution
+    invalid_pair.combinations[0].execution.voices[0]
+        .characters
         .as_mut()
         .unwrap()
-        .voices[0]
-        .characters
         .swap(0, 1);
     assert!(admit(root.path(), &invalid_pair).is_err());
     for (phase, reason) in [
@@ -330,14 +373,14 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
         (4, "projectile"),
         (5, "missing Unison"),
     ] {
-        document.combinations[0].execution.as_mut().unwrap().roles[0].form_phase = Some(phase);
+        document.combinations[0].execution.roles[0].form_phase = Some(phase);
         let error = format!("{:#}", admit(root.path(), &document).unwrap_err());
         assert!(
             error.contains(r#"["roles"][0]["form_phase"]"#) && error.contains(reason),
             "{error}"
         );
     }
-    let role = &mut document.combinations[0].execution.as_mut().unwrap().roles[0];
+    let role = &mut document.combinations[0].execution.roles[0];
     role.form_phase = None;
     role.events.push(serde_json::from_value(
         json!([9,{"ordinary":{"projectile":{"member":1}}}]),

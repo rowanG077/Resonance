@@ -768,7 +768,6 @@ pub(crate) mod tests {
                 Technique {
                     target: Default::default(),
                     tp,
-                    tp_percent: false,
                     unison_usable: false,
                     rank: 0,
                     element: 0,
@@ -1131,6 +1130,33 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(serde_json::to_value(&party).unwrap(), before);
+    }
+
+    #[test]
+    fn only_a_learned_guard_uses_max_tp_for_a_shared_arte() {
+        let mut menus = technique_menu();
+        let arte = key(10);
+        menus.techniques.insert(
+            arte.clone(),
+            resonance_content::menu_data::Technique {
+                tp: 8,
+                ..Default::default()
+            },
+        );
+        menus.special_guards.insert(key(0), arte.clone());
+        let mut data = data();
+        data.rules = Some(std::sync::Arc::new(menus));
+        let mut party = Party::new(&data, Default::default()).unwrap();
+        let menus = data.rules.as_ref().unwrap();
+        assert_eq!(party.members[0].technique_cost(menus, &arte, false), 8);
+        for member in &mut party.members[..2] {
+            member.techniques.insert(arte.clone());
+            member.base_stats[1] = 179;
+        }
+        assert_eq!(party.members[0].technique_cost(menus, &arte, false), 17);
+        assert_eq!(party.members[1].technique_cost(menus, &arte, false), 8);
+        party.members[0].base_stats[1] = 9;
+        assert_eq!(party.members[0].technique_cost(menus, &arte, false), 8);
     }
 
     #[test]

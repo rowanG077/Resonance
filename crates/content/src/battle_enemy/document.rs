@@ -27,7 +27,7 @@ impl crate::resources::Resource for Entry {
     fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
         use crate::{
             action::{self, Execution},
-            arte::document::require_casting_action,
+            arte::document::require_enemy_spell,
             resources::property,
         };
         let actions = library.catalogue::<action::Definition>()?;
@@ -46,13 +46,7 @@ impl crate::resources::Resource for Entry {
                 Some(rules::Execution::Spell { spell }) => {
                     property(
                         format!(r#"{path}["spell"]"#),
-                        require_casting_action(library, spell).and_then(|arte| {
-                            ensure!(
-                                arte.rules.capabilities.spell,
-                                "enemy spell {spell} requires rules.capabilities.spell"
-                            );
-                            Ok(())
-                        }),
+                        require_enemy_spell(library, spell),
                     )?;
                 }
                 None => {}
@@ -62,7 +56,7 @@ impl crate::resources::Resource for Entry {
             for (index, spell) in periodic.choices.iter().enumerate() {
                 property(
                     format!(r#"$["rules"]["periodic_spell"]["choices"][{index}]"#),
-                    require_casting_action(library, spell),
+                    require_enemy_spell(library, spell),
                 )?;
             }
         }

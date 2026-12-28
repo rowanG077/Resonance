@@ -28,7 +28,7 @@ fn support_cast() -> Result<PreparedBattle> {
         at: 5,
         duration: 1,
         targets: crate::RecoveryTargets::Target,
-        benefit: crate::SpellBenefit::Hp(30),
+        benefits: vec![crate::SpellBenefit::Hp(30)],
         effect: None,
         effect_placement: Default::default(),
         flash: None,
@@ -163,7 +163,7 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
     spell.transition_ticks = 1;
     spell.origin = crate::SpellOrigin::SceneGround { toward_caster: 0. };
     spell.recovery[0].targets = crate::RecoveryTargets::SceneTarget;
-    spell.recovery[0].benefit = crate::SpellBenefit::Resurrect(30);
+    spell.recovery[0].benefits[0] = crate::SpellBenefit::Resurrect(30);
     let mut battle = prepared.finish()?;
     battle.enter_petrified(selected, &mut Vec::new());
     battle.step(

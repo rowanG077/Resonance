@@ -3,7 +3,6 @@ use super::{ActionResources, EffectResource, pattern_spells, recoil, stored_spel
 use anyhow::Result;
 use resonance_battle::{PreparedSpell, SpellStartup};
 use resonance_content::{battle_projectile, prepared::Files};
-use std::sync::Arc;
 
 pub fn prepare(
     files: &Files,
@@ -30,6 +29,12 @@ pub fn prepare(
             },
         ));
     }
+    let mut bindings = stored_spells::SpellResources {
+        files,
+        recoil,
+        effects: resources,
+        sound,
+    };
     spell.projectiles = stored_spells::schedule(
         0,
         pattern_spells::launches(&rule.contacts),
@@ -46,14 +51,7 @@ pub fn prepare(
             row.lifetime = rule.lifetime.or(row.lifetime);
             row.motion.turn = rule.turn.or(row.motion.turn);
             let hit = &rule.hits[variant.unwrap_or(0)];
-            let mut projectile =
-                resources.scene_projectile(files, &row, hit, recoil, bank, &[(1, bank)])?;
-            if let Some(contact) = Arc::make_mut(&mut projectile).contact.as_mut()
-                && let Some(cue) = contact.hit.sound
-            {
-                contact.hit.sound = sound(cue)?;
-            }
-            Ok(projectile)
+            bindings.projectile(&row, hit, bank, &[(1, bank)])
         },
     )?;
     pattern_spells::place(

@@ -369,6 +369,7 @@ impl Resources<'_> {
                         &self.common,
                         &self.techniques,
                         &mut self.prepared,
+                        self.sound,
                     )?;
                     if let Some(SpellRecipe::FixedPattern(pattern)) =
                         &scene.choreography.spell_recipe
@@ -576,14 +577,17 @@ impl Resources<'_> {
                 .arte_scenes
                 .get(&ArteScene::Spell(core))
                 .and_then(|scene| scene.choreography.spell_recipe.as_ref());
-            if let Some(SpellRecipe::Prayer { gesture, .. }) = recipe
+            if let Some(SpellRecipe::FixedPattern(pattern)) = recipe
+                && let resonance_content::battle_scene::PatternPolicy::CasterPose {
+                    gesture, ..
+                } = &pattern.policy
                 && !null_motions.contains(&gesture.clip)
                 && let resonance_battle::SpellPolicy::CasterPose { pose, .. } =
                     &mut Arc::make_mut(&mut cast.release).policy
             {
                 *pose = Some(
                     battle::model::action_pose(model, *gesture)
-                        .context("prayer gesture is not prepared")?,
+                        .context("caster gesture is not prepared")?,
                 );
             }
             if let Some(model) = model

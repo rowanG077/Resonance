@@ -132,8 +132,11 @@ Follow a row's `execution` key to `action.jsonc`. For an `enemy`
 action, edit `execution.track.attack` for a regular attack. Physical
 artes have their own `execution.track.physical.attack` timeline and
 `execution.track.physical.callbacks` for the arte key and extra hits.
-The model supplies the motion slots and effect bank. Check both when
-moving a track to another enemy. A `release_spell` event names the
+The model supplies the motion slots. The physical track uses the artwork
+of `callbacks.arte` even with no events. An event's optional `skill`
+overrides the artwork for that event alone. A regular attack needs an
+explicit key for skill artwork. Only party attacks can use
+`equip_skill_weapon`. A `release_spell` event names the
 arte to release. To have an enemy chant a spell, give the row an arte
 reference such as `"execution": {"spell": "battle/artes/fire-ball-genis"}`.
 The enemy follows the arte's current action, including mod overrides.
@@ -141,6 +144,9 @@ A named spell row requires `rules.capabilities.spell` on the arte and
 a `cast` or `spell` action. Direct action keys accept `enemy`, `martial`
 or `spell`. Use a named spell row for a profile-based `cast` so the
 engine can resolve its targeting, voice cues and release scene.
+Only party members can use a scene with `spell_recipe.kind` set to
+`summon`. Enemy spell rows, `periodic_spell.choices` and `release_spell`
+events all check the linked release scene.
 An enemy's own nonzero TP cost takes precedence for payment. Set the
 row's `target_allies` and `target_policy` to match the spell. For example,
 when replacing an attack with a heal, aim it at the enemy's allies.

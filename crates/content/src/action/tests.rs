@@ -53,10 +53,21 @@ fn scene_releases_require_spell_choreography_in_the_final_layer() -> Result<()> 
         "duration":100,"effects":"battle/scenes/test/effects.jsonc","stage_color":[64,64,64],
         "camera":{"minimum_distance":10,"minimum_elevation":0},
         "recovery":{"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
-            "benefit":{"kind":"hp","percent":5,"lucky":false}}
+            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}
     });
     fixture.publish("base", path, scene.clone());
     fixture.open(&[])?;
+    for (field, invalid) in [
+        ("benefits", json!([])),
+        ("ticks", json!([])),
+        ("duration", json!(0)),
+    ] {
+        let mut edited = scene.clone();
+        edited["recovery"][field] = invalid;
+        fixture.publish("mod", path, edited);
+        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
+        assert!(error.contains("recovery"), "{error}");
+    }
     for field in ["recovery", "effects", "camera", "stage_color"] {
         let mut edited = scene.clone();
         edited.as_object_mut().unwrap().remove(field);
@@ -67,6 +78,83 @@ fn scene_releases_require_spell_choreography_in_the_final_layer() -> Result<()> 
                 && error.contains(r#"$["execution"]["release"]["scene"]"#)
                 && error.contains("battle/scenes/test")
                 && error.contains(&field.replace('_', " ")),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<()> {
+    let fixture = Fixture::new();
+    let mut enemy = fixture.enemy("test")?;
+    let arte = json!({"action":"battle/artes/chant","rules":{"capabilities":{
+        "spell":true,"summon":true,"offensive":true
+    }}});
+    fixture.publish("base", ARTE, arte.clone());
+    fixture.publish(
+        "base",
+        "battle/artes/chant/action.jsonc",
+        json!({"execution":{"kind":"cast","release":{"kind":"scene","scene":"battle/scenes/test"}}}),
+    );
+    fixture.publish(
+        "base",
+        "audio/sounds/entry/sound.jsonc",
+        json!({"kind":"effect","file":"entry.flac"}),
+    );
+    let path = "battle/scenes/test/scene.jsonc";
+    let mut scene = json!({
+        "duration":100,"effects":"battle/scenes/test/effects.jsonc","stage_color":[64,64,64],
+        "camera":{"minimum_distance":10,"minimum_elevation":0},
+        "spell_recipe":{"kind":"fixed_pattern","origin":{"kind":"scene_above_target"},
+            "heading_offset":0,"startup_member":1,"startup_deferred":true,
+            "contacts":[],"opponent_stop_ticks":5}
+    });
+    fixture.publish("base", path, scene.clone());
+    scene["spell_recipe"] = json!({
+        "kind":"summon","title":"Spirit","origin":{"kind":"world"},
+        "entry_effect":1,"entry_sound":"audio/sounds/entry",
+        "focus_distance":100,"focus_ticks":10,"focus_world":true,
+        "effects":[],"contacts":[],"blessing":"speed","blessing_ticks":[1,2],
+        "blessing_radius":30,"blessing_flash":[64,64,64]
+    });
+    fixture.publish("spirit", path, scene);
+    fixture.open(&["spirit"])?;
+    let mut ordinary = arte;
+    ordinary["rules"]["capabilities"]["summon"] = false.into();
+    fixture.publish("ordinary", ARTE, ordinary);
+    fixture.open(&["ordinary"])?;
+    let error = format!("{:#}", fixture.open(&["ordinary", "spirit"]).unwrap_err());
+    assert!(
+        error.contains(ARTE) && error.contains("rules.capabilities.summon"),
+        "{error}"
+    );
+
+    let mut row = enemy.clone();
+    row["rules"]["actions"]["rows"][0]["execution"] = json!({"spell":"battle/artes/test"});
+    fixture.publish("row", ENEMY, row);
+    enemy["rules"]["periodic_spell"] = json!({
+        "from_variant":0,"interval_ticks":30,"choices":["battle/artes/test"]
+    });
+    fixture.publish("periodic", ENEMY, enemy);
+    fixture.publish(
+        "event",
+        ACTION,
+        json!({"execution":{"kind":"enemy","track":{"attack":{
+            "duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
+            "events":[[1,{"release_spell":{"technique":"battle/artes/test","slot":"primary"}}]]
+        }}}}),
+    );
+    for (layer, property) in [
+        ("row", r#"["execution"]["spell"]"#),
+        ("periodic", r#"["periodic_spell"]["choices"][0]"#),
+        ("event", r#"["release_spell"]["technique"]"#),
+    ] {
+        // A summon flag on a fixed pattern (as on Summon Heart) is harmless.
+        fixture.open(&[layer])?;
+        let error = format!("{:#}", fixture.open(&[layer, "spirit"]).unwrap_err());
+        assert!(
+            error.contains(property) && error.contains("party-only spirit summon"),
             "{error}"
         );
     }
@@ -205,6 +293,14 @@ fn enemy_releases_check_the_arte_even_without_a_casting_row() -> Result<()> {
             json!({"authored_callback":{"skill":"battle/artes/test","event":{"effect":2}}}),
             "authored_callback",
         ),
+        (
+            json!({"skill_presentation":{"skill":"battle/artes/test","event":"equip_skill_weapon"}}),
+            "equip_skill_weapon",
+        ),
+        (
+            json!({"skill_presentation":{"event":{"cutin":{"duration":2}}}}),
+            "explicit skill",
+        ),
     ] {
         fixture.publish(
             "base",
@@ -222,5 +318,27 @@ fn enemy_releases_check_the_arte_even_without_a_casting_row() -> Result<()> {
             "{error}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn enemy_skill_overrides_are_local_to_their_event() -> Result<()> {
+    let track: super::EnemyExecution = serde_json::from_value(json!({"physical":{
+        "callbacks":{"arte":"battle/artes/main","skill_effects":true,"effect":1},
+        "attack":{"duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
+            "events":[
+                [0,{"authored_callback":{"skill":"battle/artes/other","event":{"forward":1.0}}}],
+                [0,{"skill_presentation":{"skill":"battle/artes/other","event":{"cutin":{"duration":2}}}}],
+                [1,{"skill_presentation":{"event":{"skill_effect":{"member":2}}}}]
+            ]}
+    }}))?;
+    let events = track.events();
+    assert_eq!(track.effect_skill().unwrap().as_str(), "battle/artes/main");
+    assert_eq!(track.event_skill(&events[0].1)?, None);
+    assert_eq!(
+        track.event_skill(&events[1].1)?.unwrap().as_str(),
+        "battle/artes/other"
+    );
+    assert_eq!(track.event_skill(&events[2].1)?, track.effect_skill());
     Ok(())
 }

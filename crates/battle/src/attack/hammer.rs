@@ -38,7 +38,7 @@ impl HammerProjectile {
             "invalid hammer odds"
         );
         for projectile in &self.choices {
-            projectile.validate()?;
+            projectile.validate_independent_launch()?;
         }
         if let Some(ring) = self.ring {
             ensure!(

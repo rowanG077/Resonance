@@ -1,7 +1,9 @@
 //! Actual named arte rules; runtime handles belong only to encounter preparation.
 use super::{Catalogue, Definition};
 use crate::{
-    action::{self, Execution},
+    action::{self, Execution, Release},
+    battle_scene::{SpellRecipe, document as scene},
+    library::Library,
     menu_data::{MenuTechniques, NamedText, Technique, TechniqueUse},
 };
 use anyhow::{Context, Result, ensure};
@@ -14,7 +16,13 @@ impl crate::resources::Resource for Entry {
     const FAMILY: &'static str = "arte";
     const ROOT: &'static str = "battle/artes";
     const ENTRY: &'static str = "arte.jsonc";
-    fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+    fn validate_links(&self, _: &Key, library: &Library) -> Result<()> {
+        crate::resources::property(r#"$["action"]"#, self.validate_action(library))
+    }
+}
+
+impl Entry {
+    fn validate_action(&self, library: &Library) -> Result<()> {
         let action = library
             .catalogue::<action::Definition>()?
             .get(&self.action)?;
@@ -25,27 +33,37 @@ impl crate::resources::Resource for Entry {
             Execution::Unavailable => true,
             _ => false,
         };
-        crate::resources::property(
-            r#"$["action"]"#,
-            valid.then_some(()).with_context(|| {
-                let expected = if spell {
-                    "cast or spell"
-                } else {
-                    "technique or martial"
-                };
-                format!(
-                    "rules.capabilities.spell={spell} requires a {expected} action, got {}",
-                    self.action
-                )
-            }),
-        )
+        ensure!(
+            valid,
+            "rules.capabilities.spell={spell} requires a {} action, got {}",
+            if spell {
+                "cast or spell"
+            } else {
+                "technique or martial"
+            },
+            self.action
+        );
+        // Summon Heart has the capability but uses an ordinary fixed pattern.
+        ensure!(
+            self.rules.capabilities.summon || !is_spirit_summon(library, &action.execution)?,
+            "spirit summon action {} requires rules.capabilities.summon=true",
+            self.action
+        );
+        Ok(())
     }
 }
 
-pub(crate) fn require_casting_action<'a>(
-    library: &'a crate::library::Library,
-    key: &Key,
-) -> Result<&'a Entry> {
+fn is_spirit_summon(library: &Library, execution: &Execution) -> Result<bool> {
+    if let Execution::Cast { release } = execution
+        && let Release::Scene { scene } = release.as_ref()
+    {
+        let scene = library.catalogue::<scene::Definition>()?.get(scene)?;
+        return Ok(matches!(scene.spell_recipe, Some(SpellRecipe::Summon(_))));
+    }
+    Ok(false)
+}
+
+pub(crate) fn require_enemy_spell(library: &Library, key: &Key) -> Result<()> {
     let arte = library.catalogue::<Entry>()?.get(key)?;
     let action = library
         .catalogue::<action::Definition>()?
@@ -58,7 +76,11 @@ pub(crate) fn require_casting_action<'a>(
         "spell arte {key} requires a cast or spell action, got {}",
         arte.action
     );
-    Ok(arte)
+    ensure!(
+        !is_spirit_summon(library, &action.execution)?,
+        "enemy spell {key} uses a party-only spirit summon"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -79,8 +101,6 @@ pub struct Entry {
 )]
 #[serde(default, deny_unknown_fields)]
 pub struct Menu {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub tp_percent: bool,
     /// Selects the optional technique-menu marker sprite; zero means no marker.
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub rank: u8,
@@ -134,7 +154,6 @@ pub fn load_namespace(library: &crate::library::Library) -> Result<Prepared> {
             Technique {
                 target: rule.capabilities.target,
                 tp: rule.tp_cost,
-                tp_percent: entry.menu.tp_percent,
                 unison_usable: unison.is_some_and(|u| u.eligible_ingredient(key, entry).is_some()),
                 rank: entry.menu.rank,
                 element: rule.element_index(),

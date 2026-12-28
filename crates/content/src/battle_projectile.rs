@@ -31,7 +31,7 @@ pub struct ResidentSpell {
     pub heading_offset: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<ResidentStartup>,
-    /// Played once per launch.
+    /// Effect cue played once per launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<crate::battle_voice::Sound>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -50,6 +50,10 @@ pub struct ResidentSpell {
 
 impl ResidentSpell {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.sound, None | Some(crate::battle_voice::Sound::Cue(_))),
+            "resident spell launch sound must be an effect cue"
+        );
         let delayed_origin = self.origin.waits_for_scene() || self.origin.waits_for_target();
         let ready = |tick| tick <= self.duration && (tick > 0 || !delayed_origin);
         ensure!(
@@ -58,7 +62,10 @@ impl ResidentSpell {
                     || self.startup.is_some()
                     || !self.effects.is_empty())
                 && self.startup.is_none_or(|event| ready(event.tick))
-                && self.effects.iter().all(|effect| ready(effect.tick))
+                && self
+                    .effects
+                    .iter()
+                    .all(|effect| effect.tick.is_some_and(ready))
                 && self
                     .contacts
                     .windows(2)

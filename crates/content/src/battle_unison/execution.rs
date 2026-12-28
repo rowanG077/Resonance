@@ -1,26 +1,42 @@
-//! Optional imported participant choreography, flattened into ordinary actions.
+//! Each recipe ingredient supplies one action or a choice of scene phases.
 use crate::{battle_normal::Event, battle_voice::Sound, characters};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Execution {
-    pub roles: [Role; 2],
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+    symphonia_script::TryMap,
+)]
+#[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
+pub struct Execution<V = Sound> {
+    pub roles: [Role<V>; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
     /// Used when neither the recipe nor its scene sets a stage color.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub voices: Vec<PairVoice>,
+    pub voices: Vec<PairVoice<V>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Role {
-    pub phases: BTreeMap<characters::Key, u8>,
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+    symphonia_script::TryMap,
+)]
+#[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
+pub struct Role<V = Sound> {
+    pub source: RoleSource,
     /// Allow interchangeable form participants to use this lane's phase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_phase: Option<u8>,
@@ -30,12 +46,37 @@ pub struct Role {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_weapons: Option<TemporaryWeapons>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opening_voice: Option<Sound>,
+    pub opening_voice: Option<V>,
     /// Start at the first positive forward movement on the participant track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_feedback: Option<Feedback>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<(u16, Callback)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum RoleSource {
+    /// Any owner of the matching ingredient can perform this local martial action.
+    Action(crate::action::Key),
+    /// The scene supplies a track for each listed owner.
+    Phases(BTreeMap<characters::Key, u8>),
+}
+
+impl RoleSource {
+    pub fn action(&self) -> Option<&crate::action::Key> {
+        match self {
+            Self::Action(key) => Some(key),
+            Self::Phases(_) => None,
+        }
+    }
+
+    fn accepts(&self, owner: &characters::Key) -> bool {
+        match self {
+            Self::Action(_) => true,
+            Self::Phases(phases) => phases.contains_key(owner),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -63,13 +104,23 @@ pub struct RolePlacement {
     pub distance: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PairVoice {
-    pub characters: [characters::Key; 2],
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+    symphonia_script::TryMap,
+)]
+#[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
+pub struct PairVoice<V = Sound> {
+    /// Omit for a line shared by all eligible pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub characters: Option<[characters::Key; 2]>,
     /// Index of the speaking role in this ordered pair.
     pub speaker: u8,
-    pub sound: Sound,
+    pub sound: V,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -137,14 +188,20 @@ pub enum Callback {
     Ordinary(Event),
 }
 
-impl Execution {
+impl<V> Execution<V> {
     pub fn validate(&self) -> Result<()> {
         self.validate_at("$")
     }
 
     pub(crate) fn validate_at(&self, path: &str) -> Result<()> {
         for (role_index, role) in self.roles.iter().enumerate() {
-            ensure!(!role.phases.is_empty(), "empty Unison role");
+            match &role.source {
+                RoleSource::Phases(phases) => ensure!(!phases.is_empty(), "empty Unison role"),
+                RoleSource::Action(_) => ensure!(
+                    role.form_phase.is_none() && role.temporary_weapons.is_none(),
+                    "Unison form phases and temporary weapons require a scene track"
+                ),
+            }
             if let Some(weapons) = &role.temporary_weapons {
                 ensure!(
                     weapons.release_bones.iter().all(|bone| !bone.is_empty()),
@@ -207,9 +264,11 @@ impl Execution {
         for voice in &self.voices {
             ensure!(
                 voice.speaker < 2
-                    && voice.characters[0] != voice.characters[1]
-                    && self.roles[0].phases.contains_key(&voice.characters[0])
-                    && self.roles[1].phases.contains_key(&voice.characters[1]),
+                    && voice.characters.as_ref().is_none_or(|[first, second]| {
+                        first != second
+                            && self.roles[0].source.accepts(first)
+                            && self.roles[1].source.accepts(second)
+                    }),
                 "invalid authored Unison pair voice"
             );
         }

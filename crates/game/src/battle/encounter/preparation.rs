@@ -1589,25 +1589,21 @@ impl Assets {
         // A scene can be shared by several recipes. Prepare each requested rig once.
         let mut requests = BTreeMap::new();
         for row in &self.unison.combinations {
-            let Some(execution) = &row.execution else {
-                continue;
-            };
             if !self.scenes.contains_key(&row.scene) {
                 continue;
             }
-            for (index, role) in execution.roles.iter().enumerate() {
+            for (index, role) in row.execution.roles.iter().enumerate() {
                 let Some(weapon) = &role.temporary_weapons else {
                     continue;
                 };
                 for (slot, input) in self.party_actors.iter().enumerate() {
-                    let track = match &input.form_unison {
-                        Some(tracks) => match tracks.get(&row.scene) {
-                            Some(track) => Some(track),
-                            None => continue,
-                        },
-                        None => None,
-                    };
-                    if battle::unison::phase(role, index, &input.character, track).is_some() {
+                    if let Some((_, track)) = battle::unison::phase(
+                        role,
+                        index,
+                        &input.character,
+                        &row.scene,
+                        input.form_unison.as_ref(),
+                    ) {
                         requests
                             .entry(&row.scene)
                             .or_insert_with(BTreeSet::new)

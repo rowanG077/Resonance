@@ -423,22 +423,18 @@ impl Common {
             &rules.techniques,
             owners.iter().map(|(key, _)| key),
         )?;
-        let mut native_scenes: BTreeSet<_> = learned.scenes.into_values().collect();
-        let mut scene_keys = native_scenes.clone();
-        for row in &rules.unison.combinations {
-            scene_keys.insert(row.scene.clone());
-            if row.execution.is_some() {
-                native_scenes.insert(row.scene.clone());
-            }
-        }
-        let scenes = capture_scenes(
-            snapshot,
-            scene_keys,
-            &native_scenes,
-            &mut banks,
-            diagnostics,
-            cancelled,
-        )?;
+        let scene_keys = learned
+            .scenes
+            .into_values()
+            .chain(
+                rules
+                    .unison
+                    .combinations
+                    .iter()
+                    .map(|row| row.scene.clone()),
+            )
+            .collect();
+        let scenes = capture_scenes(snapshot, scene_keys, &mut banks, diagnostics, cancelled)?;
         let victory = resonance_content::battle_victory::document::capture(
             snapshot,
             inputs.iter().map(|body| {
@@ -650,17 +646,12 @@ fn capture_actions(
             .values()
             .map(|member| member.opener.clone()),
     );
-    for scene in snapshot.catalogue::<scenes::Definition>()?.values() {
-        if let Some(unison) = &scene.unison {
-            keys.extend(
-                unison
-                    .roles
-                    .iter()
-                    .flatten()
-                    .map(|role| role.action.clone()),
-            );
-        }
-    }
+    keys.extend(rules.unison.combinations.iter().flat_map(|row| {
+        row.execution
+            .roles
+            .iter()
+            .filter_map(|role| role.source.action().cloned())
+    }));
     let mut actions = BTreeSet::new();
     let mut sounds = Selection::default();
     for key in keys {
@@ -687,7 +678,6 @@ fn capture_actions(
 fn capture_scenes(
     snapshot: &mut Snapshot,
     keys: BTreeSet<scenes::Key>,
-    native: &BTreeSet<scenes::Key>,
     banks: &mut BTreeMap<String, Arc<SourceBank>>,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
@@ -701,9 +691,7 @@ fn capture_scenes(
             })?
         {
             if let Some(bank) = &mut scene.bank {
-                if native.contains(&key) {
-                    inherit_textures(bank, common.as_deref());
-                }
+                inherit_textures(bank, common.as_deref());
                 if let Some(path) = &bank.document {
                     banks.entry(path.clone()).or_insert_with(|| bank.clone());
                 }
@@ -770,7 +758,6 @@ mod tests {
         let warmed = capture_scenes(
             &mut library.snapshot(),
             selections()?,
-            &BTreeSet::new(),
             &mut BTreeMap::new(),
             &diagnostics,
             &|| false,
@@ -784,7 +771,6 @@ mod tests {
             capture_scenes(
                 &mut library.snapshot(),
                 selections()?,
-                &BTreeSet::new(),
                 &mut BTreeMap::new(),
                 &strict,
                 &|| false

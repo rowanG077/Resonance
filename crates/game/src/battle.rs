@@ -3,7 +3,6 @@
 pub mod ai;
 pub mod audio;
 pub mod authored;
-mod colette_spells;
 pub mod command;
 pub mod companion;
 mod conditions;

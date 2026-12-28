@@ -301,10 +301,10 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
         let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
         crate::tests::attack_mut(action).events = vec![(
             0,
-            crate::AttackEvent::ChooseHammer {
+            crate::AttackEvent::ChooseLucky {
                 variants: variants.clone(),
                 minimum_uses: 17,
-                toss_luck_divisor: 8,
+                luck_divisor: 8,
             },
         )];
         let mut battle = setup.finish()?;
@@ -355,10 +355,10 @@ fn toss_hammer_uses_its_own_combo_window_unless_unison_owns_the_action() -> Resu
         let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
         crate::tests::attack_mut(action).events = vec![(
             0,
-            crate::AttackEvent::ChooseHammer {
+            crate::AttackEvent::ChooseLucky {
                 variants: [Arc::new(crate::tests::action(20)), Arc::new(toss)],
                 minimum_uses: 17,
-                toss_luck_divisor: 8,
+                luck_divisor: 8,
             },
         )];
         let mut battle = setup.finish()?;

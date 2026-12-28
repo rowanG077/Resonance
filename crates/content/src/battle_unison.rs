@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 mod execution;
 mod host;
 pub use execution::{
-    Callback, Execution, Feedback, Origin, PairVoice, Role, RolePlacement, TemporaryWeapons,
+    Callback, Execution, Feedback, Origin, PairVoice, Role, RolePlacement, RoleSource,
+    TemporaryWeapons,
 };
 pub use host::{Host, Prelude};
 

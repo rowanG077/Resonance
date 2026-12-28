@@ -125,7 +125,7 @@ fn recovery_cast(
     release.recovery = vec![crate::SpellRecovery {
         at: 0,
         duration: 1,
-        benefit,
+        benefits: vec![benefit],
         targets,
         effect: None,
         effect_placement: Default::default(),
@@ -381,7 +381,7 @@ fn idle_charge_accumulates_once_per_visit_including_action_admission() -> Result
 fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result<()> {
     use crate::Element::{Fire, Water};
     use crate::SpellBenefit::{Buff, Haste};
-    use crate::conditions::Buff::{Enchant, HolySong};
+    use crate::conditions::Buff::{Enchant, PhysicalBoost};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
     let haste = Haste {
@@ -398,13 +398,31 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
     for (benefit, party_level, known_water, hasted, should_cast) in [
         (water, 20, false, false, false),
         (water, 20, true, false, true),
-        (Buff(HolySong { duration: 1800 }), 20, false, false, true),
-        (Buff(HolySong { duration: 1800 }), 21, false, false, false),
+        (
+            Buff(PhysicalBoost {
+                percent: 10,
+                duration: 1800,
+            }),
+            20,
+            false,
+            false,
+            true,
+        ),
+        (
+            Buff(PhysicalBoost {
+                percent: 10,
+                duration: 1800,
+            }),
+            21,
+            false,
+            false,
+            false,
+        ),
         (haste, 20, false, false, true),
         (haste, 20, false, true, false),
     ] {
         let (scope, targets, cost) = match benefit {
-            Buff(HolySong { .. }) => (Group, crate::RecoveryTargets::LivingAllies, 35),
+            Buff(PhysicalBoost { .. }) => (Group, crate::RecoveryTargets::LivingAllies, 35),
             _ => (Single, crate::RecoveryTargets::Target, 14),
         };
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {

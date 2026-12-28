@@ -491,14 +491,18 @@ pub struct MeleeContact<H = ActionHit> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EnemyEvent {
-    /// A callback command uses the ordinary authored action contract and this skill's artwork.
+    /// A callback command uses the ordinary authored action contract.
     AuthoredCallback {
-        skill: crate::arte::document::Key,
+        /// Override the physical arte's artwork for this projectile only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<crate::arte::document::Key>,
         event: Box<crate::battle_normal::Event>,
     },
     /// A stored skill presentation command on this enemy's own action clock.
     SkillPresentation {
-        skill: crate::arte::document::Key,
+        /// Override the physical arte's artwork for this command only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<crate::arte::document::Key>,
         event: crate::battle_martial::Presentation,
     },
     Effect(u16),
@@ -631,6 +635,37 @@ pub enum EnemyEvent {
 }
 
 impl EnemyExecution {
+    /// The attack's own opening and melee artwork is independent of its event list.
+    pub fn effect_skill(&self) -> Option<&crate::arte::document::Key> {
+        match self {
+            Self::Physical { physical, .. } if physical.skill_effects => Some(&physical.arte),
+            _ => None,
+        }
+    }
+
+    /// Only projectiles and presentation use event artwork. An ordinary
+    /// attack has no physical arte to supply their default.
+    pub fn event_skill<'a>(
+        &'a self,
+        event: &'a EnemyEvent,
+    ) -> anyhow::Result<Option<&'a crate::arte::document::Key>> {
+        use crate::battle_normal::Event;
+        let skill = match event {
+            EnemyEvent::AuthoredCallback { skill, event }
+                if matches!(event.as_ref(), Event::EmitProjectile { .. }) =>
+            {
+                skill
+            }
+            EnemyEvent::SkillPresentation { skill, .. } => skill,
+            _ => return Ok(None),
+        };
+        match (skill, self) {
+            (Some(skill), _) => Ok(Some(skill)),
+            (None, Self::Physical { physical, .. }) => Ok(Some(&physical.arte)),
+            _ => anyhow::bail!("enemy event requires an explicit skill outside a physical arte"),
+        }
+    }
+
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         use anyhow::ensure;
         let attack = match self {

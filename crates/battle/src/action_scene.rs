@@ -94,6 +94,10 @@ mod tests {
         }
     }
     fn fixture() -> Result<Battle> {
+        fixture_with_entry(|_| {})
+    }
+
+    fn fixture_with_entry(entry: impl FnOnce(&mut crate::ActionDefinition)) -> Result<Battle> {
         let mut scene = crate::tests::action(6);
         crate::tests::attack_mut(&mut scene).recovery = 3;
         crate::tests::attack_mut(&mut scene).events = vec![(
@@ -102,6 +106,8 @@ mod tests {
                 party_protection: 30,
             },
         )];
+        let mut first = scene.clone();
+        entry(&mut first);
         let mut ordinary = crate::tests::action(3);
         ordinary.tp_cost = 5;
         crate::tests::attack_mut(&mut ordinary).events =
@@ -111,7 +117,7 @@ mod tests {
                 .into_iter()
                 .map(|side| (crate::tests::actor(side), ActorSetup::default()))
                 .collect(),
-            vec![scene.clone(), ordinary, {
+            vec![first, ordinary, {
                 crate::tests::attack_mut(&mut scene).end_at = 30;
                 scene
             }]
@@ -124,6 +130,49 @@ mod tests {
             }
         }
         prepared.finish()
+    }
+
+    #[test]
+    fn both_entry_choices_reserve_the_scene_before_competing_admissions() -> Result<()> {
+        for lucky in [true, false] {
+            let mut battle = fixture_with_entry(|entry| {
+                let variants = [entry.clone().into(), entry.clone().into()];
+                let choice = if lucky {
+                    AttackEvent::ChooseLucky {
+                        variants,
+                        minimum_uses: 0,
+                        luck_divisor: 1,
+                    }
+                } else {
+                    AttackEvent::ChooseAirborne(variants)
+                };
+                crate::tests::attack_mut(entry).events = vec![(0, choice)];
+            })?;
+            let frame = battle.step(BattleInput {
+                actions: vec![request(0, 0, 2), request(1, 1, 2)],
+                ..Default::default()
+            })?;
+            assert!(frame.cues.iter().any(|cue| matches!(
+                cue,
+                Cue::Rejected {
+                    actor: ActorId(1),
+                    reason: Rejection::Busy
+                }
+            )));
+            assert_eq!(battle.scene_owners().collect::<Vec<_>>(), [ActorId(0)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inconsistent_scene_entries_fail_during_preparation() {
+        let result = fixture_with_entry(|entry| {
+            let variants = [entry.clone().into(), crate::tests::action(6).into()];
+            crate::tests::attack_mut(entry).events =
+                vec![(0, AttackEvent::ChooseAirborne(variants))];
+        });
+        let error = result.err().expect("expected incompatible tracks to fail");
+        assert!(format!("{error:#}").contains("agree on scene protection"));
     }
 
     #[test]

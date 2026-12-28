@@ -7,8 +7,14 @@ use resonance_content::{
     battle_scene::UnisonTrack,
 };
 
+/// Only ordinary commands require the participant's rig and form substitutions.
+pub(super) enum Command {
+    Ordinary(Event),
+    Prepared(AttackEvent),
+}
+
 impl FormTrack {
-    pub(super) fn apply(&self, source: &mut UnisonTrack) -> Result<()> {
+    pub(super) fn apply(&self, events: &mut Vec<(u16, Command)>, duration: u16) -> Result<()> {
         // A form with a target-relative crossing supplies its own takeoff,
         // flight and turn. The original dash must not resume after landing.
         let traverses = self
@@ -39,7 +45,10 @@ impl FormTrack {
         };
         // Preserve scene timing. Bind the native contact windows
         // to the form's weapon or body, never to a bone on the original rig.
-        source.events.retain_mut(|(_, event)| {
+        events.retain_mut(|(_, command)| {
+            let Command::Ordinary(event) = command else {
+                return true;
+            };
             if let Event::Contact(contact) = event {
                 contact.attachments = match contact.attachments {
                     ContactAttachments::Groups(_) => ContactAttachments::Groups(vec![0]),
@@ -56,11 +65,15 @@ impl FormTrack {
                 && self
                     .events
                     .iter()
-                    .all(|(t, e)| *t <= source.duration && performance(e)),
+                    .all(|(t, e)| *t <= duration && performance(e)),
             "invalid Unison performance track"
         );
-        source.events.extend_from_slice(&self.events);
-        source.events.sort_by_key(|(at, _)| *at);
+        events.extend(
+            self.events
+                .iter()
+                .cloned()
+                .map(|(at, event)| (at, Command::Ordinary(event))),
+        );
         Ok(())
     }
 }
@@ -85,85 +98,87 @@ pub(super) fn prepare_opener(
             );
         }
     }
-    prepare_track(
-        &UnisonTrack {
-            duration: source.duration,
-            recovery: source.recovery,
-            events,
-            ..Default::default()
-        },
-        actor.character,
-        actor.model,
-        actor.null_motions,
+    let mut attack = resonance_battle::PreparedAttack::new(source.duration);
+    attack.recovery = source.recovery;
+    let commands = events
+        .into_iter()
+        .map(|(at, event)| (at, Command::Ordinary(event)));
+    prepare(
+        &mut attack,
+        commands,
+        Some(&UnisonTrack::default()),
+        actor,
+        &[],
         Some(bank),
         resources,
-    )
+    )?;
+    attack.events.sort_by_key(|(at, _)| *at);
+    Ok(attack)
 }
 
 pub(super) fn prepare(
-    source: &UnisonTrack,
-    actor: &Participant<'_>,
+    attack: &mut resonance_battle::PreparedAttack,
+    commands: impl IntoIterator<Item = (u16, Command)>,
+    track: Option<&UnisonTrack>,
+    actor: &HostMember<'_>,
     temporary_weapons: &[Arc<WeaponDefinition>],
     bank: Option<&EffectResource>,
     resources: &mut Resources<'_>,
-) -> Result<resonance_battle::PreparedAttack> {
-    let mut model = actor.model.clone();
+) -> Result<()> {
+    let mut model = std::borrow::Cow::Borrowed(actor.model);
     for weapon in temporary_weapons {
+        let model = model.to_mut();
         model.weapons.retain(|old| old.slot != weapon.slot);
         model.weapons.push(Arc::clone(weapon));
     }
-    prepare_track(
-        source,
-        actor.owner,
-        &model,
-        actor.null_motions,
-        bank,
-        resources,
-    )
-}
-
-fn prepare_track(
-    source: &UnisonTrack,
-    owner: &characters::Key,
-    model: &ModelDefinition,
-    null_motions: &BTreeSet<u16>,
-    bank: Option<&EffectResource>,
-    resources: &mut Resources<'_>,
-) -> Result<resonance_battle::PreparedAttack> {
     let pose = |source: ActionPose| {
         prepare_pose(
             source,
-            crate::battle::model::motion(Some(model), source.clip),
-            null_motions,
+            crate::battle::model::motion(Some(&model), source.clip),
+            actor.null_motions,
         )
     };
-    let mut events = vec![(0, AttackEvent::Braking(0.55))];
-    if let Some(member) = source.effect {
+    let events = &mut attack.events;
+    if track.is_some() {
+        events.push((0, AttackEvent::Braking(0.55)));
+    }
+    if let Some(member) = track.and_then(|source| source.effect) {
         let bank = bank.context("Unison track effect requires a scene effects bank")?;
         events.push((0, resources.martial_effect(bank, member)?));
     }
-    for &(at, ref event) in &source.events {
-        let event = match event {
+    for (at, command) in commands {
+        let event = match command {
+            Command::Ordinary(event) => event,
+            Command::Prepared(event) => {
+                events.push((at, event));
+                continue;
+            }
+        };
+        let event = match &event {
             Event::Pose(value) => {
                 let Some(pose) = pose(*value)? else { continue };
                 AttackEvent::Pose(pose)
             }
             Event::Contact(contact) => {
-                if let Some(trail) = normal::contact_trail(contact, source.manual_trails)? {
+                if let Some(trail) =
+                    normal::contact_trail(contact, track.is_some_and(|track| track.manual_trails))?
+                {
                     events.push((at, trail));
                 }
                 let hit = resources.native_hit(&contact.hit, |resources, member| {
                     let bank = bank.context("Unison hit effect requires a scene effects bank")?;
                     resources.prepared.effect_member(bank, member)
                 })?;
-                normal::contact_event(contact, Some(model), hit)?
+                normal::contact_event(contact, Some(&model), hit)?
             }
             Event::Throw { .. } | Event::Projectile { .. } => {
                 anyhow::bail!("unsupported combination participant emission")
             }
             other => {
                 let Some(event) = resources.martial_event(other, bank, bank, |_| {
-                    Ok(crate::battle::model::ModelSource::Party(owner.clone()))
+                    Ok(crate::battle::model::ModelSource::Party(
+                        actor.character.clone(),
+                    ))
                 })?
                 else {
                     continue;
@@ -173,9 +188,10 @@ fn prepare_track(
         };
         events.push((at, event));
     }
+    let Some(source) = track else { return Ok(()) };
     if let Some(finish_pose) = source.finish_pose {
         events.push((
-            source.duration,
+            attack.end_at,
             AttackEvent::Land {
                 pose: pose(finish_pose)?,
                 effect: None,
@@ -191,15 +207,9 @@ fn prepare_track(
         blend: 8,
         repeat: true,
     })? {
-        events.push((source.duration, AttackEvent::Pose(pose)));
+        events.push((attack.end_at, AttackEvent::Pose(pose)));
     }
-    resources.shockwaves(&source.shockwaves, &mut events)?;
-    events.sort_by_key(|(at, _)| *at);
-    Ok(resonance_battle::PreparedAttack {
-        events,
-        recovery: source.recovery,
-        ..resonance_battle::PreparedAttack::new(source.duration)
-    })
+    resources.shockwaves(&source.shockwaves, events)
 }
 
 /// Remove only waits for motions explicitly absent from this participant's bank.

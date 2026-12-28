@@ -46,7 +46,11 @@ pub struct Recovery {
     pub duration: u16,
     pub origin: RecoveryOrigin,
     pub targets: RecoveryTargets,
-    pub benefit: RecoveryBenefit,
+    /// Apply in order to each recipient, sharing one flash and effect.
+    pub benefits: Vec<RecoveryBenefit>,
+    /// Pay the caster's life once before resolving recipients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defeat_caster: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient: Option<RecipientEffect>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -75,14 +79,23 @@ pub enum RecoveryBenefit {
     Revive {
         fallen_hp: u8,
     },
-    HolySong {
+    /// Multiplies physical attack and defense after ordinary stat changes.
+    PhysicalBoost {
+        percent: u8,
         duration: u16,
     },
-    Sacrifice(SacrificeRecovery),
+    ReviveByDistance(DistanceRecovery),
+    /// Clear ailments and temporary item boosts. Optionally clear blessings too.
+    Cleanse {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove_blessings: bool,
+    },
     Cure {
         magical: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        barrier_ticks: Option<u16>,
+    },
+    Barrier {
+        magical: bool,
+        duration: u16,
     },
     Stat {
         condition: Condition,
@@ -99,18 +112,13 @@ pub enum RecoveryBenefit {
         duration: Option<u16>,
         tint: [u8; 3],
     },
-    /// Recovery, cure and three boosts share one feedback event.
-    FairyCircle {
-        percent: u8,
-        stats: [(Condition, u8, u16); 3],
-    },
 }
 
 /// Subtract one point per full horizontal step. Below the threshold the
 /// callback replaces the result with a fixed percentage, even if higher.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SacrificeRecovery {
+pub struct DistanceRecovery {
     pub percent: u8,
     pub distance_step: u16,
     pub threshold: u8,

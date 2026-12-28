@@ -109,7 +109,7 @@ impl PreparedSummon {
             "invalid summon sound schedule"
         );
         for contact in &self.contacts {
-            contact.projectile.validate()?;
+            contact.projectile.validate_independent_launch()?;
         }
         Ok(())
     }

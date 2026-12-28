@@ -135,8 +135,22 @@ impl ProjectileDefinition {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_one()?;
+        if let Some(rebound) = &self.effects.rebound_projectile {
+            rebound.validate_independent_launch()?;
+        }
+        Ok(())
+    }
+
+    /// Only a contact burst can supply a melee victim. Rebounds and other
+    /// independent releases have their own launch positions.
+    pub(crate) fn validate_independent_launch(&self) -> Result<()> {
         let mut next = Some(self);
         while let Some(projectile) = next {
+            ensure!(
+                projectile.motion.origin != ProjectileOrigin::ContactFloor,
+                "contact_floor requires a melee follow-up"
+            );
             projectile.validate_one()?;
             next = projectile.effects.rebound_projectile.as_deref();
         }
@@ -825,6 +839,45 @@ mod tests {
             },
             3,
         )
+    }
+
+    #[test]
+    fn contact_floor_requires_a_melee_follow_up() -> Result<()> {
+        use crate::{AttackEvent, HammerProjectile, PreparedAttack, ProjectileShot};
+        use resonance_content::battle_martial::HammerOdds;
+
+        let mut shot = crate::tests::contact_projectile(false, true);
+        shot.motion.origin = ProjectileOrigin::ContactFloor;
+        let shot = Arc::new(shot);
+        let mut attack = PreparedAttack::new(1);
+        attack
+            .events
+            .push((0, AttackEvent::projectile(Arc::clone(&shot))));
+        attack.validate()?;
+        for event in [
+            AttackEvent::Projectile(Arc::clone(&shot)),
+            AttackEvent::HammerProjectile(Arc::new(HammerProjectile {
+                odds: HammerOdds {
+                    minimum_uses: 200,
+                    toss_luck_divisor: 8,
+                    ice_element: crate::Element::Ice,
+                    ice_one_in: 4,
+                },
+                choices: std::array::from_fn(|_| Arc::clone(&shot)),
+                ring: None,
+            })),
+            AttackEvent::ProjectileShot(Arc::new(ProjectileShot {
+                definition: shot,
+                offset: [0.; 3],
+                heading_offset: 0.,
+                scatter: None,
+            })),
+        ] {
+            attack.events[0].1 = event;
+            let error = attack.validate().unwrap_err().to_string();
+            assert!(error.contains("contact_floor"), "{error}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -22,9 +22,7 @@ fn variants(contact_power: Value, projectile_override: bool) -> Result<Variants>
         "duration":50,"recovery":10,"events":[[0,contact],[0,shot],[3,{"projectile":{"member":3,"hit":hit}}]],
         "callback_hits":{"1":hit},"pose_sequence":[{"start":{"at":0},"pose":pose}],
         "finish_pose":pose,
-        "hammer":{"member":7,"birth_effects":[15,16,17],
-            "pattern":{"kind":"single","minimum_uses":17,"toss_luck_divisor":8,"toss":2},
-            "hits":[hit,hit,hit],"impact_effect":1,"impact_sound":2},
+        "lucky_alternate":{"minimum_uses":17,"luck_divisor":8,"alternate":2},
         "launches":[{"at":5}],
         "shockwaves":[{"at":5,"hit":hit,"offset":[0,20,40],"lifetime":2,"size":90.0}],
         "contact_burst":{"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
@@ -36,7 +34,7 @@ fn variants(contact_power: Value, projectile_override: bool) -> Result<Variants>
                 "bonus":{"at":15,"member":7,"effect":14,"hit":hit,
                     "odds":{"minimum_uses":8,"base_percent":24,"luck_divisor":2,"max_count":4},
                     "offset":[0.0,0.0,0.0],"forward_speed":1.0,"velocity_jitter":[0.0,0.0,0.0]}}},
-        "2":{"duration":55,"recovery":15,"events":[[6,shot]],"launches":[{"at":6}]},
+        "2":{"duration":55,"recovery":15,"events":[[6,shot]]},
     }))?)
 }
 
@@ -49,7 +47,7 @@ fn action(tracks: &Variants) -> Result<crate::action::Definition> {
 }
 
 #[test]
-fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() -> Result<()> {
+fn native_contacts_keep_main_lucky_and_theft_tracks_and_explicit_overrides() -> Result<()> {
     use crate::battle_action::Power;
 
     let original = variants(json!("normal"), true)?;
@@ -70,21 +68,15 @@ fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() ->
     else {
         unreachable!()
     };
-    let hammer = attack.hammer.as_ref().unwrap();
-    let HammerPattern::Single {
-        toss,
-        minimum_uses: 17,
-        ..
-    } = &hammer.pattern
-    else {
-        panic!("expected single hammer pattern")
-    };
+    let choice = attack.lucky_alternate.unwrap();
+    assert_eq!(choice.minimum_uses, 17);
+    assert_eq!(choice.luck_divisor.get(), 8);
     let thief = variants.values().next().unwrap();
     let theft = thief.steal.as_ref().unwrap();
     for (events, expected) in [
         (&attack.events, &[(0, None), (0, Some(2)), (3, Some(3))][..]),
         (&thief.events, &[(2, None), (4, Some(2))][..]),
-        (&alternates[toss].events, &[(6, Some(2))][..]),
+        (&alternates[&choice.alternate].events, &[(6, Some(2))][..]),
         (&theft.success_events, &[(13, None)][..]),
     ] {
         let observed: Vec<_> = events
@@ -110,7 +102,6 @@ fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() ->
     assert_eq!(attack.duration, 50);
     assert!(attack.skill_effects);
     assert!(attack.presentation.as_ref().is_some_and(Vec::is_empty));
-    assert_eq!(hammer.hits.len(), 3);
     assert_eq!(theft.success_duration, 60);
     assert_eq!(theft.luck_divisor.get(), 5);
     assert_eq!(theft.bonus.as_ref().unwrap().odds.max_count.get(), 4);
@@ -130,8 +121,12 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
         json!({"voice_choice":{"options":[]}});
     let mut toss = original.clone();
     toss["execution"]["alternates"]["2"]["events"][0][1] = json!({"projectile":{"member":3}});
+    let mut nested = original.clone();
+    nested["execution"]["alternates"]["2"]["lucky_alternate"] =
+        original["execution"]["track"]["lucky_alternate"].clone();
     for (document, expected) in [
-        (edited, "toss hammer alternate"),
+        (edited, "missing lucky alternate 2"),
+        (nested, "alternate tracks cannot use lucky_alternate"),
         (conflict, "mutually exclusive"),
         (
             theft,

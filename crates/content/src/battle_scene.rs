@@ -20,8 +20,6 @@ pub struct Scene<W = Weapon> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unison: Option<UnisonPerformance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutin: Option<Texture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon: Option<W>,
@@ -54,37 +52,6 @@ pub struct Scene<W = Weapon> {
     /// Sampled scene-local emitter anchors, beginning with initialization.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effect_paths: Vec<EffectPath>,
-}
-
-/// Ordinary team choreography addresses local recipe participants and actual actions.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UnisonPerformance {
-    pub roles: [Vec<UnisonRole>; 2],
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub voices: Vec<UnisonVoice>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UnisonRole {
-    pub participant: u8,
-    pub action: crate::action::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placement: Option<UnisonPlacement>,
-    pub visible: bool,
-}
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UnisonPlacement {
-    pub direction: [f32; 3],
-    pub distance: f32,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UnisonVoice {
-    pub participants: [u8; 2],
-    pub speaker: u8,
-    pub sound: crate::sound::Key,
 }
 
 impl Scene {

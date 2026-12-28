@@ -355,7 +355,7 @@ impl Resource for Definition {
                 alternates,
                 ..
             } => {
-                use crate::battle_martial::{HammerPattern, LandingKind};
+                use crate::battle_martial::LandingKind;
                 for (path, row) in std::iter::once(("execution.track".to_owned(), track.as_ref()))
                     .chain(
                         variants
@@ -365,6 +365,7 @@ impl Resource for Definition {
                 {
                     ensure!(
                         [
+                            row.lucky_alternate.is_some(),
                             row.hammer.is_some(),
                             row.steal.is_some(),
                             row.landing.is_some()
@@ -373,7 +374,7 @@ impl Resource for Definition {
                         .filter(|enabled| *enabled)
                         .count()
                             <= 1,
-                        "{path}: hammer, steal and landing are mutually exclusive"
+                        "{path}: lucky_alternate, hammer, steal and landing are mutually exclusive"
                     );
                     validate_track(
                         &format!("{path}.events"),
@@ -389,19 +390,11 @@ impl Resource for Definition {
                             model_event,
                         )?;
                     }
-                    if let Some(HammerPattern::Single {
-                        toss,
-                        toss_luck_divisor,
-                        ..
-                    }) = row.hammer.as_ref().map(|hammer| &hammer.pattern)
-                    {
+                    if let Some(choice) = row.lucky_alternate {
                         ensure!(
-                            *toss_luck_divisor > 0,
-                            "{path}.hammer.pattern.toss_luck_divisor must be positive"
-                        );
-                        ensure!(
-                            alternates.contains_key(toss),
-                            "{path} is missing toss hammer alternate {toss}"
+                            alternates.contains_key(&choice.alternate),
+                            "{path} is missing lucky alternate {}",
+                            choice.alternate
                         );
                     }
                     if let Some(LandingKind::Dive { airborne, .. }) =
@@ -417,8 +410,11 @@ impl Resource for Definition {
                 for (key, row) in alternates {
                     let path = format!("execution.alternates[{key}]");
                     ensure!(
-                        row.hammer.is_none() && row.steal.is_none() && row.landing.is_none(),
-                        "{path}: alternate tracks cannot use hammer, steal or landing"
+                        row.lucky_alternate.is_none()
+                            && row.hammer.is_none()
+                            && row.steal.is_none()
+                            && row.landing.is_none(),
+                        "{path}: alternate tracks cannot use lucky_alternate, hammer, steal or landing"
                     );
                     validate_track(
                         &format!("{path}.events"),
@@ -431,10 +427,16 @@ impl Resource for Definition {
             Execution::Enemy { track } => {
                 track.validate()?;
                 for (index, (_, event)) in track.events().iter().enumerate() {
-                    if let EnemyEvent::AuthoredCallback { event, .. } = event {
-                        model_event(event)
-                            .with_context(|| format!("{}[{index}]", enemy_events_path(track)))?;
+                    match event {
+                        EnemyEvent::AuthoredCallback { event, .. } => model_event(event),
+                        EnemyEvent::SkillPresentation {
+                            event: crate::battle_martial::Presentation::EquipSkillWeapon,
+                            ..
+                        } => Err(anyhow::anyhow!("equip_skill_weapon requires a party owner")),
+                        _ => Ok(()),
                     }
+                    .and_then(|_| track.event_skill(event))
+                    .with_context(|| format!("{}[{index}]", enemy_events_path(track)))?;
                 }
             }
             Execution::Martial(action) => {
@@ -500,7 +502,7 @@ impl Resource for Definition {
                             r#"{}[{index}][1]["release_spell"]["technique"]"#,
                             enemy_events_path(track)
                         ),
-                        crate::arte::document::require_casting_action(library, technique),
+                        crate::arte::document::require_enemy_spell(library, technique),
                     )?;
                 }
             }

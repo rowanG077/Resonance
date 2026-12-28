@@ -87,17 +87,15 @@ pub(crate) fn execution(
     // in the same source member can belong to entirely different artes.
     let mut alternates = BTreeMap::new();
     let alternate = |variant| catalogue.variant(Binding { variant, ..binding }).cloned();
-    if let Some(HammerPattern::Single { toss, .. }) =
-        track.hammer.as_ref().map(|hammer| &hammer.pattern)
-    {
-        let mut attack = alternate(*toss)?;
+    if let Some(choice) = track.lucky_alternate {
+        let mut attack = alternate(choice.alternate)?;
         let title = menu.word(0x86bdcc + (menu.slot - 1) * 12)?;
         let text = menu.bank.plain(title, encoding_rs::WINDOWS_1252)?;
         attack
             .presentation
             .get_or_insert_default()
             .insert(0, (0, Presentation::Notice { text, duration: 90 }));
-        alternates.insert(*toss, attack);
+        alternates.insert(choice.alternate, attack);
     }
     if let Some(LandingKind::Dive { airborne, .. }) = track.landing.map(|landing| landing.kind) {
         alternates.insert(airborne, alternate(airborne)?);

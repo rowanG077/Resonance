@@ -988,7 +988,7 @@ mod tests {
                     effect_placement: Default::default(),
                     flash: None,
                     at: 1,
-                    benefit,
+                    benefits: vec![benefit],
                     targets: crate::RecoveryTargets::Target,
                     effect: None,
                 }];

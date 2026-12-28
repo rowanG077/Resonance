@@ -77,93 +77,83 @@ pub(super) fn attach(
             resources.effect_member(source, member)
         })
         .transpose()?;
-    let mut barrier = None;
-    let benefit = match rule.benefit {
-        RecoveryBenefit::Hp {
-            percent,
-            lucky: true,
-        } => SpellBenefit::Hp(percent),
-        RecoveryBenefit::Hp {
-            percent,
-            lucky: false,
-        } => SpellBenefit::HpWithoutLuck(percent),
-        RecoveryBenefit::Revive { fallen_hp } => SpellBenefit::Revive { fallen_hp },
-        RecoveryBenefit::Resurrect { percent } => SpellBenefit::Resurrect(percent),
-        RecoveryBenefit::HolySong { duration } => SpellBenefit::Buff(Buff::HolySong { duration }),
-        RecoveryBenefit::Sacrifice(healing) => SpellBenefit::ReviveByDistance(healing),
-        RecoveryBenefit::Cure {
-            magical,
-            barrier_ticks,
-        } => {
-            barrier = barrier_ticks.map(|ticks| {
-                let duration = Some(ticks);
-                if magical {
-                    Buff::MagicalBarrier { duration }
-                } else {
-                    Buff::PhysicalBarrier { duration }
-                }
-            });
-            SpellBenefit::Cure(if magical {
+    let benefits: Vec<_> = rule
+        .benefits
+        .iter()
+        .map(|&benefit| match benefit {
+            RecoveryBenefit::Hp {
+                percent,
+                lucky: true,
+            } => SpellBenefit::Hp(percent),
+            RecoveryBenefit::Hp {
+                percent,
+                lucky: false,
+            } => SpellBenefit::HpWithoutLuck(percent),
+            RecoveryBenefit::Revive { fallen_hp } => SpellBenefit::Revive { fallen_hp },
+            RecoveryBenefit::Resurrect { percent } => SpellBenefit::Resurrect(percent),
+            RecoveryBenefit::PhysicalBoost { percent, duration } => {
+                SpellBenefit::Buff(Buff::PhysicalBoost { percent, duration })
+            }
+            RecoveryBenefit::ReviveByDistance(healing) => SpellBenefit::ReviveByDistance(healing),
+            RecoveryBenefit::Cure { magical } => SpellBenefit::Cure(if magical {
                 Cure::AntiMagic
             } else {
                 Cure::Physical
-            })
-        }
-        RecoveryBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        } => SpellBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        },
-        RecoveryBenefit::DefenseDown {
-            amount,
-            chance,
-            duration,
-            tint,
-        } => SpellBenefit::DefenseDown {
-            amount,
-            chance,
-            duration,
-            tint,
-        },
-        RecoveryBenefit::FairyCircle { percent, stats } => {
-            SpellBenefit::FairyCircle { percent, stats }
-        }
-    };
+            }),
+            RecoveryBenefit::Barrier { magical, duration } => {
+                let duration = Some(duration);
+                SpellBenefit::Buff(if magical {
+                    Buff::MagicalBarrier { duration }
+                } else {
+                    Buff::PhysicalBarrier { duration }
+                })
+            }
+            RecoveryBenefit::Stat {
+                condition,
+                percent,
+                duration,
+            } => SpellBenefit::Stat {
+                condition,
+                percent,
+                duration,
+            },
+            RecoveryBenefit::DefenseDown {
+                amount,
+                chance,
+                duration,
+                tint,
+            } => SpellBenefit::DefenseDown {
+                amount,
+                chance,
+                duration,
+                tint,
+            },
+            RecoveryBenefit::Cleanse { remove_blessings } => {
+                SpellBenefit::Cure(if remove_blessings {
+                    Cure::All
+                } else {
+                    Cure::Ailments
+                })
+            }
+        })
+        .collect();
+    let first = spell.recovery.len();
     for &tick in &rule.ticks {
-        let pulse = SpellRecovery {
-            at: INITIALIZATION
-                .checked_add(tick)
-                .context("recovery tick overflow")?,
+        let at = INITIALIZATION
+            .checked_add(tick)
+            .context("recovery tick overflow")?;
+        spell.recovery.push(SpellRecovery {
+            at,
             duration: rule.duration,
-            benefit,
+            benefits: benefits.clone(),
             targets: rule.targets,
-            effect: effect.map(|appearance| (appearance, Default::default())),
             effect_placement: rule.placement,
+            effect: effect.map(|appearance| (appearance, Default::default())),
             flash: rule.flash,
-        };
-        if matches!(benefit, SpellBenefit::ReviveByDistance(_)) {
-            // The caster pays first. Only the recipients get artwork and a flash.
-            spell.recovery.push(SpellRecovery {
-                benefit: SpellBenefit::Sacrifice,
-                targets: RecoveryTargets::Caster,
-                effect: None,
-                flash: None,
-                ..pulse
-            });
-        }
-        spell.recovery.push(pulse);
-        if let Some(buff) = barrier {
-            spell.recovery.push(SpellRecovery {
-                benefit: SpellBenefit::Buff(buff),
-                effect: None,
-                flash: None,
-                ..pulse
-            });
-        }
+        });
+    }
+    if rule.defeat_caster {
+        spell.defeat_caster_at = spell.recovery[first..].iter().map(|pulse| pulse.at).min();
     }
     spell.recovery.sort_by_key(|pulse| pulse.at);
     Ok(())
@@ -174,6 +164,42 @@ mod tests {
     use super::*;
     use crate::battle::recoil;
     const SCENE: u16 = 279;
+
+    #[test]
+    fn caster_cost_uses_the_earliest_tick_without_adding_a_recipient() -> Result<()> {
+        let rule: Recovery = serde_json::from_value(serde_json::json!({
+            "ticks": [8, 2],
+            "duration": 3,
+            "origin": "recipient_center",
+            "targets": { "kind": "scene_target" },
+            "benefits": [{ "kind": "resurrect", "percent": 30 }],
+            "defeat_caster": true
+        }))?;
+        let bank = EffectResource {
+            resource: resonance_battle::ResourceId(1),
+            bank: None,
+            members: Vec::new(),
+            models: Default::default(),
+        };
+        let mut spell = PreparedSpell::new(origin(&rule), INITIALIZATION + 12);
+        attach(
+            &mut spell,
+            &rule,
+            &bank,
+            &bank,
+            &bank,
+            &mut ActionResources::default(),
+        )?;
+        assert_eq!(spell.defeat_caster_at, Some(INITIALIZATION + 2));
+        assert_eq!(spell.recovery.len(), 2);
+        for (pulse, tick) in spell.recovery.iter().zip([2, 8]) {
+            assert_eq!(pulse.at, INITIALIZATION + tick);
+            assert_eq!(pulse.duration, 3);
+            assert_eq!(pulse.targets, RecoveryTargets::SceneTarget);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires cooked Fairy Circle at RESONANCE_TEST_ASSETS"]
     fn fairy_circle_prepares_healing_attack_and_four_moving_emitters() -> Result<()> {
@@ -186,6 +212,7 @@ mod tests {
             &selected.bank,
             &selected.bank,
             &mut resources,
+            &mut |sound| Ok(Some(sound)),
         )?;
         assert_eq!(spell.effect_paths.len(), 4);
         assert!(
@@ -199,9 +226,10 @@ mod tests {
             [SpellRecovery {
                 at: 242,
                 targets: RecoveryTargets::LivingAllies,
-                benefit: SpellBenefit::FairyCircle { percent: 75, .. },
+                benefits,
                 ..
-            }]
+            }] if matches!(benefits.as_slice(), [SpellBenefit::Hp(75), SpellBenefit::Cure(Cure::Ailments),
+            SpellBenefit::Stat{..}, SpellBenefit::Stat{..}, SpellBenefit::Stat{..}])
         ));
         assert_eq!(spell.projectiles.len(), 1);
         assert_eq!(spell.projectiles[0].at, 253);

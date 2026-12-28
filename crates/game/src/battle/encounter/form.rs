@@ -34,7 +34,7 @@ pub(super) fn apply_attack(
     }
 
     if let [
-        (0, AttackEvent::ChooseAirborne(variants) | AttackEvent::ChooseHammer { variants, .. }),
+        (0, AttackEvent::ChooseAirborne(variants) | AttackEvent::ChooseLucky { variants, .. }),
     ] = attack.events.as_mut_slice()
     {
         for variant in variants {
@@ -209,10 +209,10 @@ mod tests {
         let mut attack = PreparedAttack::new(10);
         attack.events.push((
             0,
-            AttackEvent::ChooseHammer {
+            AttackEvent::ChooseLucky {
                 variants: [track(10), track(5)],
                 minimum_uses: 20,
-                toss_luck_divisor: 8,
+                luck_divisor: 8,
             },
         ));
         assert!(apply_attack(&mut attack.clone(), None, Some((SCENE, &portrait(5)))).is_err());
@@ -221,7 +221,7 @@ mod tests {
             events: vec![AttackEvent::SpecialGuard, AttackEvent::sound(None)],
         };
         apply_attack(&mut attack, Some(&guard), Some((SCENE, &portrait(4))))?;
-        let [(0, AttackEvent::ChooseHammer { variants, .. })] = attack.events.as_slice() else {
+        let [(0, AttackEvent::ChooseLucky { variants, .. })] = attack.events.as_slice() else {
             panic!("the entry must remain a single choice")
         };
         for variant in variants {

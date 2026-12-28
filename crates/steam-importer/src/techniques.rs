@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use symphonia_constants::{FIRST_SPELL_ACTION, MartialActionId, PartyCharacterId, TechniqueId};
+use symphonia_constants::{FIRST_SPELL_ACTION, PartyCharacterId, TechniqueId};
 
 const TECHNIQUES: u32 = 0x8d84b0;
 const NATIVE_COUNT: usize = 255;
@@ -485,7 +485,6 @@ fn rules(
         }
     }
     let menu = ArteMenu {
-        tp_percent: half(row, 0)? == MartialActionId::Guardian.raw(),
         rank: row[0x14],
         event_only: row[0x17] == 3,
         forget_with,

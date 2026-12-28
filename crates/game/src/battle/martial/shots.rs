@@ -23,7 +23,7 @@ impl Resources<'_> {
             )?;
             definition.offset = pulse.offset;
             definition.validate()?;
-            events.push((pulse.at, AttackEvent::Projectile(Arc::new(definition))));
+            events.push((pulse.at, AttackEvent::projectile(Arc::new(definition))));
         }
         Ok(())
     }
@@ -123,7 +123,7 @@ impl Resources<'_> {
                     events.push(if launch.secondary {
                         shot(Arc::clone(&rain), launch, Some(scatter))
                     } else {
-                        (launch.at, AttackEvent::Projectile(Arc::clone(&opening)))
+                        (launch.at, AttackEvent::projectile(Arc::clone(&opening)))
                     });
                 }
             }

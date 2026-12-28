@@ -99,7 +99,7 @@ pub fn prepare(
         duration: 1,
         flash: rule.flash,
         at: rule.at,
-        benefit,
+        benefits: vec![benefit],
         targets,
         effect_placement: rule.placement,
         effect: Some((effect, tint)),

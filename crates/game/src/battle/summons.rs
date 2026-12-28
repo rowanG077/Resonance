@@ -45,6 +45,12 @@ pub(super) fn prepare(
             heading: event.heading,
         });
     }
+    let mut bindings = stored_spells::SpellResources {
+        files,
+        recoil,
+        effects: resources,
+        sound,
+    };
     let mut projectiles = BTreeMap::new();
     let mut contacts = Vec::new();
     for event in &recipe.contacts {
@@ -59,11 +65,9 @@ pub(super) fn prepare(
                     Some(index) => row.hit_variant(index.into())?,
                     None => row.hit()?,
                 };
-                entry.insert(resources.scene_projectile(
-                    files,
+                entry.insert(bindings.projectile(
                     &row.projectile,
                     hit,
-                    recoil,
                     bank,
                     &[(0, common), (1, techniques), (2, bank), (6, bank)],
                 )?)

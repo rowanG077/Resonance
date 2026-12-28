@@ -89,6 +89,8 @@ pub struct Attack<E = Event> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<Landing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lucky_alternate: Option<LuckyAlternate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hammer: Option<Hammer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steal: Option<Steal<E>>,
@@ -381,7 +383,17 @@ pub struct ShotBurst {
     pub rebound: bool,
 }
 
-/// Hammer contacts share one template; each launch pattern owns its motion.
+/// Roll once before elemental substitution. On success, play the alternate track.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LuckyAlternate {
+    pub minimum_uses: u16,
+    /// Divide the user's luck by this value to get the success percentage.
+    pub luck_divisor: std::num::NonZeroU16,
+    pub alternate: u8,
+}
+
+/// Repeated hammer contacts share one template. Each pattern owns its motion.
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Hammer {
     pub pattern: HammerPattern,
@@ -407,12 +419,6 @@ pub struct HammerOdds {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HammerPattern {
-    Single {
-        /// First use eligible for Toss Hammer, independent of elemental substitution.
-        minimum_uses: u16,
-        toss_luck_divisor: u16,
-        toss: u8,
-    },
     Volley {
         odds: HammerOdds,
         offset: [f32; 3],
@@ -489,8 +495,8 @@ mod tests {
             .is_err()
         );
         assert!(
-            from_value::<super::HammerPattern>(json!({
-                "kind":"single","minimum_uses":200,"toss_luck_divisor":8,"toss":2,"ice":1
+            from_value::<super::LuckyAlternate>(json!({
+                "minimum_uses":200,"luck_divisor":8,"alternate":2,"ice":1
             }))
             .is_err()
         );
@@ -535,7 +541,8 @@ mod tests {
                 [1,{"projectile":{"member":0,"hit":hit(2),"feedback":{"effect":0,"sound":3,"on_guard":false}}}]],
             "callback_hits":{"0":hit(4),"1":hit(5)},
             "hammer":{"member":7,"birth_effects":[15,16,17],
-                "pattern":{"kind":"single","minimum_uses":200,"toss_luck_divisor":8,"toss":2},
+                "pattern":{"kind":"volley","offset":[0,0,0],"forward":1,"jitter":1,
+                    "odds":{"minimum_uses":200,"toss_luck_divisor":8,"ice_element":"ice","ice_one_in":4}},
                 "hits":[hit(6),hit(7),hit(8)],"impact_effect":0,"impact_sound":9},
             "steal":{"attempt_at":0,"luck_divisor":10,"success_duration":10,
                 "success_voice":{"stream":18},"failure_voice":{"stream":19},
@@ -653,14 +660,8 @@ mod authored_tests {
         let recipes = [
             ("finish_pose", serde_json::json!({"clip": "slot-110"})),
             (
-                "hammer",
-                serde_json::json!({
-                    "member": 7, "birth_effects": [15, 16, 17],
-                    "pattern": {"kind": "single", "minimum_uses": 200,
-                        "toss_luck_divisor": 8, "toss": 2},
-                    "hits": [hit.clone(), hit.clone(), hit.clone()],
-                    "impact_effect": 0, "impact_sound": 60
-                }),
+                "lucky_alternate",
+                serde_json::json!({"minimum_uses": 200, "luck_divisor": 8, "alternate": 2}),
             ),
             (
                 "steal",

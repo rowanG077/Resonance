@@ -148,10 +148,6 @@ pub(crate) fn prepare_host(
             short_weapon: actor.short_weapon,
         });
     }
-    let available: BTreeSet<_> = members
-        .iter()
-        .flat_map(|member| member.artes.iter().map(|arte| arte.native_id))
-        .collect();
     let mut recipes = Vec::with_capacity(catalogue.combinations.len());
     for (index, combination) in catalogue.combinations.iter().enumerate() {
         let ingredients = combination
@@ -159,66 +155,14 @@ pub(crate) fn prepare_host(
             .iter()
             .map(|[a, b]| Ok([arte_id(a)?, arte_id(b)?]))
             .collect::<Result<Vec<_>>>()?;
-        let eligible = ingredients
-            .iter()
-            .any(|row| row.iter().all(|id| available.contains(id)));
-        let execution = if eligible {
-            let scene = resources
-                .unison_scenes
-                .get(&combination.scene)
-                .cloned()
-                .context("uncaptured Unison scene")?;
-            if let Some(execution) = &combination.execution {
-                let mut participants = Vec::new();
-                for actor in party {
-                    let track = match actor.form {
-                        Some(form) => match form.get(&combination.scene) {
-                            Some(track) => Some(track),
-                            None => continue,
-                        },
-                        None => None,
-                    };
-                    participants.push(Participant {
-                        track,
-                        actor: actor.actor,
-                        owner: actor.character,
-                        model: actor.model,
-                        null_motions: actor.null_motions,
-                        temporary_weapons: execution.roles.each_ref().map(|role| {
-                            role.temporary_weapons
-                                .as_ref()
-                                .and_then(|weapon| {
-                                    let duplicate = track.is_none() && weapon.duplicate;
-                                    actor
-                                        .temporary_weapons
-                                        .get(&(combination.scene.clone(), duplicate))
-                                })
-                                .map(Vec::as_slice)
-                                .unwrap_or_default()
-                        }),
-                    });
-                }
-                authored::prepare(
-                    execution,
-                    &scene.choreography,
-                    scene.bank.as_ref(),
-                    &participants,
-                    resources,
-                    actions,
-                )?
-            } else {
-                ordinary(
-                    &ingredients,
-                    &scene.choreography,
-                    party,
-                    &members,
-                    resources,
-                    actions,
-                )?
-            }
-        } else {
-            None
-        };
+        let execution = authored::prepare(
+            combination,
+            &ingredients,
+            party,
+            &members,
+            resources,
+            actions,
+        )?;
         let prelude = &host.prelude;
         let mut prelude_x = [prelude.first_x, prelude.first_x + prelude.spacing];
         if prelude.mirrored_scenes.contains(&combination.scene) {
@@ -273,77 +217,4 @@ pub(crate) fn prepare_host(
         }),
         damage_bonus,
     })
-}
-
-fn ordinary(
-    ingredients: &[[UnisonArteId; 2]],
-    scene: &resonance_content::battle_scene::Scene,
-    party: &[HostMember<'_>],
-    members: &[UnisonMember],
-    resources: &mut Resources<'_>,
-    actions: &mut ActionDefinitions,
-) -> Result<Option<UnisonCombination>> {
-    let performance = scene
-        .unison
-        .as_ref()
-        .context("missing ordinary Unison choreography")?;
-    let mut roles: [Vec<resonance_battle::UnisonRole>; 2] = Default::default();
-    for (group, declarations) in performance.roles.iter().enumerate() {
-        for role in declarations {
-            for (actor, member) in party.iter().zip(members) {
-                let eligible = member.artes.iter().any(|arte| {
-                    ingredients
-                        .iter()
-                        .any(|row| row.get(usize::from(role.participant)) == Some(&arte.native_id))
-                });
-                if !eligible {
-                    continue;
-                }
-                resources.current_source = Some(crate::battle::model::ModelSource::Party(
-                    actor.character.clone(),
-                ));
-                resources.current_arte = None;
-                let selected = resources
-                    .actions
-                    .get(&role.action)
-                    .with_context(|| format!("uncaptured action {}", role.action))?;
-                roles[group].push(resonance_battle::UnisonRole {
-                    actor: actor.actor,
-                    action: actions.insert(resources.authored(
-                        &role.action,
-                        selected,
-                        Some(actor.model),
-                        0,
-                    )?),
-                    placement: role.placement.map(|p| resonance_battle::UnisonPlacement {
-                        direction: p.direction,
-                        distance: p.distance,
-                    }),
-                    visible: role.visible,
-                    temporary_weapons: Vec::new(),
-                });
-            }
-        }
-    }
-    if roles.iter().any(Vec::is_empty) {
-        return Ok(None);
-    }
-    let mut voices = Vec::new();
-    for voice in &performance.voices {
-        let sound = (resources.sound)(resources.voices.sound(&voice.sound, Role::ActionVoice)?)?
-            .context("required Unison voice was suppressed")?;
-        for first in &roles[0] {
-            for second in &roles[1] {
-                if first.actor != second.actor {
-                    let pair = [first.actor, second.actor];
-                    voices.push((pair, pair[usize::from(voice.speaker)], sound));
-                }
-            }
-        }
-    }
-    Ok(Some(UnisonCombination {
-        roles,
-        color: scene.stage_color,
-        voices,
-    }))
 }

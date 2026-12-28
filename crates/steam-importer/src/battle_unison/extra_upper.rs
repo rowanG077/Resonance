@@ -99,7 +99,7 @@ pub(super) fn read(image: &pe::Image, native: u16) -> Result<Execution> {
                 ("kratos", 0x424894),
             ] {
                 voices.push(PairVoice {
-                    characters: [owner(character), owner("raine")],
+                    characters: Some([owner(character), owner("raine")]),
                     speaker: 1,
                     sound: battle_voices::sound(pe::word(image.slice(address, 4)?, 0)?)?
                         .context("Gungnir pair voice is disabled")?,

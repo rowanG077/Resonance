@@ -263,7 +263,7 @@ pub fn publish(
         host: native.host,
         members,
         placements,
-        combinations: named_combinations(native.combinations, &matching, scene)?,
+        combinations: named_combinations(native.combinations, &matching, scene, audio)?,
     };
     document.validate()?;
     output::json(&library.join(unison::MATCHING), &matching)?;
@@ -277,13 +277,17 @@ fn named_combinations(
     rows: Vec<Combination>,
     matching: &unison::NativeMatching,
     scene: impl Fn(u16) -> Result<scene::Key>,
+    audio: impl Fn(resonance_content::battle_voice::Sound) -> Result<resonance_content::sound::Key>,
 ) -> Result<Vec<unison::Combination>> {
     rows.into_iter()
         .map(|row| {
             Ok(unison::Combination {
                 name: row.name,
                 scene: scene(row.native_id)?,
-                execution: row.execution,
+                execution: row
+                    .execution
+                    .with_context(|| format!("missing Unison execution for row {}", row.id))?
+                    .try_map(&audio)?,
                 recipes: row
                     .recipes
                     .into_iter()
@@ -294,7 +298,6 @@ fn named_combinations(
                         ])
                     })
                     .collect::<Result<_>>()?,
-                participants: 2,
                 duration: row.duration,
                 camera_pitch: row.camera_pitch,
             })

@@ -34,6 +34,20 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     let mut profile = read(path)?;
     profile["finishers"] = serde_json::json!([]);
     write(path, profile)?;
+    // Drop every borrowing event. Convict's opening and melee contacts alone
+    // must still capture and prepare the skill bank, even with the spell edit.
+    let path = "battle/artes/enemies/convict-0226/action-7/action.jsonc";
+    let mut action = read(path)?;
+    let physical = &mut action["execution"]["track"]["physical"];
+    assert_eq!(physical["callbacks"]["skill_effects"], true);
+    physical["attack"]["events"]
+        .as_array_mut()
+        .context("missing Convict timeline")?
+        .retain(|event| {
+            event[1].get("authored_callback").is_none()
+                && event[1].get("skill_presentation").is_none()
+        });
+    write(path, action)?;
     let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
     let diagnostics = Diagnostics::new(true);
     let files =

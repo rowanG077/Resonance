@@ -270,12 +270,16 @@ impl Selection<'_, '_> {
                         .prepared
                         .casting(row.action)
                         .is_some_and(|cast| {
-                            cast.release.recovery.iter().any(|pulse| {
-                                matches!(
-                                    pulse.benefit,
-                                    Hp(_) | HpWithoutLuck(_) | HpByDistance { .. }
-                                )
-                            })
+                            cast.release
+                                .recovery
+                                .iter()
+                                .flat_map(|pulse| &pulse.benefits)
+                                .any(|benefit| {
+                                    matches!(
+                                        benefit,
+                                        Hp(_) | HpWithoutLuck(_) | HpByDistance { .. }
+                                    )
+                                })
                         })
             })
             .copied()
@@ -328,29 +332,31 @@ impl Selection<'_, '_> {
                         return false;
                     };
                     cast.release.recovery.iter().any(|pulse| {
-                        if let crate::SpellBenefit::Buff(
-                            Buff::Enchant { element, .. } | Buff::Quartz(element),
-                        ) = pulse.benefit
-                            && !battle.actors.iter().any(|foe| {
-                                foe.side != side
-                                    && foe.weakness_known
-                                    && foe.affinity(Some(element)) == crate::Affinity::Weak
-                            })
-                        {
-                            return false;
-                        }
-                        let needs = |actor: &crate::Actor| {
-                            condition_benefit_needed(actor, side, category, pulse.benefit)
-                        };
-                        if row.capabilities.target == TechniqueTarget::SelfTarget
-                            || pulse.targets == crate::RecoveryTargets::Caster
-                        {
-                            needs(&battle.actors[owner.index()])
-                        } else if group {
-                            battle.actors.iter().any(needs)
-                        } else {
-                            needs(&battle.actors[target.index()])
-                        }
+                        pulse.benefits.iter().copied().any(|benefit| {
+                            if let crate::SpellBenefit::Buff(
+                                Buff::Enchant { element, .. } | Buff::Quartz(element),
+                            ) = benefit
+                                && !battle.actors.iter().any(|foe| {
+                                    foe.side != side
+                                        && foe.weakness_known
+                                        && foe.affinity(Some(element)) == crate::Affinity::Weak
+                                })
+                            {
+                                return false;
+                            }
+                            let needs = |actor: &crate::Actor| {
+                                condition_benefit_needed(actor, side, category, benefit)
+                            };
+                            if row.capabilities.target == TechniqueTarget::SelfTarget
+                                || pulse.targets == crate::RecoveryTargets::Caster
+                            {
+                                needs(&battle.actors[owner.index()])
+                            } else if group {
+                                battle.actors.iter().any(needs)
+                            } else {
+                                needs(&battle.actors[target.index()])
+                            }
+                        })
                     })
                 })
                 .copied()

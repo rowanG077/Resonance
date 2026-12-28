@@ -467,6 +467,7 @@ mod tests {
                 },
             ]),
             finish_pose: None,
+            lucky_alternate: None,
             hammer: None,
             steal: None,
             shockwaves: Vec::new(),

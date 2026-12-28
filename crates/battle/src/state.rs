@@ -3651,10 +3651,7 @@ impl Battle {
             }
         }
         if let crate::ActionExecution::Attack(attack) = &sequence.definition.execution
-            && let Some(protection) = attack.events.iter().find_map(|(_, event)| match event {
-                crate::AttackEvent::ActionScene { party_protection } => Some(*party_protection),
-                _ => None,
-            })
+            && let Some(protection) = attack.scene_protection()
         {
             self.begin_action_scene(id, request.actor, protection);
         }

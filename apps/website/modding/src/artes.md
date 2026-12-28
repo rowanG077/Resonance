@@ -174,13 +174,16 @@ move. A `martial` action supplies its own named motion files.
 - `alternates` holds tracks chosen during combat. A diving attack checks
   whether the actor is already airborne. Keep the referenced slots when
   copying an action. Alternates play directly and cannot start another
-  `hammer`, `steal` or `landing` branch. The selected track supplies its
-  own combo window. A Unison placement controls its own timing.
-- Pow Hammer starts rolling for Toss Hammer on the use specified by
-  `track.hammer.pattern.minimum_uses`. Set it to 1 to roll from the first
-  use. The roll uses the actor's luck and `toss_luck_divisor`. It also
-  works on a copy without an Ice Hammer link. To rename the successful
-  throw, edit the tick 0 `notice` in the alternate's `presentation`.
+  `lucky_alternate`, `hammer`, `steal` or `landing` branch. The selected
+  track supplies its own combo window. If either entry uses `action_scene`,
+  both must request the same protection at tick 0. A steal continuation
+  cannot start a scene.
+- Pow Hammer, Toss Hammer and Ice Hammer each use an ordinary
+  `emit_projectile` event. In `track.lucky_alternate`, set `minimum_uses`
+  to 1 to roll from the first use. The roll uses the actor's luck divided
+  by `luck_divisor`. On success, `alternate` selects the track before
+  elemental substitution. Edit its tick 0 `notice` to rename the throw.
+  Use `track.hammer` for repeated throws and rings that roll per release.
 - On a steal, `track.steal.luck_divisor` controls how much luck improves
   the item roll. Edit `success_events` to change when protection starts
   and how long it lasts. Remove `steal.bonus` to skip bonus projectiles,
@@ -202,7 +205,7 @@ move. A `martial` action supplies its own named motion files.
   and add the arte to the character's learning list if it's missing.
 
 The default track and each character variant can use one of
-`hammer`, `steal` or `landing`. A `voice_choice`
+`lucky_alternate`, `hammer`, `steal` or `landing`. A `voice_choice`
 needs at least one take. Repeating a take increases its chance of
 selection. The loader reports the affected track and event index
 when a command is incompatible with its action kind.
@@ -236,15 +239,22 @@ are separate ordered lists in `battle/unison.jsonc`. By default the arte
 counts as its own ingredient. A placement's `matches` can make it count
 as another ingredient while retaining its timing.
 
-Elemental variants use their base placement. Summons are excluded.
+An elemental variant uses its own placement and ingredient when present.
+Otherwise it inherits both from the base arte. A physical variant runs
+at least until the end of its attack. Summons are excluded.
+
 Preserve recipe order and repeated ingredients. For example, Cross Thrust
 accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
-disables it. Set `participants` to 2 and supply exactly two arte keys
-per recipe, even in a larger party. The game tries matching pairs in
-selection order until both characters have a track for their role.
-Each combination also selects a scene and duration. In `execution.roles`, each participant's `phases` map selects
-a scene phase by character key. Use `form_phase` for an interchangeable
-form. The role's `events` pair an update number with a callback, such as a
+disables it. Supply two arte keys per recipe, even in a larger party.
+The game tries matching pairs in selection order until both characters
+have a track for their role.
+
+Each combination selects a scene, duration and two ordered entries in
+`execution.roles`. For a scene track, map character keys to phase numbers
+in `source.phases`. Use `form_phase` for an interchangeable form. For a
+local martial track, set `source.action` to the action key. Use a named
+sound key for `opening_voice`. The role's `events` pair an update number
+with a callback. Keep same-tick callbacks in playback order, such as a
 flash at the target's position. For a temporary weapon, `duplicate` equips
 the first part in both hands and `release_bones` lists the attachment
 points for the release effect.
@@ -356,11 +366,37 @@ Other scene clocks have different starting points. For a healing spell,
 `recovery.ticks` counts initialization as 0. Each listed tick opens a
 window lasting `recovery.duration` updates. A `scene_target` stays bound
 to the original ally while an `area` checks current positions each update.
-A summon starts its own clock after its entry animation.
+The game applies `recovery.benefits` in order to each recipient with
+one flash and one effect. Fairy Circle starts with these operations.
 
-For Sacrifice, `rise_speed` sets the distance in world units per active
-tick, both rising and falling. Each entry in `contacts` selects its own
-`tick`, `projectile` and optional `hit_variant`. Repeat a tick for
+```json
+[
+  { "kind": "hp", "percent": 75, "lucky": true },
+  { "kind": "cleanse" }
+]
+```
+
+Weak caps the heal. Move `cleanse` first to lift the cap before healing.
+Add or remove individual `stat` entries to choose the boosts. Holy Song's
+`physical_boost` applies its `percent` to attack and defense after ordinary
+stat changes for `duration` updates. `cure` and `barrier` can be used
+independently. Set `defeat_caster` on the recovery to pay the caster's
+life before applying benefits, as in Sacrifice. Its `revive_by_distance`
+can also be used without this cost.
+
+A scene with `spell_recipe.kind` set to `summon` starts its own clock
+after the spirit's entry animation. Set `rules.capabilities.summon`
+to true on every arte that uses this release. The flag excludes the
+arte from Unison and also applies to Summon Heart, which uses a
+fixed pattern without a spirit entry.
+
+Sacrifice uses a fixed pattern with `policy.kind` set to `caster_pose`.
+The caster starts the `gesture` at `policy.tick`. In the optional
+`policy.lift`, `rise_speed` sets the distance per update, `rise_until`
+ends the ascent and `fall_tick` starts the descent. The burst timing
+lives in `effects`, so you can move it without changing the pose. Omit
+an effect's `tick` to play it at scene initialization. Each contact selects
+a `tick`, `projectile` and optional `hit_variant`. Repeat a tick for
 simultaneous hits.
 
 ## Edit a resident spell
@@ -388,6 +424,8 @@ spell's `origin` instead.
 `projectile` indexes `records` in `battle/projectiles.jsonc`, starting at 0.
 The spell's `volume`, `lifetime` and `turn` override shared settings for this
 action. Contacts use `hits[0]` unless `hit_variant` selects another index.
-Icicle uses 1 for its second hit. The optional `sound` plays once per shot.
+Icicle uses 1 for its second hit. The optional `sound` plays once per shot
+and requires an effect cue, such as Fire Ball's `"sound": {"cue": 81}`.
+Set `hits[0].sound` to a numeric effect cue ID to play it on impact.
 Use `startup` for the opening effect or `effects` for independently timed
 visuals with their own placement.

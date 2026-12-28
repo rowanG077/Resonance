@@ -219,7 +219,8 @@ leaving the model's scale alone. After editing a rig, check the head,
 target and Over Limit anchors against its joint names.
 
 Set `special_guard.arte` to assign a defensive move to this profile.
-That fighter cannot assign it to Unison or swap it through elemental
+Once learned, the guard costs 10% of that fighter’s maximum TP before
+discounts. That fighter cannot assign it to Unison or swap it through elemental
 substitution. Another fighter can still use the same arte offensively.
 
 A new character can reuse a battle profile or point to an edited copy.

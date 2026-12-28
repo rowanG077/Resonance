@@ -314,7 +314,11 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
     let benefit = |id| -> Result<_> {
         let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
         spell_style(image, id, &mut scene)?;
-        Ok(scene.recovery.context("missing spell benefit")?.benefit)
+        let recovery = scene.recovery.context("missing spell benefit")?;
+        let [benefit] = recovery.benefits.as_slice() else {
+            anyhow::bail!("expected a single effect for {id}");
+        };
+        Ok(*benefit)
     };
     for (id, stat, amount, lifetime) in [
         (Keenness, AttackUp, 15, None),

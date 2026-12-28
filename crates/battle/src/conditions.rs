@@ -114,6 +114,7 @@ const POISON_CYCLE: u32 = 300;
 const PERSISTENT_POISON_CYCLE: u32 = 360;
 const REGENERATION_INTERVAL: u32 = 361;
 const DEFAULT_STAT_CONDITION_DURATION: u32 = 1800;
+const DEFAULT_STAT_PERCENT: i16 = 10;
 const ACCURACY_CONDITIONS: ConditionSet = ConditionSet::of(&[AccuracyUp, AccuracyDown]);
 /// Check paralysis before admitting grounded controls.
 ///
@@ -206,7 +207,8 @@ pub enum Buff {
         duration: resonance_content::battle_conditions::Duration,
     },
     Revive,
-    HolySong {
+    PhysicalBoost {
+        percent: u8,
         duration: u16,
     },
 }
@@ -280,7 +282,11 @@ impl Conditions {
         ActiveEffect {
             condition,
             remaining: remaining.map(|ticks| self.duration(ticks)),
-            magnitude: stat_sign(condition).unwrap_or(0) * 10,
+            magnitude: if condition == HolySong {
+                DEFAULT_STAT_PERCENT
+            } else {
+                stat_sign(condition).unwrap_or(0) * DEFAULT_STAT_PERCENT
+            },
         }
     }
     pub fn new(layers: Layers) -> Self {
@@ -620,8 +626,13 @@ impl Conditions {
         let value = if matches!(positive, Some(AttackUp | DefenseUp))
             && self.effective().contains(HolySong)
         {
-            // Holy Song's ten-percent physical bonus compounds with ordinary modifiers.
-            value + value / 10
+            // Equipment and intrinsic status bits have no timed effect carrying a magnitude.
+            let percent = self
+                .effects
+                .iter()
+                .find(|e| e.condition == HolySong)
+                .map_or(DEFAULT_STAT_PERCENT, |effect| effect.magnitude);
+            value + value * i64::from(percent) / 100
         } else {
             value
         };
@@ -663,13 +674,16 @@ impl Conditions {
                 (Quartz, Some(duration.for_caster(prolong)), Some(element))
             }
             Buff::Revive => (Revive, None, None),
-            Buff::HolySong { duration } => (HolySong, Some(u32::from(duration)), None),
+            Buff::PhysicalBoost { duration, .. } => (HolySong, Some(u32::from(duration)), None),
         };
         PreparedBuff {
             effect: (!self.immunity().contains(condition)).then(|| ActiveEffect {
                 condition,
                 remaining: duration.map(|ticks| self.duration(ticks)),
-                magnitude: 0,
+                magnitude: match buff {
+                    Buff::PhysicalBoost { percent, .. } => i16::from(percent),
+                    _ => 0,
+                },
             }),
             element,
         }

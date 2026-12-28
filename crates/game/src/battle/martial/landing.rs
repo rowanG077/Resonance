@@ -179,7 +179,7 @@ impl Resources<'_> {
         if let Some(projectile) = landing_ring {
             attack
                 .events
-                .push((landing_at, AttackEvent::Projectile(projectile)));
+                .push((landing_at, AttackEvent::projectile(projectile)));
             attack.events.push((
                 landing_at,
                 AttackEvent::Land {

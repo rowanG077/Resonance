@@ -197,7 +197,7 @@ pub(super) fn judgment(
             (short(0x41ee78)?, byte(0x41ef1d)?),
         ] {
             pattern.effects.push(PatternEffect {
-                tick,
+                tick: Some(tick),
                 member,
                 placement: PatternPlacement::CasterGround,
                 heading_offset: None,

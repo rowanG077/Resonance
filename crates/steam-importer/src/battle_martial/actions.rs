@@ -10,8 +10,8 @@ use resonance_content::{
     battle_action::{ActionHit, HitElement},
     battle_martial::{
         Attack, BurstProjectile, ChainDelay, ContactBurst, Hammer, HammerOdds, HammerPattern,
-        Launch, PoseStart, PoseStep, ProjectileFeedback, Shockwave, ShotBurst, Shots, Steal,
-        StealBonus, StealBonusOdds, animation_rate_tick, gameplay_tick, pose_tick,
+        Launch, LuckyAlternate, PoseStart, PoseStep, ProjectileFeedback, Shockwave, ShotBurst,
+        Shots, Steal, StealBonus, StealBonusOdds, animation_rate_tick, gameplay_tick, pose_tick,
     },
     battle_normal::Event,
     battle_projectile::{DamageKind, Effect, ProjectileOrigin},
@@ -145,33 +145,10 @@ pub(super) fn prepare(
             hit.recoil = source.projectile(usize::from(*member))?[0x13];
         }
     }
-    if variant == 0
-        && let Some(id @ (PowHammer | PowPowHammer | HammerRain)) = id
+    if let Some(id @ (PowHammer | PowPowHammer | HammerRain)) = id
+        && (id == PowHammer || variant == 0)
     {
-        action.hammer = Some(hammer(id, source, tracks)?);
-    }
-    if id == Some(PowHammer) && variant == usize::from(super::ICE_HAMMER_TRACK) {
-        // Ice Hammer is a fixed launch. Its own track supplies the elapsed age,
-        // while the same callback as Pow Hammer supplies the hit and effects.
-        let hammer = hammer(PowHammer, source, tracks)?;
-        let row = source.projectile(usize::from(hammer.member))?;
-        let mut definition =
-            resonance_importer::battle_projectiles::scene_record(row, source.reset_scale)?;
-        definition.bindings.birth_effect.member = hammer.birth_effects[variant];
-        let launch = action.launches.pop().context("missing Ice Hammer launch")?;
-        action.events.push((
-            launch.at,
-            Event::EmitProjectile {
-                definition: Box::new(definition),
-                hit: hammer.hits[variant],
-                feedback: Some(ProjectileFeedback {
-                    effect: hammer.impact_effect,
-                    sound: hammer.impact_sound,
-                    on_guard: true,
-                }),
-            },
-        ));
-        action.events.sort_by_key(|(at, _)| *at);
+        hammer(&mut action, id, variant, source, tracks)?;
     }
     if let Some(id @ (ItemThief | ItemRover)) = id {
         action.steal = Some(steal(id, source, tracks, &action)?);
@@ -719,6 +696,7 @@ fn attack(
         pose_sequence,
         finish_pose,
         landing: super::landing::read(source.image, id, tracks.member, variant)?,
+        lucky_alternate: None,
         hammer: None,
         steal: None,
         shockwaves: Vec::new(),
@@ -1028,7 +1006,13 @@ fn launches(
     Ok(shots)
 }
 
-fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<Hammer> {
+fn hammer(
+    action: &mut Attack,
+    id: TechniqueId,
+    variant: usize,
+    source: &Recipes<'_>,
+    tracks: &Tracks<'_>,
+) -> Result<()> {
     let all_rules = tracks.rules.as_ref();
     let rules = if id == HammerRain {
         all_rules.get(28..).context("missing hammer ring hits")?
@@ -1048,6 +1032,20 @@ fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<
     ensure!(rules.len() == 3 * 28, "invalid hammer hit count");
     let impact_effect = u16::from(rules[22]);
     let impact_sound = half(rules, 16)?;
+    let hammer_hit = |index| -> Result<_> {
+        let mut hit = hit_rule(rules, index, DamageKind::Slash, projectile[0x13])?;
+        ensure!(
+            hit.effect_on_guard
+                && hit.effect.unwrap_or_default() == impact_effect
+                && hit.sound.unwrap_or_default() == impact_sound,
+            "hammer contact feedback differs between variants"
+        );
+        // All three variants use the hammer's shared impact feedback.
+        hit.effect_on_guard = false;
+        hit.sound = None;
+        hit.effect = None;
+        Ok(hit)
+    };
     // A right shift converts luck into a percentage. Repeated launches also
     // test the held element and a random bit mask before choosing Ice Hammer.
     let image = source.image;
@@ -1065,21 +1063,49 @@ fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<
             ice_one_in: u16::from(image.byte(mask)?) + 1,
         })
     };
-    let pattern = match id {
-        PowHammer => {
+    if id == PowHammer {
+        // Each single throw has its own track, with one fixed hit and release.
+        // The high nibble selects the track for a successful luck check.
+        let toss = image.byte(0x40842a)? >> 4;
+        let index = if variant == 0 {
             // Steam gates both Toss and Ice Hammer with the same use count.
             let ice = source
                 .elemental
                 .iter()
                 .find(|v| v.id == elemental::ICE_HAMMER)
                 .context("missing Ice Hammer variant")?;
-            // The high nibble selects the track for a successful luck check.
-            HammerPattern::Single {
+            action.lucky_alternate = Some(LuckyAlternate {
                 minimum_uses: ice.uses,
-                toss_luck_divisor: divisor(0x408417)?,
-                toss: image.byte(0x40842a)? >> 4,
-            }
-        }
+                luck_divisor: divisor(0x408417)?.try_into()?,
+                alternate: toss,
+            });
+            0
+        } else if variant == usize::from(super::ICE_HAMMER_TRACK) {
+            1
+        } else {
+            ensure!(variant == usize::from(toss), "unexpected Pow Hammer track");
+            2
+        };
+        let mut definition =
+            resonance_importer::battle_projectiles::scene_record(projectile, source.reset_scale)?;
+        definition.bindings.birth_effect.member = birth.wrapping_add(index);
+        let launch = action.launches.pop().context("missing Pow Hammer launch")?;
+        action.events.push((
+            launch.at,
+            Event::EmitProjectile {
+                definition: Box::new(definition),
+                hit: hammer_hit(index)?,
+                feedback: Some(ProjectileFeedback {
+                    effect: impact_effect,
+                    sound: impact_sound,
+                    on_guard: true,
+                }),
+            },
+        ));
+        action.events.sort_by_key(|(at, _)| *at);
+        return Ok(());
+    }
+    let pattern = match id {
         PowPowHammer => HammerPattern::Volley {
             odds: odds(0x408648, 0x408668, 0x40869f, 0x4086a8)?,
             offset: [
@@ -1114,28 +1140,15 @@ fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<
         }
         _ => unreachable!("hammer action ID"),
     };
-    let hammer_hit = |index| -> Result<_> {
-        let mut hit = hit_rule(rules, index, DamageKind::Slash, projectile[0x13])?;
-        ensure!(
-            hit.effect_on_guard
-                && hit.effect.unwrap_or_default() == impact_effect
-                && hit.sound.unwrap_or_default() == impact_sound,
-            "hammer contact feedback differs between variants"
-        );
-        // All three variants use the hammer's shared impact feedback.
-        hit.effect_on_guard = false;
-        hit.sound = None;
-        hit.effect = None;
-        Ok(hit)
-    };
-    Ok(Hammer {
+    action.hammer = Some(Hammer {
         pattern,
         member,
         birth_effects: [birth, birth.wrapping_add(1), birth.wrapping_add(2)],
         hits: [hammer_hit(0)?, hammer_hit(1)?, hammer_hit(2)?],
         impact_effect,
         impact_sound,
-    })
+    });
+    Ok(())
 }
 
 fn following_stream(

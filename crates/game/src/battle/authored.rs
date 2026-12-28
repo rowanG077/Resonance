@@ -353,7 +353,7 @@ impl Context<'_> {
                 at: *at,
                 duration: 1,
                 targets: engine::RecoveryTargets::Target,
-                benefit: match *benefit {
+                benefits: vec![match *benefit {
                     source::Benefit::Hp { percent } => engine::SpellBenefit::Hp(percent),
                     source::Benefit::Tp { amount } => engine::SpellBenefit::Tp(amount),
                     source::Benefit::Haste { percent, updates } => {
@@ -362,7 +362,7 @@ impl Context<'_> {
                     source::Benefit::CureAll => {
                         engine::SpellBenefit::Cure(engine::conditions::Cure::All)
                     }
-                },
+                }],
                 effect: None,
                 effect_placement: Default::default(),
                 flash: None,

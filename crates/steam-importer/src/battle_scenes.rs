@@ -324,7 +324,6 @@ fn cook_one(
     let parameters = member(&bytes, 0x190)?;
     let mut scene = Definition {
         effects: Some(path),
-        unison: None,
         cutin: portraits.read(source, library, &bytes, owner)?,
         weapon: None,
         projectiles: projectiles(source, &bytes, image, id)?,

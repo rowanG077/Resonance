@@ -105,7 +105,7 @@ pub(super) fn read(image: &pe::Image, combination: &NativeCombination) -> Result
                     .context("Rock Pillar pair voice is disabled")?;
                 for characters in [[owner(first), owner(second)], [owner(second), owner(first)]] {
                     voices.push(PairVoice {
-                        characters,
+                        characters: Some(characters),
                         speaker: 0,
                         sound,
                     });

@@ -1141,7 +1141,7 @@ mod tests {
             spell.recovery.push(crate::SpellRecovery {
                 at,
                 duration: 1,
-                benefit: crate::SpellBenefit::Resurrect(30),
+                benefits: vec![crate::SpellBenefit::Resurrect(30)],
                 targets: crate::RecoveryTargets::SceneTarget,
                 effect: None,
                 effect_placement: Default::default(),
