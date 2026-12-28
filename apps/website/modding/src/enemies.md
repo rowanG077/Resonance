@@ -166,6 +166,12 @@ release, including all timed benefits. A self-targeting policy selects
 the caster. Otherwise `target_allies` selects allies when true and
 opponents when false. Named spells use the linked arte's target.
 
+Sword Dancer's `rules.periodic_spell` targets the caster through the
+secondary spell slot. Give it a positive `interval_ticks` and at least
+one arte in `choices`. Use a `cast` with a `support` release or a local
+`spell` with timed benefits. Aim benefits at `ally` or `self_target`.
+Stored scenes such as Nurse cannot run in this slot.
+
 You can also give the row an authored [martial or spell action](artes.md).
 Check for shared projectile keys under `battle/projectiles/` before editing
 a shot. For an example with several attacks, see how the

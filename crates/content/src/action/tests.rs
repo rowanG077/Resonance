@@ -39,6 +39,15 @@ fn rejected_events_identify_the_action_and_index_at_load() {
     }
 }
 
+fn recovery_scene() -> serde_json::Value {
+    json!({
+        "duration":100,"effects":"battle/scenes/test/effects.jsonc","stage_color":[64,64,64],
+        "camera":{"minimum_distance":10,"minimum_elevation":0},
+        "recovery":{"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
+            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}
+    })
+}
+
 #[test]
 fn scene_releases_require_spell_choreography_in_the_final_layer() -> Result<()> {
     let fixture = Fixture::new();
@@ -48,12 +57,7 @@ fn scene_releases_require_spell_choreography_in_the_final_layer() -> Result<()> 
         json!({"execution":{"kind":"cast","release":{"kind":"scene","scene":"battle/scenes/test"}}}),
     );
     let path = "battle/scenes/test/scene.jsonc";
-    let scene = json!({
-        "duration":100,"effects":"battle/scenes/test/effects.jsonc","stage_color":[64,64,64],
-        "camera":{"minimum_distance":10,"minimum_elevation":0},
-        "recovery":{"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
-            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}
-    });
+    let scene = recovery_scene();
     fixture.publish("base", path, scene.clone());
     fixture.open(&[])?;
     for (field, invalid) in [
@@ -144,13 +148,17 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
             "events":[[1,{"release_spell":{"technique":"battle/artes/test","slot":"primary"}}]]
         }}}}),
     );
+    // A summon flag on a fixed pattern (as on Summon Heart) is harmless
+    // for rows and events. Periodic releases cannot open any scene.
+    fixture.open(&["row"])?;
+    fixture.open(&["event"])?;
+    let error = format!("{:#}", fixture.open(&["periodic"]).unwrap_err());
+    assert!(error.contains("resident support spell"), "{error}");
     for (layer, property) in [
         ("row", r#"["execution"]["spell"]"#),
         ("periodic", r#"["periodic_spell"]["choices"][0]"#),
         ("event", r#"["release_spell"]["technique"]"#),
     ] {
-        // A summon flag on a fixed pattern (as on Summon Heart) is harmless.
-        fixture.open(&[layer])?;
         let error = format!("{:#}", fixture.open(&[layer, "spirit"]).unwrap_err());
         assert!(
             error.contains(property) && error.contains("party-only spirit summon"),
@@ -200,6 +208,86 @@ fn alternate_tracks_cannot_start_another_branch() {
 fn local_spell() -> serde_json::Value {
     json!({"kind":"spell","cast_ticks":1,"recovery_ticks":2,"duration":5,
         "origin":{"kind":"caster"},"benefits":[[1,{"kind":"hp","percent":5}]]})
+}
+
+#[test]
+fn periodic_spells_require_resident_support_in_the_final_layer() -> Result<()> {
+    let fixture = Fixture::new();
+    let mut enemy = fixture.enemy("test")?;
+    enemy["rules"]["periodic_spell"] = json!({
+        "from_variant":0,"interval_ticks":30,"choices":["battle/artes/test"]
+    });
+    fixture.publish("base", ENEMY, enemy.clone());
+    let action = "battle/artes/chant/action.jsonc";
+    let mut arte = json!({"action":"battle/artes/chant","rules":{"capabilities":{
+        "spell":true,"target":"ally"
+    }}});
+    fixture.publish("base", ARTE, arte.clone());
+    fixture.publish("base", action, json!({"execution":local_spell()}));
+    fixture.open(&[])?;
+    let mut cast = json!({"execution":{"kind":"cast","release":{"kind":"support","spell":{
+        "duration":10,"at":0,"effect":{"bank":"techniques","member":1},
+        "benefit":{"kind":"hp","percent":5}
+    }}}});
+    fixture.publish("support", action, cast.clone());
+    fixture.open(&["support"])?;
+    arte["rules"]["capabilities"]["target"] = "enemy".into();
+    fixture.publish("hostile", ARTE, arte);
+    cast["execution"]["release"]["spell"]["benefit"] =
+        json!({"kind":"charge","amount":2,"apex":5,"speed":1});
+    fixture.publish("charge", action, cast);
+    fixture.open(&["hostile", "charge"])?;
+
+    fixture.publish("scene", "battle/scenes/test/scene.jsonc", recovery_scene());
+    fixture.publish(
+        "scene",
+        action,
+        json!({"execution":{"kind":"cast","release":{"kind":"scene","scene":"battle/scenes/test"}}}),
+    );
+    fixture.publish(
+        "resident",
+        action,
+        json!({"execution":{"kind":"cast","release":{"kind":"resident","spell":{
+            "duration":5,"origin":{"kind":"caster"},"contacts":[],"hits":[],
+            "startup":{"tick":1,"member":1,"deferred":false}
+        }}}}),
+    );
+    let mut sound = local_spell();
+    sound["benefits"] = json!([]);
+    sound["sounds"] = json!([[0, "audio/sounds/entry"]]);
+    fixture.publish("sound", action, json!({"execution":sound}));
+    fixture.publish(
+        "sound",
+        "audio/sounds/entry/sound.jsonc",
+        json!({"kind":"effect","file":"entry.flac"}),
+    );
+    for layers in [
+        &["hostile"][..],
+        &["hostile", "support"],
+        &["scene"],
+        &["resident"],
+        &["sound"],
+    ] {
+        let error = format!("{:#}", fixture.open(layers).unwrap_err());
+        assert!(
+            error.contains(ENEMY)
+                && error.contains(r#"["periodic_spell"]["choices"][0]"#)
+                && error.contains("resident support spell"),
+            "{layers:?}: {error}"
+        );
+    }
+
+    for (field, invalid) in [("interval_ticks", json!(0)), ("choices", json!([]))] {
+        let mut edited = enemy.clone();
+        edited["rules"]["periodic_spell"][field] = invalid;
+        fixture.publish("mod", ENEMY, edited);
+        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
+        assert!(
+            error.contains(ENEMY) && error.contains(&format!(r#"["periodic_spell"]["{field}"]"#)),
+            "{error}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

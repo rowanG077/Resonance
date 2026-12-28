@@ -27,7 +27,7 @@ impl crate::resources::Resource for Entry {
     fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
         use crate::{
             action::{self, Execution},
-            arte::document::require_enemy_spell,
+            arte::document::{require_enemy_spell, require_periodic_spell},
             resources::property,
         };
         let actions = library.catalogue::<action::Definition>()?;
@@ -53,10 +53,22 @@ impl crate::resources::Resource for Entry {
             }
         }
         if let Some(periodic) = &self.rules.periodic_spell {
+            property(
+                r#"$["rules"]["periodic_spell"]["interval_ticks"]"#,
+                (periodic.interval_ticks > 0)
+                    .then_some(())
+                    .context("periodic spell interval must be positive"),
+            )?;
+            property(
+                r#"$["rules"]["periodic_spell"]["choices"]"#,
+                (!periodic.choices.is_empty())
+                    .then_some(())
+                    .context("periodic spell needs at least one choice"),
+            )?;
             for (index, spell) in periodic.choices.iter().enumerate() {
                 property(
                     format!(r#"$["rules"]["periodic_spell"]["choices"][{index}]"#),
-                    require_enemy_spell(library, spell),
+                    require_periodic_spell(library, spell),
                 )?;
             }
         }

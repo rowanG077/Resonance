@@ -105,7 +105,10 @@ fn is_spirit_summon(library: &Library, execution: &Execution) -> Result<bool> {
     Ok(false)
 }
 
-pub(crate) fn require_enemy_spell(library: &Library, key: &Key) -> Result<()> {
+pub(crate) fn require_enemy_spell<'a>(
+    library: &'a Library,
+    key: &Key,
+) -> Result<(&'a Entry, &'a Execution)> {
     let arte = library.catalogue::<Entry>()?.get(key)?;
     let action = library
         .catalogue::<action::Definition>()?
@@ -121,6 +124,28 @@ pub(crate) fn require_enemy_spell(library: &Library, key: &Key) -> Result<()> {
     ensure!(
         !is_spirit_summon(library, &action.execution)?,
         "enemy spell {key} uses a party-only spirit summon"
+    );
+    Ok((arte, &action.execution))
+}
+
+pub(crate) fn require_periodic_spell(library: &Library, key: &Key) -> Result<()> {
+    use crate::battle_projectile::SupportBenefit;
+    let (arte, execution) = require_enemy_spell(library, key)?;
+    // Only enemy aim produces an opponent pulse. Charge transfers TP directly.
+    let allied = arte.rules.capabilities.target != super::TechniqueTarget::Enemy;
+    let support = match execution {
+        Execution::Cast { release } => match release.as_ref() {
+            Release::Support { spell } => {
+                allied || matches!(spell.benefit, SupportBenefit::Charge { .. })
+            }
+            Release::Scene { .. } | Release::Resident { .. } => false,
+        },
+        Execution::Spell(spell) => allied && !spell.benefits.is_empty(),
+        _ => false,
+    };
+    ensure!(
+        support,
+        "periodic release requires a resident support spell, got {key}"
     );
     Ok(())
 }
