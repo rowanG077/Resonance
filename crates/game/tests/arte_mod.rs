@@ -481,6 +481,50 @@ fn local_guard_keeps_profile_feedback() -> Result<()> {
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
+fn ray_thrust_keeps_its_weapon_when_a_mod_adds_only_a_portrait() -> Result<()> {
+    use serde_json::{Value, json};
+    let layer = tempfile::tempdir()?;
+    let root = layer.path();
+    let scene: Value = common::cooked("battle/skills/crimson-devastation-0261/scene.jsonc");
+    common::write_mod(
+        root,
+        "battle/skills/portrait/scene.jsonc",
+        &json!({"duration": 30, "cutin": scene["cutin"]}),
+    )?;
+    let key = arte::Key::new("battle/artes/ray-thrust")?;
+    let mut entry: Value = common::cooked(key.entry_path());
+    entry["skill"] = json!("battle/skills/portrait");
+    common::write_mod(root, &key.entry_path(), &entry)?;
+    let path = "battle/artes/ray-thrust/action.jsonc";
+    let mut action: Value = common::cooked(path);
+    action["execution"]["track"]["presentation"] =
+        json!([[0, {"cutin":{"duration":15, "hold_ticks":0}}]]);
+    common::write_mod(root, path, &action)?;
+    let library = common::mod_library("portrait only", root)?;
+    let mut battle = encounter(&library, vec![common::original::<characters::Entry>(2)])?.core;
+    let actor = ActorId::from_index(0)?;
+    let id = TechniqueId(
+        library
+            .catalogue::<arte::Entry>()?
+            .resolve(&key)?
+            .try_into()?,
+    );
+    let action = battle.record_technique_acquisition(actor, id)?;
+    let target = battle.target(actor).context("missing opponent")?;
+    let frame = battle.step(
+        ActionRequest {
+            actor,
+            target,
+            action,
+        }
+        .into(),
+    )?;
+    assert!(frame.cues.iter().any(|cue| matches!(cue, Cue::Cutin { scene: resonance_battle::ArteScene::Skill(arte), .. } if *arte == id.0)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
 fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
     let layer = tempfile::tempdir()?;
     let path = "battle/profiles/colette/profile.jsonc";

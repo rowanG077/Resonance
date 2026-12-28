@@ -2,7 +2,7 @@
 use crate::{audio_effects, characters, package::Package, pe, source::Source, techniques};
 use anyhow::{Context, Result};
 use resonance_content::{
-    action::Execution,
+    action::{Execution, WeaponModel},
     arte::elemental,
     battle_action::ActionHit,
     battle_martial::{Attack, HammerPattern, LandingKind, Presentation},
@@ -103,8 +103,8 @@ pub(crate) fn execution(
     let weapon_model = match id {
         // Ray Thrust, Ray Satellite and Grand Chariot launch projectiles
         // 6, 11 and 25. Their birth effects all use the current chakram.
-        35..=39 | 50 => Some(0),
-        261 => Some(14), // Crimson Devastation's equipped axe.
+        35..=39 | 50 => Some(WeaponModel::Techniques(0)),
+        261 => Some(WeaponModel::Skill(14)), // Crimson Devastation's equipped axe.
         _ => None,
     };
     Ok(Execution::Technique {

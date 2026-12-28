@@ -1845,7 +1845,12 @@ impl Assets {
         let arte_scenes = self
             .arte_scenes
             .iter()
-            .map(|(&id, scene)| Ok((id, scene.map_bank(&mut prepare_scene)?)))
+            .map(|(&id, scene)| {
+                Ok((
+                    id,
+                    scene.map_bank(|bank| bank.as_ref().map(&mut prepare_scene).transpose())?,
+                ))
+            })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let authored_effects = self
             .authored_effects
@@ -1871,10 +1876,10 @@ impl Assets {
             .into_iter()
             .map(|(skill, model_slot, slot, variants)| {
                 let resource = if let Some(id) = skill {
-                    let bank = &arte_scenes
+                    let bank = arte_scenes
                         .get(&resonance_battle::ArteScene::Skill(id))
-                        .context("equipped-weapon skill scene is not prepared")?
-                        .bank;
+                        .and_then(|scene| scene.bank.as_ref())
+                        .context("equipped-weapon skill scene needs an effect bank")?;
                     ensure!(
                         !bank.models.contains_key(&model_slot),
                         "equipped weapon overlaps a local skill scene model"

@@ -75,7 +75,7 @@ pub struct Assets {
     pub enemy_effects: BTreeMap<u8, Arc<SourceBank>>,
     pub(super) presentation_effects:
         BTreeMap<resonance_content::battle_enemy::document::EffectsKey, Arc<SourceBank>>,
-    pub arte_scenes: BTreeMap<ArteScene, EncounterScene<Arc<SourceBank>>>,
+    pub arte_scenes: BTreeMap<ArteScene, EncounterScene<Option<Arc<SourceBank>>>>,
 }
 
 /// Choreography is immutable as the captured effect bank becomes a runtime resource.
@@ -188,7 +188,7 @@ impl SelectedArtes {
         catalogue: &arte::Catalogue,
         key: &arte::document::Key,
     ) -> Result<()> {
-        use action::{Execution, Release};
+        use action::{Execution, Release, WeaponModel};
         let arte = catalogue.entries().get(key)?;
         let action = &arte.action;
         self.actions.insert(action.clone());
@@ -196,9 +196,11 @@ impl SelectedArtes {
         let index = u16::try_from(catalogue.entries().resolve(key)?)?;
         match &definition.execution {
             Execution::Technique { weapon_model, .. } => {
-                if let Some(slot) = weapon_model {
-                    self.weapon_models
-                        .insert((arte.skill.as_ref().map(|_| index), *slot));
+                if let Some(model) = *weapon_model {
+                    self.weapon_models.insert(match model {
+                        WeaponModel::Techniques(slot) => (None, slot),
+                        WeaponModel::Skill(slot) => (Some(index), slot),
+                    });
                 }
                 if let Some(scene) = &arte.skill {
                     self.scenes.insert(ArteScene::Skill(index), scene.clone());

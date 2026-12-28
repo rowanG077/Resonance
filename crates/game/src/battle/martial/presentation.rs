@@ -18,11 +18,11 @@ impl Resources<'_> {
                 AttackEvent::EffectNotice { text, duration }
             }
             Presentation::SkillEffect { member, bone } => {
-                let bank = &self
+                let bank = self
                     .arte_scenes
                     .get(&resonance_battle::ArteScene::Skill(skill))
-                    .context("authored presentation has no stored skill artwork")?
-                    .bank;
+                    .and_then(|scene| scene.bank.as_ref())
+                    .context("authored presentation has no stored skill artwork")?;
                 let appearance = self.prepared.effect_member(bank, member)?;
                 if let Some(name) = bone {
                     let model = model.context("skill presentation requires an actor model")?;

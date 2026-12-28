@@ -637,7 +637,7 @@ fn enemy_portrait_is_cooked_without_a_particle_reference() -> Result<()> {
 #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
 fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     use resonance_content::{
-        action::{Definition, Execution, Release},
+        action::{Definition, Execution, Release, WeaponModel},
         arte,
         battle_martial::Presentation,
     };
@@ -674,7 +674,14 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     entry.skill.is_some(),
                     matches!(id, 51 | 153 | 200 | 228 | 249 | 260 | 261)
                 );
-                assert_eq!(weapon_model.is_some(), matches!(id, 35..=39 | 50 | 261));
+                assert_eq!(
+                    weapon_model,
+                    match id {
+                        35..=39 | 50 => Some(WeaponModel::Techniques(0)),
+                        261 => Some(WeaponModel::Skill(14)),
+                        _ => None,
+                    }
+                );
                 match id {
                     29 => assert!(alternates.keys().copied().eq([1])),
                     40 => {

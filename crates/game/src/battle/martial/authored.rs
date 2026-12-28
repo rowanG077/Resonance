@@ -209,7 +209,7 @@ impl Technique<'_> {
         let local = resources
             .arte_scenes
             .get(&resonance_battle::ArteScene::Skill(self.catalogue))
-            .map(|scene| scene.bank.clone());
+            .and_then(|scene| scene.bank.clone());
         let effect_bank = if attack.skill_effects {
             local
                 .as_ref()

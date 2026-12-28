@@ -35,7 +35,7 @@ pub(crate) struct Resources<'a> {
         super::EncounterScene<Option<EffectResource>>,
     >,
     pub enemy_effects: BTreeMap<u8, EffectResource>,
-    pub arte_scenes: BTreeMap<ArteScene, super::EncounterScene<EffectResource>>,
+    pub arte_scenes: BTreeMap<ArteScene, super::EncounterScene<Option<EffectResource>>>,
     pub skill_weapons: BTreeMap<
         (resonance_content::characters::Key, u16),
         Vec<Arc<resonance_battle::WeaponDefinition>>,
@@ -344,14 +344,15 @@ impl Resources<'_> {
                 let scene = self
                     .arte_scenes
                     .get(&ArteScene::Spell(technique))
-                    .with_context(|| format!("missing spell scene {scene} for arte {technique}"))?;
+                    .with_context(|| format!("missing spell scene {scene} for arte {technique}"))?
+                    .map_bank(|bank| bank.clone().context("spell scene needs an effect bank"))?;
                 use resonance_content::battle_scene::SpellRecipe;
                 if let Some(SpellRecipe::Summon(recipe)) = &scene.choreography.spell_recipe {
                     battle::summons::prepare(
                         self.files,
                         self.recoil,
                         recipe,
-                        scene,
+                        &scene,
                         battle::summons::EffectBanks {
                             common: &self.common,
                             techniques: &self.techniques,
@@ -364,7 +365,7 @@ impl Resources<'_> {
                     let mut prepared = battle::stored_spells::prepare(
                         self.files,
                         self.recoil,
-                        scene,
+                        &scene,
                         &self.common,
                         &self.techniques,
                         &mut self.prepared,
@@ -570,12 +571,15 @@ impl Resources<'_> {
             threat: None,
         };
 
-        if let ModelSource::Party(owner) = source {
-            let recipe = self
-                .arte_scenes
-                .get(&ArteScene::Spell(core))
-                .and_then(|scene| scene.choreography.spell_recipe.as_ref());
-            if let Some(SpellRecipe::FixedPattern(pattern)) = recipe
+        let recipe = self
+            .arte_scenes
+            .get(&ArteScene::Spell(core))
+            .and_then(|scene| scene.choreography.spell_recipe.as_ref());
+        let scene_motion = body_motion || matches!(source, ModelSource::Party(_));
+        if let Some(SpellRecipe::FixedPattern(pattern)) = recipe {
+            cast.hide_primary_weapons =
+                pattern.hide_primary_weapons && cast.release.transition_ticks > 0;
+            if scene_motion
                 && let resonance_content::battle_scene::PatternPolicy::CasterPose {
                     gesture, ..
                 } = &pattern.policy
@@ -588,6 +592,8 @@ impl Resources<'_> {
                         .context("caster gesture is not prepared")?,
                 );
             }
+        }
+        if let ModelSource::Party(owner) = source {
             if let Some(model) = model
                 && body_motion
             {
@@ -610,11 +616,9 @@ impl Resources<'_> {
             if cast.release.summon.is_some() {
                 return Ok(cast);
             }
-            cast.hide_primary_weapons = matches!(recipe,
-                Some(SpellRecipe::FixedPattern(p)) if p.hide_primary_weapons && cast.release.transition_ticks > 0);
         }
         if cast.release.transition_ticks > 0 && cast.release.summon.is_none() {
-            if body_motion || matches!(source, ModelSource::Party(_)) {
+            if scene_motion {
                 cast.release_pose = stored_cast_pose(
                     model.context("stored spell requires its caster model")?,
                     profile.casting,

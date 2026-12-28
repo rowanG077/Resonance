@@ -70,7 +70,7 @@ pub enum Execution {
         )]
         alternates: BTreeMap<u8, crate::battle_martial::Attack>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        weapon_model: Option<u8>,
+        weapon_model: Option<WeaponModel>,
     },
     Normal {
         track: Box<crate::battle_normal::Attack>,
@@ -86,6 +86,16 @@ pub enum Execution {
     },
     Martial(Martial),
     Spell(Spell),
+}
+
+/// Model slot that displays the equipped weapon in an effect bank.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WeaponModel {
+    Techniques(u8),
+    Skill(u8),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]

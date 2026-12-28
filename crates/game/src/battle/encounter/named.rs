@@ -625,9 +625,7 @@ impl Assets {
                 None => EncounterScene::capture(snapshot, &key, &diagnostics, cancelled)?,
             };
             // Model-slot tracks share the resident texture namespace.
-            if unison_keys.contains(&key)
-                && let Some(bank) = &mut scene.bank
-            {
+            if let Some(bank) = &mut scene.bank {
                 super::super::common::inherit_textures(bank, common_effects.as_deref());
             }
             scenes.insert(key, scene);
@@ -659,26 +657,11 @@ impl Assets {
             );
             actions.insert(key, captured.definition);
         }
-        let mut banks = BTreeMap::new();
-        let mut arte_scenes = BTreeMap::new();
-        for (id, key) in selected.scenes {
-            let scene = match banks.entry(key.clone()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(scenes[&key].map_bank(|bank| {
-                        let mut bank = bank
-                            .clone()
-                            .with_context(|| format!("arte scene {key} requires effect bank"))?;
-                        super::super::common::inherit_textures(
-                            &mut bank,
-                            common_effects.as_deref(),
-                        );
-                        Ok(bank)
-                    })?)
-                }
-            };
-            arte_scenes.insert(id, scene.clone());
-        }
+        let arte_scenes = selected
+            .scenes
+            .into_iter()
+            .map(|(id, key)| (id, scenes[&key].clone()))
+            .collect();
         scenes.retain(|key, _| unison_keys.contains(key));
         for bank in stage_effects.iter_mut().chain(enemy_effects.values_mut()) {
             super::super::common::inherit_textures(bank, common_effects.as_deref());

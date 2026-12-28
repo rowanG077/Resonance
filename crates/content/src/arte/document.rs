@@ -74,6 +74,17 @@ impl Entry {
             },
             self.action
         );
+        if let Execution::Technique {
+            weapon_model: Some(action::WeaponModel::Skill(_)),
+            ..
+        } = action.execution
+        {
+            ensure!(
+                self.skill.is_some(),
+                "weapon_model.skill in {} requires a skill scene on the arte",
+                self.action
+            );
+        }
         // Summon Heart has the capability but uses an ordinary fixed pattern.
         ensure!(
             self.rules.capabilities.summon || !is_spirit_summon(library, &action.execution)?,

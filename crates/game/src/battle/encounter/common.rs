@@ -733,6 +733,50 @@ mod tests {
         Ok((root, library))
     }
 
+    #[test]
+    fn skill_artwork_does_not_redirect_shared_weapon_models() -> Result<()> {
+        use resonance_content::{arte, library::Library};
+        use serde_json::json;
+
+        let (root, _) = library()?;
+        let key = arte::document::Key::new("battle/artes/test")?;
+        let scene = scenes::Key::new("battle/scenes/test")?;
+        let publish = |path: &str, value| -> Result<()> {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, serde_json::to_vec(&value)?)?;
+            Ok(())
+        };
+        publish(&scene.entry_path(), json!({"duration":1}))?;
+        publish(
+            &key.entry_path(),
+            json!({"action":key, "skill":scene, "rules":{}}),
+        )?;
+        for (binding, expected) in [
+            (json!({"techniques":0}), None),
+            (json!({"skill":0}), Some(0)),
+        ] {
+            publish(
+                "battle/artes/test/action.jsonc",
+                json!({"execution":{"kind":"technique", "weapon_model":binding,
+                    "track":{"duration":10,"recovery":2,"events":[]}}}),
+            )?;
+            let library = Library::open(root.path(), &[])?;
+            let catalogue = arte::Catalogue::from_library(&library)?;
+            let mut selected = assets::SelectedArtes::default();
+            selected.select(&library, &catalogue, &key)?;
+            assert_eq!(
+                selected.scenes[&resonance_battle::ArteScene::Skill(0)],
+                scene
+            );
+            assert_eq!(selected.weapon_models, BTreeSet::from([(expected, 0)]));
+        }
+        publish(&key.entry_path(), json!({"action":key, "rules":{}}))?;
+        let error = format!("{:#}", Library::open(root.path(), &[]).unwrap_err());
+        assert!(error.contains("weapon_model.skill"), "{error}");
+        Ok(())
+    }
+
     // `Diagnostics::preload` owns the tolerant/strict/cancelled policy and its
     // tests. These check only that each warmup is wired through it.
     #[test]
@@ -959,11 +1003,11 @@ mod tests {
                     && let Some(shared) = &warmed.bank
                 {
                     assert!(Arc::ptr_eq(&bank.choreography, &warmed.choreography));
-                    assert!(Arc::ptr_eq(&bank.bank, shared));
+                    assert!(Arc::ptr_eq(bank.bank.as_ref().unwrap(), shared));
                 }
                 assert_eq!(
-                    serde_json::to_value(fresh.arte_scenes[&id].bank.as_ref())?,
-                    serde_json::to_value(bank.bank.as_ref())?
+                    serde_json::to_value(fresh.arte_scenes[&id].bank.as_deref())?,
+                    serde_json::to_value(bank.bank.as_deref())?
                 );
             }
             for (path, bytes) in fresh.files.iter() {

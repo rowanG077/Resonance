@@ -238,8 +238,13 @@ The active profile supplies the sound, voice and effect when its
   cut-in art. Enemies can use this artwork with their own timelines.
   Replacing the party action leaves their artwork intact. To give a new
   arte its own artwork, copy the scene and change the new arte's `skill` key.
-- `weapon_model` assigns the equipped weapon to a model slot in the
-  effect bank. Crimson Devastation uses slot 14 in its skill scene.
+  A skill scene used only for a portrait or a temporary weapon can omit
+  `effects`.
+- `weapon_model` assigns the equipped weapon to a model slot in an
+  effect bank. Ray Thrust uses `"weapon_model": {"techniques": 0}` for
+  its shared projectile effects. Keep that binding if you add a skill
+  scene for a cut-in. Crimson Devastation uses `"weapon_model": {"skill": 14}`,
+  which requires a `skill` scene on the arte.
 - `unavailable` marks a menu entry without a playable track. Give it an
   execution and check `rules.capabilities.target`. If the target is
   `unavailable`, choose a valid target such as `enemy` for a sword attack.

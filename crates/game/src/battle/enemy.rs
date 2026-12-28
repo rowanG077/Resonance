@@ -1011,7 +1011,7 @@ impl super::encounter::resources::Resources<'_> {
         let scene = resonance_battle::ArteScene::Skill(self.arte_handle(skill)?);
         self.arte_scenes
             .get(&scene)
-            .map(|scene| scene.bank.clone())
+            .and_then(|scene| scene.bank.clone())
             .with_context(|| format!("missing enemy skill artwork for {skill}"))
     }
 
