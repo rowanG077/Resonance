@@ -65,6 +65,34 @@ impl AttackEvent {
         }
     }
 
+    fn has_pending_contact(&self, sequence: &crate::action::Sequence) -> bool {
+        match self {
+            Self::Contact { .. } | Self::ContinueContact { .. } => true,
+            Self::Projectile(definition) | Self::ProjectileAt { definition, .. } => {
+                definition.contact.is_some()
+            }
+            Self::ProjectileShot(shot) => shot.definition.contact.is_some(),
+            Self::ContactBurst { definition, .. } => {
+                sequence.contact_target == Some(sequence.target) && definition.contact.is_some()
+            }
+            Self::CycloneContact { definition, .. } => {
+                sequence
+                    .cyclone_target
+                    .is_some_and(|(target, _)| target == sequence.target)
+                    && definition.contact.is_some()
+            }
+            Self::HammerProjectile(hammer) => {
+                // Variant selection stays on the release tick.
+                hammer.fallback.contact.is_some()
+                    || hammer
+                        .variants
+                        .iter()
+                        .any(|variant| variant.projectile.contact.is_some())
+            }
+            _ => false,
+        }
+    }
+
     /// Events after a terminal landing keep their own times during the wait and settle.
     pub fn runs_during_landing(&self) -> bool {
         matches!(
@@ -934,14 +962,13 @@ impl Battle {
                 AttackRun::Active { next_event, .. } => next_event,
                 AttackRun::Settling { .. } => attack.events.len(),
             };
-            attack.events[next..].iter().any(|(_, event)| match event {
-                AttackEvent::Contact { .. } | AttackEvent::ContinueContact { .. } => true,
-                AttackEvent::Projectile(shot) => shot.contact.is_some(),
-                _ => false,
-            }) || sequence
-                .melee
-                .as_ref()
-                .is_some_and(|window| !window.struck.contains(&victim))
+            attack.events[next..]
+                .iter()
+                .any(|(_, event)| event.has_pending_contact(sequence))
+                || sequence
+                    .melee
+                    .as_ref()
+                    .is_some_and(|window| !window.struck.contains(&victim))
                 || self
                     .projectiles
                     .values()
@@ -2298,6 +2325,88 @@ mod tests {
             action: crate::ActionKey(0),
         }
         .into()
+    }
+
+    #[test]
+    fn mystic_combo_spans_the_gap_only_for_shots_with_contact() -> Result<()> {
+        use resonance_content::battle_martial::{ProjectileCondition, ProjectileVariant};
+
+        let shot = Arc::new(crate::tests::contact_projectile(false, false));
+        let appearance = crate::EffectAppearance {
+            resource: ResourceId(1),
+            member: 7,
+        };
+        for (pending, definition) in [(true, shot), (false, Arc::default())] {
+            for launch in [
+                AttackEvent::ContactBurst {
+                    definition: Arc::clone(&definition),
+                    appearance: None,
+                },
+                AttackEvent::CycloneContact {
+                    definition: Arc::clone(&definition),
+                    appearance,
+                    capture: None,
+                },
+                AttackEvent::ProjectileShot(Arc::new(ProjectileShot {
+                    definition: Arc::clone(&definition),
+                    offset: [0.; 3],
+                    heading_offset: 0.,
+                    scatter: None,
+                })),
+                AttackEvent::ProjectileAt {
+                    definition: Arc::clone(&definition),
+                    origin: AttackOrigin::ActorRoot,
+                    heading: None,
+                    height: Some(0.),
+                },
+                AttackEvent::HammerProjectile(Arc::new(HammerProjectile {
+                    fallback: Arc::clone(&definition),
+                    variants: vec![],
+                    ring: None,
+                })),
+                AttackEvent::HammerProjectile(Arc::new(HammerProjectile {
+                    fallback: Arc::default(),
+                    variants: vec![ProjectileVariant {
+                        when: ProjectileCondition::Luck {
+                            minimum_uses: 0,
+                            luck_divisor: NonZeroU16::MIN,
+                        },
+                        projectile: definition,
+                    }],
+                    ring: None,
+                })),
+            ] {
+                let needs_target = matches!(
+                    launch,
+                    AttackEvent::ContactBurst { .. } | AttackEvent::CycloneContact { .. }
+                );
+                let opening = AttackEvent::Contact {
+                    definition: landing_contact(),
+                    duration: 1,
+                };
+                let mut battle = movement_battle(vec![
+                    (0, AttackEvent::MarkCycloneTarget(appearance)),
+                    (0, opening),
+                    (30, launch),
+                ])?;
+                let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+                caps.family = Some(crate::ArteFamily::Finisher);
+                caps.requires_overlimit = true;
+                battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+                battle.actors[1].position[0] = 0.;
+                battle.actors[1].body.collider = Some(crate::Collider::sphere(1.));
+                let first = battle.step(movement_request())?;
+                assert_eq!(battle.actors[1].reaction.combo_hits, 1);
+                assert_eq!(battle.mystic_combo_pending(ActorId(1)), pending);
+                if needs_target {
+                    let sequence = battle.sequence_mut(&first.actions[0].0).unwrap();
+                    sequence.contact_target = None;
+                    sequence.cyclone_target = None;
+                    assert!(!battle.mystic_combo_pending(ActorId(1)));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
