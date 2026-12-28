@@ -18,13 +18,16 @@ use bevy::{
 pub(crate) struct FrameUploads;
 
 pub(crate) use uploads::{Uploads, install as install_uploads};
-/// Default plugins with the given device settings.
-pub fn render_plugins(render: bevy::render::RenderPlugin) -> bevy::app::PluginGroupBuilder {
-    default_plugins().set(render)
+/// Field captures keep Bevy's choice of backends on every platform.
+pub(crate) fn default_plugins() -> bevy::app::PluginGroupBuilder {
+    render_plugins(bevy::render::RenderPlugin {
+        render_creation: backend::default_settings().into(),
+        ..default()
+    })
 }
 
-/// Shared by interactive rendering and offscreen field captures.
-pub(crate) fn default_plugins() -> bevy::app::PluginGroupBuilder {
+/// Default plugins with the given device settings.
+pub fn render_plugins(render: bevy::render::RenderPlugin) -> bevy::app::PluginGroupBuilder {
     let mut pools = bevy::app::TaskPoolOptions::default();
     // Parallel queries and encoder finishing block the frame's own threads.
     pools.compute.on_thread_spawn = Some(std::sync::Arc::new(|| {
@@ -32,6 +35,7 @@ pub(crate) fn default_plugins() -> bevy::app::PluginGroupBuilder {
     }));
     DefaultPlugins
         .build()
+        .set(render)
         .set(bevy::app::TaskPoolPlugin {
             task_pool_options: pools,
         })
