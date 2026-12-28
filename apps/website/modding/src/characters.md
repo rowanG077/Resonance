@@ -279,9 +279,10 @@ finisher has already been used, the original attack runs. For example,
 Presea's stronger Beast finisher takes priority over her other one.
 
 For a martial arte with `family: "finisher"` and `requires_overlimit: true`,
-the target's current combo can span pauses between hits while the attack
-or its projectiles still have a hit pending. An Over Limit trigger on the
-profile alone does not extend the combo.
+the target's current combo can span pauses between hits. Projectiles and
+thrown weapons can keep the combo open during recovery if they can still
+hit that target. The hold ends when the action finishes or is interrupted.
+An Over Limit trigger on the profile alone does not extend the combo.
 
 When copying a profile, include each finisher's output, trigger arte,
 required-use artes and victory reward in the new character's learning

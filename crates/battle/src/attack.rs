@@ -933,6 +933,8 @@ impl Battle {
     /// Follow the attack clock, projectiles and thrown weapons, so interruption or
     /// the last contact releases the victim without waiting for the outro.
     pub(crate) fn mystic_combo_pending(&self, victim: crate::ActorId) -> bool {
+        use crate::action::Execution;
+
         let reaction = &self.actors[victim.index()].reaction;
         if reaction.combo_hits == 0 {
             return false;
@@ -951,16 +953,17 @@ impl Battle {
             if !caps.requires_overlimit || caps.family != Some(crate::ArteFamily::Finisher) {
                 return false;
             }
-            let crate::action::Execution::Attack(run) = sequence.execution else {
-                return false;
-            };
             let ActionExecution::Attack(attack) = &sequence.definition.execution else {
                 return false;
             };
-            let next = match run {
-                AttackRun::Starting => 0,
-                AttackRun::Active { next_event, .. } => next_event,
-                AttackRun::Settling { .. } => attack.events.len(),
+            let next = match sequence.execution {
+                Execution::Attack(AttackRun::Starting) => 0,
+                Execution::Attack(AttackRun::Active { next_event, .. }) => next_event,
+                // A final-tick launch can still hit while the actor recovers.
+                Execution::Attack(AttackRun::Settling { .. }) | Execution::Recovering { .. } => {
+                    attack.events.len()
+                }
+                _ => return false,
             };
             attack.events[next..]
                 .iter()
