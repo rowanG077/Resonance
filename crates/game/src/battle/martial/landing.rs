@@ -1,10 +1,9 @@
 //! Prepare aerial tracks and their transitions back to the ground.
-use super::{PreparedAttack, Sound, Technique};
+use super::{PreparedAttack, Sound, Technique, attack::entry_choice};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{AttackEvent, AttackPose, ModelDefinition};
 use resonance_content::battle_martial::{Attack, Landing, LandingKind};
-use std::sync::Arc;
 
 /// Only the final recovery pose moves to the settling deadline.
 fn take_recovery_pose(attack: &mut PreparedAttack) -> Result<AttackPose> {
@@ -108,14 +107,7 @@ impl Technique<'_> {
             Ok(action)
         };
         let variants = [prepare(timeline)?, prepare(self.alternate(airborne)?)?];
-        let mut entry = variants[0].clone();
-        entry.events = vec![(
-            0,
-            AttackEvent::ChooseAirborne(
-                variants.map(|attack| Arc::new(super::attack_definition(attack, tp_cost))),
-            ),
-        )];
-        Ok(entry)
+        Ok(entry_choice(variants, tp_cost, AttackEvent::ChooseAirborne))
     }
 }
 
