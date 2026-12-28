@@ -468,6 +468,7 @@ impl CastRun {
         {
             return None;
         }
+        let technique = battle.prepared.technique(owner, sequence.action)?;
         let slots = crate::PARTY_CAPACITY as i8;
         for distance in 1..=slots {
             let slot = (cursor + distance * step).rem_euclid(slots) as usize;
@@ -482,12 +483,8 @@ impl CastRun {
                 let eligible = matches!(
                     self.definition.release.policy,
                     crate::SpellPolicy::TransferRecovery { .. }
-                ) || battle.technique_target_eligible(owner, sequence.action, actor)
-                    || (recipient.is_petrified()
-                        && battle
-                            .prepared
-                            .technique(owner, sequence.action)
-                            .is_some_and(|row| row.capabilities.revives));
+                ) || battle.prepared_target_eligible(owner, technique, actor)
+                    || (recipient.is_petrified() && technique.capabilities.revives);
                 return Some(crate::CastTarget { actor, eligible });
             }
         }

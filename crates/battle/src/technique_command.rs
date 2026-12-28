@@ -331,6 +331,16 @@ impl Battle {
         let Some(row) = self.learned_technique(actor, action) else {
             return false;
         };
+        self.prepared_target_eligible(actor, &row, target)
+    }
+
+    /// An admitted cast can become a hidden finisher the actor hasn't learned.
+    pub(crate) fn prepared_target_eligible(
+        &self,
+        actor: ActorId,
+        row: &PreparedTechnique,
+        target: ActorId,
+    ) -> bool {
         let Some(owner) = self.actors.get(actor.index()) else {
             return false;
         };
@@ -348,7 +358,7 @@ impl Battle {
                 recipient.availability == crate::ActorAvailability::Dead
             } else {
                 recipient.available()
-                    || self.prepared.casting(action).is_some_and(|cast| {
+                    || self.prepared.casting(row.action).is_some_and(|cast| {
                         cast.release
                             .recovery
                             .iter()

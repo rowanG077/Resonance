@@ -151,6 +151,55 @@ fn support_cursor_rebinds_on_input_and_resolves_the_heal_at_impact() -> Result<(
 }
 
 #[test]
+fn hidden_cast_replacement_can_target_an_ally_without_becoming_a_command() -> Result<()> {
+    let caster = ActorId(3);
+    let ally = ActorId(0);
+    let mut prepared = support_cast()?;
+    let setup = &mut prepared.resources.actor_setup[caster.index()];
+    for row in &mut setup.techniques {
+        row.capabilities.spell = true;
+    }
+    setup.techniques[0].capabilities.family = Some(crate::ArteFamily::Finisher);
+    setup.cast_replacements.push(CastReplacement {
+        input: ALTERNATE,
+        output: CAST,
+        required_uses: vec![(TechniqueId(65), 50)],
+        trigger: CastReplacementTrigger::Chance { one_in: 1 },
+    });
+    let mut battle = prepared
+        .with_technique_learning_members(vec![crate::tests::counted_techniques(
+            caster,
+            &[65],
+            &[(65, 50), (66, 0)],
+        )])?
+        .finish()?;
+    assert!(!battle.queue_technique_target(caster, CAST, ally)?);
+    battle.step(
+        ActionRequest {
+            actor: caster,
+            action: ALTERNATE,
+            target: ActorId(1),
+        }
+        .into(),
+    )?;
+    let mut input = crate::ControlInput::neutral(caster);
+    input.cast_target_step = -1;
+    let frame = battle.step(input.into())?;
+    assert_eq!(
+        frame.actors[caster.index()].cast_target,
+        Some(crate::CastTarget {
+            actor: ally,
+            eligible: true,
+        })
+    );
+    crate::tests::step_idle(&mut battle, 10)?;
+    assert_eq!(battle.actor(ally)?.hp, 80);
+    assert_eq!(battle.actor(caster)?.hp, 50);
+    assert!(!battle.technique_target_eligible(caster, CAST, ally));
+    Ok(())
+}
+
+#[test]
 fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()> {
     let selected = ActorId(0);
     let fallen = ActorId(2);
