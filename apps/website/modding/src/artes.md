@@ -356,6 +356,10 @@ for ailments and temporary item boosts, or `cure_all` to remove blessings
 as well. The support spell format also handles inspection, enchantments
 and transferring TP to another character.
 
+A local spell needs at least one projectile, effect, benefit or sound.
+Keep each list in tick order, starting at zero or later and ending before
+`duration`. Events on the same tick keep their order within the list.
+
 Only effects aimed at the selected recipient can make a fallen or
 petrified actor selectable. For example, an ally spell can heal first
 and cure petrification later. A caster-only revival on an offensive

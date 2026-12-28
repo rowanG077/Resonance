@@ -466,20 +466,43 @@ impl Resource for Definition {
                 }
             }
             Execution::Spell(spell) => {
+                fn check(field: &str, last: u16, ticks: impl Iterator<Item = u16>) -> Result<()> {
+                    let mut previous = 0;
+                    for (i, tick) in ticks.enumerate() {
+                        ensure!(
+                            tick >= previous,
+                            "execution.{field}[{i}] precedes the previous event"
+                        );
+                        ensure!(tick <= last, "execution.{field}[{i}] exceeds tick {last}");
+                        previous = tick;
+                    }
+                    Ok(())
+                }
                 ensure!(
-                    spell.duration > 0
-                        && spell.cast_ticks <= i16::MAX as u16
-                        && spell.chant.windows(2).all(|p| p[0].0 <= p[1].0)
-                        && spell.chant.iter().all(|(at, _)| *at <= spell.cast_ticks)
-                        && spell
-                            .projectiles
-                            .iter()
-                            .all(|shot| shot.at < spell.duration)
-                        && spell.effects.iter().all(|(at, _)| *at < spell.duration)
-                        && spell.benefits.iter().all(|(at, _)| *at < spell.duration)
-                        && spell.sounds.iter().all(|(at, _)| *at < spell.duration),
+                    spell.duration > 0 && spell.cast_ticks <= i16::MAX as u16,
                     "invalid spell timeline"
                 );
+                ensure!(
+                    !spell.projectiles.is_empty()
+                        || !spell.effects.is_empty()
+                        || !spell.benefits.is_empty()
+                        || !spell.sounds.is_empty(),
+                    "execution requires a projectile, effect, benefit or sound at release"
+                );
+                let last = spell.duration - 1;
+                check(
+                    "chant",
+                    spell.cast_ticks,
+                    spell.chant.iter().map(|row| row.0),
+                )?;
+                check(
+                    "projectiles",
+                    last,
+                    spell.projectiles.iter().map(|shot| shot.at),
+                )?;
+                check("effects", last, spell.effects.iter().map(|row| row.0))?;
+                check("benefits", last, spell.benefits.iter().map(|row| row.0))?;
+                check("sounds", last, spell.sounds.iter().map(|row| row.0))?;
                 for (_, value) in &spell.chant {
                     pose(value)?;
                 }

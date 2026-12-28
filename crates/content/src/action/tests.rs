@@ -197,6 +197,36 @@ fn alternate_tracks_cannot_start_another_branch() {
     );
 }
 
+fn local_spell() -> serde_json::Value {
+    json!({"kind":"spell","cast_ticks":1,"recovery_ticks":2,"duration":5,
+        "origin":{"kind":"caster"},"benefits":[[1,{"kind":"hp","percent":5}]]})
+}
+
+#[test]
+fn local_spells_validate_release_order_before_battle() -> Result<()> {
+    let fixture = Fixture::new();
+    let mut spell = local_spell();
+    for (ticks, reason) in [
+        (vec![2, 1], "execution.benefits[1] precedes"),
+        (vec![5], "execution.benefits[0] exceeds"),
+        (vec![], "at release"),
+        (vec![0, 0, 4], ""),
+    ] {
+        spell["benefits"] = ticks
+            .into_iter()
+            .map(|tick| json!([tick,{"kind":"hp","percent":5}]))
+            .collect();
+        fixture.publish("base", ACTION, json!({"execution":spell}));
+        if reason.is_empty() {
+            fixture.open(&[])?;
+        } else {
+            let error = format!("{:#}", fixture.open(&[]).unwrap_err());
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn ordinary_artes_must_agree_with_their_final_action_kind() {
     let fixture = Fixture::new();
@@ -205,10 +235,7 @@ fn ordinary_artes_must_agree_with_their_final_action_kind() {
             true,
             json!({"kind":"technique", "track":{"duration":20,"recovery":1,"events":[]}}),
         ),
-        (
-            false,
-            json!({"kind":"spell","cast_ticks":1,"recovery_ticks":2,"duration":5,"origin":{"kind":"caster"}}),
-        ),
+        (false, local_spell()),
     ] {
         fixture.publish(
             "base",
@@ -245,8 +272,7 @@ fn consumers_check_the_final_action_kind() -> Result<()> {
     );
 
     let mut enemy = fixture.enemy("test")?;
-    let spell = json!({"execution":{"kind":"spell","cast_ticks":1,"recovery_ticks":2,
-        "duration":5,"origin":{"kind":"caster"}}});
+    let spell = json!({"execution":local_spell()});
     fixture.publish("mod", ACTION, spell);
     fixture.open(&["mod"])?;
     let cast = json!({"execution":{"kind":"cast","release":{"kind":"support","spell":{
