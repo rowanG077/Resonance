@@ -3,7 +3,7 @@ mod backend;
 mod transforms;
 pub(crate) use transforms::{SerialTransformPlugin, Stats as TransformStats};
 mod uploads;
-pub(super) use backend::{default_settings, plugin};
+pub(super) use backend::plugin;
 use bevy::{
     ecs::schedule::{ScheduleLabel, SingleThreadedExecutor},
     prelude::*,
@@ -18,6 +18,14 @@ use bevy::{
 pub(crate) struct FrameUploads;
 
 pub(crate) use uploads::{Uploads, install as install_uploads};
+/// Field captures keep Bevy's choice of backends on every platform.
+pub(crate) fn default_plugins() -> bevy::app::PluginGroupBuilder {
+    render_plugins(bevy::render::RenderPlugin {
+        render_creation: backend::default_settings().into(),
+        ..default()
+    })
+}
+
 /// Default plugins with the given device settings.
 pub fn render_plugins(render: bevy::render::RenderPlugin) -> bevy::app::PluginGroupBuilder {
     let mut pools = bevy::app::TaskPoolOptions::default();

@@ -59,7 +59,7 @@ fn resolve(
     }
 }
 
-pub(crate) fn default_settings() -> WgpuSettings {
+pub(super) fn default_settings() -> WgpuSettings {
     let mut settings = WgpuSettings::default();
     // Let Vulkan drivers reporting a zero conformance version (e.g. Borealis)
     // reach the same feature and limit checks as other drivers.
