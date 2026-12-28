@@ -1,4 +1,4 @@
-use crate::{ActionId, ActorId, Battle, Cue, SpellSlot};
+use crate::{ActionId, ActorId, Battle, Cue, SpellSlot, TechniqueTarget};
 use anyhow::{Context, Result};
 
 #[derive(Debug, Clone)]
@@ -8,12 +8,31 @@ pub struct SpellChargeDefinition {
 }
 
 impl Battle {
-    pub(crate) fn spell_target(&self, actor: ActorId, release: &crate::PreparedSpell) -> ActorId {
+    pub(crate) fn spell_target(&self, actor: ActorId, action: crate::ActionKey) -> ActorId {
         let runtime = &self.runtime[actor.index()];
-        if release.uses_support_target() {
-            runtime.support_target
+        match self.spell_aim(actor, action) {
+            TechniqueTarget::Ally => runtime.support_target,
+            TechniqueTarget::SelfTarget => actor,
+            TechniqueTarget::Enemy | TechniqueTarget::Unavailable => runtime.target,
+        }
+    }
+
+    pub(crate) fn spell_aim(&self, actor: ActorId, action: crate::ActionKey) -> TechniqueTarget {
+        // The arte owns the aim even when its release also heals the caster or party.
+        if let Some(arte) = self.prepared.technique(actor, action) {
+            return arte.capabilities.target;
+        }
+        // Direct casts such as enemy heals have no party technique binding.
+        if self.prepared.casting(action).is_some_and(|cast| {
+            cast.release.targeted_recovery(true).is_some()
+                || matches!(
+                    cast.release.policy,
+                    crate::SpellPolicy::TransferRecovery { .. }
+                )
+        }) {
+            TechniqueTarget::Ally
         } else {
-            runtime.target
+            TechniqueTarget::Enemy
         }
     }
 
@@ -123,7 +142,7 @@ impl Battle {
         };
         let release_pose = casting.release_pose;
         let release_voice = casting.release_voice;
-        let target = self.spell_target(actor, &release);
+        let target = self.spell_target(actor, action);
         let started = if let Some(summon) = &release.summon {
             slot == SpellSlot::Primary
                 && self.begin_summon_entry(summon.entry, release, actor, target, parent, cues)?
@@ -164,16 +183,6 @@ impl Battle {
         };
         if !started {
             return Ok(false);
-        }
-        if self.prepared.actor_setup[actor.index()]
-            .cast_replacements
-            .iter()
-            .any(|rule| {
-                rule.output == action
-                    && matches!(rule.trigger, crate::CastReplacementTrigger::SpendOverlimit)
-            })
-        {
-            self.end_overlimit(actor)?;
         }
         cues.push(Cue::Casting {
             source: parent,

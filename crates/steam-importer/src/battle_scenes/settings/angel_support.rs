@@ -135,9 +135,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             (
                 word(0x418c0f)?,
                 vec![
-                    RecoveryBenefit::Cleanse {
-                        remove_blessings: true,
-                    },
+                    RecoveryBenefit::CureAll,
                     RecoveryBenefit::ReviveByDistance(healing),
                 ],
                 0x418d98,

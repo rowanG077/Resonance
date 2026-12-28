@@ -120,7 +120,7 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
     assert_eq!(spell.origin, SpellOrigin::CasterRoot);
     assert_eq!(spell.sound, Some(Sound::Cue(43)));
     assert!(
-        matches!(spell.startup, Some((2, SpellStartup::DeferredEffect(effect))) if effect.member == 9)
+        matches!(spell.startup.as_slice(), [(2, SpellStartup::DeferredEffect(effect))] if effect.member == 9)
     );
     let [first, second, last] = spell.projectiles.as_slice() else {
         bail!("missing volley")

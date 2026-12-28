@@ -304,11 +304,11 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
     for id in [Sharpness, Barrier] {
         assert!(matches!(
             spells.support_spells[&id.raw()].benefit,
-            SupportBenefit::Stat {
+            SupportBenefit::Recovery(RecoveryBenefit::Stat {
                 percent: 10,
                 duration: Some(1800),
                 ..
-            }
+            })
         ));
     }
     let benefit = |id| -> Result<_> {

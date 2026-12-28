@@ -580,9 +580,8 @@ fn condition_benefit_needed(
     benefit.accepts(actor)
         && match (category, benefit) {
             (Some(category), SpellBenefit::Cure(cure)) => {
-                (cure == category || cure == Cure::All)
-                    && actor.conditions.needs_cure(category)
-                    && actor.conditions.needs_cure(cure)
+                let base = actor.conditions.base();
+                cure.eligible_base(base.intersection(category.eligible_conditions()))
             }
             (None, SpellBenefit::Stat { condition, .. }) => {
                 !actor.conditions.rejects(condition)

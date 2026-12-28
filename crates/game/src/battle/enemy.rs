@@ -263,8 +263,9 @@ impl super::encounter::resources::Resources<'_> {
                 self.spell(self.arte_handle(key)?, release)
             }
             resonance_content::action::Execution::Spell(spell) => {
+                let aim = self.catalogue.definition(key)?.capabilities.target;
                 self.with_authored(&ModelSource::Enemy(enemy), action, None, |context| {
-                    context.release(spell)
+                    context.release(spell, Some(aim))
                 })
             }
             _ => anyhow::bail!("referenced enemy action is not a spell"),

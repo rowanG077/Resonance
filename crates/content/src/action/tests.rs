@@ -250,7 +250,7 @@ fn consumers_check_the_final_action_kind() -> Result<()> {
     fixture.publish("mod", ACTION, spell);
     fixture.open(&["mod"])?;
     let cast = json!({"execution":{"kind":"cast","release":{"kind":"support","spell":{
-        "duration":10,"at":2,"effect":1,"benefit":{"kind":"hp","percent":5}
+        "duration":10,"at":2,"effect":{"bank":"techniques","member":1},"benefit":{"kind":"hp","percent":5}
     }}}});
     fixture.publish("mod", ACTION, cast);
     let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());

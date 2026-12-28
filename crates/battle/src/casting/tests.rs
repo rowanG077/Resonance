@@ -1498,6 +1498,89 @@ fn trained_cast_replacement_releases_once_and_pays_for_the_selected_spell() -> a
 }
 
 #[test]
+fn ineligible_cast_finisher_skips_the_chance_roll() -> Result<()> {
+    let mut prepared = delay::controlled_prepared(Control::Manual, 1, CASTER_TP);
+    let setup = &mut prepared.resources.actor_setup[0];
+    let output = &mut setup.techniques[1].capabilities;
+    output.family = Some(crate::ArteFamily::Finisher);
+    output.requires_overlimit = true;
+    output.hp_below_percent = Some(50);
+    setup.cast_replacements.push(CastReplacement {
+        input: CAST,
+        output: ALTERNATE,
+        required_uses: vec![(TechniqueId(66), 50)],
+        trigger: CastReplacementTrigger::Chance { one_in: 1 },
+    });
+    let mut battle = prepared
+        .with_technique_learning_members(vec![crate::tests::counted_techniques(
+            ActorId(0),
+            &[66],
+            &[(65, 0), (66, 50)],
+        )])?
+        .finish()?;
+    let (_, mut sequence) = battle.allocate_sequence(CAST, ActorId(0), ActorId(1))?;
+    let random = battle.random_state();
+    battle.actors[0].hp = 49;
+    assert!(battle.replace_cast(&mut sequence).is_none());
+    battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
+    battle.actors[0].hp = 50;
+    assert!(battle.replace_cast(&mut sequence).is_none());
+    assert_eq!(sequence.action, CAST);
+    assert_eq!(battle.random_state(), random);
+    battle.actors[0].hp = 49;
+    assert!(battle.replace_cast(&mut sequence).is_some());
+    assert_eq!(sequence.action, ALTERNATE);
+    Ok(())
+}
+
+#[test]
+fn shared_finisher_spends_overlimit_only_for_the_selected_rule() -> Result<()> {
+    for (command, uses, remains_active) in
+        [(CAST, 50, true), (CAST, 49, false), (ALTERNATE, 50, true)]
+    {
+        let mut prepared = delay::controlled_prepared(Control::Manual, 1, CASTER_TP);
+        prepared.actors[0].overlimit = crate::OverLimit::active(1000)?;
+        let setup = &mut prepared.resources.actor_setup[0];
+        setup.techniques[1].capabilities.family = Some(crate::ArteFamily::Finisher);
+        // Both rules choose the same learned spell. At 50 uses the chance rule wins.
+        for (minimum, trigger) in [
+            (50, CastReplacementTrigger::Chance { one_in: 1 }),
+            (49, CastReplacementTrigger::SpendOverlimit),
+        ] {
+            setup.cast_replacements.push(CastReplacement {
+                input: CAST,
+                output: ALTERNATE,
+                required_uses: vec![(TechniqueId(66), minimum)],
+                trigger,
+            });
+        }
+        let mut battle = prepared
+            .with_technique_learning_members(vec![crate::tests::counted_techniques(
+                ActorId(0),
+                &[65, 66],
+                &[(65, 0), (66, uses)],
+            )])?
+            .finish()?;
+        let mut input = request();
+        input.actions[0].action = command;
+        battle.step(input)?;
+        battle.step(BattleInput::default())?;
+        assert!(battle.actors[0].overlimit.is_active());
+        let frame = battle.step(BattleInput::default())?;
+        assert!(frame.cues.iter().any(|cue| matches!(
+            cue,
+            Cue::Casting {
+                action: ALTERNATE,
+                phase: CastPhase::Released,
+                ..
+            }
+        )));
+        assert_eq!(battle.actors[0].overlimit.is_active(), remains_active);
+    }
+    Ok(())
+}
+
+#[test]
 fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> anyhow::Result<()> {
     const INDIGNATION: u16 = 80;
     const REPLACEMENT: u16 = 248;

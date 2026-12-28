@@ -20,7 +20,7 @@ pub fn prepare(
     }
     if let Some(startup) = rule.startup {
         let appearance = resources.effect_member(bank, startup.member)?;
-        spell.startup = Some((
+        spell.startup.push((
             startup.tick,
             if startup.deferred {
                 SpellStartup::DeferredEffect(appearance)

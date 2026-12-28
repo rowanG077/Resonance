@@ -10,6 +10,84 @@ use resonance_content::battle_scene::{RecipientEffect, Recovery, RecoveryBenefit
 
 const INITIALIZATION: u16 = stored_spells::TRANSITION_TICKS + 1;
 
+/// Scenes specify each pulse's recipients. Single-target spells follow the arte's aim.
+pub(super) fn recipient(aim: resonance_content::arte::TechniqueTarget) -> RecoveryTargets {
+    use resonance_content::arte::TechniqueTarget;
+    match aim {
+        TechniqueTarget::SelfTarget => RecoveryTargets::Caster,
+        TechniqueTarget::Enemy => RecoveryTargets::OpponentTarget,
+        TechniqueTarget::Ally | TechniqueTarget::Unavailable => RecoveryTargets::Target,
+    }
+}
+
+/// All release formats share the same benefit semantics.
+pub(super) fn benefit(source: RecoveryBenefit) -> SpellBenefit {
+    match source {
+        RecoveryBenefit::Tp { amount } => SpellBenefit::Tp(amount),
+        RecoveryBenefit::Haste { percent, updates } => SpellBenefit::Haste { percent, updates },
+        RecoveryBenefit::CureAll => SpellBenefit::Cure(Cure::All),
+        RecoveryBenefit::HpByDistance {
+            percent,
+            distance_step,
+            penalty_per_step,
+            maximum_penalty,
+        } => SpellBenefit::HpByDistance {
+            percent,
+            distance_step,
+            penalty_per_step,
+            maximum_penalty,
+        },
+        RecoveryBenefit::Hp {
+            percent,
+            lucky: true,
+        } => SpellBenefit::Hp(percent),
+        RecoveryBenefit::Hp {
+            percent,
+            lucky: false,
+        } => SpellBenefit::HpWithoutLuck(percent),
+        RecoveryBenefit::Revive { fallen_hp } => SpellBenefit::Revive { fallen_hp },
+        RecoveryBenefit::Resurrect { percent } => SpellBenefit::Resurrect(percent),
+        RecoveryBenefit::PhysicalBoost { percent, duration } => {
+            SpellBenefit::Buff(Buff::PhysicalBoost { percent, duration })
+        }
+        RecoveryBenefit::ReviveByDistance(healing) => SpellBenefit::ReviveByDistance(healing),
+        RecoveryBenefit::Cure { magical } => SpellBenefit::Cure(if magical {
+            Cure::AntiMagic
+        } else {
+            Cure::Physical
+        }),
+        RecoveryBenefit::Barrier { magical, duration } => {
+            let duration = Some(duration);
+            SpellBenefit::Buff(if magical {
+                Buff::MagicalBarrier { duration }
+            } else {
+                Buff::PhysicalBarrier { duration }
+            })
+        }
+        RecoveryBenefit::Stat {
+            condition,
+            percent,
+            duration,
+        } => SpellBenefit::Stat {
+            condition,
+            percent,
+            duration,
+        },
+        RecoveryBenefit::DefenseDown {
+            amount,
+            chance,
+            duration,
+            tint,
+        } => SpellBenefit::DefenseDown {
+            amount,
+            chance,
+            duration,
+            tint,
+        },
+        RecoveryBenefit::Cleanse => SpellBenefit::Cure(Cure::Ailments),
+    }
+}
+
 pub(super) fn origin(rule: &Recovery) -> SpellOrigin {
     match rule.origin {
         RecoveryOrigin::Center => SpellOrigin::SceneFixed { position: [0.; 3] },
@@ -20,6 +98,24 @@ pub(super) fn origin(rule: &Recovery) -> SpellOrigin {
             SpellOrigin::SceneGround { toward_caster: 0. }
         }
         RecoveryOrigin::RecipientCenter => SpellOrigin::SceneTarget { minimum_height: 0. },
+    }
+}
+
+impl ActionResources {
+    pub(super) fn recipient_effect(
+        &mut self,
+        effect: RecipientEffect,
+        techniques: &EffectResource,
+        common: &EffectResource,
+        scene: Option<&EffectResource>,
+    ) -> Result<resonance_battle::EffectAppearance> {
+        match effect {
+            RecipientEffect::Scene { member } => {
+                self.effect_member(scene.context("missing scene for recipient effect")?, member)
+            }
+            RecipientEffect::Techniques { member } => self.effect_member(techniques, member),
+            RecipientEffect::Common { member } => self.effect_member(common, member),
+        }
     }
 }
 
@@ -57,7 +153,7 @@ pub(super) fn attach(
                     .context("invalid ring member")?,
             )
         };
-        spell.startup = Some((
+        spell.startup.push((
             INITIALIZATION,
             SpellStartup::AllyRing {
                 effects: [member(0)?, member(1)?, member(2)?, member(3)?],
@@ -68,75 +164,9 @@ pub(super) fn attach(
     }
     let effect = rule
         .recipient
-        .map(|source| {
-            let (source, member) = match source {
-                RecipientEffect::Scene { member } => (bank, member),
-                RecipientEffect::Techniques { member } => (techniques, member),
-                RecipientEffect::Common { member } => (common, member),
-            };
-            resources.effect_member(source, member)
-        })
+        .map(|source| resources.recipient_effect(source, techniques, common, Some(bank)))
         .transpose()?;
-    let benefits: Vec<_> = rule
-        .benefits
-        .iter()
-        .map(|&benefit| match benefit {
-            RecoveryBenefit::Hp {
-                percent,
-                lucky: true,
-            } => SpellBenefit::Hp(percent),
-            RecoveryBenefit::Hp {
-                percent,
-                lucky: false,
-            } => SpellBenefit::HpWithoutLuck(percent),
-            RecoveryBenefit::Revive { fallen_hp } => SpellBenefit::Revive { fallen_hp },
-            RecoveryBenefit::Resurrect { percent } => SpellBenefit::Resurrect(percent),
-            RecoveryBenefit::PhysicalBoost { percent, duration } => {
-                SpellBenefit::Buff(Buff::PhysicalBoost { percent, duration })
-            }
-            RecoveryBenefit::ReviveByDistance(healing) => SpellBenefit::ReviveByDistance(healing),
-            RecoveryBenefit::Cure { magical } => SpellBenefit::Cure(if magical {
-                Cure::AntiMagic
-            } else {
-                Cure::Physical
-            }),
-            RecoveryBenefit::Barrier { magical, duration } => {
-                let duration = Some(duration);
-                SpellBenefit::Buff(if magical {
-                    Buff::MagicalBarrier { duration }
-                } else {
-                    Buff::PhysicalBarrier { duration }
-                })
-            }
-            RecoveryBenefit::Stat {
-                condition,
-                percent,
-                duration,
-            } => SpellBenefit::Stat {
-                condition,
-                percent,
-                duration,
-            },
-            RecoveryBenefit::DefenseDown {
-                amount,
-                chance,
-                duration,
-                tint,
-            } => SpellBenefit::DefenseDown {
-                amount,
-                chance,
-                duration,
-                tint,
-            },
-            RecoveryBenefit::Cleanse { remove_blessings } => {
-                SpellBenefit::Cure(if remove_blessings {
-                    Cure::All
-                } else {
-                    Cure::Ailments
-                })
-            }
-        })
-        .collect();
+    let benefits: Vec<_> = rule.benefits.iter().copied().map(benefit).collect();
     let first = spell.recovery.len();
     for &tick in &rule.ticks {
         let at = INITIALIZATION
@@ -166,13 +196,30 @@ mod tests {
     const SCENE: u16 = 279;
 
     #[test]
-    fn caster_cost_uses_the_earliest_tick_without_adding_a_recipient() -> Result<()> {
+    fn shared_and_local_benefits_follow_the_arte_target() -> Result<()> {
+        use resonance_content::{arte::TechniqueTarget as Aim, battle_projectile::SupportBenefit};
+        let json =
+            serde_json::json!({"kind":"defense_down","amount":-20,"chance":100,"tint":[1,2,3]});
+        let local: RecoveryBenefit = serde_json::from_value(json.clone())?;
+        let SupportBenefit::Recovery(shared) = serde_json::from_value(json)? else {
+            panic!("expected a recovery benefit");
+        };
+        assert_eq!(shared, local);
+        assert_eq!(recipient(Aim::Enemy), RecoveryTargets::OpponentTarget);
+        assert_eq!(recipient(Aim::SelfTarget), RecoveryTargets::Caster);
+        assert_eq!(recipient(Aim::Ally), RecoveryTargets::Target);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_keeps_pattern_startup_and_charges_the_caster_on_first_pulse() -> Result<()> {
         let rule: Recovery = serde_json::from_value(serde_json::json!({
             "ticks": [8, 2],
             "duration": 3,
             "origin": "recipient_center",
             "targets": { "kind": "scene_target" },
             "benefits": [{ "kind": "resurrect", "percent": 30 }],
+            "ring": { "first_member": 2, "first_heading": 0, "heading_step": 90 },
             "defeat_caster": true
         }))?;
         let bank = EffectResource {
@@ -182,14 +229,19 @@ mod tests {
             models: Default::default(),
         };
         let mut spell = PreparedSpell::new(origin(&rule), INITIALIZATION + 12);
-        attach(
-            &mut spell,
-            &rule,
-            &bank,
-            &bank,
-            &bank,
-            &mut ActionResources::default(),
-        )?;
+        let mut resources = ActionResources::default();
+        let emitter = resources.effect_member(&bank, 1)?;
+        spell
+            .startup
+            .push((INITIALIZATION, SpellStartup::Effect(emitter)));
+        attach(&mut spell, &rule, &bank, &bank, &bank, &mut resources)?;
+        assert!(matches!(
+            spell.startup.as_slice(),
+            [
+                (INITIALIZATION, SpellStartup::Effect(_)),
+                (INITIALIZATION, SpellStartup::AllyRing { .. })
+            ]
+        ));
         assert_eq!(spell.defeat_caster_at, Some(INITIALIZATION + 2));
         assert_eq!(spell.recovery.len(), 2);
         for (pulse, tick) in spell.recovery.iter().zip([2, 8]) {

@@ -254,9 +254,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
                     percent: byte(0x5c9)?,
                     lucky: true,
                 },
-                RecoveryBenefit::Cleanse {
-                    remove_blessings: false,
-                },
+                RecoveryBenefit::Cleanse,
                 boost(0x6b2)?,
                 boost(0x6c8)?,
                 boost(0x6de)?,

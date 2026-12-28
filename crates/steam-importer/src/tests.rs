@@ -841,7 +841,15 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                 let index = match *release {
                     Release::Scene { .. } => 1,
                     Release::Resident { .. } => 2,
-                    Release::Support { .. } => 3,
+                    Release::Support { spell } => {
+                        use resonance_content::battle_scene::RecipientEffect;
+                        if id == 142 {
+                            assert_eq!(spell.effect, RecipientEffect::Common { member: 42 });
+                        } else {
+                            assert!(matches!(spell.effect, RecipientEffect::Techniques { .. }));
+                        }
+                        3
+                    }
                 };
                 counts[index] += 1;
                 assert_eq!(focused.contains(&id), index >= 2);

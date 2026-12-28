@@ -34,7 +34,8 @@ pub struct PreparedSpell {
     pub camera: Option<SpellCamera>,
     /// Retain the spell slot until this tick, including artwork after its last hit.
     pub duration: u16,
-    pub startup: Option<(u16, SpellStartup)>,
+    /// Emitters and recovery rings scheduled for the same tick run in insertion order.
+    pub startup: Vec<(u16, SpellStartup)>,
     pub sound: Option<Sound>,
     pub contact_sound: Option<(Sound, u8)>,
 }
@@ -570,19 +571,30 @@ impl PreparedSpell {
             stage_tint: None,
             camera: None,
             duration,
-            startup: None,
+            startup: vec![],
             sound: None,
             contact_sound: None,
         }
     }
 
-    pub(crate) fn uses_support_target(&self) -> bool {
+    pub(crate) fn provides_support(&self) -> bool {
         self.recovery.iter().any(|pulse| {
             !matches!(
                 pulse.targets,
                 RecoveryTargets::OpponentTarget | RecoveryTargets::LivingOpponents
             )
         }) || matches!(self.policy, SpellPolicy::TransferRecovery { .. })
+    }
+
+    /// Only a pulse tied to the selected actor can change the scene's fallback target.
+    pub(crate) fn targeted_recovery(&self, allied: bool) -> Option<&SpellRecovery> {
+        self.recovery.iter().find(|pulse| match pulse.targets {
+            RecoveryTargets::Target
+            | RecoveryTargets::SceneTarget
+            | RecoveryTargets::Area { .. } => allied,
+            RecoveryTargets::OpponentTarget => !allied,
+            _ => false,
+        })
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -688,7 +700,7 @@ impl PreparedSpell {
                     && self.effect_paths.is_empty()
                     && self.recovery.is_empty()
                     && self.transition_ticks == 0
-                    && self.startup.is_none(),
+                    && self.startup.is_empty(),
                 "summon duplicates ordinary spell release"
             );
             summon.validate(self.duration)?;
@@ -699,7 +711,7 @@ impl PreparedSpell {
                 || !self.effects.is_empty()
                 || !self.effect_paths.is_empty()
                 || !self.sounds.is_empty()
-                || self.startup.is_some()
+                || !self.startup.is_empty()
                 || self.summon.is_some()
                 || matches!(self.policy, SpellPolicy::TransferRecovery { .. }))
                 && self
@@ -748,14 +760,14 @@ impl PreparedSpell {
                         && (self.transition_ticks > 0 || self.summon.is_some())
                         && self.transition_ticks < self.duration
                 })
-                && self.startup.is_none_or(|(at, _)| at <= self.duration)
+                && self.startup.iter().all(|(at, _)| *at <= self.duration)
                 && (!self.origin.waits_for_target()
                     || (self
                         .projectiles
                         .first()
                         .is_none_or(|projectile| projectile.at > 0)
                         && self.effects.first().is_none_or(|effect| effect.at > 0)
-                        && self.startup.is_none_or(|(at, _)| at > 0)
+                        && self.startup.iter().all(|(at, _)| *at > 0)
                         && self.recovery.first().is_none_or(|pulse| pulse.at > 0))),
             "empty or invalid spell schedule"
         );
@@ -768,19 +780,18 @@ impl PreparedSpell {
                 "invalid stored scene camera duration"
             );
         }
-        if let Some((
-            _,
-            SpellStartup::AllyRing {
+        for (_, startup) in &self.startup {
+            if let SpellStartup::AllyRing {
                 first_heading,
                 heading_step,
                 ..
-            },
-        )) = self.startup
-        {
-            ensure!(
-                first_heading.is_finite() && heading_step.is_finite(),
-                "invalid spell ring heading"
-            );
+            } = startup
+            {
+                ensure!(
+                    first_heading.is_finite() && heading_step.is_finite(),
+                    "invalid spell ring heading"
+                );
+            }
         }
         if self.origin.waits_for_scene() {
             ensure!(
@@ -793,7 +804,8 @@ impl PreparedSpell {
                         .is_none_or(|effect| effect.at > self.transition_ticks)
                     && self
                         .startup
-                        .is_none_or(|(at, _)| at > self.transition_ticks)
+                        .iter()
+                        .all(|(at, _)| *at > self.transition_ticks)
                     && self
                         .recovery
                         .first()
@@ -1130,10 +1142,13 @@ impl Volley {
             origin
         } else {
             let target = &battle.actors[self.target.index()];
+            let recovery = self
+                .definition
+                .targeted_recovery(target.side == battle.actors[self.actor.index()].side);
             let available = |actor: &crate::Actor| match self.definition.policy {
                 // Charge follows its selected ally and checks eligibility on arrival.
                 SpellPolicy::TransferRecovery { .. } => true,
-                _ => self.definition.recovery.first().map_or_else(
+                _ => recovery.map_or_else(
                     || actor.available(),
                     |pulse| match (pulse.targets, pulse.benefits.as_slice()) {
                         // A cure seeks an afflicted ally. Healing areas remain centered
@@ -1394,9 +1409,10 @@ impl Volley {
                 camera.request_scene(request);
             }
         }
-        if let Some((at, startup)) = self.definition.startup
-            && self.age == u32::from(at)
-        {
+        for &(at, startup) in &self.definition.startup {
+            if self.age != u32::from(at) {
+                continue;
+            }
             let actor = &battle.actors[self.actor.index()];
             let request = crate::EffectRequest {
                 owner: self.actor,
@@ -2568,7 +2584,7 @@ mod advanced_tests {
             flash: None,
         }];
         definition.validate().unwrap();
-        assert!(!definition.uses_support_target());
+        assert!(!definition.provides_support());
         let mut cues = Vec::new();
         volley.step(&mut battle, ActionId(400), &mut cues).unwrap();
         assert!(battle.enemy_scanned(ActorId(2)).unwrap());
@@ -2602,7 +2618,7 @@ mod advanced_tests {
             flash: None,
         }];
         definition.validate().unwrap();
-        assert!(!definition.uses_support_target());
+        assert!(!definition.provides_support());
         volley
             .step(&mut battle, ActionId(400), &mut Vec::new())
             .unwrap();

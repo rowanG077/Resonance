@@ -327,6 +327,17 @@ deadline extends it by `entry_recovery` past that arte's end. An earlier
 finish leaves the deadline alone. `prelude.duration` times the joint pose
 and `combination_recovery` adds time after the combination.
 
+## Share benefits across spell types
+
+A local spell's timed `benefits`, a scene's `recovery.benefits`, and an
+ordinary support spell's `benefit` use the same operations. For example,
+append `{"kind":"haste","percent":20,"updates":180}` to Fairy Circle's
+benefits or give a local spell `{"kind":"tp","amount":10}` at its
+release tick. An `hp` benefit defaults to `lucky: true`. Use `cleanse`
+for ailments and temporary item boosts, or `cure_all` to remove blessings
+as well. The support spell format also handles inspection, enchantments
+and transferring TP to another character.
+
 ## Compare Haste
 
 Raine learns Haste on a qualifying level-up from level 12. Find its
@@ -363,12 +374,19 @@ Follow `action` from the arte to the spell's `action.jsonc`. A `cast`
 uses the caster's gestures and chant. Set `rules.capabilities.spell` to
 true for a cast and false for a physical action. To share the release between two
 artes, set both `action` keys to the same value. Each arte keeps its own
-targeting rules and TP cost. The release has three forms.
+targeting rules and TP cost. Set `rules.capabilities.target` for the
+primary aim. Healing the caster during an enemy attack leaves the aim
+on the enemy. A local `spell` supplies its own `cast_ticks`,
+`recovery_ticks` and `fixed_timing`. A `cast` uses the character profile
+and arte timing settings. Its release has three forms.
 
 - `support` describes a benefit and when to apply it. Edit
   `execution.release.spell` on `battle/artes/first-aid-raine` to change
   Raine's battle heal. Kratos and Zelos share a separate First Aid
-  action. Field healing uses each arte's `menu.field_use`.
+  action. Its `effect` selects a bank and a member, for example
+  `{"bank":"techniques","member":20}`. Use `common` for shared effects
+  such as Purgatory Seal's. Changing the benefit keeps that artwork.
+  Field healing uses each arte's `menu.field_use`.
 - `resident` schedules contacts and effects using shared projectiles.
   See the Fire Ball example below.
 - `scene` points to stored choreography by key. Multiple casts can

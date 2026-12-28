@@ -457,7 +457,6 @@ fn rules(
             fixed_timing: flags & 0x60000020 != 0,
             // Finishers cannot use the shorter incantation.
             fallback_when_idle: flags & 0xa0 == 0x80,
-            support_target: row[0x16] != 0,
             effects: if flags & 0x01000000 != 0 {
                 CastingEffects::Angel
             } else if flags & 0x00400000 != 0 {

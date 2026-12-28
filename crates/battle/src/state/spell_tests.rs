@@ -386,7 +386,7 @@ fn stored_origins_capture_position_and_heading_before_later_placements() {
             definition.origin = origin;
             definition.transition_ticks = transition_ticks;
             definition.duration = transition_ticks + 4;
-            definition.startup = Some((
+            definition.startup.push((
                 transition_ticks + 1,
                 SpellStartup::Effect(EffectAppearance {
                     resource: ResourceId(2),
@@ -503,6 +503,9 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
         };
         release.validate().unwrap();
         prepared.resources.actions.entries[0] = casting_action(1, 8, Arc::new(release));
+        prepared.resources.actor_setup[0].techniques[0]
+            .capabilities
+            .target = crate::TechniqueTarget::Ally;
         let mut battle = prepared.finish().unwrap();
         let tp = battle.actors[0].tp;
         let enemy_hp = battle.actors[1].hp;
@@ -811,7 +814,7 @@ fn following_spell_keeps_its_visual_target_and_samples_each_pulse_center() {
         crate::SpellProjectile::new(4, Arc::clone(&definition.projectiles[0].definition)),
         crate::SpellProjectile::new(6, Arc::clone(&definition.projectiles[0].definition)),
     ];
-    definition.startup = Some((
+    definition.startup.push((
         3,
         crate::SpellStartup::Effect(crate::EffectAppearance {
             resource: ResourceId(2),
@@ -890,7 +893,7 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
     };
     definition.projectiles.truncate(1);
     definition.projectiles[0].at = 4;
-    definition.startup = Some((
+    definition.startup.push((
         2,
         crate::SpellStartup::DeferredEffect(crate::EffectAppearance {
             resource: ResourceId(1),
@@ -1162,14 +1165,17 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
             effect: Some((effect(6), Default::default())),
         }],
         transition_ticks: 60,
-        startup: Some((
-            61,
-            crate::SpellStartup::AllyRing {
-                effects: [effect(2), effect(3), effect(4), effect(5)],
-                first_heading: 15.,
-                heading_step: 90.,
-            },
-        )),
+        startup: vec![
+            (61, crate::SpellStartup::Effect(effect(1))),
+            (
+                61,
+                crate::SpellStartup::AllyRing {
+                    effects: [effect(2), effect(3), effect(4), effect(5)],
+                    first_heading: 15.,
+                    heading_step: 90.,
+                },
+            ),
+        ],
         ..crate::PreparedSpell::new(crate::SpellOrigin::Caster, 313)
     };
     definition.validate().unwrap();
@@ -1194,7 +1200,8 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
             })
             .collect();
         if elapsed == 61 {
-            assert_eq!(effects.len(), 3);
+            assert_eq!(effects.len(), 4);
+            assert_eq!(effects[0].appearance, effect(1));
             assert_eq!(
                 frame
                     .cues
@@ -1203,7 +1210,7 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
                     .count(),
                 3
             );
-            for (slot, request) in effects.into_iter().enumerate() {
+            for (slot, request) in effects[1..].iter().enumerate() {
                 assert_eq!(request.appearance, effect(2 + slot as u16));
                 assert_eq!(request.origin, [0.; 3]);
                 assert_eq!(request.heading, 105. + slot as f32 * 90.);

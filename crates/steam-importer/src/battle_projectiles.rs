@@ -331,15 +331,17 @@ pub(crate) fn stat(image: &pe::Image, at: u32) -> Result<(Condition, u8, Option<
 
 fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Result<SupportSpell> {
     use SupportSpellId::*;
-    use resonance_content::battle_scene::RecoveryEffectPlacement::*;
+    use resonance_content::battle_scene::{
+        RecipientEffect, RecoveryBenefit, RecoveryEffectPlacement::*,
+    };
     let value = |address| word(image.slice(address, 4)?, 0);
     let boost = |at| -> Result<_> {
         let (condition, percent, duration) = stat(image, at)?;
-        Ok(SupportBenefit::Stat {
+        Ok(SupportBenefit::Recovery(RecoveryBenefit::Stat {
             condition,
             percent,
             duration,
-        })
+        }))
     };
     let healing = |base| -> Result<_> {
         // The callbacks subtract full distance steps from the base, then
@@ -352,14 +354,14 @@ fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Re
                 .checked_mul(penalty_per_step)
                 .context("invalid healing percentage")
         };
-        Ok(SupportBenefit::HpByDistance {
+        Ok(SupportBenefit::Recovery(RecoveryBenefit::HpByDistance {
             percent: percent(value(base)?)?,
             distance_step: step,
             penalty_per_step,
             maximum_penalty: percent(u32::from(
                 cap.checked_div(step).context("empty distance step")?,
             ))?,
-        })
+        }))
     };
     // Delayed recovery runs on the callback visit, one tick after release age zero.
     let pulse = |address| -> Result<u16> { Ok(u16::from(image.byte(address)?) + 1) };
@@ -380,9 +382,10 @@ fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Re
             (
                 init + 0x64,
                 Some(init + 0xbf),
-                SupportBenefit::Hp {
+                SupportBenefit::Recovery(RecoveryBenefit::Hp {
+                    lucky: true,
                     percent: image.byte(init + 0x82)?,
-                },
+                }),
             )
         }
         Inspect => {
@@ -407,9 +410,9 @@ fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Re
             (
                 cure - 0x24,
                 Some(cure + 9),
-                SupportBenefit::Cure {
+                SupportBenefit::Recovery(RecoveryBenefit::Cure {
                     magical: image.byte(cure - 3)? != 0,
-                },
+                }),
             )
         }
         Sharpness => (0x414b72, Some(0x414c82), boost(0x414ba3)?),
@@ -431,9 +434,9 @@ fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Re
             (
                 0x41e7e9,
                 Some(0x41e80d),
-                SupportBenefit::Resurrect {
+                SupportBenefit::Recovery(RecoveryBenefit::Resurrect {
                     percent: image.byte(0x41e8ef)?,
-                },
+                }),
             )
         }
         Healer | GrandHealer => {
@@ -457,9 +460,14 @@ fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Re
             )
         }
     };
+    let member = u16::from(image.byte(effect)?);
     Ok(SupportSpell {
         duration,
-        effect: u16::from(image.byte(effect)?),
+        effect: if action == PurgatorySeal {
+            RecipientEffect::Common { member }
+        } else {
+            RecipientEffect::Techniques { member }
+        },
         at,
         benefit,
         placement,

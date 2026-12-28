@@ -294,18 +294,13 @@ impl Context<'_> {
         action: &source::Definition,
         tp_cost: u16,
     ) -> Result<engine::ActionDefinition> {
-        use source::Execution;
-        let execution = match &action.execution {
-            Execution::Martial(attack) => engine::ActionExecution::Attack(self.martial(attack)?),
-            Execution::Spell(spell) => {
-                engine::ActionExecution::Casting(Arc::new(self.casting(spell)?))
-            }
-            _ => bail!("expected a local-motion martial or spell timeline"),
+        let source::Execution::Martial(attack) = &action.execution else {
+            bail!("expected a local-motion martial timeline")
         };
         Ok(engine::ActionDefinition {
             normal: None,
             tp_cost,
-            execution,
+            execution: engine::ActionExecution::Attack(self.martial(attack)?),
         })
     }
     fn martial(&mut self, source: &source::Martial) -> Result<engine::PreparedAttack> {
@@ -403,7 +398,11 @@ impl Context<'_> {
         })
     }
     /// An enemy attack may release the spell without performing its caster's gestures.
-    pub(super) fn release(&mut self, spell: &source::Spell) -> Result<Arc<engine::PreparedSpell>> {
+    pub(super) fn release(
+        &mut self,
+        spell: &source::Spell,
+        aim: Option<resonance_content::arte::TechniqueTarget>,
+    ) -> Result<Arc<engine::PreparedSpell>> {
         let projectiles = spell
             .projectiles
             .iter()
@@ -435,17 +434,14 @@ impl Context<'_> {
             .map(|(at, benefit)| engine::SpellRecovery {
                 at: *at,
                 duration: 1,
-                targets: engine::RecoveryTargets::Target,
-                benefits: vec![match *benefit {
-                    source::Benefit::Hp { percent } => engine::SpellBenefit::Hp(percent),
-                    source::Benefit::Tp { amount } => engine::SpellBenefit::Tp(amount),
-                    source::Benefit::Haste { percent, updates } => {
-                        engine::SpellBenefit::Haste { percent, updates }
+                // A direct enemy spell has no arte to supply its aim.
+                targets: super::stored_recovery::recipient(aim.unwrap_or(match benefit {
+                    resonance_content::battle_scene::RecoveryBenefit::DefenseDown { .. } => {
+                        resonance_content::arte::TechniqueTarget::Enemy
                     }
-                    source::Benefit::CureAll => {
-                        engine::SpellBenefit::Cure(engine::conditions::Cure::All)
-                    }
-                }],
+                    _ => resonance_content::arte::TechniqueTarget::Ally,
+                })),
+                benefits: vec![super::stored_recovery::benefit(*benefit)],
                 effect: None,
                 effect_placement: Default::default(),
                 flash: None,
@@ -471,8 +467,12 @@ impl Context<'_> {
             ..engine::PreparedSpell::new(origin, spell.duration)
         }))
     }
-    pub(super) fn casting(&mut self, spell: &source::Spell) -> Result<engine::CastingDefinition> {
-        let release = self.release(spell)?;
+    pub(super) fn casting(
+        &mut self,
+        spell: &source::Spell,
+        aim: Option<resonance_content::arte::TechniqueTarget>,
+    ) -> Result<engine::CastingDefinition> {
+        let release = self.release(spell, aim)?;
         let release_pose = engine::CastReleasePose::Authored(
             spell
                 .release_pose

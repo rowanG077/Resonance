@@ -234,12 +234,16 @@ impl Cure {
     }
 
     pub(crate) fn eligible_base(self, base: ConditionSet) -> bool {
-        base.intersects(match self {
+        base.intersects(self.eligible_conditions())
+    }
+
+    pub(crate) fn eligible_conditions(self) -> ConditionSet {
+        match self {
             Self::Physical => PHYSICAL_AILMENTS,
             Self::AntiMagic => MAGICAL_AILMENTS,
             Self::All => PHYSICAL_AILMENTS.union(MAGICAL_AILMENTS),
             Self::Ailments => PHYSICAL_AILMENTS.union(ANTI_MAGIC_REMOVALS),
-        })
+        }
     }
 }
 

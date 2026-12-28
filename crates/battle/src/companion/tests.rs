@@ -282,6 +282,36 @@ fn companion_healing_checks_who_receives_the_hp_pulse() -> Result<()> {
 }
 
 #[test]
+fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Result<()> {
+    use crate::conditions::{Condition::*, Conditions, Cure, Layers};
+
+    for (condition, should_cast) in [(PoisonMild, true), (Weak, true), (Flare, false)] {
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            spell: true,
+            target: crate::TechniqueTarget::Ally,
+            ..Default::default()
+        })?;
+        let spell = prepared.resources.actor_setup[2].techniques[0].action;
+        prepared.resources.actions.entries[spell.0] = Arc::new(recovery_cast(
+            crate::SpellBenefit::Cure(Cure::Ailments),
+            crate::RecoveryTargets::Target,
+            0,
+        ));
+        prepared.actors[0].conditions = Conditions::new(Layers {
+            base: condition.into(),
+            ..Default::default()
+        });
+        let request = support_opening(prepared)?;
+        assert_eq!(
+            (request.action == spell).then_some(request.target),
+            should_cast.then_some(ActorId(0)),
+            "{condition:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn companions_skip_resurrection_heals_and_buffs_for_living_allies() -> Result<()> {
     use crate::SpellBenefit::{Hp, Resurrect, Revive, Stat};
 

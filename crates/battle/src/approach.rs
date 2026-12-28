@@ -485,6 +485,7 @@ impl Battle {
         // A weapon swap or enchantment can change the arte even during the final turn.
         // Explicit orders keep player reach, even on an Auto companion.
         if self.prepared.actor_setup[index].battle_form
+            && approach.finisher.is_none()
             && !matches!(approach.origin, Origin::Jump)
             && matches!(
                 self.actors[index].control,

@@ -66,7 +66,7 @@ pub(super) fn prepare(
         if pattern.origin == SpellOrigin::FollowingTarget
             || !matches!(pattern.policy, PatternPolicy::Static)
         {
-            spell.startup = Some((
+            spell.startup.push((
                 at,
                 if pattern.startup_deferred {
                     SpellStartup::DeferredEffect(appearance)

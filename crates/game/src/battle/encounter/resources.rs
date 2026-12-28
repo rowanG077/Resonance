@@ -336,7 +336,7 @@ impl Resources<'_> {
                 let (_, arte) = self.catalogue.entries().entry(usize::from(technique))?;
                 battle::support_spells::prepare(
                     spell,
-                    arte.rules.element,
+                    &arte.rules,
                     self.tints,
                     &self.techniques,
                     &self.common,
@@ -542,7 +542,12 @@ impl Resources<'_> {
 
         let release = match execution {
             action::Execution::Spell(spell) => {
-                return self.with_authored(source, action, model, |context| context.casting(spell));
+                let aim = arte
+                    .map(|key| self.catalogue.definition(key))
+                    .transpose()?
+                    .map(|rule| rule.capabilities.target);
+                return self
+                    .with_authored(source, action, model, |context| context.casting(spell, aim));
             }
             action::Execution::Cast { release } => release,
             _ => anyhow::bail!("expected a casting action for {action}"),

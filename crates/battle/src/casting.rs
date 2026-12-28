@@ -27,7 +27,7 @@ pub enum CastReplacementTrigger {
     Chance {
         one_in: u16,
     },
-    /// A stored finisher consumes Over Limit when its release starts.
+    /// Consume Over Limit when this replacement starts its release.
     SpendOverlimit,
 }
 
@@ -72,20 +72,15 @@ pub(crate) fn step(
 ) -> Result<Option<u32>> {
     match run {
         CastingRun::Starting => {
-            let command = sequence.action;
-            battle.replace_cast(sequence);
-            let ActionExecution::Casting(prepared) = &sequence.definition.execution else {
-                unreachable!("native cast has a casting definition")
-            };
+            let cast = CastRun::new(battle, sequence);
             let actor = sequence.actor;
             // Block Magic retains this history even after an interrupted cast.
             battle.runtime[actor.index()].has_cast_spell = true;
-            if let Some(threshold) = prepared.armor {
+            if let Some(threshold) = cast.definition.armor {
                 let armor = &mut battle.actors[actor.index()].reaction.armor;
                 armor.threshold = threshold;
                 armor.received = 0;
             }
-            let cast = CastRun::new(battle, sequence, command, Arc::clone(prepared));
             if cast.definition.chant.is_empty() {
                 battle.model_requests.push(crate::ModelRequest::Common {
                     actor,
@@ -217,15 +212,19 @@ pub enum CastReleasePose {
 }
 
 impl Battle {
-    fn replace_cast(&mut self, sequence: &mut crate::action::Sequence) {
+    fn replace_cast(
+        &mut self,
+        sequence: &mut crate::action::Sequence,
+    ) -> Option<CastReplacementTrigger> {
         if sequence.unison || self.unison.active() || self.update < self.finisher_ready_at {
-            return;
+            return None;
         }
         let actor = sequence.actor;
         let owner = &self.actors[actor.index()];
         for rule in &self.prepared.actor_setup[actor.index()].cast_replacements {
             if rule.input != sequence.action
                 || owner.tp < self.prepared.actions[rule.output].tp_cost
+                || !self.finisher_output_allowed(actor, rule.output)
                 || rule
                     .required_uses
                     .iter()
@@ -253,9 +252,11 @@ impl Battle {
                     .combo
                     .record(rule.output, Some(row.capabilities));
             }
+            let trigger = rule.trigger;
             self.snapshot_technique_proficiency(actor, rule.output);
-            break;
+            return Some(trigger);
         }
+        None
     }
 
     pub(crate) fn advance_cast_recovery_pose(&mut self, actor: ActorId, remaining: u32) {
@@ -425,6 +426,8 @@ enum CastStage {
 pub(crate) struct CastRun {
     /// Keep a retryable command in the queue even when the cast becomes a hidden arte.
     command: crate::ActionKey,
+    /// Several triggers can select the same spell with different release costs.
+    spend_overlimit: bool,
     pub(crate) held: bool,
     pub(crate) remaining: u32,
     support_cursor: Option<crate::ControllerPort>,
@@ -595,12 +598,12 @@ impl CastRun {
         }
     }
 
-    pub(crate) fn new(
-        battle: &mut Battle,
-        sequence: &crate::action::Sequence,
-        command: crate::ActionKey,
-        definition: Arc<CastingDefinition>,
-    ) -> Self {
+    fn new(battle: &mut Battle, sequence: &mut crate::action::Sequence) -> Self {
+        let command = sequence.action;
+        let replacement = battle.replace_cast(sequence);
+        let ActionExecution::Casting(definition) = &sequence.definition.execution else {
+            unreachable!("native cast has a casting definition")
+        };
         let actor = sequence.actor;
         let remaining =
             if sequence.unison || definition.fixed_timing || definition.release.summon.is_some() {
@@ -664,6 +667,7 @@ impl CastRun {
         .then(|| battle.runtime[actor.index()].support_target);
         Self {
             command,
+            spend_overlimit: matches!(replacement, Some(CastReplacementTrigger::SpendOverlimit)),
             held: false,
             remaining,
             previous_remaining: remaining,
@@ -675,7 +679,7 @@ impl CastRun {
             support_cursor: support_target.map(|target| battle.actors[target.index()].control_slot),
             feedback_age: 0,
             stage: CastStage::Chanting,
-            definition,
+            definition: Arc::clone(definition),
         }
     }
 
@@ -721,6 +725,7 @@ impl CastRun {
                     anyhow::bail!("learned spell has no prepared cast");
                 };
                 self.definition = Arc::clone(cast);
+                self.spend_overlimit = false;
                 sequence.action = action;
                 sequence.definition = definition;
                 battle.snapshot_technique_proficiency(actor, action);
@@ -870,17 +875,20 @@ impl CastRun {
         cues: &mut Vec<Cue>,
     ) -> Result<Progress> {
         let actor = sequence.actor;
-        sequence.target = battle.spell_target(actor, &self.definition.release);
+        sequence.target = battle.spell_target(actor, sequence.action);
         if let Some(technique) = battle.prepared.technique(actor, sequence.action) {
             battle.ledger.achievements[actor.index()].release_spell(technique.element);
         }
-        battle.dispatch_spell(
+        let started = battle.dispatch_spell(
             actor,
             sequence.action,
             crate::SpellSlot::Primary,
             Some(id),
             cues,
         )?;
+        if started && self.spend_overlimit {
+            battle.end_overlimit(actor)?;
+        }
         // Keep the local gesture's final sample on this release update, before
         // ordinary recovery can choose idle without a native common-motion role.
         if matches!(

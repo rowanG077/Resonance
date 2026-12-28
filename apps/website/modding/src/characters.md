@@ -264,6 +264,10 @@ A chance replacement needs at least one entry in `required_uses`, with
 each count between 1 and 999. Both the input and output need casting actions.
 Other triggers can replace a cast or attack in Over Limit or check for
 Attack, Technique and Guard held together with Delay Spell released.
+If the output arte sets `rules.capabilities.requires_overlimit` or
+`hp_below_percent`, those requirements also apply when selecting it.
+Only a replacement triggered by spending Over Limit consumes it on cast
+release. A chance replacement with the same output leaves it intact.
 Watch the HP boundary. `maximum_hp_percent` includes equality and
 `hp_below_percent` requires strictly lower HP. A martial finisher can
 trigger once per battle. To grant a separate arte afterward, use

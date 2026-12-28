@@ -65,13 +65,28 @@ pub struct Recovery {
     pub flash: Option<[u8; 3]>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryBenefit {
     Hp {
         percent: u8,
+        #[serde(default = "crate::defaults::enabled")]
         lucky: bool,
     },
+    HpByDistance {
+        percent: u8,
+        distance_step: u16,
+        penalty_per_step: u8,
+        maximum_penalty: u8,
+    },
+    Tp {
+        amount: u16,
+    },
+    Haste {
+        percent: u8,
+        updates: u16,
+    },
+    CureAll,
     Resurrect {
         percent: u8,
     },
@@ -85,11 +100,8 @@ pub enum RecoveryBenefit {
         duration: u16,
     },
     ReviveByDistance(DistanceRecovery),
-    /// Clear ailments and temporary item boosts. Optionally clear blessings too.
-    Cleanse {
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        remove_blessings: bool,
-    },
+    /// Clear ailments and temporary item boosts while preserving blessings.
+    Cleanse,
     Cure {
         magical: bool,
     },
@@ -116,7 +128,7 @@ pub enum RecoveryBenefit {
 
 /// Subtract one point per full horizontal step. Below the threshold the
 /// callback replaces the result with a fixed percentage, even if higher.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DistanceRecovery {
     pub percent: u8,
@@ -125,7 +137,7 @@ pub struct DistanceRecovery {
     pub far_percent: u8,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "bank", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecipientEffect {
     Scene { member: u16 },
@@ -133,7 +145,7 @@ pub enum RecipientEffect {
     Common { member: u16 },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryRing {
     pub first_member: u16,
@@ -141,7 +153,7 @@ pub struct RecoveryRing {
     pub heading_step: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryOrigin {
     Center,

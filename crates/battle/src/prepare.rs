@@ -336,7 +336,7 @@ impl PreparedBattle {
                 );
                 for spell in &periodic.choices {
                     ensure!(
-                        spell.transition_ticks == 0 && spell.uses_support_target(),
+                        spell.transition_ticks == 0 && spell.provides_support(),
                         "periodic release requires a resident support spell"
                     );
                     spell.validate()?;

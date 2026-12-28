@@ -295,8 +295,6 @@ pub struct Casting {
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub fallback_when_idle: bool,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub support_target: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub effects: CastingEffects,
 }
 

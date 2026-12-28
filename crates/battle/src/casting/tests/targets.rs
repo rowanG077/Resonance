@@ -162,8 +162,13 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
     let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
     spell.transition_ticks = 1;
     spell.origin = crate::SpellOrigin::SceneGround { toward_caster: 0. };
-    spell.recovery[0].targets = crate::RecoveryTargets::SceneTarget;
-    spell.recovery[0].benefits[0] = crate::SpellBenefit::Resurrect(30);
+    // The caster's heal comes first, but resurrection selects the scene target.
+    spell.recovery[0].targets = crate::RecoveryTargets::Caster;
+    spell.recovery.push(crate::SpellRecovery {
+        targets: crate::RecoveryTargets::SceneTarget,
+        benefits: vec![crate::SpellBenefit::Resurrect(30)],
+        ..spell.recovery[0].clone()
+    });
     let mut battle = prepared.finish()?;
     battle.enter_petrified(selected, &mut Vec::new());
     battle.step(
@@ -198,6 +203,51 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
     crate::tests::step_idle(&mut battle, 5)?;
     assert_eq!(battle.actor(fallen)?.hp, 30);
     assert_eq!(battle.actor(selected)?.hp, 0);
+    assert_eq!(battle.actor(caster)?.hp, 80);
+    Ok(())
+}
+
+#[test]
+fn caster_recovery_does_not_redirect_the_arte() -> Result<()> {
+    use crate::TechniqueTarget::{Ally, Enemy, SelfTarget};
+    let caster = ActorId(0);
+    let enemy = ActorId(1);
+    let ally = ActorId(2);
+    for (aim, target) in [(Enemy, enemy), (Ally, ally), (SelfTarget, caster)] {
+        let mut prepared = delay::controlled_prepared(Control::Manual, 1, CASTER_TP);
+        prepared.actors[enemy.index()].position[0] = 50.;
+        prepared.actors[ally.index()].position[0] = -50.;
+        let row = &mut prepared.resources.actor_setup[0].techniques[0];
+        row.capabilities.target = aim;
+        row.capabilities.spell = true;
+        row.capabilities.offensive = aim == Enemy;
+        let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+        spell.origin = crate::SpellOrigin::GroundAtRelease { toward_caster: 0. };
+        spell.recovery.push(crate::SpellRecovery {
+            at: 1,
+            duration: 1,
+            targets: crate::RecoveryTargets::Caster,
+            benefits: vec![crate::SpellBenefit::Hp(20)],
+            effect: None,
+            effect_placement: Default::default(),
+            flash: None,
+        });
+        let mut battle = prepared.finish()?;
+        let mut input = request();
+        input.actions[0].target = target;
+        battle.step(input)?;
+        crate::tests::step_idle(&mut battle, 3)?;
+        let volley = battle.volleys.values().next().unwrap();
+        assert_eq!(volley.target, target, "{aim:?}");
+        assert_eq!(volley.origin, Some(battle.actor(target)?.position));
+        assert_eq!(
+            battle.projectiles.values().next().unwrap().frame.target,
+            target
+        );
+        assert_eq!(battle.actor(caster)?.hp, 70);
+        assert_eq!(battle.actor(ally)?.hp, 50);
+        assert_eq!(battle.actor(enemy)?.hp, 50);
+    }
     Ok(())
 }
 

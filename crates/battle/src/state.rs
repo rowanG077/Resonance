@@ -3645,9 +3645,9 @@ impl Battle {
                 self.clear_matching_technique_command(request.actor, command);
                 self.snapshot_technique_proficiency(request.actor, action);
             }
-            crate::ActionExecution::Casting(cast) => {
+            crate::ActionExecution::Casting(_) => {
                 self.snapshot_technique_proficiency(request.actor, action);
-                if cast.release.uses_support_target()
+                if self.spell_aim(request.actor, action) == crate::TechniqueTarget::Ally
                     && self.actors[request.target.index()].side == self.actors[index].side
                 {
                     self.runtime[index].support_target = request.target;

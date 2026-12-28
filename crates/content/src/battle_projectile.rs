@@ -117,7 +117,7 @@ pub struct ResidentVolume {
 pub struct SupportSpell {
     /// Occupied spell-slot ticks, including release.
     pub duration: u16,
-    pub effect: u16,
+    pub effect: crate::battle_scene::RecipientEffect,
     pub at: u16,
     pub benefit: SupportBenefit,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -134,36 +134,16 @@ pub enum SupportBenefit {
     Inspect {
         scan_effect: u16,
     },
-    Cure {
-        magical: bool,
-    },
-    Stat {
-        condition: crate::battle_conditions::Condition,
-        percent: u8,
-        /// Omit for a boost that lasts until removed or battle ends.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration: Option<u16>,
-    },
     Charge {
         amount: u16,
         apex: f32,
         speed: f32,
     },
-    Resurrect {
-        percent: u8,
-    },
     Enchant {
         duration: crate::battle_conditions::Duration,
     },
-    Hp {
-        percent: u8,
-    },
-    HpByDistance {
-        percent: u8,
-        distance_step: u16,
-        penalty_per_step: u8,
-        maximum_penalty: u8,
-    },
+    #[serde(untagged)]
+    Recovery(crate::battle_scene::RecoveryBenefit),
 }
 
 #[derive(

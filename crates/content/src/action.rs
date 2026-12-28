@@ -140,7 +140,7 @@ pub struct Spell {
     #[serde(default)]
     pub effects: Vec<(u16, EffectRef)>,
     #[serde(default)]
-    pub benefits: Vec<(u16, Benefit)>,
+    pub benefits: Vec<(u16, crate::battle_scene::RecoveryBenefit)>,
     #[serde(default)]
     pub sounds: Vec<(u16, sound::Key)>,
     #[serde(default)]
@@ -161,14 +161,6 @@ pub struct Shot {
     pub projectile: ProjectileKey,
     #[serde(default)]
     pub offset: [f32; 3],
-}
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Benefit {
-    Hp { percent: u8 },
-    Tp { amount: u16 },
-    Haste { percent: u8, updates: u16 },
-    CureAll,
 }
 
 pub use crate::battle_effect::document::{Effect, EffectRef};
@@ -325,6 +317,13 @@ impl Resource for Definition {
                 Release::Scene { .. } => {}
                 Release::Resident { spell } => spell.validate()?,
                 Release::Support { spell } => {
+                    ensure!(
+                        !matches!(
+                            spell.effect,
+                            crate::battle_scene::RecipientEffect::Scene { .. }
+                        ),
+                        "support spell effect needs the techniques or common bank"
+                    );
                     ensure!(
                         spell.duration > 0 && spell.at <= spell.duration,
                         "invalid support spell timeline"

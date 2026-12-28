@@ -85,6 +85,8 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
         crate::tests::technique(spell, 124),
     ];
     setup.techniques[1].capabilities.family = Some(crate::ArteFamily::Finisher);
+    setup.techniques[1].capabilities.requires_overlimit = true;
+    setup.techniques[1].capabilities.hp_below_percent = Some(15);
     setup.techniques[1].player_range = [0., 2000.];
     setup.techniques[2].capabilities.spell = true;
     setup.martial_finishers.push(crate::MartialFinisher {
@@ -105,17 +107,25 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
             &[(150, 100), (153, 0), (124, 0)],
         )])?
         .finish()?;
+    // At 15% the trigger passes, but the output requires strictly less HP.
+    assert_eq!(battle.technique_readiness(actor, base), Ok(base));
+    battle.actors[0].hp = 14;
+    assert_eq!(battle.technique_readiness(actor, base), Ok(hidden));
     assert!(!battle.technique_ready(actor, hidden));
     let command = ControlInput {
         assigned_arte: Some(TechniqueId(150)),
         ..ControlInput::neutral(actor)
     };
-    // An input on the last active tick keeps its finisher across the approach handoff.
-    let mut expiring = battle.clone();
-    expiring.actors[0].overlimit = crate::OverLimit::active(2)?;
-    expiring.step(command.into())?;
-    step_idle(&mut expiring, 2)?;
-    assert_eq!(expiring.technique_uses(actor, TechniqueId(153)), Some(1));
+    // Both ordinary fighters and dolls keep the finisher's longer reach after Over Limit ends.
+    for battle_form in [false, true] {
+        let mut expiring = battle.clone();
+        expiring.prepared.actor_setup[0].battle_form = battle_form;
+        expiring.actors[0].overlimit = crate::OverLimit::active(2)?;
+        expiring.step(command.into())?;
+        step_idle(&mut expiring, 2)?;
+        assert_eq!(expiring.technique_uses(actor, TechniqueId(153)), Some(1));
+        assert_eq!(expiring.actors[0].position[0], 0.);
+    }
     battle.step(command.into())?;
     step_idle(&mut battle, 20)?;
     assert_eq!(battle.actors[0].position[0], 0.);
@@ -130,6 +140,39 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
     battle.retire_combat()?;
     assert!(battle.technique_ready(actor, spell));
     assert!(!battle.technique_ready(actor, hidden));
+    Ok(())
+}
+
+#[test]
+fn button_finisher_checks_output_requirements_in_addition_to_the_trigger() -> Result<()> {
+    let mut prepared = prepared(Control::Manual);
+    let output = prepared.resources.actions.insert(crate::tests::action(6));
+    let setup = &mut prepared.resources.actor_setup[0];
+    let mut row = crate::tests::technique(output, 153);
+    row.capabilities.family = Some(crate::ArteFamily::Finisher);
+    row.capabilities.requires_overlimit = true;
+    row.capabilities.hp_below_percent = Some(50);
+    setup.techniques.push(row);
+    setup.martial_finishers.push(crate::MartialFinisher {
+        trigger: crate::MartialTrigger::Buttons {
+            hp_below_percent: 60,
+            weapon: None,
+            unless_equipped: None,
+        },
+        output,
+        learn_on_victory: None,
+    });
+    let mut battle = prepared.finish()?;
+    let buttons = player_buttons(true, true, true, [0, 0]).controllers[0];
+    let mut cues = Vec::new();
+    battle.actors[0].hp = 49;
+    assert!(!battle.try_button_finisher(buttons, &mut cues)?);
+    battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
+    battle.actors[0].hp = 50;
+    assert!(!battle.try_button_finisher(buttons, &mut cues)?);
+    battle.actors[0].hp = 49;
+    assert!(battle.try_button_finisher(buttons, &mut cues)?);
+    assert!(battle.used_finishers.contains(&(ActorId(0), output)));
     Ok(())
 }
 
