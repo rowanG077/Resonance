@@ -292,7 +292,10 @@ impl super::Artwork {
                 let camera = frame
                     .camera
                     .context("floating number requires battle camera")?;
-                let [x, scene_y] = resonance_battle::project_screen_point(camera, hit.origin);
+                let Some([x, scene_y]) = camera.project_point(hit.origin, frame.camera_fov_degrees)
+                else {
+                    continue;
+                };
                 // Floating feedback shares the scene's expanded display, like target markers.
                 let projected = [
                     x,

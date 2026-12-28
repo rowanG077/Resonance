@@ -108,17 +108,14 @@ fn draw_inspection(
     }) else {
         return Ok(());
     };
-    let forward: f32 = (0..3)
-        .map(|axis| (anchor[axis] - camera.eye[axis]) * (camera.focus[axis] - camera.eye[axis]))
-        .sum();
-    if forward <= 0. {
+    let Some([x, scene_y]) = camera.project_point(anchor, frame.camera_fov_degrees) else {
         return Ok(());
-    }
-    let [x, scene_y] = resonance_battle::project_screen_point(camera, anchor);
+    };
     let y = scene_y * 480. / 448. + 16.;
-    let ground_x =
-        resonance_battle::project_screen_point(camera, [actor.position[0], 0., actor.position[2]])
-            [0];
+    let ground = [actor.position[0], 0., actor.position[2]];
+    let ground_x = camera
+        .project_point(ground, frame.camera_fov_degrees)
+        .map_or(x, |[x, _]| x);
     let direction = if ground_x <= 400. { 1. } else { -1. };
     let phase = ((presentation_tick % 90) as f32 + fraction) * 4.;
     let color = [

@@ -168,6 +168,192 @@ fn selection_uses_explicit_target_while_gameplay_is_held() -> Result<()> {
     Ok(())
 }
 
+const ONE_TICK_SCENE: SpellCamera = SpellCamera {
+    bounds: resonance_content::battle_scene::CameraBounds {
+        minimum_distance: 2450.,
+        minimum_elevation: 12.,
+    },
+    duration: 1,
+};
+
+fn battle_with_attack_shots() -> Result<crate::Battle> {
+    use crate::AttackEvent;
+    use resonance_content::battle_normal::{CameraKey, CameraShot};
+    use std::sync::Arc;
+
+    let mut prepared = prepare_actors(actors(), 100);
+    for (actor, fov) in [(0, 40.), (1, 25.)] {
+        let mut action = crate::tests::action(12);
+        let events = &mut crate::tests::attack_mut(&mut action).events;
+        if actor == 1 {
+            events.push((
+                0,
+                AttackEvent::ActionScene {
+                    party_protection: 10,
+                },
+            ));
+            events.push((0, AttackEvent::SceneCamera(ONE_TICK_SCENE)));
+        }
+        let keys = [0, 10]
+            .into_iter()
+            .map(|tick| CameraKey {
+                tick,
+                focus_offset: [0.; 3],
+                distance: 500.,
+                yaw: 0.,
+                pitch: 0.,
+            })
+            .collect();
+        events.push((
+            0,
+            AttackEvent::CameraShot(Arc::new(CameraShot {
+                vertical_fov_degrees: fov,
+                keys,
+            })),
+        ));
+        let key = prepared.resources.actions.insert(action);
+        crate::tests::assign_action(&mut prepared, actor, key);
+    }
+    prepared.with_camera(definition(true))?.finish()
+}
+
+fn start_shot(actor: u8) -> crate::ActionRequest {
+    crate::ActionRequest {
+        actor: ActorId(actor),
+        target: ActorId(1 - actor),
+        action: crate::ActionKey(usize::from(actor)),
+    }
+}
+
+#[test]
+fn enemy_scene_has_priority_over_an_ordinary_attack_shot() -> Result<()> {
+    let mut battle = battle_with_attack_shots()?;
+    let start = battle.step(start_shot(0).into())?;
+    assert_eq!(start.camera_fov_degrees, Some(40.));
+    let scene = battle.step(start_shot(1).into())?;
+    assert_eq!(scene.camera_fov_degrees, Some(25.));
+    // The action still owns the scene after its framing bounds expire.
+    let scene = battle.step(Default::default())?;
+    assert_eq!(scene.camera_fov_degrees, Some(25.));
+    battle.interrupt_actor(ActorId(1), &mut vec![]);
+    let resumed = battle.step(Default::default())?;
+    assert_eq!(resumed.camera_fov_degrees, Some(40.));
+    Ok(())
+}
+
+#[test]
+fn spell_and_summon_framing_suspend_ordinary_and_scene_owned_shots() -> Result<()> {
+    assert_spell_priority(0, 40.)?;
+    assert_spell_priority(1, 25.)
+}
+
+fn assert_spell_priority(actor: u8, fov: f32) -> Result<()> {
+    use resonance_content::battle_scene::SpellReservation;
+
+    let mut battle = battle_with_attack_shots()?;
+    let start = battle.step(start_shot(actor).into())?;
+    assert_eq!(start.camera_fov_degrees, Some(fov));
+    let mut spell = crate::tests::volley();
+    spell.projectiles.remove(0);
+    spell.transition_ticks = 1;
+    spell.reservation = Some(SpellReservation {
+        party_protection: 1,
+        release_at: 1,
+    });
+    spell.validate()?;
+    battle.release_volley(
+        std::sync::Arc::new(spell),
+        ActorId(1 - actor),
+        ActorId(actor),
+        crate::SpellSlot::Primary,
+        None,
+        &mut vec![],
+    )?;
+    // Advance only the volley to keep the caster close-up out of this check.
+    for _ in 0..3 {
+        battle.advance_volleys(&mut vec![], crate::state::VolleyPass::All)?;
+    }
+    assert_eq!(battle.snapshot().camera_fov_degrees, None);
+    for _ in 0..2 {
+        battle.advance_volleys(&mut vec![], crate::state::VolleyPass::All)?;
+    }
+    assert_eq!(battle.snapshot().camera_fov_degrees, Some(fov));
+
+    battle
+        .camera
+        .as_mut()
+        .unwrap()
+        .request_scene(ONE_TICK_SCENE);
+    assert_eq!(battle.snapshot().camera_fov_degrees, None);
+    battle.step_camera(Update::Tracking)?;
+    assert_eq!(battle.snapshot().camera_fov_degrees, Some(fov));
+    battle
+        .camera
+        .as_mut()
+        .unwrap()
+        .request_summon_focus([0.; 3], 2450., 10);
+    assert_eq!(battle.snapshot().camera_fov_degrees, None);
+    Ok(())
+}
+
+#[test]
+fn attack_shot_follows_the_actor_until_the_last_key_or_interruption() -> Result<()> {
+    use resonance_content::battle_normal::{CameraKey, CameraShot};
+    use std::sync::Arc;
+
+    let first = CameraKey {
+        tick: 0,
+        focus_offset: [0., 105., 30.],
+        distance: 700.,
+        yaw: -20.,
+        pitch: 5.,
+    };
+    let last = CameraKey {
+        tick: 2,
+        distance: 500.,
+        yaw: 20.,
+        ..first
+    };
+    let mut prepared = crate::tests::prepared(actors(), 100);
+    let action = Arc::make_mut(&mut prepared.resources.actions.entries[0]);
+    crate::tests::attack_mut(action).events.push((
+        0,
+        crate::AttackEvent::CameraShot(Arc::new(CameraShot {
+            vertical_fov_degrees: 25.,
+            keys: vec![first, last],
+        })),
+    ));
+    let mut battle = prepared.with_camera(definition(true))?.finish()?;
+    let start = battle.step(
+        crate::ActionRequest {
+            actor: ActorId(0),
+            target: ActorId(1),
+            action: crate::ActionKey(0),
+        }
+        .into(),
+    )?;
+    assert_eq!(start.camera_fov_degrees, Some(25.));
+    assert_eq!(start.camera.unwrap().radius, first.distance);
+    let mut interrupted = battle.clone();
+    let end = interrupted.step(crate::BattleInput {
+        interrupt: vec![start.actions[0].0],
+        ..Default::default()
+    })?;
+    assert_eq!(end.camera_fov_degrees, None);
+    battle.actors[0].position[0] += 60.;
+    let middle = battle.step(Default::default())?.camera.unwrap();
+    assert_eq!(
+        middle.focus,
+        battle.actors[0].local_point(first.focus_offset)
+    );
+    assert_eq!(middle.radius, 600.);
+    assert_ne!(middle, battle.camera.as_ref().unwrap().frame());
+    let end = battle.step(Default::default())?;
+    assert_eq!(end.camera_fov_degrees, None);
+    assert_eq!(end.camera, Some(battle.camera.as_ref().unwrap().frame()));
+    Ok(())
+}
+
 #[test]
 fn interrupted_attack_releases_form_and_fixed_focus_shots() -> Result<()> {
     let raised_focus = Some([0., 270., 0.]);

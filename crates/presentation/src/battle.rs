@@ -1440,7 +1440,9 @@ fn advance(
         let camera = audio_camera(&frame)?;
         playback.update_scene_mix(scene.core.scene_owners())?;
         playback.dispatch(&frame.cues, |point| {
-            Some(resonance_battle::project_screen_x(camera, point))
+            camera
+                .project_point(point, frame.camera_fov_degrees)
+                .map(|[x, _]| x)
         })?;
         scene
             .hud

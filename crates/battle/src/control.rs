@@ -1740,8 +1740,32 @@ pub fn project_screen_x(camera: crate::CameraPose, point: [f32; 3]) -> f32 {
 }
 
 pub fn project_screen_point(camera: crate::CameraPose, point: [f32; 3]) -> [f32; 2] {
-    let [eye_x, eye_y, eye_z] = project_view(camera, point);
-    let angle = (0.5 * crate::VERTICAL_FOV_DEGREES).to_radians();
+    project_scene(project_view(camera, point), crate::VERTICAL_FOV_DEGREES)
+}
+
+impl crate::CameraPose {
+    /// Project a point in front of the eye onto the 640 by 448 scene.
+    /// Keep offscreen coordinates for positioned audio.
+    pub fn project_point(
+        self,
+        point: [f32; 3],
+        vertical_fov_degrees: Option<f32>,
+    ) -> Option<[f32; 2]> {
+        let view = project_view(self, point);
+        if view[2] >= 0. {
+            return None;
+        }
+        let fov = vertical_fov_degrees.unwrap_or(crate::VERTICAL_FOV_DEGREES);
+        let projected = project_scene(view, fov);
+        projected
+            .into_iter()
+            .all(f32::is_finite)
+            .then_some(projected)
+    }
+}
+
+fn project_scene([eye_x, eye_y, eye_z]: [f32; 3], fov: f32) -> [f32; 2] {
+    let angle = (0.5 * fov).to_radians();
     let cotangent = 1. / angle.tan();
     let projection = cotangent / (4_f32 / 3.);
     let clip_x = eye_x * projection + eye_z * 0.;

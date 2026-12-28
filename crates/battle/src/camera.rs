@@ -1,4 +1,6 @@
+mod attack;
 mod result;
+pub(crate) use attack::AttackShot;
 mod spell;
 use crate::{ActionId, Actor, ActorId, Control, SpellCamera, distance};
 use anyhow::{Result, ensure};
@@ -83,6 +85,8 @@ pub(crate) struct Camera {
     result: Option<result::ResultShot>,
     spell: Option<spell::Shot>,
     scene: Option<SpellCamera>,
+    /// Only the sole source of active scene bounds may supply its own shot.
+    scene_action: Option<ActionId>,
     distance_override: Option<DistanceOverride>,
     summon_focus: Option<SummonFocus>,
 }
@@ -196,13 +200,21 @@ impl CameraPose {
     }
 }
 
+impl CameraDefinition {
+    fn constrained_yaw(&self, yaw: f32) -> f32 {
+        if let Some([minimum, maximum]) = self.yaw_limits {
+            let center = (minimum + maximum) * 0.5;
+            let yaw = center + (yaw - center + 180.).rem_euclid(360.) - 180.;
+            yaw.clamp(minimum, maximum)
+        } else {
+            yaw
+        }
+    }
+}
+
 impl Camera {
     fn constrain_yaw(&mut self) {
-        if let Some([minimum, maximum]) = self.definition.yaw_limits {
-            let center = (minimum + maximum) * 0.5;
-            let yaw = center + (self.pose.yaw - center + 180.).rem_euclid(360.) - 180.;
-            self.pose.yaw = yaw.clamp(minimum, maximum);
-        }
+        self.pose.yaw = self.definition.constrained_yaw(self.pose.yaw);
     }
 
     pub(crate) fn frame(&self) -> CameraPose {
@@ -313,6 +325,7 @@ impl Camera {
             result: None,
             spell: None,
             scene: None,
+            scene_action: None,
             distance_override: None,
             summon_focus: None,
         };
@@ -343,7 +356,14 @@ impl Camera {
     }
 
     pub(crate) fn request_scene(&mut self, request: SpellCamera) {
-        self.scene = Some(match self.scene.filter(|current| current.duration != 0) {
+        self.request_scene_from(None, request);
+    }
+
+    pub(crate) fn request_scene_from(&mut self, action: Option<ActionId>, request: SpellCamera) {
+        let current = self.scene.filter(|current| current.duration != 0);
+        // Merged bounds stay in effect for the entire combined interval.
+        self.scene_action = action.filter(|id| current.is_none() || self.scene_action == Some(*id));
+        self.scene = Some(match current {
             Some(current) => SpellCamera {
                 bounds: resonance_content::battle_scene::CameraBounds {
                     minimum_distance: current

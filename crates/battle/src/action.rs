@@ -63,6 +63,7 @@ pub(crate) struct Sequence {
     pub struck_damage: i32,
     pub cyclone_target: Option<(ActorId, [f32; 3])>,
     pub traversal: Option<crate::attack::Traversal>,
+    pub camera_shot: Option<crate::camera::AttackShot>,
     pub(crate) execution: Execution,
 }
 impl Sequence {
@@ -143,6 +144,7 @@ impl Sequence {
             struck_damage: 0,
             cyclone_target: None,
             traversal: None,
+            camera_shot: None,
             execution,
         }
     }

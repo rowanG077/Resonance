@@ -27,8 +27,8 @@ pub(super) struct Combos {
 
 fn victim_position(frame: &BattleFrame, victim: ActorId) -> Option<[f32; 2]> {
     let camera = frame.camera?;
-    let [x, y] =
-        resonance_battle::project_screen_point(camera, frame.actors[victim.index()].position);
+    let position = frame.actors[victim.index()].position;
+    let [x, y] = camera.project_point(position, frame.camera_fov_degrees)?;
     Some([
         x,
         y * resonance_content::HEIGHT as f32 / resonance_content::SCENE_HEIGHT as f32,

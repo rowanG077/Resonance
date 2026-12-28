@@ -69,10 +69,10 @@ pub(super) fn draw(
                     actor.side == Side::Party && actor.control != resonance_battle::Control::Auto
                 })
                 .is_some_and(|actor| {
-                    resonance_battle::project_screen_point(
-                        camera,
-                        [actor.position[0], 0., actor.position[2]],
-                    )[0] > 320.
+                    let ground = [actor.position[0], 0., actor.position[2]];
+                    camera
+                        .project_point(ground, frame.camera_fov_degrees)
+                        .is_some_and(|[x, _]| x > 320.)
                 })
         });
         let [x, y] = art.feedback.escape_positions[usize::from(right)].map(f32::from);

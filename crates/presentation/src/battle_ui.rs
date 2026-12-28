@@ -1125,7 +1125,10 @@ impl Artwork {
         let mut text = Batch::default();
         let next = time.next.map(|n| (&n.frame, time.visit));
         for (&owner, label) in &self.labels {
-            let projected = overlays::project_anchor(frames, next, |_| Some(label.position))?;
+            let Some(projected) = overlays::project_anchor(frames, next, |_| Some(label.position))?
+            else {
+                continue;
+            };
             label.draw(
                 &self.art,
                 if time
@@ -1142,9 +1145,12 @@ impl Artwork {
             )?;
         }
         for (&actor, warning) in &self.tp_warnings {
-            let projected = overlays::project_anchor(frames, next, |frame| {
+            let Some(projected) = overlays::project_anchor(frames, next, |frame| {
                 Some(frame.actors.get(actor.index())?.condition_label_origin())
-            })?;
+            })?
+            else {
+                continue;
+            };
             warning.draw(&self.art.font, &self.art.captions.tp, projected, &mut text)?;
         }
         for (layer, batch) in self.ui.labels.iter_mut().zip([panel, text]) {

@@ -181,6 +181,7 @@ pub enum AttackEvent {
     },
     StageTint(crate::StageTint),
     SceneCamera(crate::SpellCamera),
+    CameraShot(Arc<resonance_content::battle_normal::CameraShot>),
     CameraDistance {
         distance: f32,
         duration: u16,
@@ -868,6 +869,9 @@ impl PreparedAttack {
                 AttackEvent::HoldEffects(duration) => ensure!(*duration != 0, "empty effect hold"),
                 AttackEvent::BattlePause(duration) => ensure!(*duration != 0, "empty battle pause"),
                 AttackEvent::UnisonFeedback { .. } => {}
+                AttackEvent::CameraShot(shot) => {
+                    crate::camera::AttackShot::validate(shot, self.end_at.saturating_sub(*at))?;
+                }
                 AttackEvent::CameraDistance {
                     distance,
                     duration,
@@ -1342,7 +1346,17 @@ pub(crate) fn step(
             AttackEvent::StageTint(tint) => cues.push(Cue::StageTint(*tint)),
             AttackEvent::SceneCamera(request) => {
                 if let Some(camera) = &mut battle.camera {
-                    camera.request_scene(*request);
+                    camera.request_scene_from(Some(id), *request);
+                }
+            }
+            AttackEvent::CameraShot(shot) => {
+                if let Some(camera) = &battle.camera {
+                    sequence.camera_shot = Some(crate::camera::AttackShot::new(
+                        shot,
+                        sequence.age,
+                        &battle.actors[index],
+                        camera.pose.yaw,
+                    ));
                 }
             }
             AttackEvent::CameraDistance {

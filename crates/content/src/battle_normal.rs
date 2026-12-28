@@ -7,6 +7,27 @@ use serde::{Deserialize, Serialize};
 
 pub mod document;
 
+/// One continuous shot on the attacker's timeline. The last key ends the shot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CameraShot {
+    pub vertical_fov_degrees: f32,
+    pub keys: Vec<CameraKey>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CameraKey {
+    /// Gameplay ticks since the camera event.
+    pub tick: u16,
+    /// Local point following the attacker's root.
+    pub focus_offset: [f32; 3],
+    pub distance: f32,
+    /// Degrees from the side view toward the front of the attacker.
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Attack {
@@ -106,6 +127,7 @@ pub enum Event<
         enabled: bool,
         duration: u16,
     },
+    CameraShot(CameraShot),
     CameraDistance {
         distance: f32,
         duration: u16,

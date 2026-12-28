@@ -3284,6 +3284,15 @@ impl Battle {
     }
 
     pub(crate) fn frame(&self, cues: Vec<Cue>, outcome: Option<BattleOutcome>) -> BattleFrame {
+        let scene_camera = self
+            .enemy_presentation
+            .camera()
+            .or_else(|| self.summon_entry.camera())
+            .or_else(|| self.unison.camera());
+        let shot = scene_camera
+            .is_none()
+            .then(|| self.attack_camera())
+            .flatten();
         BattleFrame {
             clock: self.clock,
             combat_active: self.phase() == crate::BattlePhase::Combat,
@@ -3412,13 +3421,10 @@ impl Battle {
                 .values()
                 .filter_map(Projectile::shadow_frame)
                 .collect(),
-            camera: self
-                .enemy_presentation
-                .camera()
-                .or_else(|| self.summon_entry.camera())
-                .or_else(|| self.unison.camera())
+            camera: scene_camera
+                .or_else(|| shot.map(|(pose, _)| pose))
                 .or_else(|| self.camera.as_ref().map(|camera| camera.frame())),
-            camera_fov_degrees: None,
+            camera_fov_degrees: shot.map(|(_, fov)| fov),
             event_fade: None,
             event_dissolve: 0,
             projectiles: self.projectiles.values().map(|p| p.frame.clone()).collect(),
