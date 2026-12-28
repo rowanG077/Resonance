@@ -51,6 +51,21 @@ pub(super) fn technique_tracks<'a>(
     Some((track, alternate.and_then(|id| alternates.get(&id))))
 }
 
+/// A fighter can borrow a skill's portrait or effects without its weapon rig.
+pub(super) fn equips_skill_weapon(
+    action: &source::Definition,
+    owner: &super::model::ModelSource,
+) -> bool {
+    use resonance_content::battle_martial::Presentation;
+    let Some((track, alternate)) = technique_tracks(action, owner) else {
+        return false;
+    };
+    std::iter::once(track)
+        .chain(alternate)
+        .flat_map(|row| row.presentation.iter().flatten())
+        .any(|(_, event)| matches!(event, Presentation::EquipSkillWeapon))
+}
+
 /// A shared action can carry clips for several incompatible skeletons.
 fn technique_slots(
     action: &source::Definition,
@@ -86,7 +101,8 @@ fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
                 "duration":20,"recovery":3,"events":[[0,{"pose":{"clip":"slot-35"}}]],
                 "landing":{"pose":{"clip":"slot-36"},"settle":3,"kind":{"dive":{"sound":2,"airborne":1}}}
             }},
-            "alternates":{"1":{"duration":15,"recovery":3,"events":[[0,{"pose":{"clip":"slot-37"}}]]}}
+            "alternates":{"1":{"duration":15,"recovery":3,"events":[[0,{"pose":{"clip":"slot-37"}}]],
+                "presentation":[[0,"equip_skill_weapon"]]}}
         }
     }))?;
     let selected = |key| technique_slots(&action, &ModelSource::Party(key));
@@ -95,6 +111,9 @@ fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
         Some([35, 36, 37].into())
     );
     assert_eq!(selected(Key::new("characters/zelos")?), Some([34].into()));
+    let equips = |key| equips_skill_weapon(&action, &ModelSource::Party(key));
+    assert!(equips(Key::new("characters/lloyd")?));
+    assert!(!equips(Key::new("characters/zelos")?));
     Ok(())
 }
 

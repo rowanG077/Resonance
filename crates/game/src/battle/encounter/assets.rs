@@ -131,7 +131,6 @@ pub(super) struct PartyInput {
     >,
     pub character: resonance_content::characters::Key,
     pub(super) actions: BTreeSet<resonance_content::action::Key>,
-    pub(super) scene_owners: BTreeSet<ArteScene>,
     pub(super) weapon_models: BTreeSet<(Option<u16>, u8)>,
     pub position: [f32; 3],
     pub(super) source: battle_model::Party,

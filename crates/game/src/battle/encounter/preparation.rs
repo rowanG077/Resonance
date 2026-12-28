@@ -1637,8 +1637,13 @@ impl Assets {
             let Some(weapon) = &selected.choreography.weapon else {
                 continue;
             };
+            let (key, arte) = self.catalogue.entries().entry(usize::from(catalogue))?;
             for (slot, input) in self.party_actors.iter().enumerate() {
-                if !input.scene_owners.contains(&id) {
+                if !self.catalogue.learned_by(&input.character)?.contains(key)
+                    || !self.actions.get(&arte.action).is_some_and(|action| {
+                        battle::authored::equips_skill_weapon(action, &rows[slot].source)
+                    })
+                {
                     continue;
                 }
                 let mut prepared = self.prepare_weapon(

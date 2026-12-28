@@ -515,7 +515,7 @@ fn local_guard_keeps_profile_feedback() -> Result<()> {
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
-fn ray_thrust_keeps_its_weapon_when_a_mod_adds_only_a_portrait() -> Result<()> {
+fn borrowed_portraits_keep_ray_thrust_and_paired_card_weapons() -> Result<()> {
     use serde_json::{Value, json};
     let layer = tempfile::tempdir()?;
     let root = layer.path();
@@ -525,17 +525,32 @@ fn ray_thrust_keeps_its_weapon_when_a_mod_adds_only_a_portrait() -> Result<()> {
         "battle/skills/portrait/scene.jsonc",
         &json!({"duration": 30, "cutin": scene["cutin"]}),
     )?;
-    let key = arte::Key::new("battle/artes/ray-thrust")?;
-    let mut entry: Value = common::cooked(key.entry_path());
-    entry["skill"] = json!("battle/skills/portrait");
-    common::write_mod(root, &key.entry_path(), &entry)?;
-    let path = "battle/artes/ray-thrust/action.jsonc";
-    let mut action: Value = common::cooked(path);
-    action["execution"]["track"]["presentation"] =
-        json!([[0, {"cutin":{"duration":15, "hold_ticks":0}}]]);
-    common::write_mod(root, path, &action)?;
+    // Ray Thrust still needs its shared weapon model. Sheena must not
+    // attach Falcon's Crest's single sword to her paired-card slots.
+    for (name, scene) in [
+        ("ray-thrust", "portrait"),
+        ("pyre-seal", "falcons-crest-0228"),
+    ] {
+        let key = arte::Key::new(format!("battle/artes/{name}"))?;
+        let mut entry: Value = common::cooked(key.entry_path());
+        entry["skill"] = json!(format!("battle/skills/{scene}"));
+        common::write_mod(root, &key.entry_path(), &entry)?;
+        let path = format!("battle/artes/{name}/action.jsonc");
+        let mut action: Value = common::cooked(&path);
+        action["execution"]["track"]["presentation"] =
+            json!([[0, {"cutin":{"duration":15, "hold_ticks":0}}]]);
+        common::write_mod(root, &path, &action)?;
+    }
     let library = common::mod_library("portrait only", root)?;
-    let mut battle = encounter(&library, vec![common::original::<characters::Entry>(2)])?.core;
+    let mut battle = encounter(
+        &library,
+        vec![
+            common::original::<characters::Entry>(2),
+            characters::Key::new("characters/sheena")?,
+        ],
+    )?
+    .core;
+    let key = arte::Key::new("battle/artes/ray-thrust")?;
     let actor = ActorId::from_index(0)?;
     let id = TechniqueId(
         library

@@ -415,11 +415,9 @@ impl Assets {
                 })
                 .transpose()?;
             let learned = learned_actions(snapshot.library(), &rules.techniques, [owner])?;
-            let scene_owners = learned.scenes.keys().copied().collect();
             selected.scenes.extend(learned.scenes);
             party_actors.push(PartyInput {
                 actions: learned.actions,
-                scene_owners,
                 weapon_models: learned.weapon_models,
                 character: owner.clone(),
                 position,
