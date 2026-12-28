@@ -391,15 +391,15 @@ impl Cache {
                     },
                     MatrixEndpoint::new(&a.particle_world, &b.particle_world),
                 ));
-            } else if matches!(a.grounded_host, Some(GroundedHost::Captor(_)))
+            } else if a.grounded_host.is_some()
                 && !to
                     .frame
                     .models
                     .iter()
                     .any(|b| b.actor == a.actor && b.grounded_host == a.grounded_host)
             {
-                // A released victim holds its drawn height through the cut.
-                // A visibility change alone still follows the same captor.
+                // Hold the drawn pose through a release or change of host.
+                // A visibility change alone still follows the same host.
                 self.frame.models[index].grounded_host = None;
             }
         }
@@ -738,6 +738,56 @@ mod tests {
         let (drawn, _) = cache.sample((1, 1), &held.frame, &[], &hidden, 0.5);
         assert_eq!(drawn.models[1].world[3][1], 15.);
         assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
+    }
+
+    #[test]
+    fn hosted_actor_holds_its_drawn_pose_when_released_or_reassigned() {
+        let host = ActorId::from_index(0).unwrap();
+        let other = ActorId::from_index(1).unwrap();
+        let frame = |foot: f32, parent: Option<ActorId>, visible: bool| {
+            let mut owner = model();
+            owner.sole_points = Some(Arc::from([(1, [0.; 3])]));
+            owner.bones = Arc::new(Palette::independent(vec![
+                Mat4::IDENTITY.to_cols_array_2d(),
+                Mat4::from_translation(Vec3::Y * foot).to_cols_array_2d(),
+            ]));
+            owner.ground_soles();
+            let mut second = model();
+            second.actor = other;
+            second.world[3][1] = 10.;
+            let mut child = ModelFrame {
+                actor: ActorId::from_index(2).unwrap(),
+                visible,
+                grounded_host: parent.map(|id| GroundedHost::Joint(id, 0)),
+                ..model()
+            };
+            if parent.is_none() {
+                child.sole_points = Some(Arc::from([(0, [0., -10., 0.])]));
+                child.ground_soles();
+            }
+            let mut frame = BattleFrame {
+                models: vec![owner, second, child],
+                ..Default::default()
+            };
+            frame.place_grounded_actors();
+            let mut carried = weapon(&frame.models[2]);
+            carried.visible = visible;
+            frame.weapons.push(carried);
+            frame
+        };
+        // The original host loses its lift. Only a child still attached to it descends.
+        let from = frame(-10., Some(host), true);
+        for parent in [None, Some(other), Some(host)] {
+            let follows = parent == Some(host);
+            let to = endpoint(frame(0., parent, !follows));
+            let mut cache = Cache::default();
+            for t in [0., 0.5, 1.] {
+                let (drawn, _) = cache.sample((1, 1), &from, &[], &to, t);
+                let height = if follows { 10. * (1. - t) } else { 10. };
+                assert_eq!(drawn.models[2].world[3][1], height);
+                assert_eq!(drawn.weapons[0].world, drawn.models[2].world);
+            }
+        }
     }
 
     #[test]

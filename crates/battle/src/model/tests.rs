@@ -1849,48 +1849,7 @@ fn linked_body_follows_late_replacements_and_extra_action_visits() -> Result<()>
     Ok(())
 }
 
-#[test]
-fn unison_restore_keeps_a_linked_body_on_the_outgoing_pose() -> Result<()> {
-    let actor = crate::tests::actor(Side::Enemy);
-    let binding = MotionBinding {
-        model: ResourceId(7),
-        clip: 1,
-    };
-    for (linked, expected) in [(false, 2.2), (true, 3.48)] {
-        let mut body = with_linked_body((*definition()).clone())?;
-        Arc::make_mut(&mut body).reactions.blend_from_current_pose = linked;
-        let mut models = models(std::slice::from_ref(&actor), [Some(body)])?;
-        models.begin_unison_weapons();
-        let model = models.models[0].as_mut().unwrap();
-        model.play(binding, 8., 0., false, 4)?;
-        model.step(&actor, true)?;
-        model.step(&actor, true)?;
-        crate::tests::assert_close(model.shown.bones[1][3][0], 3.6, 0.00001);
-        model.weapon_visible(None, false)?;
-        models.end_unison_weapons();
-
-        // Interrupt the hit blend. The first step toward 3 starts from the
-        // current pose (3.6) on linked bodies or the old baseline (2).
-        let model = models.models[0].as_mut().unwrap();
-        assert!(model.weapon_frames()[0].visible);
-        model.play(binding, 1., 0., false, 4)?;
-        model.step(&actor, false)?;
-        model.step(&actor, true)?;
-        crate::tests::assert_close(model.shown.bones[1][3][0], expected, 0.00001);
-        let layer = &model.weapon_frames()[0];
-        assert!(layer.visible);
-        assert_eq!(layer.bones[1], model.shown.bones[1]);
-    }
-    Ok(())
-}
-
-#[test]
-fn replacement_can_continue_from_an_interrupted_body_blend() -> Result<()> {
-    let actor = actor();
-    let binding = MotionBinding {
-        model: ResourceId(7),
-        clip: 1,
-    };
+fn body_with_mapped_weapons() -> Result<Arc<ModelDefinition>> {
     let mut body = with_linked_body((*definition()).clone())?;
     // Owner-linked equipment blends on body changes but keeps an independent clock.
     let owner = WeaponLayerDefinition {
@@ -1910,6 +1869,62 @@ fn replacement_can_continue_from_an_interrupted_body_blend() -> Result<()> {
             vec![owner],
             vec![],
         )?));
+    Ok(body)
+}
+
+#[test]
+fn unison_restore_keeps_a_linked_body_on_the_outgoing_pose() -> Result<()> {
+    let actor = crate::tests::actor(Side::Enemy);
+    let binding = MotionBinding {
+        model: ResourceId(7),
+        clip: 1,
+    };
+    for (linked, expected) in [(false, 2.2), (true, 3.48)] {
+        let mut body = body_with_mapped_weapons()?;
+        Arc::make_mut(&mut body).reactions.blend_from_current_pose = linked;
+        let mut models = models(std::slice::from_ref(&actor), [Some(body)])?;
+        let ordinary = models.models[0].as_ref().unwrap().weapon_frames();
+        models.begin_unison_weapons();
+        let model = models.models[0].as_mut().unwrap();
+        model.play(binding, 8., 0., false, 4)?;
+        model.step(&actor, true)?;
+        model.step(&actor, true)?;
+        crate::tests::assert_close(model.shown.bones[1][3][0], 3.6, 0.00001);
+        model.weapon_visible(None, false)?;
+        model.weapon_visible(Some(WeaponSlot(0)), false)?;
+        models.end_unison_weapons();
+
+        // Interrupt the hit blend. The first step toward 3 starts from the
+        // current pose (3.6) on linked bodies or the old baseline (2).
+        let model = models.models[0].as_mut().unwrap();
+        assert_eq!(model.weapons.len(), 2);
+        for (layer, saved) in model.weapon_frames().iter().zip(&ordinary) {
+            assert!(layer.visible);
+            assert_eq!(layer.texture, saved.texture);
+            if linked {
+                assert_eq!(layer.bones[1], model.shown.bones[1]);
+            }
+        }
+        model.play(binding, 1., 0., false, 4)?;
+        model.step(&actor, false)?;
+        model.step(&actor, true)?;
+        crate::tests::assert_close(model.shown.bones[1][3][0], expected, 0.00001);
+        for layer in model.weapon_frames() {
+            assert!(layer.visible);
+            assert_eq!(layer.bones[1], model.shown.bones[1]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn replacement_can_continue_from_an_interrupted_body_blend() -> Result<()> {
+    let actor = actor();
+    let binding = MotionBinding {
+        model: ResourceId(7),
+        clip: 1,
+    };
+    let body = body_with_mapped_weapons()?;
     // Include the last blended sample. The clock stops reporting a blend
     // one update before the body reaches the destination pose.
     for (elapsed, mut advance) in [(1, false), (3, true)] {

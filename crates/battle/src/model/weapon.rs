@@ -387,10 +387,7 @@ impl Weapon {
         self.layers.iter_mut().map(|layer| &mut layer.shown)
     }
 
-    pub(super) fn mapped_poses(
-        &mut self,
-        include_owner: bool,
-    ) -> impl Iterator<Item = &mut AnimatedPose> {
+    fn mapped_layers(&mut self, include_owner: bool) -> impl Iterator<Item = &mut Layer> {
         self.layers
             .iter_mut()
             .zip(&self.definition.layers)
@@ -399,7 +396,26 @@ impl Weapon {
                 WeaponPlayback::Owner { .. } => include_owner,
                 _ => false,
             })
-            .filter_map(|(layer, _)| layer.animation.as_mut().map(|(_, animation)| animation))
+            .map(|(layer, _)| layer)
+    }
+
+    pub(super) fn mapped_poses(
+        &mut self,
+        include_owner: bool,
+    ) -> impl Iterator<Item = &mut AnimatedPose> {
+        self.mapped_layers(include_owner)
+            .filter_map(|layer| layer.animation.as_mut().map(|(_, animation)| animation))
+    }
+
+    /// Keep the outgoing skeleton when restoring saved equipment and visibility.
+    pub(super) fn retain_mapped_poses(&mut self, live: &mut Self) {
+        for (saved, current) in self.mapped_layers(true).zip(live.mapped_layers(true)) {
+            std::mem::swap(&mut saved.animation, &mut current.animation);
+            std::mem::swap(&mut saved.secondary, &mut current.secondary);
+            saved.shown.clip = current.shown.clip;
+            saved.shown.frame = current.shown.frame;
+            saved.shown.bones = Arc::clone(&current.shown.bones);
+        }
     }
 
     pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
