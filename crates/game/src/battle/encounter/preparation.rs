@@ -2200,14 +2200,12 @@ impl Assets {
                     }) {
                         row.setup.spell_charge = None;
                     }
-                    if member.battle_form().is_none() {
-                        self.prepare_finishers(
-                            &character,
-                            &options,
-                            &actions.techniques,
-                            &mut row.setup,
-                        )?;
-                    }
+                    self.prepare_finishers(
+                        &character,
+                        &options,
+                        &actions.techniques,
+                        &mut row.setup,
+                    )?;
                     row.actions = Some(actions);
                 }
                 model::ModelSource::Enemy(enemy) => {

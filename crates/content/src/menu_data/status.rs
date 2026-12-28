@@ -153,6 +153,12 @@ pub struct BattleForm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_portrait: Option<crate::font::UiTexture>,
     pub artes: Vec<crate::arte::document::Key>,
+    /// Hidden commands are triggered by the profile, never assigned to shortcuts.
+    #[serde(skip)]
+    pub hidden: BTreeSet<crate::arte::document::Key>,
+    /// Elemental variants and victory rewards travel with the doll once learned.
+    #[serde(skip)]
+    pub learnable: BTreeSet<crate::arte::document::Key>,
     /// Eligible U. Attack assignments, in menu order. The first is the default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unison_artes: Vec<crate::arte::document::Key>,
@@ -164,7 +170,15 @@ pub struct BattleForm {
 }
 
 impl BattleForm {
-    pub(super) fn validate(&self, artes: &crate::arte::document::Prepared) -> Result<()> {
+    pub fn starts_with(&self, id: &crate::arte::document::Key) -> bool {
+        self.artes.contains(id) && !self.hidden.contains(id) && !self.learnable.contains(id)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        artes: &crate::arte::document::Prepared,
+        profile: &crate::battle_rules::Character,
+    ) -> Result<()> {
         ensure!(self.normal_combo_limit > 0, "empty normal combo");
         ensure!(
             !self.ex_skills.name.is_empty()
@@ -178,6 +192,25 @@ impl BattleForm {
         );
         let known = self.artes.iter().collect::<BTreeSet<_>>();
         ensure!(known.len() == self.artes.len(), "duplicate form arte");
+        self.hidden.clear();
+        self.learnable.clear();
+        for rule in &profile.finishers {
+            if known.contains(&rule.output) {
+                for key in rule.required_artes() {
+                    ensure!(
+                        known.contains(key),
+                        "finisher {} requires {key} in form artes",
+                        rule.output
+                    );
+                }
+                self.hidden.insert(rule.output.clone());
+                self.learnable.extend(rule.learn_on_victory.clone());
+            }
+        }
+        ensure!(
+            self.hidden.is_disjoint(&self.learnable),
+            "a hidden finisher cannot be a victory reward"
+        );
         let entries = artes.catalogue.entries();
         let unrestricted = |rules: &crate::arte::Definition| {
             !rules.capabilities.requires_overlimit && rules.capabilities.hp_below_percent.is_none()
@@ -191,6 +224,10 @@ impl BattleForm {
             let Some(base_id) = &variant.menu.elemental_base else {
                 continue;
             };
+            ensure!(
+                !self.hidden.contains(id) && self.learnable.insert(id.clone()),
+                "elemental arte {id} cannot be a finisher or victory reward"
+            );
             let base = entries.get(base_id)?;
             ensure!(
                 known.contains(base_id)
@@ -206,14 +243,12 @@ impl BattleForm {
             .chain(self.shortcuts.iter().flatten())
             .chain(self.unison_artes.first())
         {
-            ensure!(
-                known.contains(id) && !artes.menu[id].elemental,
-                "invalid starting arte {id}"
-            );
+            ensure!(self.starts_with(id), "invalid starting arte {id}");
         }
         for id in &self.unison_artes {
             ensure!(
                 known.contains(id)
+                    && !self.hidden.contains(id)
                     && artes.menu[id].unison_usable
                     && unrestricted(&entries.get(id)?.rules),
                 "invalid Unison arte {id}"

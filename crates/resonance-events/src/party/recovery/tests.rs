@@ -361,6 +361,8 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
     let doll = key::<ItemEntry>(3);
     let base = key::<ArteEntry>(0);
     let variant = key::<ArteEntry>(1);
+    let hidden = key::<ArteEntry>(2);
+    let reward = key::<ArteEntry>(3);
     data.items.get_mut(&doll).unwrap().equipment_kind = Some(NARIKIRI_KIND);
     data.initial.items.insert(doll.clone(), 1);
     data.initial.formation.push(key(1));
@@ -373,7 +375,7 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
             "battle_usable": false, "equipment_stats": [0,0,0,0,0,0,0], "price": 0,
             "properties": {"battle_form": {
                 "model": "battle/party/test", "profile": "battle/profiles/test",
-                "artes": [base, variant], "guard": base, "normal_combo_limit": 3,
+                "artes": [base, variant, hidden, reward], "guard": base, "normal_combo_limit": 3,
                 "shortcuts": [base, null, null, null],
                 "ex_skills": {
                     "name": "Test", "board": board,
@@ -382,6 +384,16 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
             }}
         }))?,
     );
+    let form = menu
+        .items
+        .get_mut(&doll)
+        .unwrap()
+        .properties
+        .battle_form
+        .as_mut()
+        .unwrap();
+    form.hidden.insert(hidden.clone());
+    form.learnable.extend([variant.clone(), reward.clone()]);
     data.rules = Some(std::sync::Arc::new(menu));
     let mut party = Party::new(&data, Default::default())?;
     assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
@@ -397,11 +409,13 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
             .record_arte_binding(1, command.clone(), chord.clone(), None)
             .is_err()
     );
+    assert!(!party.members[0].active_arte(&hidden));
+    assert!(!party.members[0].active_arte(&reward));
     let progress = party.members[0].doll_progress.as_mut().unwrap();
-    progress.learned.insert(variant.clone());
+    progress.learned.extend([variant.clone(), reward.clone()]);
     progress.uses.insert(base.clone(), 42);
     progress.skills[0] = Some(key(32));
-    party.members[0].set_active_shortcuts([Some(variant.clone()), None, None, None]);
+    party.members[0].set_active_shortcuts([Some(variant.clone()), Some(reward.clone()), None, None]);
     party
         .record_arte_binding(1, command.clone(), chord, None)
         .map_err(anyhow::Error::msg)?;
@@ -422,7 +436,7 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
     assert!(party.equip_slot(&data, 1, NARIKIRI_SLOT, Some(&doll))?);
     let wearer = &party.members[1];
     assert!(wearer.active_arte(&variant));
-    assert_eq!(wearer.active_shortcuts()[0], Some(variant));
+    assert_eq!(wearer.active_shortcuts()[0], Some(variant.clone()));
     assert_eq!(wearer.active_skills()[0], Some(key(32)));
     assert_eq!(wearer.doll_progress.as_ref().unwrap().uses[&base], 42);
     assert!(wearer.techniques.is_empty());
@@ -431,6 +445,22 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
     party.validate(&data)?;
     party.forget_elemental_artes();
     assert!(party.members[1].recorded_bindings().next().is_none());
+    // Progress from an uninstalled mod stays dormant until that mod returns.
+    let absent = key::<ItemEntry>(97);
+    let unknown = key::<ArteEntry>(999);
+    party
+        .stored_dolls
+        .entry(absent.clone())
+        .or_default()
+        .learned
+        .insert(unknown.clone());
+    party.forget_elemental_artes();
+    assert!(party.stored_dolls[&absent].learned.contains(&unknown));
+    let wearer = &party.members[1];
+    assert!(!wearer.active_arte(&variant));
+    assert!(!wearer.active_arte(&hidden));
+    assert!(wearer.active_arte(&reward));
+    assert_eq!(wearer.active_shortcuts()[1], Some(reward));
     party.validate(&data)
 }
 

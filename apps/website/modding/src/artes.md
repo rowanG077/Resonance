@@ -234,8 +234,9 @@ Elemental variants use their base placement. Summons are excluded.
 Preserve recipe order and repeated ingredients. For example, Cross Thrust
 accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
 disables it. Set `participants` to 2 and supply exactly two arte keys
-per recipe, even in a larger party. Each combination also selects a scene
-and duration. In `execution.roles`, each participant's `phases` map selects
+per recipe, even in a larger party. The game tries matching pairs in
+selection order until both characters have a track for their role.
+Each combination also selects a scene and duration. In `execution.roles`, each participant's `phases` map selects
 a scene phase by character key. Use `form_phase` for an interchangeable
 form. The role's `events` pair an update number with a callback, such as a
 flash at the target's position. For a temporary weapon, `duplicate` equips

@@ -18,16 +18,17 @@ impl Candidate {
             };
             let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
             let member = &party.members[index];
-            // Base form artes come from the doll itself. Only permanent
-            // elemental variants belong to its learned set.
+            // The doll supplies base artes. Only elemental variants and
+            // learnable victory rewards belong to its permanent progress.
+            let form = member.battle_form();
             let previous = member
                 .doll_progress
                 .as_ref()
                 .map_or(&member.techniques, |p| &p.learned);
             let mut learned = BTreeSet::new();
             for id in current {
-                let (key, entry) = catalogue.entry(usize::from(id.0))?;
-                if member.doll_progress.is_none() || entry.menu.elemental {
+                let key = catalogue.key(usize::from(id.0))?;
+                if form.is_none_or(|form| form.learnable.contains(key)) {
                     learned.insert(key.clone());
                 }
             }

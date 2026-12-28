@@ -41,6 +41,39 @@ fn rejected_events_identify_the_action_and_index_at_load() {
 }
 
 #[test]
+fn scene_releases_require_spell_choreography_in_the_final_layer() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.publish(
+        "base",
+        ACTION,
+        json!({"execution":{"kind":"cast","release":{"kind":"scene","scene":"battle/scenes/test"}}}),
+    );
+    let path = "battle/scenes/test/scene.jsonc";
+    let scene = json!({
+        "duration":100,"effects":"battle/scenes/test/effects.jsonc","stage_color":[64,64,64],
+        "camera":{"minimum_distance":10,"minimum_elevation":0},
+        "recovery":{"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
+            "benefit":{"kind":"hp","percent":5,"lucky":false}}
+    });
+    fixture.publish("base", path, scene.clone());
+    fixture.open(&[])?;
+    for field in ["recovery", "effects", "camera", "stage_color"] {
+        let mut edited = scene.clone();
+        edited.as_object_mut().unwrap().remove(field);
+        fixture.publish("mod", path, edited);
+        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
+        assert!(
+            error.contains(ACTION)
+                && error.contains(r#"$["execution"]["release"]["scene"]"#)
+                && error.contains("battle/scenes/test")
+                && error.contains(&field.replace('_', " ")),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn alternate_tracks_cannot_start_another_branch() {
     let fixture = Fixture::new();
     let dive = json!({"duration":12,"recovery":3,"events":[],

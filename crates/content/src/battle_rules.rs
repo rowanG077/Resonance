@@ -57,9 +57,7 @@ fn read_defense(
 }
 
 pub mod unison;
-pub use unison::{
-    MATCHING as UNISON_MATCHING, Member as UnisonMember, NativeFamily, NativeMatching, Unison,
-};
+pub use unison::{MATCHING as UNISON_MATCHING, Member as UnisonMember, NativeMatching, Unison};
 
 fn read_unison(
     namespace: &crate::library::Library,

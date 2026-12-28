@@ -109,12 +109,12 @@ fn named_groups_preserve_shared_matching_and_order_without_native_table_sizes() 
     assert_eq!(document.placements[&key("lightning")?].duration, 0);
     assert_eq!(
         document.combinations[0].recipes,
-        [vec![key("thrust")?, key("lightning")?]]
+        [[key("thrust")?, key("lightning")?]]
     );
     assert_eq!(document.combinations[1].participants, 2);
     assert_eq!(
         document.combinations[1].recipes,
-        [vec![key("lightning")?, key("thrust")?]]
+        [[key("lightning")?, key("thrust")?]]
     );
     assert_eq!(document.placements[&key("lightning")?].altitude, 200);
     let first = &document.members[&characters::Key::new("characters/first")?];
@@ -243,7 +243,6 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
             d.combinations[0].recipes[0][0] =
                 arte::document::Key::new("battle/artes/missing").unwrap()
         },
-        |d: &mut Unison| d.combinations[0].recipes[0].truncate(1),
         |d: &mut Unison| {
             d.combinations[0].scene =
                 crate::battle_scene::document::Key::new("battle/scenes/missing").unwrap()
@@ -257,17 +256,16 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
 }
 
 #[test]
-fn ordinary_recipes_require_two_participants_even_when_ingredient_counts_match() -> Result<()> {
-    let (mut document, root) = fixture()?;
-    for participants in [3, 4] {
-        let row = &mut document.combinations[0];
-        row.participants = participants;
-        row.recipes[0].resize(
-            usize::from(participants),
-            arte::document::Key::new("battle/artes/thrust")?,
-        );
-        assert!(admit(root.path(), &document).is_err());
+fn ordinary_recipes_require_two_participants_and_two_ingredients() -> Result<()> {
+    let (mut document, _) = fixture()?;
+    let row = &mut document.combinations[0];
+    for count in [1, 3, 4] {
+        let mut edited = serde_json::to_value(&*row)?;
+        edited["recipes"][0] = json!(vec!["battle/artes/thrust"; count]);
+        assert!(serde_json::from_value::<Combination>(edited).is_err());
     }
+    row.participants = 3;
+    assert!(document.validate().is_err());
     Ok(())
 }
 
@@ -280,6 +278,8 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
         "battle/scenes/pair/scene.jsonc",
         json!({"duration":100,"actions":{
             "2":{"status":"prepared","duration":80,"recovery":0,"events":[]},
+            "3":{"status":"unsupported","reason":"missing motion"},
+            "4":{"status":"prepared","duration":80,"recovery":0,"events":[[1,{"projectile":{"member":1}}]]},
             "7":{"status":"prepared","duration":90,"recovery":0,"events":[]}
         }}),
     )?;
@@ -309,7 +309,31 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
         .characters
         .swap(0, 1);
     assert!(admit(root.path(), &invalid_pair).is_err());
-    document.combinations[0].execution.as_mut().unwrap().roles[0].form_phase = Some(3);
-    assert!(admit(root.path(), &document).is_err());
+    for (phase, reason) in [
+        (3, "missing motion"),
+        (4, "projectile"),
+        (5, "missing Unison"),
+    ] {
+        document.combinations[0].execution.as_mut().unwrap().roles[0].form_phase = Some(phase);
+        let error = format!("{:#}", admit(root.path(), &document).unwrap_err());
+        assert!(
+            error.contains(r#"["roles"][0]["form_phase"]"#) && error.contains(reason),
+            "{error}"
+        );
+    }
+    let role = &mut document.combinations[0].execution.as_mut().unwrap().roles[0];
+    role.form_phase = None;
+    role.events.push(serde_json::from_value(
+        json!([9,{"ordinary":{"projectile":{"member":1}}}]),
+    )?);
+    let error = format!("{:#}", admit(root.path(), &document).unwrap_err());
+    assert!(
+        error.contains(crate::battle_unison::PATH)
+            && error.contains(
+                r#"$["combinations"][0]["execution"]["roles"][0]["events"][1][1]["ordinary"]"#
+            )
+            && error.contains("projectile"),
+        "{error}"
+    );
     Ok(())
 }

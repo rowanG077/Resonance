@@ -32,6 +32,36 @@ impl Kind {
 pub type Definition = Scene<models::WeaponDefinition>;
 
 pub type Key = crate::resources::Key<Definition>;
+
+impl Definition {
+    pub(crate) fn validate_spell_release(&self) -> Result<()> {
+        ensure!(
+            self.spell_recipe.is_some() || self.recovery.is_some(),
+            "spell release requires a spell_recipe or recovery"
+        );
+        self.effects
+            .as_ref()
+            .context("missing spell effects bank")?;
+        self.camera.context("missing spell camera bounds")?;
+        self.stage_color.context("missing spell stage color")?;
+        Ok(())
+    }
+
+    pub(crate) fn validate_unison_phase(&self, phase: u8) -> Result<()> {
+        let track = self
+            .actions
+            .get(&phase)
+            .context("missing Unison scene phase")?
+            .prepared()?;
+        crate::action::validate_track(
+            &format!("actions[{phase}].events"),
+            track.duration,
+            &track.events,
+            crate::battle_normal::Event::validate_unison,
+        )
+    }
+}
+
 impl crate::resources::Resource for Definition {
     const FAMILY: &'static str = "battle-scene";
     // Techniques and skills are the same actual stored choreography Rust type.

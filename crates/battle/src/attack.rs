@@ -56,22 +56,42 @@ impl AttackEvent {
     pub fn runs_during_landing(&self) -> bool {
         matches!(
             self,
-            Self::Sound { .. } | Self::PassThrough { enabled: false, .. }
+            Self::Sound { .. } | Self::Cutin { .. } | Self::PassThrough { enabled: false, .. }
         )
     }
 
-    fn emit_sound(&self, actor: crate::ActorId, position: [f32; 3], cues: &mut Vec<Cue>) {
-        if let Self::Sound {
-            sound: Some(sound),
-            priority,
-        } = self
-        {
-            cues.push(Cue::Sound {
+    fn emit_cue(
+        &self,
+        battle: &mut Battle,
+        actor: crate::ActorId,
+        action: ActionId,
+        cues: &mut Vec<Cue>,
+    ) {
+        match *self {
+            Self::Sound {
+                sound: Some(sound),
+                priority,
+            } => cues.push(Cue::Sound {
                 actor,
-                sound: *sound,
-                position,
-                priority: *priority,
-            });
+                sound,
+                position: battle.actors[actor.index()].position,
+                priority,
+            }),
+            Self::Cutin {
+                scene,
+                image,
+                duration,
+                hold_ticks,
+            } => {
+                battle.request_timed_hold(hold_ticks, None);
+                cues.push(Cue::Cutin {
+                    action,
+                    scene,
+                    image,
+                    duration,
+                });
+            }
+            _ => {}
         }
     }
 }
@@ -524,7 +544,7 @@ impl PreparedAttack {
                         self.events[index + 1..]
                             .iter()
                             .all(|(_, event)| event.runs_during_landing()),
-                        "settling landing only permits sounds and collision cleanup afterward"
+                        "settling landing only permits sounds, cut-ins and collision cleanup afterward"
                     );
                 }
                 AttackEvent::Move {
@@ -1036,13 +1056,11 @@ pub(crate) fn step(
         })?;
         for (at, event) in &attack.events[terminal + 1..] {
             match event {
-                AttackEvent::Sound { .. } if age == u32::from(*at) => {
-                    event.emit_sound(actor, battle.actors[index].position, cues);
-                }
                 AttackEvent::PassThrough { enabled: false, .. } if age >= u32::from(*at) => {
                     battle.runtime[index].body_bypass = false;
                     battle.runtime[index].body_bypass_ticks = 0;
                 }
+                _ if age == u32::from(*at) => event.emit_cue(battle, actor, id, cues),
                 _ => {}
             }
         }
@@ -1228,19 +1246,8 @@ pub(crate) fn step(
                     camera.request_distance(*distance, *duration, action, focus);
                 }
             }
-            AttackEvent::Cutin {
-                scene,
-                image,
-                duration,
-                hold_ticks,
-            } => {
-                battle.request_timed_hold(*hold_ticks, None);
-                cues.push(Cue::Cutin {
-                    action: id,
-                    scene: *scene,
-                    image: *image,
-                    duration: *duration,
-                });
+            AttackEvent::Sound { .. } | AttackEvent::Cutin { .. } => {
+                event.emit_cue(battle, actor, id, cues)
             }
             AttackEvent::TemporaryWeapons(definitions) => battle
                 .models
@@ -1736,9 +1743,6 @@ pub(crate) fn step(
                     }
                     cues.push(cue);
                 }
-            }
-            AttackEvent::Sound { .. } => {
-                event.emit_sound(actor, battle.actors[index].position, cues)
             }
             AttackEvent::Move { forward, vertical } => {
                 let minimum_forward = battle.actors[index].side == crate::Side::Party
@@ -3892,6 +3896,15 @@ mod tests {
                             },
                         ),
                         (5, AttackEvent::sound(Some(Sound::Cue(1)))),
+                        (
+                            5,
+                            AttackEvent::Cutin {
+                                scene: crate::ArteScene::Form { arte: 7, owner: 0 },
+                                image: 0,
+                                duration: 10,
+                                hold_ticks: 0,
+                            },
+                        ),
                         (12, AttackEvent::sound(Some(Sound::Cue(2)))),
                         (
                             13,
@@ -3923,8 +3936,12 @@ mod tests {
             .unwrap();
         let action = first.actions[0].0;
         let mut sounds = Vec::new();
-        let mut record_sounds = |age, frame: &crate::BattleFrame| {
+        let mut cutins = Vec::new();
+        let mut record_feedback = |age, frame: &crate::BattleFrame| {
             for cue in &frame.cues {
+                if let Cue::Cutin { action: id, .. } = cue {
+                    cutins.push((age, *id));
+                }
                 if let Cue::Sound {
                     actor: ActorId(0),
                     sound: Sound::Cue(id),
@@ -3938,7 +3955,7 @@ mod tests {
         for _ in 0..10 {
             let age = battle.action_age(action).unwrap();
             let frame = battle.step(BattleInput::default()).unwrap();
-            record_sounds(age, &frame);
+            record_feedback(age, &frame);
             assert_eq!(battle.activity(ActorId(0)), crate::Activity::Action);
         }
         let landed_age = battle.action_age(action).unwrap();
@@ -3962,7 +3979,7 @@ mod tests {
                 .unwrap();
             assert_eq!(battle.action_age(action), Some(landed_age + elapsed));
             let frame = battle.step(BattleInput::default()).unwrap();
-            record_sounds(landed_age + elapsed, &frame);
+            record_feedback(landed_age + elapsed, &frame);
             let landing = battle.sequence(&action).unwrap();
             let window = landing.player_combo_window().unwrap();
             assert_eq!(window.opens_at, landed_age + 2);
@@ -3988,7 +4005,8 @@ mod tests {
                 landed_age + elapsed < 13
             );
         }
-        // The first cue ran during the dive and the second during settling.
+        // The portrait and first sound ran during the dive, the second sound during settling.
+        assert_eq!(cutins, [(5, action)]);
         assert_eq!(sounds, [(5, 1), (12, 2)]);
         let frame = battle.step(BattleInput::default()).unwrap();
         assert!(frame.model_requests.iter().any(|request| matches!(request,

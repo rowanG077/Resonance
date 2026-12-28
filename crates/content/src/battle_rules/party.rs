@@ -196,9 +196,26 @@ impl Resource for Character {
                 "profile {owner} normal {role:?} requires a normal or martial action"
             );
         }
+        use crate::action::Execution;
+        let artes = library.catalogue::<crate::arte::document::Entry>()?;
+        let actions = library.catalogue::<crate::action::Definition>()?;
         let mut rewards = BTreeMap::new();
         for (index, rule) in self.finishers.iter().enumerate() {
-            let artes = library.catalogue::<crate::arte::document::Entry>()?;
+            for key in rule.required_artes() {
+                let arte = artes.get(key)?;
+                ensure!(
+                    matches!(
+                        (
+                            &actions.get(&arte.action)?.execution,
+                            arte.rules.capabilities.spell
+                        ),
+                        (Execution::Cast { .. } | Execution::Spell(_), true)
+                            | (Execution::Technique { .. } | Execution::Martial(_), false)
+                    ),
+                    "profile {owner} finishers[{index}] requires {key} with a compatible action, got {}",
+                    arte.action
+                );
+            }
             let output = artes.get(&rule.output)?;
             if let Some((previous, reward)) =
                 rewards.insert(&rule.output, (index, &rule.learn_on_victory))
@@ -220,13 +237,10 @@ impl Resource for Character {
                 "profile {owner} has incompatible finisher {}",
                 rule.output
             );
-            if let Some(learned) = &rule.learn_on_victory {
-                artes.get(learned)?;
-                ensure!(
-                    !output.rules.capabilities.spell,
-                    "only martial finishers grant an arte on victory"
-                );
-            }
+            ensure!(
+                rule.learn_on_victory.is_none() || !output.rules.capabilities.spell,
+                "only martial finishers grant an arte on victory"
+            );
             if let FinisherTrigger::OverlimitAttack {
                 condition:
                     FinisherCondition::LastSurvivorStrongCharge { maximum_hp_percent }
@@ -248,14 +262,15 @@ impl Resource for Character {
                 } => {
                     ensure!(
                         *one_in > 0
+                            && !required_uses.is_empty()
+                            && required_uses
+                                .values()
+                                .all(|uses| (1..=crate::arte::MAX_USES).contains(uses))
                             && input != &rule.output
                             && artes.get(input)?.rules.capabilities.spell,
-                        "invalid cast replacement for {}",
+                        "profile {owner} finishers[{index}] has invalid cast replacement for {}",
                         rule.output
                     );
-                    for key in required_uses.keys() {
-                        artes.get(key)?;
-                    }
                 }
                 FinisherTrigger::OverlimitCast { input, uses }
                 | FinisherTrigger::OverlimitAttack { input, uses, .. } => {

@@ -32,15 +32,12 @@ impl Member {
 
     /// A variant becomes independently selectable only after permanent learning.
     pub fn active_arte(&self, id: &ArteKey) -> bool {
-        if let Some(rules) = &self.rules
-            && let Some(form) = self.form_in(&rules.items)
-        {
-            form.artes.contains(id)
-                && (!rules.techniques[id].elemental
-                    || self
-                        .doll_progress
-                        .as_ref()
-                        .is_some_and(|d| d.learned.contains(id)))
+        if let Some(form) = self.battle_form() {
+            form.starts_with(id)
+                || self
+                    .doll_progress
+                    .as_ref()
+                    .is_some_and(|d| d.learned.contains(id))
         } else {
             self.techniques.contains(id)
         }
@@ -180,23 +177,23 @@ impl Party {
     /// reserve members and shortcuts assigned by other characters.
     pub fn forget_elemental_artes(&mut self) {
         self.forget_matching_artes(|_, rules, key| rules.techniques[key].elemental);
+        let Some(rules) = self.members.iter().find_map(|m| m.rules.clone()) else {
+            return;
+        };
+        let elemental = |id: &ArteKey| rules.techniques.get(id).is_some_and(|t| t.elemental);
         let mut forgotten = BTreeSet::new();
         for progress in self.stored_dolls.values_mut().chain(
             self.members
                 .iter_mut()
                 .filter_map(|m| m.doll_progress.as_mut()),
         ) {
-            if progress
-                .unison_arte
-                .as_ref()
-                .is_some_and(|id| progress.learned.contains(id))
-            {
+            if progress.unison_arte.as_ref().is_some_and(elemental) {
                 progress.unison_arte = None;
             }
             progress
                 .arte_bindings
-                .retain(|binding| !progress.learned.contains(&binding.technique));
-            forgotten.append(&mut progress.learned);
+                .retain(|binding| !elemental(&binding.technique));
+            forgotten.extend(progress.learned.extract_if(.., elemental));
         }
         for index in 0..self.members.len() {
             for id in &forgotten {

@@ -150,7 +150,7 @@ pub(crate) fn prepare_host(
         let ingredients = combination
             .recipes
             .iter()
-            .map(|row| row.iter().map(&arte_id).collect::<Result<Vec<_>>>())
+            .map(|[a, b]| Ok([arte_id(a)?, arte_id(b)?]))
             .collect::<Result<Vec<_>>>()?;
         let eligible = ingredients
             .iter()

@@ -172,9 +172,8 @@ pub fn decode_combinations(
         .iter()
         .enumerate()
         .map(|(index, row)| {
-            let participants = usize::from(half(row, 6)?);
             ensure!(
-                participants == 2 && row[0x3a..0x3c] == [0; 2],
+                half(row, 6)? == 2 && row[0x3a..0x3c] == [0; 2],
                 "invalid Unison combination row"
             );
             let mut recipes = Vec::new();
@@ -183,20 +182,15 @@ pub fn decode_combinations(
                     continue;
                 }
                 ensure!(
-                    source[participants * 2..].iter().all(|&byte| byte == 0),
+                    source[4..].iter().all(|&byte| byte == 0),
                     "Unison recipe exceeds participant count"
                 );
-                recipes.push(
-                    (0..participants)
-                        .map(|i| half(source, i * 2))
-                        .collect::<Result<Vec<_>>>()?,
-                );
+                recipes.push([half(source, 0)?, half(source, 2)?]);
             }
             Ok(Combination {
                 id: u8::try_from(index + 1)?,
                 name: caption(word(row, 0)?)?,
                 native_id: half(row, 4)?,
-                participants: participants as u8,
                 recipes,
                 duration: half(row, 0x38)?,
                 camera_pitch: float(row, 0x3c)?,
@@ -293,20 +287,16 @@ fn named_combinations(
                 recipes: row
                     .recipes
                     .into_iter()
-                    .map(|recipe| {
-                        recipe
-                            .into_iter()
-                            .map(|id| matching.target(id.into()).cloned())
-                            .collect::<Result<_>>()
+                    .map(|[a, b]| {
+                        Ok([
+                            matching.target(a.into())?.clone(),
+                            matching.target(b.into())?.clone(),
+                        ])
                     })
                     .collect::<Result<_>>()?,
-                participants: row.participants,
+                participants: 2,
                 duration: row.duration,
                 camera_pitch: row.camera_pitch,
-                native: Some(unison::NativeFamily {
-                    scene: row.native_id,
-                    recipe: row.id,
-                }),
             })
         })
         .collect()

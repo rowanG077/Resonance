@@ -312,7 +312,6 @@ mod tests {
             id: UnisonRecipeId::MirageThrust.raw(),
             native_id: BattleSequenceId::MirageThrustAndPowerThrust.raw(),
             name: String::new(),
-            participants: 2,
             recipes: Vec::new(),
             duration: 0,
             camera_pitch: 0.,

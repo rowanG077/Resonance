@@ -44,8 +44,8 @@ impl Technique<'_> {
                 .max()
                 .context("missing Rising Falcon dive contact")?;
             let landing_at = dive_at.max(contact_at) + 1;
-            // The landing callback replaces the pose. Authored sounds and collision
-            // cleanup still run on the dive's original clock.
+            // Landing replaces the pose. Feedback and collision cleanup
+            // still run on the dive's original clock.
             action
                 .events
                 .retain(|(at, event)| *at < landing_at || event.runs_during_landing());

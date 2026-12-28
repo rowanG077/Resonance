@@ -76,9 +76,22 @@ pub struct UnisonRecipe {
     /// Prelude positions in recipe order, independent of the attack placements.
     pub prelude_x: [f32; 2],
     /// Alternatives in authored priority order. Ingredients use canonical arte identities.
-    pub ingredients: Vec<Vec<UnisonArteId>>,
+    pub ingredients: Vec<[UnisonArteId; 2]>,
     /// Prepared character bindings for this recipe's two ordered roles.
     pub execution: Option<UnisonCombination>,
+}
+
+impl UnisonRecipe {
+    fn roles_for(&self, actors: [ActorId; 2]) -> Option<[UnisonRole; 2]> {
+        let roles = &self.execution.as_ref()?.roles;
+        let role = |index: usize| {
+            roles[index]
+                .iter()
+                .find(|binding| binding.actor == actors[index])
+                .cloned()
+        };
+        Some([role(0)?, role(1)?])
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -161,12 +174,12 @@ pub enum UnisonCompletion {
     CombinationPending {
         id: UnisonRecipeId,
         native_id: UnisonArteId,
-        actors: Vec<ActorId>,
+        actors: [ActorId; 2],
     },
     CombinationExecuted {
         id: UnisonRecipeId,
         native_id: UnisonArteId,
-        actors: Vec<ActorId>,
+        actors: [ActorId; 2],
     },
 }
 
@@ -674,11 +687,7 @@ impl Battle {
                         && ids.insert(recipe.id)
                         && recipe.duration > 0
                         && recipe.camera_pitch.is_finite()
-                        && recipe.prelude_x.iter().all(|x| x.is_finite())
-                        && recipe
-                            .ingredients
-                            .iter()
-                            .all(|row| (2..=crate::PARTY_CAPACITY).contains(&row.len())),
+                        && recipe.prelude_x.iter().all(|x| x.is_finite()),
                     "invalid Unison combination recipe"
                 );
                 if let Some(execution) = &recipe.execution {
@@ -1032,7 +1041,7 @@ impl State {
                 run.completion = Some(UnisonCompletion::CombinationExecuted {
                     id: recipe.id,
                     native_id: recipe.native_id,
-                    actors: combined.actors.to_vec(),
+                    actors: combined.actors,
                 });
                 run.finish(battle, definition, cues)?;
                 run.phase = UnisonPhase::Restoring;
@@ -1285,53 +1294,42 @@ impl Run {
             self.completion = Some(UnisonCompletion::RecipeCatalogueUnavailable);
             return false;
         };
+        let selected = |native| {
+            self.selections
+                .iter()
+                .filter(move |selection| selection.arte.native_id == native)
+                .map(|selection| definition.members[selection.member_index].actor)
+        };
+        let mut pending = None;
         for (recipe_index, recipe) in recipes.iter().enumerate() {
-            for ingredients in &recipe.ingredients {
-                let mut actors = Vec::new();
-                for native in ingredients {
-                    let Some(selected) = self.selections.iter().find(|selection| {
-                        selection.arte.native_id == *native
-                            && !actors.contains(&definition.members[selection.member_index].actor)
-                    }) else {
-                        break;
-                    };
-                    actors.push(definition.members[selected.member_index].actor);
-                }
-                if actors.len() == ingredients.len() {
-                    self.completion = Some(UnisonCompletion::CombinationPending {
-                        id: recipe.id,
-                        native_id: recipe.native_id,
-                        actors: actors.clone(),
-                    });
-                    let Some(execution) = &recipe.execution else {
-                        return false;
-                    };
-                    let Ok(actors) = <[ActorId; 2]>::try_from(actors) else {
-                        return false;
-                    };
-                    let roles = std::array::from_fn::<_, 2, _>(|role| {
-                        execution.roles[role]
-                            .iter()
-                            .find(|binding| binding.actor == actors[role])
-                            .cloned()
-                    });
-                    let [Some(first), Some(second)] = roles else {
-                        return false;
+            for &[left, right] in &recipe.ingredients {
+                let pairs = selected(left).flat_map(|first| {
+                    selected(right)
+                        .filter_map(move |second| (first != second).then_some([first, second]))
+                });
+                for actors in pairs {
+                    // Matching artes alone do not guarantee both performers have tracks.
+                    let Some(roles) = recipe.roles_for(actors) else {
+                        pending.get_or_insert(UnisonCompletion::CombinationPending {
+                            id: recipe.id,
+                            native_id: recipe.native_id,
+                            actors,
+                        });
+                        continue;
                     };
                     self.combined = Some(Combined {
                         recipe: recipe_index,
                         actors,
-                        roles: [first, second],
+                        roles,
                         entry_bodies: [None; 2],
                         actions: [None; 2],
                     });
-                    self.completion = None;
                     self.combination_pose(battle, definition, recipe.prelude_x, cues);
                     return true;
                 }
             }
         }
-        self.completion = Some(UnisonCompletion::NoCombination);
+        self.completion = Some(pending.unwrap_or(UnisonCompletion::NoCombination));
         false
     }
 

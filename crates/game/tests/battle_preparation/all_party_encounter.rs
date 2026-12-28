@@ -912,11 +912,10 @@ fn every_combined_unison_recipe_executes() -> Result<()> {
         .map(|value| value.parse::<u8>())
         .transpose()?;
     for (row_index, row) in catalogue.combinations.iter().enumerate() {
-        if selected_row.is_some_and(|id| row.native.is_none_or(|native| id != native.recipe)) {
+        if selected_row.is_some_and(|id| usize::from(id) != row_index + 1) {
             continue;
         }
         for recipe in &row.recipes {
-            anyhow::ensure!(recipe.len() == 2, "unsupported test recipe {recipe:?}");
             let owners = |ingredient: &resonance_content::arte::document::Key| -> Result<Vec<_>> {
                 let artes = fixture
                     .files
@@ -969,7 +968,7 @@ fn every_combined_unison_recipe_executes() -> Result<()> {
             }
             // Rock Pillar includes one unused recipe whose two selectors have
             // no distinct legal owners in the native roster.
-            let unused = if row.native.is_some_and(|source| source.scene == 321) {
+            let unused = if steam_scene(&fixture.files, row)? == 321 {
                 let matching = fixture
                     .files
                     .document::<resonance_content::battle_rules::NativeMatching>(
@@ -1034,6 +1033,17 @@ fn elemental_variants_keep_base_unison_recipes() -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(feature = "test-support")]
+fn steam_scene(
+    files: &resonance_content::prepared::Files,
+    row: &resonance_content::battle_unison::Combination,
+) -> Result<u32> {
+    use resonance_content::{battle_scene::document as scene, resources::NativeBindings};
+    files
+        .document::<NativeBindings<scene::Definition>>(scene::TECHNIQUES)?
+        .original(&row.scene)
 }
 
 #[cfg(feature = "test-support")]
@@ -1109,6 +1119,10 @@ fn execute_combination(
     let mut damage = false;
     let mut artwork = false;
     let mut animated = false;
+    let expected_prelude = match steam_scene(&fixture.files, row)? {
+        306 | 322 | 325 => [-75., 75.],
+        _ => [75., -75.],
+    };
     let mut cross_thrust_ribbons = false;
     let mut target_prelude_clip = None;
     let mut previous_pose: Option<Vec<(ActorId, _)>> = None;
@@ -1137,13 +1151,7 @@ fn execute_combination(
         effects.advance(&frame, false)?;
         let phase = frame.unison.as_ref().map(|run| run.phase);
         if phase == Some(UnisonPhase::CombinationPose) {
-            if let Some(native) = row.native {
-                let expected = match native.scene {
-                    306 | 322 | 325 => [-75., 75.],
-                    _ => [75., -75.],
-                };
-                assert_eq!(slots.map(|i| frame.actors[i].position[0]), expected);
-            }
+            assert_eq!(slots.map(|i| frame.actors[i].position[0]), expected_prelude);
             target_prelude_clip = frame
                 .models
                 .iter()

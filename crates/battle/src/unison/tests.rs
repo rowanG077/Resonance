@@ -37,7 +37,7 @@ fn fixture(combination: bool) -> Battle {
     party_fixture(combination, [0, 1])
 }
 
-fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
+fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Battle {
     let mut attack = crate::tests::attack(12);
     attack.events = vec![
         (
@@ -62,7 +62,7 @@ fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
     }]
     .into();
     let normals = crate::tests::normal_controls(&mut actions, crate::tests::attack(1), [0., 120.]);
-    let party_len = usize::from(participants[1]) + 1;
+    let party_len = usize::from(*participants.last().unwrap()) + 1;
     let actors = std::iter::repeat_n(Side::Party, party_len)
         .chain([Side::Enemy])
         .enumerate()
@@ -156,7 +156,7 @@ fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
                     duration: 24,
                     camera_pitch: 0.,
                     prelude_x: [-10., 10.],
-                    ingredients: vec![vec![crate::UnisonArteId(1); 2]],
+                    ingredients: vec![[crate::UnisonArteId(1); 2]],
                     execution: Some(UnisonCombination {
                         roles: std::array::from_fn(|index| {
                             vec![UnisonRole {
@@ -233,6 +233,69 @@ fn contact(battle: &mut Battle, action: ActionId) {
         .melee(ActorId(0), action, &hit(1, false), &[])
         .unwrap();
     contacts.resolve(battle, &mut vec![], &[]).unwrap();
+}
+
+fn complete_unison(mut battle: Battle, slots: &[u8]) -> UnisonCompletion {
+    let opener = opening(&mut battle);
+    contact(&mut battle, opener);
+    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+    for &slot in slots {
+        battle.step(select(1 << slot)).unwrap();
+    }
+    advance_to_phase(&mut battle, UnisonPhase::Restoring, 140);
+    battle.step(Default::default()).unwrap();
+    battle.last_unison_completion().unwrap().clone()
+}
+
+#[test]
+fn shared_ingredient_skips_unbound_actors_and_respects_role_order() {
+    // All three selected the same arte, but only 0 and 1 have combination tracks.
+    for slots in [[2, 0, 1], [1, 2, 0]] {
+        assert_eq!(
+            complete_unison(party_fixture(true, [0, 1, 2]), &slots),
+            UnisonCompletion::CombinationExecuted {
+                id: UnisonRecipeId(1),
+                native_id: UnisonArteId(301),
+                actors: [ActorId(0), ActorId(1)],
+            }
+        );
+    }
+}
+
+#[test]
+fn interchangeable_roles_use_distinct_actors_in_input_order() {
+    let mut battle = fixture(true);
+    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+    let recipe = &mut definition.recipes.as_mut().unwrap()[0];
+    let [first, second] = &mut recipe.execution.as_mut().unwrap().roles;
+    first.push(second[0].clone());
+    second.push(first[0].clone());
+    assert_eq!(
+        complete_unison(battle, &[1, 0]),
+        UnisonCompletion::CombinationExecuted {
+            id: UnisonRecipeId(1),
+            native_id: UnisonArteId(301),
+            actors: [ActorId(1), ActorId(0)],
+        }
+    );
+}
+
+#[test]
+fn pending_combination_requires_two_ingredients_and_keeps_the_first_match() {
+    let mut battle = party_fixture(true, [0, 1, 2]);
+    let pending = UnisonCompletion::CombinationPending {
+        id: UnisonRecipeId(1),
+        native_id: UnisonArteId(301),
+        actors: [ActorId(2), ActorId(1)],
+    };
+    assert_eq!(complete_unison(battle.clone(), &[2, 1]), pending);
+    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+    definition.recipes.as_mut().unwrap()[0].execution = None;
+    assert_eq!(complete_unison(battle, &[2, 1, 0]), pending);
+    assert_eq!(
+        complete_unison(fixture(true), &[1]),
+        UnisonCompletion::NoCombination
+    );
 }
 
 #[test]
@@ -1421,7 +1484,7 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
                 UnisonCompletion::CombinationExecuted {
                     id: crate::UnisonRecipeId(1),
                     native_id: crate::UnisonArteId(301),
-                    actors: vec![ActorId(0), ActorId(1)],
+                    actors: [ActorId(0), ActorId(1)],
                 }
             } else {
                 UnisonCompletion::RecipeCatalogueUnavailable

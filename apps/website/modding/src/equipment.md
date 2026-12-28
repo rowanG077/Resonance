@@ -121,11 +121,19 @@ using full resource keys.
 | `ex_skills` | Set a display `name`, a `board` and four `initial` skill keys, one from each gem level in ascending order. |
 | `unison_artes` | List eligible [Unison](artes.md#put-ghost-wolf-in-unison) choices in menu order. The first is the default and must be a base arte. Use `unison` for this form's events by scene and `battle/unison.patch.sym` for new combinations. |
 
+To enable a hidden command from the form’s [battle profile](characters.md#adjust-a-battle-profile),
+include its output in `artes` along with its trigger, training requirements
+and any victory reward. Leave the output out to skip that rule. The output
+stays off the Tech menu. The doll keeps any earned reward when it changes
+wearers. Choose starting shortcuts and a guard from the available base artes.
+
 For each cut-in, set `portrait`, `at` and a positive `duration` in ticks.
-Count `at` from the start of the selected attack track or from spell
-release, including the opening transition. Choose a tick before the end
-of every possible track. For Rising Falcon, check both the grounded and
-airborne versions. Form portraits do not pause combat.
+The form portrait replaces the arte’s original cut-in and does not pause
+combat. Count `at` from the start of the attack or spell release, including
+the opening transition. Choose a tick before the end of every possible
+track. For Rising Falcon, check both the grounded and airborne versions.
+The attack clock keeps running through landing, but an early landing can
+end the action before a late portrait appears.
 
 For the board, take the four rows of choices from a character's `ex.levels`
 and put them in `board.levels` as an array of four arrays. Use 16 distinct

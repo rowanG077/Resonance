@@ -177,6 +177,33 @@ fn copied_profile_requires_its_finisher_before_the_story_unlocks_it() -> Result<
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
+fn invalid_cast_replacements_fail_at_load() -> Result<()> {
+    use serde_json::{Value, json};
+
+    let profile = "battle/profiles/colette/profile.jsonc";
+    let mut colette: Value = common::cooked(profile);
+    colette["finishers"][0]["trigger"]["required_uses"] = json!({"battle/artes/holy-song":0});
+    let output = "battle/artes/unassigned-251/arte.jsonc";
+    let mut spell: Value = common::cooked(output);
+    spell["action"] = json!("battle/artes/pow-hammer");
+    for (path, edit, reason) in [
+        (profile, colette, "invalid cast replacement"),
+        (output, spell, "compatible action"),
+    ] {
+        let layer = tempfile::tempdir()?;
+        common::write_mod(layer.path(), path, &edit)?;
+        let error = common::mod_library("broken replacement", layer.path()).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(reason) && message.contains("finishers[0]"),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
 fn copied_artes_run_their_own_recovery_and_projectile_schedules() -> Result<()> {
     let edits = tempfile::tempdir()?;
     let root = edits.path();
@@ -404,6 +431,49 @@ fn ordinary_artes_execute_edited_elemental_actions_without_menu_links() -> Resul
 }
 
 #[test]
+#[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
+fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
+    let layer = tempfile::tempdir()?;
+    let path = "battle/profiles/colette/profile.jsonc";
+    let mut profile: battle_rules::Character = common::cooked(path);
+    let hammer = arte::Key::new("battle/artes/pow-hammer")?;
+    profile.special_guard.as_mut().unwrap().arte = hammer.clone();
+    common::write_mod(layer.path(), path, &profile)?;
+    let library = common::mod_library("hammer guard", layer.path())?;
+    let prepared = encounter(&library, vec![common::original::<characters::Entry>(2)])?;
+    let actor = prepared.results.actors[0].0;
+    let mut battle = prepared.core;
+    battle.set_actor_vitals(actor, 999, 999, 999, 999)?;
+    let id = TechniqueId(u16::try_from(
+        library.catalogue::<arte::Entry>()?.resolve(&hammer)?,
+    )?);
+    let action = battle.record_technique_acquisition(actor, id)?;
+    battle.step(
+        ActionRequest {
+            actor,
+            action,
+            target: actor,
+        }
+        .into(),
+    )?;
+    assert_eq!(
+        battle.actors()[0].guard.kind,
+        resonance_battle::GuardKind::Special
+    );
+    for _ in 0..47 {
+        let frame = battle.step(Default::default())?;
+        if frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue, Cue::ProjectileStarted { .. }))
+        {
+            return Ok(());
+        }
+    }
+    bail!("the guard replaced Pow Hammer's throw")
+}
+
+#[test]
 #[ignore = "requires current Steam profiles, models and portraits at RESONANCE_TEST_ASSETS"]
 fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<()> {
     use resonance_battle::ArteScene;
@@ -417,6 +487,12 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
         .collect();
     let mut profile: Value = common::cooked("battle/profiles/lloyd/profile.jsonc");
     profile["combat"] = json!({"arte_chain_limit": 2});
+    let crest = "battle/artes/falcons-crest";
+    let reward = "battle/artes/sonic-thrust-lloyd";
+    profile["finishers"] = json!([{
+        "output":crest, "trigger":{"kind":"buttons","hp_below_percent":20},
+        "learn_on_victory":reward
+    }]);
     common::write_mod(
         layer.path(),
         "battle/profiles/duelist/profile.jsonc",
@@ -426,7 +502,7 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
     let dive = "battle/artes/rising-falcon";
     let spell = "battle/artes/fire-ball-genis";
     for i in 0..2 {
-        let cutin = json!({"at":1,"duration":10+i,"portrait":{
+        let cutin = json!({"at":5,"duration":10+i,"portrait":{
             "image":format!("battle/cutins/falcons-crest-0228-{i}.ktx2"),"size":[1920,480]
         }});
         common::write_mod(
@@ -438,11 +514,11 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
                 "properties":{"battle_form":{
                     "profile":"battle/profiles/duelist", "model":"battle/party/lloyd/default",
                     "weapon":"meshes/equipment/wooden-blade",
-                    "artes":[attack, dive, spell, "battle/artes/guardian"], "guard":"battle/artes/guardian",
+                    "artes":[attack, dive, spell, crest, reward, "battle/artes/guardian"], "guard":"battle/artes/guardian",
                     "shortcuts":[attack,null,null,null], "normal_combo_limit":4,
                     "ex_skills":{"name":"Duelist", "board":{"levels":levels,"compounds":{}},
                         "initial":levels.iter().map(|row| &row[0]).collect::<Vec<_>>()},
-                    "cutins":{(attack):cutin, (dive):cutin, (spell):cutin}
+                    "cutins":{(attack):cutin, (dive):cutin, (spell):cutin, (crest):cutin}
                 }}
             }),
         )?;
@@ -472,6 +548,9 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
             resonance_game::battle::party::loadout(&resources.data, &party.members[slot], session)?;
         assert_eq!(loadout.arte_chain_limit, Some(2));
         assert_eq!(loadout.attributes.normal_combo_limit, 4);
+        for hidden in [crest, reward] {
+            assert!(!party.members[slot].active_arte(&arte::Key::new(hidden)?));
+        }
     }
     party.formation = formation;
     party.settings.battle_controls.fill(0);
@@ -484,7 +563,7 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
         diagnostics,
         &|| false,
     )?;
-    assert_eq!(assets.authored_cutins.len(), 6);
+    assert_eq!(assets.authored_cutins.len(), 8);
     for (scene, portrait) in &assets.authored_cutins {
         let ArteScene::Form { owner, .. } = scene else {
             bail!("expected a form portrait")
@@ -498,7 +577,7 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
     let catalogue = library.catalogue::<arte::Entry>()?;
     for (index, &(actor, _)) in prepared.results.actors.iter().enumerate() {
         let owner = u16::try_from(index)?;
-        for key in [attack, dive, spell] {
+        for key in [attack, dive, spell, crest] {
             let arte = u16::try_from(catalogue.resolve(&arte::Key::new(key)?)?)?;
             let mut battle = prepared.core.clone();
             battle.set_actor_vitals(actor, 999, 999, 999, 999)?;
@@ -507,30 +586,45 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
                 .context("missing doll technique")?
                 .action;
             let target = battle.target(actor).context("missing battle target")?;
-            let mut frame = battle.step(
+            let input: resonance_battle::BattleInput = if key == crest {
+                assert_eq!(
+                    battle.technique_is_current(actor, TechniqueId(arte)),
+                    Some(false)
+                );
+                battle.set_actor_vitals(actor, 100, 999, 999, 999)?;
+                let mut buttons = resonance_battle::ControlInput::neutral(actor);
+                buttons.attack.held = true;
+                buttons.technique.held = true;
+                buttons.guard.held = true;
+                buttons.into()
+            } else {
                 ActionRequest {
                     actor,
                     action,
                     target,
                 }
-                .into(),
-            )?;
-            let mut portrait = None;
-            for _ in 0..300 {
-                portrait = frame.cues.iter().find_map(|cue| match cue {
-                    Cue::Cutin {
+                .into()
+            };
+            let mut portraits = Vec::new();
+            let mut first = Some(input);
+            for _ in 0..600 {
+                let frame = battle.step(first.take().unwrap_or_default())?;
+                for cue in frame.cues {
+                    if let Cue::Cutin {
                         scene, duration, ..
-                    } if scene.arte() == arte => Some((*scene, *duration)),
-                    _ => None,
-                });
-                if portrait.is_some() {
+                    } = cue
+                        && scene.arte() == arte
+                    {
+                        portraits.push((scene, duration));
+                    }
+                }
+                if battle.phase() != BattlePhase::Combat {
                     break;
                 }
-                frame = battle.step(Default::default())?;
             }
             assert_eq!(
-                portrait,
-                Some((ArteScene::Form { arte, owner }, 10 + owner)),
+                portraits,
+                [(ArteScene::Form { arte, owner }, 10 + owner)],
                 "{key}"
             );
         }

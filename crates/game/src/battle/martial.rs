@@ -33,6 +33,7 @@ mod shots;
 mod steal;
 #[cfg(all(test, feature = "test-support"))]
 mod test_support;
+pub(super) use guard::Guard;
 pub(crate) use projectile::projectile_with_local;
 
 /// The selected arte supplies the skill bank. The action owns all its tracks.

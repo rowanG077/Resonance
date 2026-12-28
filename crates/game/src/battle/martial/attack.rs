@@ -4,7 +4,7 @@ use super::{ActionDefinition, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
 use resonance_battle::ModelDefinition;
-use resonance_content::{battle_martial::Attack, battle_rules::SpecialGuard};
+use resonance_content::battle_martial::Attack;
 
 impl Technique<'_> {
     pub(in crate::battle) fn prepare(
@@ -12,12 +12,9 @@ impl Technique<'_> {
         resources: &mut Resources<'_>,
         model: Option<&ModelDefinition>,
         mut track: Attack,
-        guard: Option<&SpecialGuard>,
         tp_cost: u16,
     ) -> Result<ActionDefinition> {
-        let attack = if let Some(guard) = guard {
-            self.prepare_guard(resources, model, guard, track)?
-        } else if let Some(hammer) = track.hammer.take() {
+        let attack = if let Some(hammer) = track.hammer.take() {
             self.prepare_hammer(resources, model, tp_cost, track, hammer)?
         } else if let Some(steal) = track.steal.take() {
             self.prepare_steal(resources, model, tp_cost, track, steal)?

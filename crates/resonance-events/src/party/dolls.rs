@@ -40,19 +40,12 @@ impl DollProgress {
         }
     }
 
-    fn recover(&mut self, data: &SessionData, form: &BattleForm) {
-        let elemental = |id: &ArteKey| {
-            data.rules
-                .as_ref()
-                .is_some_and(|rules| rules.techniques[id].elemental)
-        };
-        self.learned
-            .retain(|id| form.artes.contains(id) && elemental(id));
-        let unlocked = |id: &ArteKey| !elemental(id) || self.learned.contains(id);
+    fn recover(&mut self, form: &BattleForm) {
+        self.learned.retain(|id| form.learnable.contains(id));
+        let unlocked = |id: &ArteKey| form.starts_with(id) || self.learned.contains(id);
         let mut slots = BTreeSet::new();
         self.arte_bindings.retain(|binding| {
             binding.caster.is_none()
-                && form.artes.contains(&binding.technique)
                 && unlocked(&binding.technique)
                 && binding
                     .chord
@@ -87,9 +80,9 @@ impl DollProgress {
         self.recent.retain(|key| self.compounds.contains(key));
     }
 
-    fn validate(&self, data: &SessionData, form: &BattleForm) -> Result<()> {
+    fn validate(&self, form: &BattleForm) -> Result<()> {
         let mut checked = self.clone();
-        checked.recover(data, form);
+        checked.recover(form);
         ensure!(checked == *self, "invalid Narikiri Doll progress");
         Ok(())
     }
@@ -173,7 +166,7 @@ impl Party {
                 member
                     .doll_progress
                     .get_or_insert_with(|| stored.unwrap_or_else(|| DollProgress::new(desc)))
-                    .recover(data, desc);
+                    .recover(desc);
                 member.narikiri_doll = Some(key);
             } else {
                 if let Some(progress) = member.doll_progress.take() {
@@ -188,7 +181,7 @@ impl Party {
         }
         for (key, progress) in &mut self.stored_dolls {
             if let Some(desc) = form(data, key) {
-                progress.recover(data, desc);
+                progress.recover(desc);
             }
         }
     }
@@ -197,7 +190,7 @@ impl Party {
         let mut ids = BTreeSet::new();
         for (key, progress) in &self.stored_dolls {
             if let Some(desc) = form(data, key) {
-                progress.validate(data, desc)?;
+                progress.validate(desc)?;
             }
             ids.insert(key);
         }
@@ -214,7 +207,7 @@ impl Party {
                             .is_some_and(|item| item.fits_slot(&member.character, NARIKIRI_SLOT)),
                         "invalid doll {key}"
                     );
-                    progress.validate(data, form(data, key).context("unknown equipped doll")?)?;
+                    progress.validate(form(data, key).context("unknown equipped doll")?)?;
                 }
                 (None, None) => {}
                 _ => anyhow::bail!("missing equipped doll progress"),

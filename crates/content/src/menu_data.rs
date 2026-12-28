@@ -269,15 +269,18 @@ impl MenuData {
     }
 
     pub(crate) fn prepare_rules(files: &crate::prepared::Files) -> Result<PreparedRules> {
-        let items = crate::items::load(files)?;
+        let mut items = crate::items::load(files)?;
         let techniques = crate::arte::document::load(files)?;
-        for (key, item) in &items.menu {
-            if let Some(form) = &item.properties.battle_form {
+        for (key, item) in &mut items.menu {
+            if let Some(form) = &mut item.properties.battle_form {
                 ensure!(
                     item.category == symphonia_constants::ItemCategory::Doll,
                     "battle form requires a doll item: {key}"
                 );
-                form.validate(&techniques)
+                let profile = files
+                    .catalogue::<crate::battle_rules::Character>()?
+                    .get(&form.profile)?;
+                form.prepare(&techniques, profile)
                     .with_context(|| format!("invalid Narikiri Doll {key}"))?;
             }
         }

@@ -121,10 +121,17 @@ impl Battle {
             airborne: self.actors[actor.index()].airborne(),
         };
         let random = &mut self.random;
-        let capacity = &self.prepared.actor_setup[actor.index()].techniques;
+        let setup = &self.prepared.actor_setup[actor.index()];
         let selected = row.member.select_after_count(
             attempt,
-            |id| capacity.iter().any(|technique| technique.catalogue == id),
+            |id| {
+                // A form already knows its base artes. Only variants can be learned by use.
+                (!setup.battle_form || self.prepared.elemental_base(id).is_some())
+                    && setup
+                        .techniques
+                        .iter()
+                        .any(|technique| technique.catalogue == id)
+            },
             || u32::from(random.next_u16()),
         )?;
         selected

@@ -255,6 +255,8 @@ For a special move, compare Colette's `finishers` with her
 [learning list](artes.md#give-the-player-access). The game checks finishers
 in order. Once Colette has used both Holy Song and Judgment 50 times,
 `one_in: 16` gives Holy Song a 1 in 16 chance of becoming Holy Judgment.
+A chance replacement needs at least one entry in `required_uses`, with
+each count between 1 and 999. Both the input and output need casting actions.
 Other triggers can replace a cast or attack in Over Limit or check for
 Attack, Technique and Guard held together with Delay Spell released.
 Watch the HP boundary. `maximum_hp_percent` includes equality and

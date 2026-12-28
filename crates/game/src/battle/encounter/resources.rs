@@ -264,15 +264,21 @@ impl Resources<'_> {
                         alternates,
                     };
                     let track = variants.get(character).unwrap_or(track);
-                    technique.prepare(self, model, track.clone(), guard, cost)?
+                    technique.prepare(self, model, track.clone(), cost)?
                 }
                 Execution::Martial(_) => self.authored(&entry.action, selected, model, cost)?,
                 _ => anyhow::bail!("arte action is not an ordinary martial or spell recipe"),
             };
             if let battle::ActionExecution::Attack(attack) = &mut action.execution {
                 let local = matches!(selected.execution, Execution::Martial(_));
-                if form_guard || (local && guard.is_some()) || cutin.is_some() {
-                    super::form::apply_attack(attack, special_guard, cutin)
+                if special_guard || cutin.is_some() {
+                    use battle::martial::Guard;
+                    let guard = match guard {
+                        Some(profile) if !local => Some(Guard::profile(self, model, profile)?),
+                        _ if special_guard => Some(Guard::Plain),
+                        _ => None,
+                    };
+                    super::form::apply_attack(attack, guard.as_ref(), cutin)
                         .with_context(|| format!("preparing {key}"))?;
                 }
                 if local {

@@ -111,27 +111,17 @@ fn validate_finishers(
     owner: &Key,
     key: &crate::battle_rules::ProfileKey,
 ) -> Result<()> {
-    use crate::{action, arte::document as arte, battle_rules};
-
-    let profile = library.catalogue::<battle_rules::Character>()?.get(key)?;
+    let profile = library
+        .catalogue::<crate::battle_rules::Character>()?
+        .get(key)?;
     let sheet = crate::resources::Key::<Learning>::new(owner.as_str())?;
     let learning = library.catalogue::<Learning>()?.get(&sheet).ok();
-    let artes = library.catalogue::<arte::Entry>()?;
-    let actions = library.catalogue::<action::Definition>()?;
     for (index, rule) in profile.finishers.iter().enumerate() {
         for arte in rule.required_artes() {
             ensure!(
                 learning.is_some_and(|list| list.contains_key(arte)),
                 "{key} finishers[{index}] requires {arte} in {}",
                 sheet.entry_path()
-            );
-            let action = &artes.get(arte)?.action;
-            ensure!(
-                !matches!(
-                    actions.get(action)?.execution,
-                    action::Execution::Unavailable
-                ),
-                "{key} finishers[{index}] for {owner} requires {arte}, but action {action} is unavailable"
             );
         }
     }

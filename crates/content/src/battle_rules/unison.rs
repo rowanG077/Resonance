@@ -1,6 +1,6 @@
 //! Team recipes use ordinary character, arte, action and scene identities.
 use crate::{action, arte, battle_unison::Host, characters, resources::NativeBindings, sound};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,24 +36,16 @@ pub struct Placement {
     pub distance: u16,
     pub duration: u16,
 }
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NativeFamily {
-    pub scene: u16,
-    pub recipe: u8,
-}
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Combination {
     pub name: String,
     pub scene: crate::battle_scene::document::Key,
-    pub recipes: Vec<Vec<arte::document::Key>>,
+    pub recipes: Vec<[arte::document::Key; 2]>,
     pub participants: u8,
     pub duration: u16,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub camera_pitch: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native: Option<NativeFamily>,
     /// Participant tracks and callbacks. Omit to use the scene's named actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<crate::battle_unison::Execution>,
@@ -98,7 +90,7 @@ impl Unison {
             );
         }
         let mut names = BTreeSet::new();
-        for row in &self.combinations {
+        for (index, row) in self.combinations.iter().enumerate() {
             ensure!(
                 row.participants == 2,
                 "Unison recipe {} requires exactly two participants",
@@ -108,22 +100,12 @@ impl Unison {
                 !row.name.is_empty()
                     && names.insert(&row.name)
                     && row.duration > 0
-                    && row.camera_pitch.is_finite()
-                    && row
-                        .recipes
-                        .iter()
-                        .all(|recipe| recipe.len() == usize::from(row.participants)),
+                    && row.camera_pitch.is_finite(),
                 "invalid Unison recipe {}",
                 row.name
             );
-            if let Some(native) = row.native {
-                ensure!(
-                    native.scene != 0 && native.recipe != 0,
-                    "invalid native Unison provenance"
-                );
-            }
             if let Some(execution) = &row.execution {
-                execution.validate()?;
+                execution.validate_at(&format!(r#"$["combinations"][{index}]["execution"]"#))?;
             }
         }
         Ok(())
@@ -147,31 +129,28 @@ impl Unison {
                 "Unison member {owner} requires an opener, normal or martial action"
             );
         }
-        for row in &self.combinations {
+        for (index, row) in self.combinations.iter().enumerate() {
             let scene = library
                 .catalogue::<crate::battle_scene::document::Definition>()?
                 .get(&row.scene)?;
-            if let Some(native) = row.native {
-                let bindings = library
-                    .document::<NativeBindings<crate::battle_scene::document::Definition>>(
-                        crate::battle_scene::document::TECHNIQUES,
-                    )?;
-                ensure!(
-                    bindings.target(native.scene.into())? == &row.scene,
-                    "native Unison scene provenance differs for {}",
-                    row.name
-                );
-            }
             if let Some(execution) = &row.execution {
-                for role in &execution.roles {
-                    ensure!(
-                        role.phases
-                            .values()
-                            .chain(&role.form_phase)
-                            .all(|phase| scene.actions.contains_key(phase)),
-                        "Unison recipe {} references an absent scene phase",
-                        row.name
-                    );
+                for (role_index, role) in execution.roles.iter().enumerate() {
+                    let check = |field: &str, phase| {
+                        crate::resources::property(
+                            format!(
+                                r#"$["combinations"][{index}]["execution"]["roles"][{role_index}]{field}"#
+                            ),
+                            scene.validate_unison_phase(phase).with_context(|| {
+                                format!("Unison scene {} phase {phase}", row.scene)
+                            }),
+                        )
+                    };
+                    for (owner, &phase) in &role.phases {
+                        check(&format!(r#"["phases"]["{owner}"]"#), phase)?;
+                    }
+                    if let Some(phase) = role.form_phase {
+                        check(r#"["form_phase"]"#, phase)?;
+                    }
                     ensure!(
                         role.temporary_weapons.is_none() || scene.weapon.is_some(),
                         "Unison recipe {} requires a scene weapon",

@@ -57,9 +57,8 @@ pub struct NativeCombination {
     pub id: u8,
     pub name: String,
     pub native_id: u16,
-    pub participants: u8,
     /// Native arte IDs. An empty list provides no selectable recipe.
-    pub recipes: Vec<Vec<u16>>,
+    pub recipes: Vec<[u16; 2]>,
     pub duration: u16,
     pub camera_pitch: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,12 +90,9 @@ impl NativeCatalogue {
                 usize::from(row.id) == index + 1
                     && !row.name.is_empty()
                     && row.native_id != 0
-                    && row.participants == 2
                     && row.duration > 0
                     && row.camera_pitch.is_finite()
-                    && row.recipes.iter().all(|recipe| {
-                        recipe.len() == usize::from(row.participants) && !recipe.contains(&0)
-                    }),
+                    && row.recipes.iter().all(|recipe| !recipe.contains(&0)),
                 "invalid Unison combination {}",
                 row.id
             );

@@ -139,7 +139,11 @@ pub enum Callback {
 
 impl Execution {
     pub fn validate(&self) -> Result<()> {
-        for role in &self.roles {
+        self.validate_at("$")
+    }
+
+    pub(crate) fn validate_at(&self, path: &str) -> Result<()> {
+        for (role_index, role) in self.roles.iter().enumerate() {
             ensure!(!role.phases.is_empty(), "empty Unison role");
             if let Some(weapons) = &role.temporary_weapons {
                 ensure!(
@@ -147,8 +151,14 @@ impl Execution {
                     "empty Unison weapon release bone"
                 );
             }
-            for (tick, event) in &role.events {
+            for (index, (tick, event)) in role.events.iter().enumerate() {
                 match event {
+                    Callback::Ordinary(event) => crate::resources::property(
+                        format!(
+                            r#"{path}["roles"][{role_index}]["events"][{index}][1]["ordinary"]"#
+                        ),
+                        event.validate_unison(),
+                    )?,
                     Callback::ProjectileRing {
                         duration,
                         contact_interval,

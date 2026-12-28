@@ -194,8 +194,8 @@ pub struct ProjectileBindings {
 impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
     fn validate_for(&self, execution: &Execution) -> Result<()> {
         match (execution, self) {
-            (Execution::Normal { .. } | Execution::Opener { .. }, Self::Projectile { .. }) => {
-                bail!("normal and opener tracks do not support projectile")
+            (Execution::Normal { .. }, Self::Projectile { .. }) => {
+                bail!("normal tracks do not support projectile")
             }
             (Execution::Technique { .. }, Self::Projectile { hit: None, .. }) => {
                 bail!("technique projectile requires a hit")
@@ -203,8 +203,8 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
             (Execution::Normal { .. } | Execution::Martial(_), Self::EmitProjectile { .. }) => {
                 bail!("normal and martial actions do not support emit_projectile")
             }
-            (Execution::Technique { .. } | Execution::Opener { .. }, Self::Throw { .. }) => {
-                bail!("technique and opener tracks do not support throw")
+            (Execution::Technique { .. }, Self::Throw { .. }) => {
+                bail!("technique tracks do not support throw")
             }
             (
                 Execution::Enemy { .. },
@@ -221,8 +221,22 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
                     "enemy authored_callback supports only voice, emit_projectile and movement commands"
                 )
             }
-            (_, Self::WeightedVoice(choice)) => choice.validate()?,
-            (_, Self::VoiceChoice { options, .. }) => {
+            _ => self.validate_voice(),
+        }
+    }
+
+    pub(crate) fn validate_unison(&self) -> Result<()> {
+        match self {
+            Self::Projectile { .. } => bail!("Unison tracks do not support projectile"),
+            Self::Throw { .. } => bail!("Unison tracks do not support throw"),
+            _ => self.validate_voice(),
+        }
+    }
+
+    fn validate_voice(&self) -> Result<()> {
+        match self {
+            Self::WeightedVoice(choice) => choice.validate()?,
+            Self::VoiceChoice { options, .. } => {
                 ensure!(
                     !options.is_empty(),
                     "voice_choice requires at least one option"
@@ -234,7 +248,7 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
     }
 }
 
-fn validate_track<E>(
+pub(crate) fn validate_track<E>(
     path: &str,
     duration: u16,
     events: &[(u16, E)],
@@ -333,7 +347,7 @@ impl Resource for Definition {
                 "execution.track.events",
                 track.duration,
                 &track.events,
-                model_event,
+                crate::battle_normal::Event::validate_unison,
             )?,
             Execution::Technique {
                 track,
@@ -465,6 +479,19 @@ impl Resource for Definition {
         Ok(())
     }
     fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+        if let Execution::Cast { release } = &self.execution
+            && let Release::Scene { scene } = release.as_ref()
+        {
+            let definition = library
+                .catalogue::<crate::battle_scene::document::Definition>()?
+                .get(scene)?;
+            crate::resources::property(
+                r#"$["execution"]["release"]["scene"]"#,
+                definition
+                    .validate_spell_release()
+                    .with_context(|| format!("invalid spell scene {scene}")),
+            )?;
+        }
         if let Execution::Enemy { track } = &self.execution {
             for (index, (_, event)) in track.events().iter().enumerate() {
                 if let EnemyEvent::ReleaseSpell { technique, .. } = event {

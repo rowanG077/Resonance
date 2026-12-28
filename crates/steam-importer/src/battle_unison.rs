@@ -24,6 +24,8 @@ mod stock;
 pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
     use resonance_content::battle_unison::{Catalogue, PATH};
     let mut catalogue: Catalogue = resonance_importer::authoring::read_json(english, PATH)?;
+    let scenes: NativeBindings<scene::Definition> =
+        resonance_importer::authoring::read_json(english, scene::TECHNIQUES)?;
     let translated = combinations(&source.menu()?)?;
     ensure!(
         catalogue.combinations.len() == translated.len(),
@@ -31,8 +33,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     );
     for (row, native) in catalogue.combinations.iter_mut().zip(translated) {
         ensure!(
-            row.native
-                .is_some_and(|id| id.recipe == native.id && id.scene == native.native_id),
+            scenes.target(native.native_id.into())? == &row.scene,
             "Unison recipe order changed"
         );
         row.name = native.name;
