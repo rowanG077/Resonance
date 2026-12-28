@@ -40,8 +40,6 @@ impl Technique<'_> {
                 minimum_uses: choice.minimum_uses,
                 luck_divisor: choice.luck_divisor.get(),
             })
-        } else if let Some(hammer) = track.hammer.take() {
-            self.prepare_hammer(resources, model, track, hammer)?
         } else if let Some(steal) = track.steal.take() {
             self.prepare_steal(resources, model, tp_cost, track, steal)?
         } else if let Some(mut landing) = track.landing.take() {

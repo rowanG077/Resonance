@@ -437,6 +437,10 @@ impl Technique<'_> {
             ));
         }
         resources.shockwaves(&attack.shockwaves, events)?;
+        // Imported throws follow presentation and shockwaves on the same tick.
+        if let Some(hammer) = attack.hammer {
+            resources.hammer_events(&attack.launches, hammer, events)?;
+        }
         Ok(())
     }
 }

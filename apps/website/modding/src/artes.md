@@ -202,7 +202,7 @@ The active profile supplies the sound, voice and effect when its
 - `alternates` holds tracks chosen during combat. A diving attack checks
   whether the actor is already airborne. Keep the referenced slots when
   copying an action. Alternates play directly and cannot start another
-  `lucky_alternate`, `hammer`, `steal` or `landing` branch. The selected
+  `lucky_alternate`, `steal` or `landing` branch. The selected
   track supplies its own combo window. If either entry uses `action_scene`,
   both must request the same protection at tick 0. A steal continuation
   cannot start a scene.
@@ -254,7 +254,7 @@ The active profile supplies the sound, voice and effect when its
   and add the arte to the character's learning list if it's missing.
 
 The default track and each character variant can use one of
-`lucky_alternate`, `hammer`, `steal` or `landing`. A `voice_choice`
+`lucky_alternate`, `steal` or `landing`. A `voice_choice`
 needs at least one take. Repeating a take increases its chance of
 selection. The loader reports the affected track and event index
 when a command is incompatible with its action kind.
@@ -272,11 +272,14 @@ Move other commands to or before the start of the wait.
 Launch ticks already include pose blends. Use `at` alone for hammers,
 sweeps, seals and contact bursts. A contact burst takes one release time
 and a hit. A seal takes one release time, or two with a pinion or cyclone.
-A hammer ring needs two times for the opening throw and the ring.
+Any track, including an alternate, can use `hammer` for repeated throws.
+A hammer volley throws once per launch. A ring needs exactly two launch
+times for the opening throw and the ring. Seals and contact bursts can
+share these times. Choose either `shots` or `hammer` on a given track.
 
-Volleys accept `offset` and `heading`. Set `secondary` for a timed volley
-burst or for scattered rain shots. In rain, only these scattered shots
-accept `offset` and `heading`.
+Volleys in `shots` accept `offset` and `heading`. Set `secondary` for a
+timed volley burst or for scattered rain shots. In rain, only these
+scattered shots accept `offset` and `heading`.
 
 If chaining seems late, check `chain_delay`. Sword Rain Alpha opens at
 tick 57 with a 27-tick penalty below proficiency 4 (200 uses).

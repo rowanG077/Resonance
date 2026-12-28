@@ -408,8 +408,8 @@ pub(crate) fn validate_launches(
         None => usize::from(contact_burst),
     };
     ensure!(
-        hammer.is_none() || (shots.is_none() && fixed == 0),
-        "{path}: hammer cannot share launches with shots, seal or contact_burst"
+        hammer.is_none() || shots.is_none(),
+        "{path}: hammer cannot share launches with shots"
     );
     if shots.is_some() || matches!(hammer, Some(HammerPattern::Volley { .. })) {
         ensure!(

@@ -1,23 +1,21 @@
 //! Roll a separate projectile for each repeated hammer.
-use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
 use resonance_battle::{AttackEvent, HammerProjectile, HammerRing};
 use resonance_content::battle_martial::{
-    Attack, Hammer, HammerPattern, HammerShot, ProjectileFeedback,
+    Hammer, HammerPattern, HammerShot, Launch, ProjectileFeedback,
 };
 use std::sync::Arc;
 
-impl Technique<'_> {
-    pub(super) fn prepare_hammer(
-        self,
-        resources: &mut Resources<'_>,
-        model: Option<&resonance_battle::ModelDefinition>,
-        mut source: Attack,
+impl Resources<'_> {
+    pub(super) fn hammer_events(
+        &mut self,
+        launches: &[Launch],
         hammer: Hammer,
-    ) -> Result<PreparedAttack> {
-        let recoil = resources.recoil;
-        let mut row = resources.projectiles.member(hammer.member)?.clone();
+        events: &mut Vec<(u16, AttackEvent)>,
+    ) -> Result<()> {
+        let recoil = self.recoil;
+        let mut row = self.projectiles.member(hammer.member)?.clone();
         let feedback = Some(ProjectileFeedback {
             effect: hammer.impact_effect,
             sound: hammer.impact_sound,
@@ -48,9 +46,8 @@ impl Technique<'_> {
                 opening_hit,
             } => {
                 row.bindings.spawn_offset = *offset;
-                let opening = resources.projectiles.member(*opening_member)?;
-                let opening =
-                    super::projectile::prepare(resources, opening, opening_hit, None, recoil)?;
+                let opening = self.projectiles.member(*opening_member)?;
+                let opening = super::projectile::prepare(self, opening, opening_hit, None, recoil)?;
                 (
                     Some(HammerRing {
                         count: *count,
@@ -67,7 +64,7 @@ impl Technique<'_> {
         };
         let mut prepare = |shot: HammerShot| {
             row.bindings.birth_effect.member = shot.birth_effect;
-            super::projectile::prepare(resources, &row, &shot.hit, feedback, recoil)
+            super::projectile::prepare(self, &row, &shot.hit, feedback, recoil)
         };
         let shots = Arc::new(HammerProjectile {
             fallback: prepare(hammer.fallback)?,
@@ -78,24 +75,21 @@ impl Technique<'_> {
                 .collect::<Result<_>>()?,
             ring,
         });
-        let launches = std::mem::take(&mut source.launches);
-        let mut definition = self.prepare_authored_attack(resources, model, source)?;
         if let Some(opening) = opening {
-            let [start, rain] = launches.as_slice() else {
+            let [start, rain] = launches else {
                 anyhow::bail!("missing opening or ring launch");
             };
-            definition.events.extend([
+            events.extend([
                 (start.at, AttackEvent::projectile(opening)),
                 (rain.at, AttackEvent::HammerProjectile(shots)),
             ]);
         } else {
-            definition.events.extend(
+            events.extend(
                 launches
-                    .into_iter()
+                    .iter()
                     .map(|launch| (launch.at, AttackEvent::HammerProjectile(Arc::clone(&shots)))),
             );
         }
-        definition.events.sort_by_key(|(at, _)| *at);
-        Ok(definition)
+        Ok(())
     }
 }

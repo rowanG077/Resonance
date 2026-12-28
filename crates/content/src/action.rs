@@ -381,7 +381,6 @@ impl Resource for Definition {
                 for (path, row, alternate) in main.chain(variants).chain(branches) {
                     let choices = [
                         row.lucky_alternate.is_some(),
-                        row.hammer.is_some(),
                         row.steal.is_some(),
                         row.landing.is_some(),
                     ]
@@ -390,11 +389,11 @@ impl Resource for Definition {
                     .count();
                     ensure!(
                         !alternate || choices == 0,
-                        "{path}: alternate tracks cannot use lucky_alternate, hammer, steal or landing"
+                        "{path}: alternate tracks cannot use lucky_alternate, steal or landing"
                     );
                     ensure!(
                         choices <= 1,
-                        "{path}: lucky_alternate, hammer, steal and landing are mutually exclusive"
+                        "{path}: lucky_alternate, steal and landing are mutually exclusive"
                     );
                     validate_launches(
                         &path,

@@ -150,15 +150,44 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
     Ok(())
 }
 
+fn hammer_volley() -> Value {
+    json!({"member":7,
+        "pattern":{"kind":"volley","offset":[0,1,2],"forward":1,"jitter":1},
+        "fallback":{"birth_effect":15,"hit":{"kind":"slash","power":"normal"}},
+        "impact_effect":0,"impact_sound":9})
+}
+
+#[test]
+fn hammer_launches_work_on_each_technique_branch() -> Result<()> {
+    // The main track already has a contact burst and a lucky alternate.
+    let mut tracks = variants(json!("normal"), true)?;
+    for track in tracks.values_mut() {
+        track.hammer = Some(serde_json::from_value(hammer_volley())?);
+        track.launches = serde_json::from_value(json!([{"at":5},{"at":20}]))?;
+    }
+    action(&tracks)?.validate()?;
+    let thief = tracks.get_mut(&1).unwrap();
+    thief.steal = None;
+    thief.landing = Some(serde_json::from_value(json!({
+        "kind":"after_strikes","pose":{"clip":"idle"},"settle":3
+    }))?);
+    action(&tracks)?.validate()?;
+    tracks.get_mut(&2).unwrap().launches.clear();
+    let error = action(&tracks)?.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("execution.alternates[2].launches"),
+        "{error}"
+    );
+    Ok(())
+}
+
 #[test]
 fn launch_fields_follow_the_selected_projectile_pattern() -> Result<()> {
     let hit = json!({"kind":"slash","power":"normal"});
     let original = json!({"execution":{
         "kind":"technique",
         "track":{"duration":12,"recovery":3,"events":[],"launches":[{"at":1},{"at":3}],
-            "hammer":{"member":7,
-                "pattern":{"kind":"volley","offset":[0,1,2],"forward":1,"jitter":1},
-                "fallback":{"birth_effect":15,"hit":hit},"impact_effect":0,"impact_sound":9}},
+            "hammer":hammer_volley()},
         "variants":{"characters/thief":{"duration":12,"recovery":3,"events":[],
             "callback_hits":{"0":hit},
             "shots":{"kind":"sweep","member":1,"forward":2,"ground":true},
@@ -240,7 +269,7 @@ fn only_timed_volley_bursts_can_be_selected_per_launch() -> Result<()> {
 
 #[test]
 fn fixed_callbacks_require_exactly_the_launches_they_consume() -> Result<()> {
-    let releases: Vec<Launch> = serde_json::from_value(json!([{"at":1},{"at":2}]))?;
+    let releases: Vec<Launch> = serde_json::from_value(json!([{"at":1},{"at":2},{"at":3}]))?;
     let pinion = serde_json::from_value(json!({
         "kind":"stat","condition":"attack_up","percent":10,"duration":{"ticks":60,"prolonged":90},"effect":1,
         "pinion":{"member":1,"hit":0}
@@ -252,10 +281,11 @@ fn fixed_callbacks_require_exactly_the_launches_they_consume() -> Result<()> {
     }))?;
     for (hammer, seal, burst, expected) in [
         (Some(&ring), None, false, 2),
+        (Some(&ring), Some(pinion), true, 2),
         (None, Some(pinion), false, 2),
         (None, None, true, 1),
     ] {
-        for count in 0..=2 {
+        for count in 0..=releases.len() {
             let result = validate_launches("track", &releases[..count], None, hammer, seal, burst);
             assert_eq!(result.is_ok(), count == expected, "{result:?}");
         }
