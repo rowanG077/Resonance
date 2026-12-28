@@ -282,6 +282,49 @@ fn companion_healing_checks_who_receives_the_hp_pulse() -> Result<()> {
 }
 
 #[test]
+fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
+    use crate::SpellOrigin::{SceneCasterRoot, SceneFixed};
+    let fixed = SceneFixed { position: [0.; 3] };
+    for (origin, inclusive, x, expected) in [
+        (SceneCasterRoot, true, 110., true),
+        (SceneCasterRoot, false, 110., false),
+        (fixed, false, 9., true),
+        (fixed, true, 100., false),
+    ] {
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            target: crate::TechniqueTarget::SelfTarget,
+            ..spell_capabilities(true)
+        })?;
+        let mut action = recovery_cast(
+            crate::SpellBenefit::Hp(30),
+            crate::RecoveryTargets::Area {
+                radius: 10.,
+                inclusive,
+            },
+            0,
+        );
+        let crate::ActionExecution::Casting(cast) = &mut action.execution else {
+            unreachable!()
+        };
+        let release = Arc::make_mut(&mut Arc::make_mut(cast).release);
+        release.origin = origin;
+        release.recovery[0].at = release.transition_ticks + 1;
+        prepared.resources.actions.entries[7] = Arc::new(action);
+        prepared.actors[2].hp = 100;
+        prepared.actors[2].position = [100., 0., 0.];
+        prepared.actors[0].hp = 1;
+        prepared.actors[0].position = [x, 0., 0.];
+        let request = support_opening(prepared)?;
+        assert_eq!(
+            request.action == crate::ActionKey(7),
+            expected,
+            "{origin:?} at {x}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Result<()> {
     use crate::conditions::{Condition::*, Conditions, Cure, Layers};
 

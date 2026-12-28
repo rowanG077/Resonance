@@ -917,6 +917,40 @@ mod tests {
     }
 
     #[test]
+    fn special_guard_checks_activation_before_request_and_admission() -> Result<()> {
+        let actor = ActorId(0);
+        let threat = crate::CastingThreat {
+            offensive: true,
+            element: Some(crate::Element::Water),
+        };
+        for (hp, active, requires_overlimit, automatic, manual) in [
+            (50, false, false, false, false),
+            (49, false, false, true, true),
+            (49, false, true, false, false),
+            // Auto companions keep fighting while in Over Limit.
+            (49, true, true, false, true),
+        ] {
+            let mut battle = special_battle();
+            let guard = &mut battle.prepared.actor_setup[0].techniques[0];
+            guard.capabilities.hp_below_percent = Some(50);
+            guard.capabilities.requires_overlimit = requires_overlimit;
+            let action = guard.action;
+            battle.actors[0].hp = hp;
+            if active {
+                battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+            }
+            battle.actors[0].control = Control::Auto;
+            battle.publish_special_guard_threat(ActorId(1), actor, threat);
+            assert_eq!(battle.special_guard_threat_pending(actor), automatic);
+            battle.actors[0].control = Control::Manual;
+            let started = battle.start_special_guard(actor, action, &mut vec![])?;
+            assert_eq!(started, manual);
+            assert!(!battle.actors[0].overlimit.is_active());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn automatic_special_guard_consumer_requires_learned_membership_and_unused_family() -> Result<()>
     {
         let mut battle = special_battle();

@@ -58,6 +58,8 @@ pub fn techniques(
                 capabilities: resonance_battle::TechniqueCapabilities {
                     family: Some(resonance_battle::ArteFamily::Arcane),
                     target: resonance_battle::TechniqueTarget::SelfTarget,
+                    requires_overlimit: descriptor.capabilities.requires_overlimit,
+                    hp_below_percent: descriptor.capabilities.hp_below_percent,
                     ..Default::default()
                 },
                 element: descriptor.element,
@@ -97,4 +99,32 @@ pub fn techniques(
         "prepared technique has no character catalogue entry"
     );
     Ok(techniques)
+}
+
+#[test]
+fn reassigned_guard_keeps_the_artes_activation_requirements() -> Result<()> {
+    use crate::menu_fixture::{arte, character, files, library_with, write};
+    let guard = arte(1);
+    let (_root, library) = library_with(|root| {
+        write(
+            root,
+            &guard.entry_path(),
+            &serde_json::json!({
+                "action": "battle/artes/test",
+                "rules": {"capabilities": {
+                    "target": "enemy", "requires_overlimit": true, "hp_below_percent": 30
+                }}
+            }),
+        )
+    })?;
+    let files = files(&library)?;
+    let catalogue = resonance_content::arte::Catalogue::load(&files)?;
+    let id = u16::try_from(catalogue.entries().resolve(&guard)?)?;
+    let actions = [(id, resonance_battle::ActionKey(0))].into();
+    let rows = techniques(&files, &catalogue, &character(1), Some(&guard), &actions)?;
+    let caps = rows[0].capabilities;
+    assert_eq!(caps.target, resonance_battle::TechniqueTarget::SelfTarget);
+    assert!(caps.requires_overlimit);
+    assert_eq!(caps.hp_below_percent, Some(30));
+    Ok(())
 }

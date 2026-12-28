@@ -254,6 +254,20 @@ pub enum SpellBenefit {
     },
 }
 
+pub(crate) fn in_recovery_area(
+    actor: &crate::Actor,
+    origin: [f32; 3],
+    radius: f32,
+    inclusive: bool,
+) -> bool {
+    let distance = (actor.position[0] - origin[0]).hypot(actor.position[2] - origin[2]);
+    if inclusive {
+        distance <= radius
+    } else {
+        distance < radius
+    }
+}
+
 impl SpellRecovery {
     fn resurrection(&self) -> Option<u8> {
         self.benefits.iter().find_map(|benefit| match benefit {
@@ -1719,19 +1733,13 @@ impl Volley {
                         RecoveryTargets::OtherAllies => id != self.actor && actor.side == side,
                         RecoveryTargets::LivingOpponents => actor.side != side,
                         RecoveryTargets::Area { radius, inclusive } => {
-                            let distance = (actor.position[0] - origin[0])
-                                .hypot(actor.position[2] - origin[2]);
                             actor.side == side
+                                && in_recovery_area(actor, origin, radius, inclusive)
                                 && match recovery.benefits.as_slice() {
                                     [SpellBenefit::Cure(cure)] => {
                                         cure.eligible_base(actor.conditions.effective())
                                     }
                                     _ => true,
-                                }
-                                && if inclusive {
-                                    distance <= radius
-                                } else {
-                                    distance < radius
                                 }
                         }
                     };

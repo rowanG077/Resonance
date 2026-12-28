@@ -3749,6 +3749,9 @@ impl Battle {
             || target_actor.overlimit.is_active()
             || target_actor.control != crate::Control::Auto
             || self.runtime[target.index()].special_guard_pending.is_some()
+            || !self
+                .prepared
+                .meets_activation_requirements(target_actor, *technique)
             || !self.special_guard_learned(target, binding)
             || !self.technique_enabled(target, binding)
         {

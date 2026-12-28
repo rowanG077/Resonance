@@ -6,8 +6,8 @@ use crate::action_selection::BufferedAction;
 use crate::conditions::{Buff, Cure};
 use crate::control::NormalState::{self, Attack};
 use crate::{
-    ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random, RecoveryTargets,
-    SpellRecovery, TechniqueTarget,
+    ActionRequest, Actor, ActorId, NormalAttack, PreparedSpell, PreparedTechnique, Random,
+    RecoveryTargets, SpellOrigin, TechniqueTarget,
 };
 use anyhow::Result;
 
@@ -249,7 +249,7 @@ impl Selection<'_, '_> {
     fn support_spells(
         &self,
         target: ActorId,
-    ) -> impl Iterator<Item = (&PreparedTechnique, ActionRequest, &[SpellRecovery])> {
+    ) -> impl Iterator<Item = (&PreparedTechnique, ActionRequest, &PreparedSpell)> {
         self.non_revival_techniques().filter_map(move |row| {
             let selected = match row.capabilities.target {
                 TechniqueTarget::Ally => target,
@@ -260,9 +260,41 @@ impl Selection<'_, '_> {
             Some((
                 row,
                 self.request(row.action, selected),
-                cast.release.recovery.as_slice(),
+                cast.release.as_ref(),
             ))
         })
+    }
+
+    // Predict coverage now. Release checks the actual positions again on each pulse.
+    fn reaches_ally(
+        &self,
+        request: ActionRequest,
+        spell: &PreparedSpell,
+        pulse: &crate::SpellRecovery,
+        id: ActorId,
+    ) -> bool {
+        let actors = &self.battle.actors;
+        if !pulse.accepts(&actors[id.index()]) {
+            return false;
+        }
+        match pulse.targets {
+            RecoveryTargets::Caster => id == request.actor,
+            RecoveryTargets::Target | RecoveryTargets::SceneTarget => id == request.target,
+            RecoveryTargets::Area { radius, inclusive } => {
+                let center = match spell.origin {
+                    SpellOrigin::SceneFixed { position }
+                    | SpellOrigin::FixedAtRelease { position } => position,
+                    SpellOrigin::SceneCasterRoot | SpellOrigin::CasterRoot => {
+                        actors[request.actor.index()].position
+                    }
+                    _ => actors[request.target.index()].position,
+                };
+                crate::release::in_recovery_area(&actors[id.index()], center, radius, inclusive)
+            }
+            RecoveryTargets::LivingAllies => true,
+            RecoveryTargets::OtherAllies => id != request.actor,
+            RecoveryTargets::OpponentTarget | RecoveryTargets::LivingOpponents => false,
+        }
     }
 
     fn healing(&mut self, threshold: u8) -> Option<ActionRequest> {
@@ -284,15 +316,14 @@ impl Selection<'_, '_> {
             return Some(self.request(row.action, self.owner));
         }
         let needs_group = wounded.clone().count() >= 2;
-        let (target, recipient) = wounded
+        let (target, _) = wounded
             .min_by_key(|(index, actor)| (actor.hp_percent(), std::cmp::Reverse(index.index())))?;
         let mut choices: Vec<_> = self
             .support_spells(target)
             .filter(|(row, _, _)| row.capabilities.healing)
-            .filter_map(|(row, request, pulses)| {
-                let heals = pulses.iter().any(|pulse| {
-                    reaches_ally(request, pulse.targets, target)
-                        && pulse.accepts(recipient)
+            .filter_map(|(row, request, spell)| {
+                let heals = spell.recovery.iter().any(|pulse| {
+                    self.reaches_ally(request, spell, pulse, target)
                         && pulse.benefits.iter().any(|benefit| {
                             matches!(benefit, Hp(_) | HpWithoutLuck(_) | HpByDistance { .. })
                         })
@@ -326,11 +357,10 @@ impl Selection<'_, '_> {
                     let scope = row.capabilities.ai_target_scope;
                     if group { scope.group() } else { scope.single() }
                 })
-                .filter_map(|(_, request, pulses)| {
-                    let needed = pulses.iter().any(|pulse| {
+                .filter_map(|(_, request, spell)| {
+                    let needed = spell.recovery.iter().any(|pulse| {
                         self.allies().any(|(id, actor)| {
-                            reaches_ally(request, pulse.targets, id)
-                                && pulse.accepts(actor)
+                            self.reaches_ally(request, spell, pulse, id)
                                 && pulse.benefits.iter().any(|&benefit| {
                                     condition_benefit_needed(
                                         actor,
@@ -553,20 +583,6 @@ impl Selection<'_, '_> {
                 .tactics
                 .normal_opening_min_hp_percent
                 .is_some_and(|hp| self.battle.actors[owner.index()].hp_percent() >= i16::from(hp))
-    }
-}
-
-// At selection time an area spell is aimed at the chosen ally. Exact
-// coverage is checked against live positions on release.
-fn reaches_ally(request: ActionRequest, targets: RecoveryTargets, id: ActorId) -> bool {
-    match targets {
-        RecoveryTargets::Caster => id == request.actor,
-        RecoveryTargets::Target | RecoveryTargets::SceneTarget | RecoveryTargets::Area { .. } => {
-            id == request.target
-        }
-        RecoveryTargets::LivingAllies => true,
-        RecoveryTargets::OtherAllies => id != request.actor,
-        RecoveryTargets::OpponentTarget | RecoveryTargets::LivingOpponents => false,
     }
 }
 
