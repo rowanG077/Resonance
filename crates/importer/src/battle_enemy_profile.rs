@@ -357,6 +357,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
                 usize::from(b[0xeb]),
                 "size",
             )?,
+            aerial_guard_motion: None,
             death_motion: b[0x9c],
             overlimit_bone,
             overlimit_scale: float(b, 0xb4)?,

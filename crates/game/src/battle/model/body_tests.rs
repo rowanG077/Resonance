@@ -180,7 +180,7 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
         duration_frames: 30.,
         tracks: vec![],
     };
-    for slot in [0, 2, 3, 4, 7, 9, 21] {
+    for slot in [0, 2, 3, 4, 7, 9, 21, 300] {
         let path = format!("models/previews/test-enemy/motion/{slot}.glb");
         files.insert(
             path.clone(),
@@ -360,6 +360,46 @@ fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
     let attack = prepare([46, 47].into())?;
     assert!(attack.events.is_empty());
     assert!(attack.recovery_pose.is_none());
+    Ok(())
+}
+
+#[test]
+fn aerial_guard_override_preserves_alternate_hurt() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let mut source = rules(&files)?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    assert_eq!(model.reactions.guard, [Some(2), Some(4)]);
+    assert_eq!(model.reactions.hurt, [Some(3), Some(4)]);
+
+    let mut profile = serde_json::to_value(&source.profile)?;
+    assert!(profile.get("aerial_guard_motion").is_none());
+    for (name, slot) in [("guard", 2), ("slot-300", 300)] {
+        profile["aerial_guard_motion"] = name.into();
+        source.profile = serde_json::from_value(profile)?;
+        profile = serde_json::to_value(&source.profile)?;
+        assert_eq!(profile["aerial_guard_motion"], name);
+        let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+        assert_eq!(model.reactions.guard, [Some(2), Some(slot)]);
+        assert_eq!(model.reactions.hurt, [Some(3), Some(4)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_aerial_guard_motion_is_an_error_only_when_explicit() -> Result<()> {
+    let (files, mut monster, enemy) = snapshot()?;
+    let mut source = rules(&files)?;
+    monster.preview.parts[0]
+        .scene
+        .clips
+        .retain(|clip| clip.resource_slot != 4);
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    assert_eq!(model.reactions.guard, [Some(2), None]);
+    assert_eq!(model.reactions.hurt, [Some(3), Some(3)]);
+
+    source.profile.aerial_guard_motion = Some(4);
+    let error = prepare_body(&files, &monster, &enemy, &source, 0, setup(7)).unwrap_err();
+    assert!(error.to_string().contains("missing aerial guard motion 4"));
     Ok(())
 }
 

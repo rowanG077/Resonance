@@ -347,9 +347,12 @@ impl Assets {
                             cancelled,
                         )?;
                         let original = rules.party.member(owner)?;
+                        // The wearer's story model binds only scripted clips.
+                        let mut profile = original.profile.body.clone();
+                        profile.aerial_guard_motion = None;
                         event_body = Some(Box::new((
                             native.source,
-                            original.profile.body.clone(),
+                            profile,
                             original.combat.weapon_attachment,
                         )));
                     }

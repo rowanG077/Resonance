@@ -218,6 +218,9 @@ Changing `profile.size` changes positioning, recoil and framing while
 leaving the model's scale alone. After editing a rig, check the head,
 target and Over Limit anchors against its joint names.
 
+For a separate air guard pose, set `profile.aerial_guard_motion` to a
+clip on the combat model. Preparation checks that the clip exists.
+
 Set `special_guard.arte` to assign a defensive move to this profile.
 Once learned, the guard costs 10% of that fighter’s maximum TP before
 discounts. That fighter cannot assign it to Unison or swap it through elemental

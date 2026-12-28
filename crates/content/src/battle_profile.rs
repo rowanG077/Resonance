@@ -644,6 +644,11 @@ pub struct ProfileBody {
     pub movement_effect: Option<RecurringEffect>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size: Size,
+    /// Air guard normally shares the alternate hurt slot. A model can
+    /// select another motion, including its standing guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "crate::battle_motion::optional")]
+    pub aerial_guard_motion: Option<u16>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     #[serde(with = "crate::battle_motion::byte")]
     pub death_motion: u8,

@@ -156,6 +156,10 @@ pub(super) fn body(
         "battle body bindings differ from the shared model"
     );
     let clip = |id| motions.contains_key(&id).then_some(id);
+    let aerial_guard = match profile.aerial_guard_motion {
+        Some(id) => Some(clip(id).with_context(|| format!("missing aerial guard motion {id}"))?),
+        None => clip(4),
+    };
     let hurt = if !profile.traits.suppress_hurt_motion {
         clip(MotionRole::Hurt.id())
     } else {
@@ -196,7 +200,7 @@ pub(super) fn body(
             }),
             stopping: clip(MotionRole::Stop.id()),
             hurt: [hurt, alternate],
-            guard: [clip(2), clip(4)],
+            guard: [clip(2), aerial_guard],
             stunned: clip(21),
             breakfall: clip(MotionRole::Breakfall.id()),
             airborne: clip(MotionRole::Fall.id()),
