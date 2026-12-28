@@ -2137,6 +2137,27 @@ impl Model {
             .collect()
     }
 
+    fn restore_weapons(&mut self, mut weapons: Vec<weapon::Weapon>) {
+        // Undo temporary visibility changes without rewinding a linked body
+        // component to the pose it had when the action or Unison began.
+        if self.definition.reactions.blend_from_current_pose
+            && let Some(saved) = weapons
+                .iter_mut()
+                .find(|weapon| weapon.slot().is_none() && weapon.definition.is_body())
+            && let Some(live) = self
+                .weapons
+                .iter_mut()
+                .find(|weapon| Arc::ptr_eq(&weapon.definition, &saved.definition))
+        {
+            live.visible = saved.visible;
+            for (frame, old) in live.frames_mut().zip(saved.frames()) {
+                frame.visible = old.visible;
+            }
+            std::mem::swap(live, saved);
+        }
+        self.install_weapons(weapons);
+    }
+
     pub(crate) fn install_weapons(&mut self, weapons: Vec<weapon::Weapon>) {
         self.weapons = weapons;
         self.rebind_contacts();

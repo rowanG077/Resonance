@@ -398,7 +398,7 @@ impl Models {
                 });
             // A companion's previous action may still have a temporary weapon equipped.
             if saved.action.take().is_some() {
-                model.install_weapons(saved.ordinary.clone());
+                model.restore_weapons(saved.ordinary.clone());
                 saved.overridden.clear();
             }
         }
@@ -447,7 +447,7 @@ impl Models {
             Some(_) => return,
         };
         if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
-            model.install_weapons(ordinary);
+            model.restore_weapons(ordinary);
         }
     }
 
@@ -525,7 +525,7 @@ impl Models {
                 return true;
             }
             if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
-                model.install_weapons(saved.ordinary.clone());
+                model.restore_weapons(saved.ordinary.clone());
             }
             false
         });
@@ -596,7 +596,7 @@ impl Models {
                     return true;
                 }
                 if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
-                    model.install_weapons(saved.ordinary.clone());
+                    model.restore_weapons(saved.ordinary.clone());
                 }
                 false
             });
