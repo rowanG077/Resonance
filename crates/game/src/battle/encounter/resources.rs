@@ -15,6 +15,8 @@ pub(crate) struct Resources<'a> {
     pub files: &'a Files,
     pub costumes:
         BTreeMap<&'a resonance_content::characters::Key, &'a resonance_content::costumes::Key>,
+    pub menus: &'a resonance_content::menu_data::MenuData,
+    pub party: &'a resonance_events::party::Party,
     pub enemies: &'a [super::EnemyResource],
     pub catalogue: &'a resonance_content::arte::Catalogue,
     pub recoil: &'a battle::recoil::Parameters,
@@ -309,7 +311,7 @@ impl Resources<'_> {
     }
 
     /// Resolve a spell once, independently of whether an actor chants or releases it directly.
-    pub(crate) fn spell(
+    fn spell(
         &mut self,
         technique: u16,
         release: &action::Release,
@@ -462,7 +464,7 @@ impl Resources<'_> {
 
     /// The cached choreography can be shared by a party caster and several enemies.
     /// Bind portraits and fixed character lines only on the caster's copy.
-    fn cast_spell(
+    pub(in crate::battle) fn cast_spell(
         &mut self,
         source: &battle::model::ModelSource,
         technique: u16,

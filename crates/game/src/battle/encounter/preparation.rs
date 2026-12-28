@@ -2104,6 +2104,8 @@ impl Assets {
                 .iter()
                 .map(|member| (&member.character, &member.costume))
                 .collect(),
+            menus,
+            party,
             enemies: &self.enemies.resources,
             recoil: &self.recoil,
             catalogue,

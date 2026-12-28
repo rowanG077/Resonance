@@ -147,6 +147,10 @@ engine can resolve its targeting, voice cues and release scene.
 Only party members can use a scene with `spell_recipe.kind` set to
 `summon`. Enemy spell rows, `periodic_spell.choices` and `release_spell`
 events all check the linked release scene.
+An immediate `release_spell` uses that scene's enemy portrait, hold,
+voice lines and timed caption under the same conditions as a chanted cast.
+Its target comes from the spell arte, so the attacker can strike an opponent
+and cast on an ally in the same move.
 An enemy's own nonzero TP cost takes precedence for payment. Set the
 row's `target_allies` and `target_policy` to match the spell. For example,
 when replacing an attack with a heal, aim it at the enemy's allies.

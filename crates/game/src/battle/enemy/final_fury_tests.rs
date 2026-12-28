@@ -48,6 +48,19 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
                 && event[1].get("skill_presentation").is_none()
         });
     write(path, action)?;
+    // Let Convict release Regal's borrowed spell mid-attack, without a chant.
+    let path = "battle/artes/enemies/convict-0226/action-1/action.jsonc";
+    let mut attack = read(path)?;
+    attack["execution"]["track"]["attack"]["events"][0] = serde_json::json!([
+        0, {"release_spell":{"slot":"secondary","technique":"battle/artes/fanged-finality"}}
+    ]);
+    write(path, attack)?;
+    let path = "battle/scenes/indignation-judgment-0297/scene.jsonc";
+    let mut scene = read(path)?;
+    let cutin = &mut scene["spell_recipe"]["cutin"];
+    cutin["tick"] = 0.into();
+    cutin["deferred_notice"] = serde_json::json!([0, 120]);
+    write(path, scene)?;
     let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
     let diagnostics = Diagnostics::new(true);
     let files =
@@ -132,5 +145,24 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
         !diagnostics.has_errors(),
         "Final Fury enemy preparation produced diagnostics"
     );
-    Ok(())
+    use resonance_battle::{ActionRequest, ActorId, BattleInput, BattlePhase, Cue};
+    let request = ActionRequest {
+        actor: ActorId::from_index(actor)?,
+        target: ActorId::from_index(0)?,
+        action: choices[0].action,
+    };
+    let title = &menus.technique_text(&library.native_key(200)?)?.name;
+    let mut battle = prepared.core;
+    for _ in 0..600 {
+        let mut input = BattleInput::default();
+        if battle.phase() == BattlePhase::Combat {
+            input.actions.push(request);
+        }
+        let frame = battle.step(input)?;
+        if frame.cues.iter().any(|cue| matches!(cue, Cue::Cutin { scene: ArteScene::Spell(id), .. } if *id == final_fury)) {
+            assert!(frame.cues.iter().any(|cue| matches!(cue, Cue::EffectNotice { text, duration: 120, .. } if text == title)));
+            return Ok(());
+        }
+    }
+    anyhow::bail!("embedded enemy spell did not show its portrait")
 }

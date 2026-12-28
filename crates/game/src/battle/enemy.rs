@@ -260,7 +260,18 @@ impl super::encounter::resources::Resources<'_> {
             .context("uncaptured enemy spell action")?;
         match &selected.execution {
             resonance_content::action::Execution::Cast { release } => {
-                self.spell(self.arte_handle(key)?, release)
+                let mut spell =
+                    self.cast_spell(&ModelSource::Enemy(enemy), self.arte_handle(key)?, release)?;
+                // Embedded releases have no independent casting action for the HUD
+                // to name. Bind the localized title on the same timed reveal.
+                if spell.cutin.is_some()
+                    && let Some(cutin) = &mut std::sync::Arc::make_mut(&mut spell).cutin
+                    && let Some((tick, duration)) = cutin.deferred_notice.take()
+                {
+                    cutin.reveal =
+                        Some((tick, self.menus.technique_text(key)?.name.clone(), duration));
+                }
+                Ok(spell)
             }
             resonance_content::action::Execution::Spell(spell) => {
                 let aim = self.catalogue.definition(key)?.capabilities.target;
