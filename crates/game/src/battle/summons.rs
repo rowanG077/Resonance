@@ -10,10 +10,7 @@ use resonance_content::{
     prepared::Files,
     sound::{Key, Role},
 };
-use std::{
-    collections::{BTreeMap, btree_map::Entry},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 pub struct EffectBanks<'a> {
     pub common: &'a EffectResource,
@@ -51,32 +48,29 @@ pub(super) fn prepare(
         effects: resources,
         sound,
     };
-    let mut projectiles = BTreeMap::new();
-    let mut contacts = Vec::new();
-    for event in &recipe.contacts {
-        let projectile = match projectiles.entry((event.projectile, event.hit_variant)) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let row = scene
-                    .projectiles
-                    .get(usize::from(event.projectile))
-                    .context("missing summon contact")?;
-                entry.insert(bindings.projectile(
-                    &row.projectile,
-                    row.hit(event.hit_variant.map(usize::from))?,
-                    bank,
-                    &[(0, common), (1, techniques), (2, bank), (6, bank)],
-                )?)
-            }
-        };
-        contacts.push(SummonContact {
-            // Scene callbacks create contacts after this update's projectile pass.
-            at: event.tick + 1,
-            projectile: Arc::clone(projectile),
+    let launches = recipe.contacts.iter().map(|event| {
+        (
+            event.tick,
+            usize::from(event.projectile),
+            event.hit_variant.map(usize::from),
+        )
+    });
+    let contacts = selected
+        .scheduled_projectiles(
+            &mut bindings,
+            0,
+            launches,
+            &[(0, common), (1, techniques), (2, bank), (6, bank)],
+        )?
+        .into_iter()
+        .zip(&recipe.contacts)
+        .map(|(shot, event)| SummonContact {
+            at: shot.at,
+            projectile: shot.definition,
             point: event.point,
             heading: event.heading,
-        });
-    }
+        })
+        .collect();
     let mut schedule = |events: &[(u16, Key)], role| -> Result<_> {
         let mut resolved = Vec::new();
         for (tick, key) in events {
@@ -119,6 +113,12 @@ pub(super) fn prepare(
             scene.duration,
         )?,
         // Active(0) and cleanup follow the initialization update.
-        ..PreparedSpell::new(SpellOrigin::CasterRoot, scene.duration + 2)
+        ..PreparedSpell::new(
+            SpellOrigin::CasterRoot,
+            scene
+                .duration
+                .checked_add(2)
+                .context("summon duration overflow")?,
+        )
     })
 }

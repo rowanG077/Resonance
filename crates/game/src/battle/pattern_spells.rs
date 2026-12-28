@@ -85,7 +85,7 @@ pub(super) fn prepare(
         }
     }
     spell.projectiles =
-        selected.scheduled_projectiles(resources, launches(&pattern.contacts), banks)?;
+        selected.scheduled_projectiles(resources, active, launches(&pattern.contacts), banks)?;
     place(
         &mut spell,
         active,

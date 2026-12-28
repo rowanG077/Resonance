@@ -106,21 +106,14 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
         json!({"kind":"effect","file":"entry.flac"}),
     );
     let path = "battle/scenes/test/scene.jsonc";
-    let mut scene = json!({
-        "duration":100,"effects":"battle/scenes/test/effects.jsonc","stage_color":[64,64,64],
-        "camera":{"minimum_distance":10,"minimum_elevation":0},
-        "spell_recipe":{"kind":"fixed_pattern","origin":{"kind":"scene_above_target"},
-            "heading_offset":0,"startup_member":1,"startup_deferred":true,
-            "contacts":[],"opponent_stop_ticks":5}
+    let scene = crate::battle_scene::tests::summon_scene();
+    let mut pattern = scene.clone();
+    pattern["spell_recipe"] = json!({
+        "kind":"fixed_pattern","origin":{"kind":"scene_above_target"},
+        "heading_offset":0,"startup_member":1,"startup_deferred":true,
+        "contacts":[],"opponent_stop_ticks":5
     });
-    fixture.publish("base", path, scene.clone());
-    scene["spell_recipe"] = json!({
-        "kind":"summon","title":"Spirit","origin":{"kind":"world"},
-        "entry_effect":1,"entry_sound":"audio/sounds/entry",
-        "focus_distance":100,"focus_ticks":10,"focus_world":true,
-        "effects":[],"contacts":[],"blessing":"speed","blessing_ticks":[1,2],
-        "blessing_radius":30,"blessing_flash":[64,64,64]
-    });
+    fixture.publish("base", path, pattern);
     fixture.publish("spirit", path, scene.clone());
     fixture.open(&["spirit"])?;
     let mut ordinary = arte;

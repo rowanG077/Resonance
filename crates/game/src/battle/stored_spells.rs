@@ -57,7 +57,7 @@ impl SpellResources<'_> {
     }
 }
 
-/// A stored or resident spell can launch the same projectile repeatedly.
+/// A spell or summon can launch the same projectile repeatedly.
 /// Resolve each row and hit variant once, retaining each launch's own timing.
 pub(super) fn schedule(
     active: u16,
@@ -68,8 +68,9 @@ pub(super) fn schedule(
     let mut definitions = BTreeMap::new();
     contacts
         .map(|(tick, row, variant)| {
-            let at = (active + CONTACT_INITIALIZATION_TICKS)
+            let at = active
                 .checked_add(tick)
+                .and_then(|at| at.checked_add(CONTACT_INITIALIZATION_TICKS))
                 .context("spell contact tick overflow")?;
             let definition = match definitions.entry((row, variant)) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -87,22 +88,19 @@ impl EncounterScene<EffectResource> {
     pub(super) fn scheduled_projectiles(
         &self,
         resources: &mut SpellResources<'_>,
+        active: u16,
         contacts: impl Iterator<Item = (u16, usize, Option<usize>)>,
         banks: &[(u8, &EffectResource)],
     ) -> Result<Vec<resonance_battle::SpellProjectile>> {
-        schedule(
-            TRANSITION_TICKS + ACTIVE_START_TICKS,
-            contacts,
-            |row, variant| {
-                let source = self
-                    .choreography
-                    .projectiles
-                    .get(row)
-                    .with_context(|| format!("missing spell projectile {row}"))?;
-                let hit = source.hit(variant)?;
-                resources.projectile(&source.projectile, hit, &self.bank, banks)
-            },
-        )
+        schedule(active, contacts, |row, variant| {
+            let source = self
+                .choreography
+                .projectiles
+                .get(row)
+                .with_context(|| format!("missing spell projectile {row}"))?;
+            let hit = source.hit(variant)?;
+            resources.projectile(&source.projectile, hit, &self.bank, banks)
+        })
     }
 }
 

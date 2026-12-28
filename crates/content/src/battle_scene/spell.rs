@@ -305,7 +305,18 @@ impl SpellRecipe {
         }
         match self {
             Self::FixedPattern(pattern) => pattern.validate_scene(scene),
-            Self::Summon(_) => Ok(()),
+            Self::Summon(summon) => {
+                ensure!(!summon.contacts.is_empty(), "empty summon contact schedule");
+                for contact in &summon.contacts {
+                    // Arrival is tick zero. A callback at duration still launches before cleanup.
+                    ensure!(
+                        contact.tick <= scene.duration,
+                        "summon contact exceeds lifetime"
+                    );
+                    validate_projectile(scene, contact.projectile.into(), contact.hit_variant)?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -361,7 +372,10 @@ impl PatternSpell {
 
     pub fn validate_scene(&self, scene: &Scene) -> Result<()> {
         self.validate(scene.duration)?;
-        validate_projectiles(&self.contacts, scene)
+        for contact in &self.contacts {
+            validate_projectile(scene, contact.projectile.into(), contact.hit_variant)?;
+        }
+        Ok(())
     }
 
     fn validate(&self, lifetime: u16) -> Result<()> {
@@ -384,10 +398,20 @@ impl PatternSpell {
         if let Some(cutin) = &self.cutin {
             cutin.validate(lifetime)?;
         }
-        if let PatternPolicy::CasterPose { tick, lift, .. } = self.policy {
-            ensure!(tick < lifetime, "caster gesture exceeds lifetime");
-            if let Some(lift) = lift {
-                lift.validate(tick, lifetime)?;
+        match self.policy {
+            PatternPolicy::Static => {}
+            PatternPolicy::TrackGround { start, end, .. } => ensure!(
+                start < end && end <= lifetime,
+                "invalid spell tracking interval"
+            ),
+            PatternPolicy::CasterPose { tick, lift, .. } => {
+                ensure!(tick < lifetime, "caster gesture exceeds lifetime");
+                if let Some(lift) = lift {
+                    lift.validate(tick, lifetime)?;
+                }
+            }
+            PatternPolicy::CaptureRecipient { at, .. } => {
+                ensure!(at < lifetime, "recipient capture exceeds lifetime");
             }
         }
         ensure!(
@@ -423,14 +447,12 @@ impl PatternSpell {
     }
 }
 
-fn validate_projectiles(contacts: &[PatternContact], scene: &Scene) -> Result<()> {
-    for contact in contacts {
-        let projectile = scene
-            .projectiles
-            .get(usize::from(contact.projectile))
-            .context("spell recipe projectile is missing")?;
-        projectile.hit(contact.hit_variant.map(usize::from))?;
-    }
+fn validate_projectile(scene: &Scene, row: usize, hit_variant: Option<u8>) -> Result<()> {
+    let projectile = scene
+        .projectiles
+        .get(row)
+        .context("spell recipe projectile is missing")?;
+    projectile.hit(hit_variant.map(usize::from))?;
     Ok(())
 }
 
@@ -445,7 +467,7 @@ fn validate_point(point: [f32; 3]) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn pattern() -> PatternSpell {
@@ -457,6 +479,19 @@ mod tests {
             ..PatternContact::new(15, 1, Some(0))
         });
         pattern
+    }
+
+    fn read_scene(entry: &serde_json::Value) -> Result<()> {
+        super::super::document::read(
+            "scene.json",
+            &crate::diagnostics::Diagnostics::new(true),
+            crate::media::plain(|path| match path {
+                "scene.json" => Ok(serde_json::to_vec(entry)?.into()),
+                "battle/scenes/test/effects.jsonc" => Ok(b"{}".as_slice().into()),
+                _ => anyhow::bail!("missing fixture document: {path}"),
+            }),
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -492,12 +527,33 @@ mod tests {
                 "benefits": [{"kind": "hp", "percent": 75}]
             }
         });
-        super::super::document::read(
-            "scene.json",
-            &crate::diagnostics::Diagnostics::new(true),
-            |_| Ok(serde_json::to_vec(&entry)?.into()),
-        )?;
-        Ok(())
+        read_scene(&entry)
+    }
+
+    #[test]
+    fn tracking_and_capture_use_active_scene_ticks() {
+        let mut recipe = pattern();
+        let track = |start, end| PatternPolicy::TrackGround {
+            start,
+            end,
+            speed: 1.,
+        };
+        let capture = |at| PatternPolicy::CaptureRecipient { at, radius: 1. };
+        for policy in [track(0, 100), capture(0), capture(99)] {
+            recipe.policy = policy;
+            assert!(recipe.validate(100).is_ok(), "{policy:?}");
+        }
+        for policy in [
+            track(10, 10),
+            track(11, 10),
+            track(0, 101),
+            track(0, u16::MAX),
+            capture(100),
+            capture(u16::MAX),
+        ] {
+            recipe.policy = policy;
+            assert!(recipe.validate(100).is_err(), "{policy:?}");
+        }
     }
 
     #[test]
@@ -522,26 +578,67 @@ mod tests {
     #[test]
     fn scene_reader_validates_projectile_bindings_and_effect_dependencies() {
         let mut entry = serde_json::json!({
-            "effects": "effects.json", "duration": 100,
+            "effects": "battle/scenes/test/effects.jsonc", "duration": 100,
         });
-        let read = |entry: &serde_json::Value| {
-            super::super::document::read(
-                "scene.json",
-                &crate::diagnostics::Diagnostics::new(true),
-                crate::media::plain(|path| match path {
-                    "scene.json" => Ok(serde_json::to_vec(entry)?.into()),
-                    "effects.json" => Ok(b"{}".as_slice().into()),
-                    _ => anyhow::bail!("missing fixture document: {path}"),
-                }),
-            )
-        };
-        assert!(read(&entry).is_ok());
+        assert!(read_scene(&entry).is_ok());
         entry["spell_recipe"] = serde_json::to_value(SpellRecipe::FixedPattern(pattern())).unwrap();
-        let error = format!("{:#}", read(&entry).unwrap_err());
+        let error = format!("{:#}", read_scene(&entry).unwrap_err());
         assert!(error.contains("projectile is missing"), "{error}");
         entry.as_object_mut().unwrap().remove("spell_recipe");
         entry["effects"] = "missing-effects.json".into();
-        let error = format!("{:#}", read(&entry).unwrap_err());
+        let error = format!("{:#}", read_scene(&entry).unwrap_err());
         assert!(error.contains("missing fixture document"), "{error}");
+    }
+
+    pub(crate) fn summon_scene() -> serde_json::Value {
+        serde_json::json!({
+            "duration": 100, "effects": "battle/scenes/test/effects.jsonc",
+            "stage_color": [64, 64, 64], "camera": {"minimum_distance": 10, "minimum_elevation": 0},
+            "spell_recipe": {
+                "kind": "summon", "title": "Spirit", "origin": {"kind": "world"},
+                "entry_effect": 1, "entry_sound": "audio/sounds/entry",
+                "focus_distance": 10, "focus_ticks": 1, "focus_world": true,
+                "blessing": "speed", "blessing_ticks": [1, 2],
+                "blessing_radius": 1, "blessing_flash": [0, 0, 0], "effects": [],
+                "contacts": [
+                    {"tick": 100, "projectile": 0, "point": "world", "heading": "caster"},
+                    {"tick": 0, "projectile": 0, "point": "world", "heading": "caster",
+                     "hit_variant": 1}
+                ]
+            },
+            "projectiles": [{
+                "projectile": {
+                    "velocity": [0, 0, 0], "motion": {},
+                    "birth_effect": {"bank": 0, "member": 0},
+                    "ground_effect": {"bank": 0, "member": 0},
+                    "trail_effect": {"bank": 0, "member": 0},
+                    "contact": {
+                        "shape": {"kind": "box"}, "recoil_direction": "travel",
+                        "radius": 1, "height": 1
+                    }
+                },
+                "default_hit": 1, "hits": [null, {"kind": "magic", "power": "normal"}]
+            }]
+        })
+    }
+
+    #[test]
+    fn summon_checks_callback_ticks_and_selected_hits() -> Result<()> {
+        let mut entry = summon_scene();
+        read_scene(&entry)?;
+        entry["spell_recipe"]["contacts"][1]["hit_variant"] = 0.into();
+        let error = format!("{:#}", read_scene(&entry).unwrap_err());
+        assert!(error.contains("no contact variant 0"), "{error}");
+        entry["spell_recipe"]["contacts"][1]["hit_variant"] = 1.into();
+        entry["projectiles"][0]["default_hit"] = 0.into();
+        assert!(read_scene(&entry).is_err());
+        entry["projectiles"][0]["default_hit"] = 1.into();
+        for tick in [101, u16::MAX] {
+            entry["spell_recipe"]["contacts"][0]["tick"] = tick.into();
+            assert!(read_scene(&entry).is_err());
+        }
+        entry["spell_recipe"]["contacts"] = serde_json::json!([]);
+        assert!(read_scene(&entry).is_err());
+        Ok(())
     }
 }

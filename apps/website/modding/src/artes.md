@@ -513,7 +513,9 @@ affects fallen allies. Companions check the entire pulse before choosing
 a heal or buff for a living ally.
 
 A scene with `spell_recipe.kind` set to `summon` starts its own clock
-after the spirit's entry animation. Put the effects and blessing in
+after the spirit's entry animation. Schedule at least one contact. Tick
+0 is arrival and the last valid contact tick is the scene's `duration`.
+Collision checks start one tick after each contact. Put the effects and blessing in
 the summon recipe. Omit the scene's `recovery` and `effect_paths`.
 Set `rules.capabilities.summon` to true on every arte that uses this
 release. The flag excludes the arte from Unison and also applies to
@@ -527,6 +529,12 @@ lives in `effects`, so you can move it without changing the pose. Omit
 an effect's `tick` to play it at scene initialization. Each contact selects
 a `tick`, `projectile` and optional `hit_variant`. Repeat a tick for
 simultaneous hits.
+
+For `track_ground`, the interval includes `start` and stops before `end`.
+Set `start < end` and keep `end` within the scene duration. For
+`capture_recipient`, set `at` before the end of the scene. When a
+different actor is captured, subsequent aimed projectiles use the new
+target's position at capture.
 
 ## Edit a resident spell
 

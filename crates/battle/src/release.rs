@@ -1406,8 +1406,11 @@ impl Volley {
                                 < radius
                     })
                     .map(|index| ActorId(index as u8));
-                if let Some(target) = self.recipient {
+                if let Some(target) = self.recipient
+                    && self.target != target
+                {
                     self.target = target;
+                    self.projectile_target = battle.actor_start_centers[target.index()];
                 }
             }
             _ => {}
@@ -2689,7 +2692,15 @@ mod advanced_tests {
     fn capture_keeps_roster_order_and_cone_aim_keeps_its_vertical_limit() {
         let (mut battle, mut volley) =
             fixture(SpellPolicy::CaptureRecipient { at: 3, radius: 10. });
-        battle.actors[1].position = [9., 1000., 0.];
+        battle.actors[0].heading = 0.;
+        battle.actors[1].position = [3., 1000., 4.];
+        battle.actor_start_centers[1] = battle.actors[1].position;
+        for shot in &mut Arc::make_mut(&mut volley.definition).projectiles {
+            shot.launch = SpellLaunch::ForwardCone {
+                minimum_dot: 0.5,
+                vertical_limit: 0.35,
+            };
+        }
         battle.actors[1].hp = 0;
         battle.actors[2].position = [1., 0., 0.];
         for _ in 0..4 {
@@ -2704,12 +2715,11 @@ mod advanced_tests {
                 .unwrap();
         }
         assert_eq!(volley.recipient, Some(ActorId(1)));
-        assert!(
-            battle
-                .projectiles
-                .values()
-                .all(|p| p.frame.target == ActorId(1))
-        );
+        assert_eq!(battle.projectiles.len(), 2);
+        for shot in battle.projectiles.values() {
+            assert_eq!(shot.frame.target, ActorId(1));
+            assert_eq!(shot.frame.velocity, [0.6, 0.35, 0.8]);
+        }
         assert_eq!(
             cone_direction([0.; 3], [100., 10., 0.], 0., 0.5, 0.35),
             [0., 0., 1.]
