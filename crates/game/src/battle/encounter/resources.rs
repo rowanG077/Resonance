@@ -243,12 +243,9 @@ impl Resources<'_> {
                         execution: battle::ActionExecution::Casting(Arc::new(cast)),
                     }
                 }
-                Execution::Technique {
-                    track,
-                    variants,
-                    alternates,
-                    ..
-                } => {
+                Execution::Technique { .. } => {
+                    let (track, alternate) = battle::authored::technique_tracks(selected, &source)
+                        .context("missing party technique")?;
                     let motions = self.authored_motions.overrides(
                         model.context("missing martial action model")?,
                         &entry.action,
@@ -258,9 +255,8 @@ impl Resources<'_> {
                         owner: character,
                         motions: &motions,
                         catalogue: core,
-                        alternates,
+                        alternate,
                     };
-                    let track = variants.get(character).unwrap_or(track);
                     technique.prepare(self, model, track.clone(), cost)?
                 }
                 Execution::Martial(_) => {

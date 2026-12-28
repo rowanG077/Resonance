@@ -40,18 +40,16 @@ pub(crate) use projectile::projectile_with_local;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Technique<'a> {
     pub(super) owner: &'a resonance_content::characters::Key,
-    pub(super) alternates:
-        &'a std::collections::BTreeMap<u8, resonance_content::battle_martial::Attack>,
+    pub(super) alternate: Option<&'a resonance_content::battle_martial::Attack>,
     pub(super) catalogue: u16,
     pub(super) motions: &'a std::collections::BTreeMap<u16, u16>,
 }
 
 impl Technique<'_> {
-    fn alternate(self, index: u8) -> anyhow::Result<resonance_content::battle_martial::Attack> {
-        self.alternates
-            .get(&index)
+    fn alternate(self) -> anyhow::Result<resonance_content::battle_martial::Attack> {
+        self.alternate
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("missing alternate track {index}"))
+            .ok_or_else(|| anyhow::anyhow!("missing alternate track"))
     }
 }
 

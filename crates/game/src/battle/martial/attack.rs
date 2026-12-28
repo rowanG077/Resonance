@@ -31,11 +31,7 @@ impl Technique<'_> {
         let attack = if let Some(choice) = track.lucky_alternate.take() {
             let variants = [
                 self.prepare_authored_attack(resources, model, &mut track)?,
-                self.prepare_authored_attack(
-                    resources,
-                    model,
-                    &mut self.alternate(choice.alternate)?,
-                )?,
+                self.prepare_authored_attack(resources, model, &mut self.alternate()?)?,
             ];
             let condition = EntryCondition::Lucky {
                 minimum_uses: choice.minimum_uses,

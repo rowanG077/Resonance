@@ -63,7 +63,7 @@ impl Technique<'_> {
         mut timeline: Attack,
         landing: Landing,
     ) -> Result<PreparedAttack> {
-        let LandingKind::Dive { sound, airborne } = landing.kind else {
+        let LandingKind::Dive { sound, .. } = landing.kind else {
             let mut action = self.prepare_authored_attack(resources, model, &mut timeline)?;
             resources.finish_landing(&mut action, model, landing, &timeline.callback_hits)?;
             return Ok(action);
@@ -109,10 +109,7 @@ impl Technique<'_> {
             )?;
             Ok(action)
         };
-        let variants = [
-            prepare(&mut timeline)?,
-            prepare(&mut self.alternate(airborne)?)?,
-        ];
+        let variants = [prepare(&mut timeline)?, prepare(&mut self.alternate()?)?];
         Ok(entry_choice(variants, tp_cost, EntryCondition::Airborne))
     }
 }

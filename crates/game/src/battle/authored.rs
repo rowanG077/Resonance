@@ -2,7 +2,8 @@
 use anyhow::{Context as _, Result, bail, ensure};
 use resonance_battle as engine;
 use resonance_content::{
-    action as source, battle_action::ActionPose, battle_normal::Event, prepared::Files, sound,
+    action as source, battle_action::ActionPose, battle_martial::Attack, battle_normal::Event,
+    prepared::Files, sound,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -21,12 +22,11 @@ fn local_motion_slots_preserve_empty_model_slots() -> Result<()> {
     Ok(())
 }
 
-/// A shared action can carry clips for several incompatible skeletons.
-/// Return only the slots the selected owner can actually play.
-fn technique_slots(
-    action: &source::Definition,
+/// Motion loading and battle preparation must select the same owner's tracks.
+pub(super) fn technique_tracks<'a>(
+    action: &'a source::Definition,
     owner: &super::model::ModelSource,
-) -> Option<std::collections::BTreeSet<u16>> {
+) -> Option<(&'a Attack, Option<&'a Attack>)> {
     use resonance_content::battle_martial::LandingKind;
     let source::Execution::Technique {
         track,
@@ -45,8 +45,17 @@ fn technique_slots(
         Some(LandingKind::Dive { airborne, .. }) => Some(airborne),
         _ => track.lucky_alternate.map(|choice| choice.alternate),
     };
+    Some((track, alternate.and_then(|id| alternates.get(&id))))
+}
+
+/// A shared action can carry clips for several incompatible skeletons.
+fn technique_slots(
+    action: &source::Definition,
+    owner: &super::model::ModelSource,
+) -> Option<std::collections::BTreeSet<u16>> {
+    let (track, alternate) = technique_tracks(action, owner)?;
     let mut slots = std::collections::BTreeSet::new();
-    for row in std::iter::once(track).chain(alternate.and_then(|id| alternates.get(&id))) {
+    for row in std::iter::once(track).chain(alternate) {
         slots.extend(row.pose_sequence.iter().map(|step| step.pose.clip));
         slots.extend(row.finish_pose.map(|pose| pose.clip));
         slots.extend(row.landing.map(|landing| landing.pose.clip));
