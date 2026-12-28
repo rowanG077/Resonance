@@ -278,8 +278,7 @@ fn model_playback_loops_freezes_or_finishes_at_its_directional_endpoint() -> Res
     Ok(())
 }
 
-#[test]
-fn trimmed_body_animation_keeps_components_in_sync_without_trimming_carried_loops() -> Result<()> {
+fn body_with_component_and_carried_loop() -> Result<ModelDefinition> {
     let mut definition = (*definition()).clone();
     definition.initial.rate = 0.5;
     for (slot, playback) in [
@@ -306,7 +305,12 @@ fn trimmed_body_animation_keeps_components_in_sync_without_trimming_carried_loop
             vec![],
         )?));
     }
-    let definition = Arc::new(definition);
+    Ok(definition)
+}
+
+#[test]
+fn trimmed_body_animation_keeps_components_in_sync_without_trimming_carried_loops() -> Result<()> {
+    let definition = Arc::new(body_with_component_and_carried_loop()?);
     let actor = actor();
     for repeat in [false, true] {
         let mut model = Model::new(Arc::clone(&definition), ActorId(0), &actor)?;
@@ -780,7 +784,7 @@ fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
     let child = &frame.models[1];
     assert_eq!(host.world[3][1], 5.);
     assert_eq!(child.world, WeaponAttachment::Bone(1).world(host));
-    assert_eq!(child.grounded_host, Some((link.host, 1)));
+    assert_eq!(child.grounded_host, Some(GroundedHost::Joint(link.host, 1)));
     assert!(child.sole_points.is_none());
     assert_eq!(models.body_placements()[1].unwrap()[3][1], 28.);
     models.release_hosted_body(link.actor, link.released_hurt)?;
@@ -1716,6 +1720,40 @@ fn with_linked_body(mut body: ModelDefinition) -> Result<Arc<ModelDefinition>> {
         }],
     )?));
     Ok(Arc::new(body))
+}
+
+#[test]
+fn held_body_rate_reaches_linked_layers_before_an_outgoing_sample() -> Result<()> {
+    let actor = actor();
+    for linked in [false, true] {
+        let mut definition = body_with_component_and_carried_loop()?;
+        definition.reactions.blend_from_current_pose = linked;
+        let mut model = Model::new(Arc::new(definition), ActorId(0), &actor)?;
+        model.set_rate(0.)?;
+        assert_eq!(
+            model.weapons[0].body_clocks().next().unwrap().rate,
+            if linked { 0. } else { 0.5 }
+        );
+        model.advance_outgoing(&mut true)?;
+        model.play(
+            MotionBinding {
+                model: ResourceId(7),
+                clip: 1,
+            },
+            8.,
+            0.,
+            false,
+            4,
+        )?;
+        for expected in [2.5, 4.] {
+            model.step(&actor, true)?;
+            let layers = model.weapon_frames();
+            crate::tests::assert_close(model.shown.bones[1][3][0], expected, 0.00001);
+            assert_eq!(layers[0].bones[1], model.shown.bones[1]);
+            assert!(layers[1].frame > 0.);
+        }
+    }
+    Ok(())
 }
 
 #[test]

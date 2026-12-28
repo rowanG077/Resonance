@@ -2,7 +2,7 @@
 //! drawing values are blended, with identities and cuts checked once per endpoint.
 use super::*;
 use crate::sparse_animation::affine::{Matrices, MatrixEndpoint};
-use resonance_battle::{ParticleFrame, ParticleGeometry, ParticleOriginAttachment};
+use resonance_battle::{GroundedHost, ParticleFrame, ParticleGeometry, ParticleOriginAttachment};
 use resonance_content::animation::{Matrix, pose::Palette};
 
 fn scalar(a: f32, b: f32, t: f32) -> f32 {
@@ -207,6 +207,8 @@ impl Cache {
                         scalar(a.world[3][1] - a.sole_lift, b.world[3][1] - b.sole_lift, t);
                     out.ground_soles();
                 }
+            } else if matches!(out.grounded_host, Some(GroundedHost::Captor(_))) {
+                out.sole_lift = scalar(a.sole_lift, b.sole_lift, t);
             }
             out.particle_world = particle_world.sample(t);
             out.tint = color(a.tint, b.tint, t);
@@ -226,10 +228,19 @@ impl Cache {
         for index in 0..self.frame.models.len() {
             let (earlier, rest) = self.frame.models.split_at_mut(index);
             let child = &mut rest[0];
-            if let Some((actor, bone)) = child.grounded_host
+            if let Some(GroundedHost::Joint(actor, bone)) = child.grounded_host
                 && let Some(host) = earlier.iter().find(|m| m.actor == actor)
             {
                 child.world = resonance_battle::WeaponAttachment::Bone(bone).world(host);
+                child.sole_lift = host.sole_lift;
+            }
+        }
+        for index in 0..self.frame.models.len() {
+            if let Some(GroundedHost::Captor(actor)) = self.frame.models[index].grounded_host
+                && let Some(host) = self.frame.models.iter().find(|m| m.actor == actor)
+            {
+                let lift = host.sole_lift;
+                self.frame.models[index].inherit_sole_lift(lift);
             }
         }
         for pair in &self.weapons {
@@ -704,9 +715,16 @@ mod tests {
                     .into(),
             ));
             owner.ground_soles();
+            let mut victim = ModelFrame {
+                actor: ActorId::from_index(1).unwrap(),
+                grounded_host: Some(GroundedHost::Captor(owner.actor)),
+                sole_lift: owner.sole_lift,
+                ..model()
+            };
+            victim.world[3][1] = 40. + owner.sole_lift;
             BattleFrame {
-                weapons: vec![weapon(&owner)],
-                models: vec![owner],
+                weapons: vec![weapon(&owner), weapon(&victim)],
+                models: vec![victim, owner],
                 ..Default::default()
             }
         };
@@ -716,10 +734,13 @@ mod tests {
         let mut cache = Cache::default();
         for (t, y) in [(0.5, 4.), (0., 12.), (0.25, 8.), (1., 16.), (0.75, 10.)] {
             let (rendered, _) = cache.sample((1, 1), &from, &[], &to, t);
-            let body = &rendered.models[0];
+            let body = &rendered.models[1];
             assert_eq!(body.world[3][1], y);
             assert_eq!(body.sole_lift, y - scalar(2., 6., t));
-            assert_eq!(body.particle_world, from.models[0].particle_world);
+            assert_eq!(body.particle_world, from.models[1].particle_world);
+            let victim = &rendered.models[0];
+            assert_eq!(victim.world[3][1], 40. + body.sole_lift);
+            assert_eq!(rendered.weapons[1].world, victim.world);
             assert_eq!(
                 rendered.weapons[0].world,
                 resonance_battle::WeaponAttachment::Bone(0).world(body)
@@ -741,7 +762,7 @@ mod tests {
             ]));
             let child = ModelFrame {
                 actor: ActorId::from_index(1).unwrap(),
-                grounded_host: Some((owner.actor, 0)),
+                grounded_host: Some(GroundedHost::Joint(owner.actor, 0)),
                 world: resonance_battle::WeaponAttachment::Bone(0).world(&owner),
                 ..model()
             };

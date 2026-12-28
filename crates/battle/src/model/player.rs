@@ -879,8 +879,10 @@ impl Models {
                 && let Some(host) = frame.models.iter().find(|m| m.actor == child.host)
                 && (host.sole_points.is_some() || host.grounded_host.is_some())
             {
-                body.grounded_host = Some((child.host, child.anchor.bone));
+                body.grounded_host =
+                    Some(super::GroundedHost::Joint(child.host, child.anchor.bone));
                 body.world = super::WeaponAttachment::Bone(child.anchor.bone).world(host);
+                body.sole_lift = host.sole_lift;
             }
             for equipment in &model.weapons {
                 let hidden = actor

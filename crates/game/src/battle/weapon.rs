@@ -1,5 +1,5 @@
 //! Prepare optional carried models and their independent animation.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     Playback, ResourceId, WeaponDefinition, WeaponLayerDefinition, WeaponPlayback,
     WeaponTextureAnimation,
@@ -49,6 +49,7 @@ pub(super) fn secondary_body(
     resources: &[ResourceId],
     attachment: Option<u16>,
     initial: Playback,
+    aerial_guard_motion: Option<u16>,
 ) -> Result<Arc<WeaponDefinition>> {
     let layers = layers(
         files,
@@ -60,6 +61,15 @@ pub(super) fn secondary_body(
         }),
         None,
     )?;
+    if let Some(guard) = aerial_guard_motion {
+        let clip = guard
+            .checked_add(source.motion_offset)
+            .context("secondary body aerial guard motion overflow")?;
+        ensure!(
+            layers.iter().all(|layer| layer.motions.contains_key(&clip)),
+            "missing secondary body aerial guard motion {clip}"
+        );
+    }
     Ok(Arc::new(WeaponDefinition::body(attachment, layers)?))
 }
 
@@ -267,7 +277,6 @@ mod tests {
     #[test]
     #[ignore = "requires current stored battle scenes; metadata only"]
     fn stored_scene_weapon_controls_preserve_disabled_and_signed_scroll_channels() -> Result<()> {
-        use anyhow::Context;
         use resonance_content::{battle_scene::document, library::Library};
         let root =
             std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;

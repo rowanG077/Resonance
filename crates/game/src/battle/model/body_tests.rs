@@ -404,6 +404,45 @@ fn missing_aerial_guard_motion_is_an_error_only_when_explicit() -> Result<()> {
 }
 
 #[test]
+fn explicit_aerial_guard_requires_a_mapped_clip_on_each_secondary_layer() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let mut secondary = battle_model::SecondaryBody {
+        model_slot: 1,
+        motion_offset: 1,
+        model: battle_model::ModelPart {
+            rig: enemy.body,
+            layer_skeletons: Default::default(),
+            layers: vec![monster.preview.parts[0].clone(); 2],
+        },
+    };
+    let prepare = |body: &battle_model::SecondaryBody, guard| {
+        battle::weapon::secondary_body(
+            &files,
+            body,
+            &[ResourceId(8), ResourceId(9)],
+            None,
+            setup(7).initial,
+            guard,
+        )
+    };
+    prepare(&secondary, None)?; // No mapped slot 5 for the implicit guard.
+    prepare(&secondary, Some(2))?;
+    secondary.model.layers[1]
+        .scene
+        .clips
+        .retain(|clip| clip.resource_slot != 3);
+    let error = prepare(&secondary, Some(2)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing secondary body aerial guard motion 3")
+    );
+    let error = prepare(&secondary, Some(u16::MAX)).unwrap_err();
+    assert!(error.to_string().contains("aerial guard motion overflow"));
+    Ok(())
+}
+
+#[test]
 fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Result<()> {
     let (files, monster, enemy) = snapshot()?;
     let mut source = rules(&files)?;

@@ -223,7 +223,12 @@ mod tests {
     fn capture_requires_a_hurt_contact_and_preserves_the_victim_until_release() -> Result<()> {
         let victim = ActorId(0);
         let captor = ActorId(1);
-        for (guarded, reflected) in [(true, false), (false, false), (false, true)] {
+        for (guarded, reflected, grounded) in [
+            (true, false, false),
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let mut target = crate::tests::actor(Side::Party);
             target.control = crate::Control::Manual;
             target.guard.active = guarded;
@@ -267,6 +272,10 @@ mod tests {
                     )],
                 });
             let mut victim_model = crate::tests::model_definition(8, [(0, 10.)]);
+            if grounded {
+                model.sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
+                victim_model.sole_points = Some(Arc::from([(0, [0., 0., -60.])]));
+            }
             victim_model.skeleton.bones.push(Bone {
                 name: "reception".into(),
                 parent: Some(0),
@@ -384,13 +393,25 @@ mod tests {
                     .find(|model| model.actor == victim)
                     .unwrap();
                 assert_eq!(body.visible, expected);
-                if battle.is_captured(victim) {
-                    let placement =
+                if battle.is_captured(victim) && (expected || !grounded) {
+                    let mut placement =
                         battle.models().unwrap().body_placements()[victim.index()].unwrap();
+                    if grounded {
+                        // The grip takes precedence over the victim's deeper sole.
+                        placement[3][1] += 5.;
+                        assert_eq!(
+                            body.grounded_host,
+                            Some(crate::GroundedHost::Captor(captor))
+                        );
+                        assert_eq!(frame.weapons[0].world, placement);
+                    }
                     assert_eq!(
                         body.world, placement,
                         "the victim follows the current hand pose"
                     );
+                } else if grounded && expected {
+                    assert_eq!(body.grounded_host, None);
+                    assert_eq!(body.world[3][1], 60.);
                 }
                 assert_eq!(
                     frame

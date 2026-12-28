@@ -871,6 +871,30 @@ impl crate::Battle {
         for model in &mut frame.models {
             model.visible &= !self.capture_hidden(model.actor);
         }
+        // A capture can precede its captor in draw order. Keep the existing
+        // grip offset and orientation, inheriting only the captor's floor lift.
+        for index in 0..frame.models.len() {
+            let host = &frame.models[index];
+            let Some(victim) = self.held_victim(host.actor) else {
+                continue;
+            };
+            let captor = host.actor;
+            let lift = host.sole_lift;
+            let grounded = host.sole_points.is_some() || host.grounded_host.is_some();
+            if let Some(body) = frame.models.iter_mut().find(|m| m.actor == victim)
+                && body.visible
+                && (grounded || body.sole_points.is_some())
+            {
+                body.grounded_host = Some(GroundedHost::Captor(captor));
+                body.sole_points = None;
+                body.inherit_sole_lift(lift);
+                for weapon in frame.weapons.iter_mut().filter(|w| w.owner == victim) {
+                    if let Some(attachment) = weapon.attachment {
+                        weapon.world = attachment.world(body);
+                    }
+                }
+            }
+        }
         for weapon in &mut frame.weapons {
             if self.capture_hidden(weapon.owner)
                 || weapon.slot.is_some_and(WeaponSlot::is_primary)
@@ -961,6 +985,14 @@ pub enum ModelMaterial {
     RedChannel,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroundedHost {
+    /// A hosted participant follows the complete rendered joint.
+    Joint(ActorId, u16),
+    /// A captured victim already has its own placement at the hand.
+    Captor(ActorId),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelFrame {
     pub actor: ActorId,
@@ -989,11 +1021,17 @@ pub struct ModelFrame {
     pub sole_points: Option<Arc<[SolePoint]>>,
     /// Vertical correction to remove before interpolating the draw position.
     pub sole_lift: f32,
-    /// A carried actor follows the grounded host's rendered joint until release.
-    pub grounded_host: Option<(ActorId, u16)>,
+    /// A carried actor follows the grounded host until release.
+    pub grounded_host: Option<GroundedHost>,
 }
 
 impl ModelFrame {
+    /// Replace the victim's own or interpolated correction with the captor's.
+    pub fn inherit_sole_lift(&mut self, lift: f32) {
+        self.world[3][1] += lift - self.sole_lift;
+        self.sole_lift = lift;
+    }
+
     fn place_for_draw(&mut self, offset: [f32; 3]) {
         for (coordinate, delta) in self.world[3].iter_mut().zip(offset) {
             *coordinate += delta;
@@ -2159,6 +2197,15 @@ impl Model {
     pub fn set_rate(&mut self, rate: f32) -> Result<()> {
         ensure!(valid_animation_rate(rate), "invalid battle animation rate");
         self.animation.clock.rate = rate;
+        if self.definition.reactions.blend_from_current_pose {
+            for clock in self
+                .weapons
+                .iter_mut()
+                .flat_map(weapon::Weapon::body_clocks)
+            {
+                clock.rate = rate;
+            }
+        }
         Ok(())
     }
 
