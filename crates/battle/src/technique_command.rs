@@ -321,7 +321,8 @@ impl Battle {
     }
 
     /// Shared by menu confirmation and command admission. Revival selects a
-    /// fallen ally; other techniques require an available recipient.
+    /// fallen actor. Other casts may select an unavailable actor only when
+    /// their targeted recovery can help that actor.
     pub fn technique_target_eligible(
         &self,
         actor: ActorId,
@@ -347,10 +348,11 @@ impl Battle {
         let Some(recipient) = self.actors.get(target.index()) else {
             return false;
         };
+        let allied = recipient.side == owner.side;
         let side_matches = match row.capabilities.target {
             TechniqueTarget::Unavailable => false,
-            TechniqueTarget::Enemy => recipient.side != owner.side && !self.target_excluded(target),
-            TechniqueTarget::Ally => recipient.side == owner.side,
+            TechniqueTarget::Enemy => !allied && !self.target_excluded(target),
+            TechniqueTarget::Ally => allied,
             TechniqueTarget::SelfTarget => target == actor,
         };
         side_matches
@@ -360,8 +362,7 @@ impl Battle {
                 recipient.available()
                     || self.prepared.casting(row.action).is_some_and(|cast| {
                         cast.release
-                            .recovery
-                            .iter()
+                            .targeted_recovery(allied)
                             .any(|pulse| pulse.accepts(recipient))
                     })
             }

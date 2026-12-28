@@ -257,6 +257,70 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
 }
 
 #[test]
+fn only_recovery_aimed_at_the_selected_actor_can_enable_a_fallen_target() -> Result<()> {
+    use crate::RecoveryTargets::{Caster, LivingAllies, OpponentTarget, SceneTarget};
+    use crate::TechniqueTarget::{Ally, Enemy};
+    let caster = ActorId(3);
+    for (aim, pulse, eligible) in [
+        (Enemy, Caster, false),
+        (Enemy, LivingAllies, false),
+        (Enemy, OpponentTarget, true),
+        (Ally, Caster, false),
+        (Ally, SceneTarget, true),
+    ] {
+        let mut prepared = support_cast()?;
+        prepared.resources.actor_setup[caster.index()].techniques[0]
+            .capabilities
+            .target = aim;
+        let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+        spell.recovery[0].targets = pulse;
+        spell.recovery[0].benefits = vec![crate::SpellBenefit::Revive { fallen_hp: 30 }];
+        let mut battle = prepared.finish()?;
+        let target = if aim == Enemy { ActorId(1) } else { ActorId(0) };
+        assert!(battle.technique_target_eligible(caster, CAST, target));
+        battle.actors[target.index()].hp = 0;
+        battle.enter_death(target, &mut Vec::new());
+        assert_eq!(
+            battle.technique_target_eligible(caster, CAST, target),
+            eligible,
+            "{aim:?} with {pulse:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_later_cure_keeps_a_petrified_ally_selected_through_release() -> Result<()> {
+    let caster = ActorId(3);
+    let ally = ActorId(0);
+    let mut prepared = support_cast()?;
+    let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+    spell.origin = crate::SpellOrigin::GroundAtRelease { toward_caster: 0. };
+    spell.recovery.push(crate::SpellRecovery {
+        at: 8,
+        benefits: vec![crate::SpellBenefit::Cure(crate::conditions::Cure::Ailments)],
+        ..spell.recovery[0].clone()
+    });
+    let mut battle = prepared.finish()?;
+    battle.enter_petrified(ally, &mut Vec::new());
+    assert!(battle.technique_target_eligible(caster, CAST, ally));
+    battle.step(
+        ActionRequest {
+            actor: caster,
+            action: CAST,
+            target: ally,
+        }
+        .into(),
+    )?;
+    crate::tests::step_idle(&mut battle, 14)?;
+    assert_eq!(battle.volleys.values().next().unwrap().target, ally);
+    // The first heal still finds a living recipient before the cure lands.
+    assert_eq!(battle.actor(caster)?.hp, 80);
+    assert!(battle.actor(ally)?.available());
+    Ok(())
+}
+
+#[test]
 fn caster_recovery_does_not_redirect_the_arte() -> Result<()> {
     use crate::TechniqueTarget::{Ally, Enemy, SelfTarget};
     let caster = ActorId(0);

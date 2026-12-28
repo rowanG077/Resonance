@@ -284,6 +284,18 @@ impl SpellRecovery {
         self.benefits.iter().any(|benefit| benefit.accepts(actor))
     }
 
+    fn accepts_scene_target(&self, actor: &crate::Actor) -> bool {
+        match (self.targets, self.benefits.as_slice()) {
+            // A cure seeks an afflicted ally. Healing areas remain centered
+            // on the selected position even when that ally has fallen.
+            (RecoveryTargets::Area { .. }, [SpellBenefit::Cure(cure)]) => {
+                self.accepts(actor) && cure.eligible_base(actor.conditions.effective())
+            }
+            (RecoveryTargets::Area { .. }, _) => true,
+            _ => self.accepts(actor),
+        }
+    }
+
     fn apply(
         &self,
         battle: &mut Battle,
@@ -601,14 +613,16 @@ impl PreparedSpell {
     }
 
     /// Only a pulse tied to the selected actor can change the scene's fallback target.
-    pub(crate) fn targeted_recovery(&self, allied: bool) -> Option<&SpellRecovery> {
-        self.recovery.iter().find(|pulse| match pulse.targets {
-            RecoveryTargets::Target
-            | RecoveryTargets::SceneTarget
-            | RecoveryTargets::Area { .. } => allied,
-            RecoveryTargets::OpponentTarget => !allied,
-            _ => false,
-        })
+    pub(crate) fn targeted_recovery(&self, allied: bool) -> impl Iterator<Item = &SpellRecovery> {
+        self.recovery
+            .iter()
+            .filter(move |pulse| match pulse.targets {
+                RecoveryTargets::Target
+                | RecoveryTargets::SceneTarget
+                | RecoveryTargets::Area { .. } => allied,
+                RecoveryTargets::OpponentTarget => !allied,
+                _ => false,
+            })
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -1155,26 +1169,24 @@ impl Volley {
             origin
         } else {
             let target = &battle.actors[self.target.index()];
-            let recovery = self
+            let mut recovery = self
                 .definition
                 .targeted_recovery(target.side == battle.actors[self.actor.index()].side);
-            let available = |actor: &crate::Actor| match self.definition.policy {
-                // Charge follows its selected ally and checks eligibility on arrival.
-                SpellPolicy::TransferRecovery { .. } => true,
-                _ => recovery.map_or_else(
-                    || actor.available(),
-                    |pulse| match (pulse.targets, pulse.benefits.as_slice()) {
-                        // A cure seeks an afflicted ally. Healing areas remain centered
-                        // on the selected position even when that ally has fallen.
-                        (RecoveryTargets::Area { .. }, [SpellBenefit::Cure(cure)]) => {
-                            pulse.accepts(actor) && cure.eligible_base(actor.conditions.effective())
-                        }
-                        (RecoveryTargets::Area { .. }, _) => true,
-                        _ => pulse.accepts(actor),
-                    },
-                ),
+            let first = recovery.next();
+            // Charge checks eligibility on arrival. A later cure can also keep
+            // the selected actor, but the first pulse still chooses a fallback.
+            let fallback = if matches!(self.definition.policy, SpellPolicy::TransferRecovery { .. })
+                || (!target.available() && recovery.any(|pulse| pulse.accepts_scene_target(target)))
+            {
+                self.target
+            } else {
+                resolve_recipient(battle, self.target, target.side, |actor| {
+                    first.map_or_else(
+                        || actor.available(),
+                        |pulse| pulse.accepts_scene_target(actor),
+                    )
+                })
             };
-            let fallback = resolve_recipient(battle, self.target, target.side, available);
             if self.target != fallback {
                 self.target = fallback;
                 self.projectile_target = battle.actor_start_centers[fallback.index()];
