@@ -140,12 +140,11 @@ and put them in `board.levels` as an array of four arrays. Use 16 distinct
 skills. Start with `"compounds": {}` inside the board. To add a compound,
 map its skill key to an object whose `required` list uses skills on the board.
 
-For elemental substitutions, include both artes with matching TP costs
-and target types. On the variant set `menu.elemental` to true,
-`menu.elemental_base` to the base key and `rules.element` to the triggering
-element. `menu.elemental_uses` counts the current use toward the threshold.
-Use 200 to match Steam or omit it to allow the first use. Neither variants
-nor Unison choices can require Over Limit or low HP.
+For [elemental substitutions](artes.md), include both martial artes in
+the form with matching TP costs. On the variant, set `menu.elemental_base`
+to the base key and `rules.element` to the triggering element. Set
+`menu.elemental_uses` to 200 to match Steam or omit it to allow the first
+use. The base link also controls permanent learning when enabled.
 
 To start a new game with one doll, adapt the
 [party patch](characters.md#give-a-new-party-spending-money) in

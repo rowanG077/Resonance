@@ -190,8 +190,11 @@ move. A `martial` action supplies its own named motion files.
   or change `bonus.odds` to adjust the use threshold, chance and count.
 - Ice Hammer and Rising Phoenix have their own tracks. For a standalone
   move, point a new arte at either action and leave out
-  `menu.elemental_base`. Add that link only if you want elemental
-  substitution and the associated learning rules.
+  `menu.elemental_base`. To enable automatic substitution, set that key
+  to the original arte and set `rules.element` to the triggering element.
+  `menu.elemental_uses` sets the base use threshold, counting the current
+  attack. With elemental learning enabled, the variant becomes permanent
+  after 50 uses of the variant itself.
 - `skill` in `arte.jsonc` points to a scene with effects, weapons or
   cut-in art. Enemies can use this artwork with their own timelines.
   Replacing the party action leaves their artwork intact. To give a new
@@ -210,7 +213,20 @@ needs at least one take. Repeating a take increases its chance of
 selection. The loader reports the affected track and event index
 when a command is incompatible with its action kind.
 
-Launch ticks already include pose blends. A `contact_burst` needs a hit.
+Link two martial artes with the same target, offensive and revival flags,
+aerial availability and `regal_family`. Their regular combo families can
+differ. Neither may require low HP or Over Limit. A variant cannot serve
+as the base of another substitution.
+
+Launch ticks already include pose blends. Use `at` alone for hammers,
+sweeps, seals and contact bursts. A contact burst takes one release time
+and a hit. A seal takes one release time, or two with a pinion or cyclone.
+A hammer ring needs two times for the opening throw and the ring.
+
+Volleys accept `offset` and `heading`. Set `secondary` for a timed volley
+burst or for scattered rain shots. In rain, only these scattered shots
+accept `offset` and `heading`.
+
 If chaining seems late, check `chain_delay`. Sword Rain Alpha opens at
 tick 57 with a 27-tick penalty below proficiency 4 (200 uses).
 
@@ -241,13 +257,18 @@ as another ingredient while retaining its timing.
 
 An elemental variant uses its own placement and ingredient when present.
 Otherwise it inherits both from the base arte. A physical variant runs
-at least until the end of its attack. Summons are excluded.
+at least until the end of its attack. Unison excludes summons, special
+guards, unavailable actions and artes that require low HP or Over Limit.
+A [battle form](equipment.md) can only assign moves in its `unison_artes`
+list. A listed base arte can still change element automatically. It keeps
+the base arte's recipe identity during that attack.
 
 Preserve recipe order and repeated ingredients. For example, Cross Thrust
 accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
 disables it. Supply two arte keys per recipe, even in a larger party.
-The game tries matching pairs in selection order until both characters
-have a track for their role.
+The game tries matching pairs in selection order until two distinct
+characters can perform their roles. Only matching pairs request temporary
+weapons, even when several combinations share a scene.
 
 Each combination selects a scene, duration and two ordered entries in
 `execution.roles`. For a scene track, map character keys to phase numbers
@@ -382,13 +403,16 @@ Add or remove individual `stat` entries to choose the boosts. Holy Song's
 stat changes for `duration` updates. `cure` and `barrier` can be used
 independently. Set `defeat_caster` on the recovery to pay the caster's
 life before applying benefits, as in Sacrifice. Its `revive_by_distance`
-can also be used without this cost.
+can also be used without this cost. A pulse containing `resurrect` only
+affects fallen allies. Companions check the entire pulse before choosing
+a heal or buff for a living ally.
 
 A scene with `spell_recipe.kind` set to `summon` starts its own clock
-after the spirit's entry animation. Set `rules.capabilities.summon`
-to true on every arte that uses this release. The flag excludes the
-arte from Unison and also applies to Summon Heart, which uses a
-fixed pattern without a spirit entry.
+after the spirit's entry animation. Put the effects and blessing in
+the summon recipe. Omit the scene's `recovery` and `effect_paths`.
+Set `rules.capabilities.summon` to true on every arte that uses this
+release. The flag excludes the arte from Unison and also applies to
+Summon Heart, which uses a fixed pattern without a spirit entry.
 
 Sacrifice uses a fixed pattern with `policy.kind` set to `caster_pose`.
 The caster starts the `gesture` at `policy.tick`. In the optional
