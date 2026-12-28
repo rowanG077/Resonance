@@ -141,24 +141,11 @@ fn projectiles(
                 let member = actions.get(offset..).context("missing Grand Fall action")?;
                 hits.push(Some(crate::battle_callbacks::grand_fall_hit(member, row)?));
             }
-            let hit = hits.get(selected).copied().flatten();
-            let unsupported_reason = if hit.is_none() && !hits.is_empty() {
-                Some(format!(
-                    "scene contact {selected}: {}",
-                    hit_errors
-                        .get(&selected)
-                        .map(String::as_str)
-                        .unwrap_or("absent rule")
-                ))
-            } else {
-                None
-            };
             Ok(SceneProjectile {
                 projectile,
-                hit,
+                default_hit: (!hits.is_empty()).then_some(selected),
                 hits,
                 hit_errors,
-                unsupported_reason,
             })
         })
         .collect()
@@ -492,10 +479,9 @@ mod tests {
         let [first, falling] = rows.as_slice() else {
             anyhow::bail!("unexpected Grand Fall projectiles")
         };
-        assert!(first.hit.is_some() && falling.hit.is_some());
-        assert_ne!(first.hit, falling.hit);
-        assert_eq!(falling.hit, falling.hits[1]);
-        assert!(falling.unsupported_reason.is_none());
+        assert_eq!(falling.default_hit, Some(1));
+        assert_ne!(first.hit(None)?, falling.hit(None)?);
+        assert_eq!(falling.hit(None)?, falling.hit(Some(1))?);
         Ok(())
     }
 

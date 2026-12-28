@@ -61,13 +61,9 @@ pub(super) fn prepare(
                     .projectiles
                     .get(usize::from(event.projectile))
                     .context("missing summon contact")?;
-                let hit = match event.hit_variant {
-                    Some(index) => row.hit_variant(index.into())?,
-                    None => row.hit()?,
-                };
                 entry.insert(bindings.projectile(
                     &row.projectile,
-                    hit,
+                    row.hit(event.hit_variant.map(usize::from))?,
                     bank,
                     &[(0, common), (1, techniques), (2, bank), (6, bank)],
                 )?)

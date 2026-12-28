@@ -173,34 +173,32 @@ impl CameraBounds {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SceneProjectile {
     pub projectile: crate::battle_projectile::Projectile,
-    pub hit: Option<crate::battle_action::ActionHit>,
+    /// Index in `hits` for contacts that omit `hit_variant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_hit: Option<usize>,
     /// Authored contact variants, bound to this template's damage kind and recoil.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<Option<crate::battle_action::ActionHit>>,
+    /// Import diagnostics for empty slots. Filling a slot makes it usable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hit_errors: BTreeMap<usize, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsupported_reason: Option<String>,
 }
 
 impl SceneProjectile {
-    pub fn hit(&self) -> Result<&crate::battle_action::ActionHit> {
-        if let Some(reason) = &self.unsupported_reason {
-            bail!("scene contact is not prepared: {reason}");
+    pub fn hit(&self, variant: Option<usize>) -> Result<&crate::battle_action::ActionHit> {
+        let index = variant
+            .or(self.default_hit)
+            .context("scene projectile has no contact")?;
+        if let Some(Some(hit)) = self.hits.get(index) {
+            return Ok(hit);
         }
-        self.hit.as_ref().context("scene projectile has no contact")
-    }
-
-    pub fn hit_variant(&self, index: usize) -> Result<&crate::battle_action::ActionHit> {
         if let Some(reason) = self.hit_errors.get(&index) {
             bail!("scene contact variant {index} is not prepared: {reason}");
         }
-        self.hits
-            .get(index)
-            .and_then(Option::as_ref)
-            .with_context(|| format!("scene projectile has no contact variant {index}"))
+        bail!("scene projectile has no contact variant {index}")
     }
 }
 

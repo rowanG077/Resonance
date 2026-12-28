@@ -459,7 +459,7 @@ fn projectile(
         .get(usize::from(member))
         .context("missing combination projectile")?;
     // Callback hit rules are independent of projectile template selectors.
-    let rule = row.hit_variant(usize::from(rule))?;
+    let rule = row.hit(Some(usize::from(rule)))?;
     let hit = resources
         .prepared
         .native_hit(rule, resources.recoil, resources.sound, bank)?;

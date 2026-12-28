@@ -129,15 +129,14 @@ fn authored_rule(source: &Trace, native: &Trace) -> Result<Option<Rule>> {
             return Ok(None);
         }
         let (scene, _) = super::content_evidence::registered_scene(registration)?;
-        let scene = serde_json::to_value(scene)?;
-        vertical = vertical_rule(source, native, &scene)?;
-        if let Some(projectiles) = scene["projectiles"].as_array() {
-            rules.extend(
-                projectiles
-                    .iter()
-                    .map(|projectile| projectile["hit"].clone()),
-            );
+        let mut projectiles = Vec::new();
+        for row in &scene.projectiles {
+            // A missing or unsupported default must still disqualify the whole table.
+            let hit = serde_json::to_value(row.hit(None).ok())?;
+            projectiles.push((row.projectile.lifetime, hit));
         }
+        vertical = vertical_rule(source, native, &projectiles)?;
+        rules.extend(projectiles.into_iter().map(|(_, hit)| hit));
     } else {
         let attack = execution
             .get("attack")
@@ -327,7 +326,11 @@ fn recipient_rule(
     Ok(Some(rule))
 }
 
-fn vertical_rule(source: &Trace, native: &Trace, scene: &Value) -> Result<Option<Vertical>> {
+fn vertical_rule(
+    source: &Trace,
+    native: &Trace,
+    projectiles: &[(Option<u32>, Value)],
+) -> Result<Option<Vertical>> {
     let Some(pin) = source.setup.get("reaction_recoil") else {
         return Ok(None);
     };
@@ -374,17 +377,13 @@ fn vertical_rule(source: &Trace, native: &Trace, scene: &Value) -> Result<Option
     }
     // A complete, uniquely matching projectile lifetime binds the actual hit
     // table row; short detached volumes must not borrow another row's impulse.
-    let Some(entries) = scene["projectiles"].as_array() else {
+    let Some((_, hit)) = exactly_one(
+        projectiles
+            .iter()
+            .filter(|(lifetime, _)| lifetime.map(u64::from) == Some(life.len() as u64 - 1)),
+    ) else {
         return Ok(None);
     };
-    let Some(entry) =
-        exactly_one(entries.iter().filter(|entry| {
-            entry["projectile"]["lifetime"].as_u64() == Some(life.len() as u64 - 1)
-        }))
-    else {
-        return Ok(None);
-    };
-    let hit = &entry["hit"];
     let Some(row) = hit["recoil"].as_u64() else {
         return Ok(None);
     };

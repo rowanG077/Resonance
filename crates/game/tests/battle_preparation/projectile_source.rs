@@ -170,6 +170,34 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
 }
 
 #[test]
+fn stored_contacts_share_a_repaired_hit_without_falling_back_to_another_slot() -> Result<()> {
+    use resonance_content::battle_scene::SceneProjectile;
+    let table = resonance_content::battle_rules::projectiles(&files())?;
+    let mut row: SceneProjectile = serde_json::from_value(serde_json::json!({
+        "projectile": table.records[0],
+        "default_hit": 1,
+        "hits": [{"kind": "magic", "power": {"fixed": 7}}, null],
+        "hit_errors": {"1": "unsupported recoil"}
+    }))?;
+    for variant in [None, Some(1)] {
+        let error = row.hit(variant).unwrap_err().to_string();
+        assert!(error.contains("variant 1") && error.contains("unsupported recoil"));
+    }
+    let mut repaired = *row.hit(Some(0))?;
+    repaired.sound = Some(42);
+    row.hits[1] = Some(repaired);
+    assert_eq!(row.hit(None)?, &repaired);
+    assert_eq!(row.hit(Some(1))?, &repaired);
+    assert!(row.hit(Some(2)).is_err());
+    row.default_hit = Some(2);
+    assert!(row.hit(None).is_err());
+    row.default_hit = None;
+    assert!(row.hit(None).is_err());
+    assert_eq!(row.hit(Some(1))?, &repaired);
+    Ok(())
+}
+
+#[test]
 fn stored_pattern_binds_only_selected_hit_sounds_before_launch() -> Result<()> {
     use resonance_battle::Sound;
     use resonance_content::battle_scene::document;
@@ -190,10 +218,11 @@ fn stored_pattern_binds_only_selected_hit_sounds_before_launch() -> Result<()> {
         },
         "projectiles": [{
             "projectile": table.records[0],
-            "hit": {"kind": "magic", "power": {"fixed": 7}, "sound": 64000},
+            "default_hit": 2,
             "hits": [
                 {"kind": "magic", "power": {"fixed": 10}, "sound": 64001},
-                {"kind": "magic", "power": {"fixed": 12}, "sound": 64002}
+                {"kind": "magic", "power": {"fixed": 12}, "sound": 64002},
+                {"kind": "magic", "power": {"fixed": 7}, "sound": 64000}
             ]
         }]
     });

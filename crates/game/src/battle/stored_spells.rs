@@ -99,10 +99,7 @@ impl EncounterScene<EffectResource> {
                     .projectiles
                     .get(row)
                     .with_context(|| format!("missing spell projectile {row}"))?;
-                let hit = match variant {
-                    Some(index) => source.hit_variant(index)?,
-                    None => source.hit()?,
-                };
+                let hit = source.hit(variant)?;
                 resources.projectile(&source.projectile, hit, &self.bank, banks)
             },
         )

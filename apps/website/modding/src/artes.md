@@ -467,6 +467,15 @@ recipe kinds intact. You can also remove all contacts and keep the
 scene's effects and recovery. Here all three contacts use projectile row 1,
 the second row. Changing that projectile would affect all three feathers.
 
+For stored spells and summons, each projectile keeps its contact rules in
+`hits`. The projectile's `default_hit` is a zero-based index into that list.
+If `default_hit` is 1, editing `hits[1]` changes every contact that omits
+`hit_variant` or explicitly selects 1. Set `"hit_variant": 0` on a single
+contact to use the first rule instead. If the projectile has no default,
+each contact must select a variant. To repair an unsupported rule, replace
+its `null` slot with a hit definition. The corresponding `hit_errors`
+message only applies while the slot is empty.
+
 Count 60 opening ticks from release. The scene initializes on tick 61,
 when protection starts. Active tick 0 follows on tick 62. Each contact's
 `effect_members` play on its launch tick and collision checks start one

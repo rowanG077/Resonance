@@ -429,11 +429,7 @@ fn validate_projectiles(contacts: &[PatternContact], scene: &Scene) -> Result<()
             .projectiles
             .get(usize::from(contact.projectile))
             .context("spell recipe projectile is missing")?;
-        if let Some(variant) = contact.hit_variant {
-            projectile.hit_variant(usize::from(variant))?;
-        } else {
-            projectile.hit()?;
-        }
+        projectile.hit(contact.hit_variant.map(usize::from))?;
     }
     Ok(())
 }
