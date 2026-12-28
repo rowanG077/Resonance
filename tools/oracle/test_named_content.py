@@ -190,7 +190,11 @@ class NamedContentTests(unittest.TestCase):
             rain = dict(action=cast, rules=dict(capabilities=dict(spell=True)))
             cast_action = dict(execution=dict(kind="cast", release=dict(kind="scene", scene="battle/scenes/rain")))
             write(root, f"{spell}/arte.jsonc", rain)
-            write(root, "battle/scenes/rain/scene.jsonc", dict(duration=120))
+            write(root, "battle/scenes/rain/scene.jsonc", dict(
+                duration=120, effects="battle/scenes/rain/effects.jsonc", stage_color=[64] * 3,
+                camera=dict(minimum_distance=300, minimum_elevation=10),
+                recovery=dict(ticks=[1], duration=1, origin="center", targets=dict(kind="living_allies"),
+                              benefits=[dict(kind="hp", percent=20)])))
             write(root, f"{cast}/action.jsonc", cast_action)
             snapshot = Snapshot(root)
             self.assertEqual([row["execution"] for row in snapshot.enemy_rules(0)["actions"]["rows"]],
