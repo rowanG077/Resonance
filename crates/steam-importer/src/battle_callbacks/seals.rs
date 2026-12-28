@@ -4,7 +4,7 @@ use super::{Attack, Callback, pe, projectile_hit, schedule};
 use anyhow::{Context, Result};
 use resonance_content::{
     battle_conditions::{Duration, RecoveryKind},
-    battle_martial::{CycloneCapture, Launch, Seal, SealChance, SealProjectile},
+    battle_martial::{CallbackProjectile, CycloneCapture, Launch, Seal, SealChance},
     battle_profile::Size,
 };
 
@@ -42,7 +42,7 @@ pub(super) fn attach(
             .callback_hits
             .insert(shot.hit, projectile_hit(rules, shot.hit, row)?);
         release(shot.age);
-        Ok(SealProjectile {
+        Ok(CallbackProjectile {
             hit: shot.hit,
             member: u16::try_from(shot.offset / 400)?,
         })
@@ -88,7 +88,11 @@ pub(super) fn attach(
     Ok(())
 }
 
-fn stat(image: &pe::Image, script: &Callback<'_>, pinion: Option<SealProjectile>) -> Result<Seal> {
+fn stat(
+    image: &pe::Image,
+    script: &Callback<'_>,
+    pinion: Option<CallbackProjectile>,
+) -> Result<Seal> {
     let code = script.code;
     // Melee and projectile contacts share the final status effect.
     // Read its stat, magnitude and timers from that shared definition.

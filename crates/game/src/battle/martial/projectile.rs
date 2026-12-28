@@ -3,8 +3,20 @@ use super::Sound;
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
 use resonance_battle::{ProjectileContactFeedback, ProjectileDefinition};
-use resonance_content::{battle_action::ActionHit, battle_martial::ProjectileFeedback};
-use std::sync::Arc;
+use resonance_content::{
+    battle_action::ActionHit,
+    battle_martial::{CallbackProjectile, ProjectileFeedback},
+};
+use std::{collections::BTreeMap, sync::Arc};
+
+pub(super) fn callback(
+    resources: &mut Resources<'_>,
+    shot: CallbackProjectile,
+    hits: &BTreeMap<u8, ActionHit>,
+) -> Result<Arc<ProjectileDefinition>> {
+    let row = resources.projectiles.member(shot.member)?;
+    prepare(resources, row, shot.hit_rule(hits)?, None, resources.recoil)
+}
 
 pub(super) fn prepare(
     resources: &mut Resources<'_>,

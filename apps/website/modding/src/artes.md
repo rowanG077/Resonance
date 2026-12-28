@@ -227,6 +227,7 @@ The active profile supplies the sound, voice and effect when its
   Success events on that tick then run immediately. Shared callbacks
   such as shockwaves play only once. Remove `steal.bonus` to skip bonus projectiles,
   or change `bonus.odds` to adjust the use threshold, chance and count.
+  A bonus scheduled after the attempt can fire on either outcome.
 - Ice Hammer and Rising Phoenix have their own tracks. For a standalone
   move, point a new arte at either action and leave out
   `menu.elemental_base`. To enable automatic substitution, set that key
@@ -268,6 +269,10 @@ For a chain or dive, the wait for landing starts one update after the
 last contact or dive start, whichever comes later. Sounds, cut-ins,
 collision cleanup and ending armor can still run during the wait.
 Move other commands to or before the start of the wait.
+
+For a landing ring, set `landing.kind.chain.projectile` to a pair such
+as `{"member":7,"hit":3}`. The `member` selects a resident projectile and
+`hit` selects the track's `callback_hits["3"]`. Eagle Fall uses hit 1.
 
 Launch ticks already include pose blends. Use `at` alone for hammers,
 sweeps, seals and contact bursts. A contact burst takes one release time

@@ -32,8 +32,12 @@ impl Technique<'_> {
     ) -> Result<ActionDefinition> {
         let attack = if let Some(choice) = track.lucky_alternate.take() {
             let variants = [
-                self.prepare_authored_attack(resources, model, track)?,
-                self.prepare_authored_attack(resources, model, self.alternate(choice.alternate)?)?,
+                self.prepare_authored_attack(resources, model, &mut track)?,
+                self.prepare_authored_attack(
+                    resources,
+                    model,
+                    &mut self.alternate(choice.alternate)?,
+                )?,
             ];
             entry_choice(variants, tp_cost, |variants| AttackEvent::ChooseLucky {
                 variants,
@@ -48,7 +52,7 @@ impl Technique<'_> {
             }
             self.prepare_landing(resources, model, tp_cost, track, landing)?
         } else {
-            self.prepare_authored_attack(resources, model, track)?
+            self.prepare_authored_attack(resources, model, &mut track)?
         };
         Ok(super::attack_definition(attack, tp_cost))
     }

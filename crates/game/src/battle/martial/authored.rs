@@ -206,9 +206,9 @@ impl Technique<'_> {
         self,
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
-        mut attack: Attack,
+        attack: &mut Attack,
     ) -> Result<PreparedAttack> {
-        let mut definition = self.prepare_track(resources, model, &mut attack, None)?;
+        let mut definition = self.prepare_track(resources, model, attack, None)?;
         self.append_callbacks(resources, model, attack, &mut definition.events)?;
         super::default_notice(&mut definition.events);
         definition.events.sort_by_key(|(at, _)| *at);
@@ -398,11 +398,11 @@ impl Technique<'_> {
         self,
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
-        attack: Attack,
+        attack: &mut Attack,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
         if let Some(shots) = attack.shots {
-            resources.shot_events(&attack, shots, events)?;
+            resources.shot_events(attack, shots, events)?;
         }
         if let Some(burst) = &attack.contact_burst {
             let at = attack
@@ -421,7 +421,7 @@ impl Technique<'_> {
                 events,
             )?;
         }
-        for (at, event) in attack.presentation.into_iter().flatten() {
+        for (at, event) in attack.presentation.take().into_iter().flatten() {
             ensure!(
                 at <= attack.duration,
                 "authored presentation exceeds action duration"
@@ -438,7 +438,7 @@ impl Technique<'_> {
         }
         resources.shockwaves(&attack.shockwaves, events)?;
         // Imported throws follow presentation and shockwaves on the same tick.
-        if let Some(hammer) = attack.hammer {
+        if let Some(hammer) = attack.hammer.take() {
             resources.hammer_events(&attack.launches, hammer, events)?;
         }
         Ok(())

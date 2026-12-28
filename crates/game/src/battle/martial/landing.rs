@@ -3,7 +3,11 @@ use super::{PreparedAttack, Sound, Technique, attack::entry_choice};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{AttackEvent, AttackPose, ModelDefinition};
-use resonance_content::battle_martial::{Attack, Landing, LandingKind};
+use resonance_content::{
+    battle_action::ActionHit,
+    battle_martial::{Attack, Landing, LandingKind},
+};
+use std::collections::BTreeMap;
 
 /// Only the final recovery pose moves to the settling deadline.
 fn take_recovery_pose(attack: &mut PreparedAttack) -> Result<AttackPose> {
@@ -56,19 +60,18 @@ impl Technique<'_> {
         resources: &mut Resources<'_>,
         model: Option<&ModelDefinition>,
         tp_cost: u16,
-        timeline: Attack,
+        mut timeline: Attack,
         landing: Landing,
     ) -> Result<PreparedAttack> {
         let LandingKind::Dive { sound, airborne } = landing.kind else {
-            let hit = timeline.callback_hits.get(&1).copied();
-            let mut action = self.prepare_authored_attack(resources, model, timeline)?;
-            resources.finish_landing(&mut action, model, landing, hit.as_ref())?;
+            let mut action = self.prepare_authored_attack(resources, model, &mut timeline)?;
+            resources.finish_landing(&mut action, model, landing, &timeline.callback_hits)?;
             return Ok(action);
         };
         // Choose the starting pose from the live airborne state.
         let pose = crate::battle::model::action_pose(model, landing.pose)
             .context("missing dive landing pose")?;
-        let mut prepare = |timeline: Attack| -> Result<PreparedAttack> {
+        let mut prepare = |timeline: &mut Attack| -> Result<PreparedAttack> {
             let mut action = self.prepare_authored_attack(resources, model, timeline)?;
             let recovery_pose = take_recovery_pose(&mut action)?;
             let dive_at = action
@@ -106,7 +109,10 @@ impl Technique<'_> {
             )?;
             Ok(action)
         };
-        let variants = [prepare(timeline)?, prepare(self.alternate(airborne)?)?];
+        let variants = [
+            prepare(&mut timeline)?,
+            prepare(&mut self.alternate(airborne)?)?,
+        ];
         Ok(entry_choice(variants, tp_cost, AttackEvent::ChooseAirborne))
     }
 }
@@ -118,7 +124,7 @@ impl Resources<'_> {
         attack: &mut PreparedAttack,
         model: Option<&ModelDefinition>,
         landing: Landing,
-        hit: Option<&resonance_content::battle_action::ActionHit>,
+        hits: &BTreeMap<u8, ActionHit>,
     ) -> Result<()> {
         let landing_pose = crate::battle::model::action_pose(model, landing.pose)
             .context("missing martial landing pose")?;
@@ -149,19 +155,9 @@ impl Resources<'_> {
             LandingKind::Chain { effect, projectile } => (effect, projectile),
             LandingKind::Dive { .. } => anyhow::bail!("dive requires a starting track"),
         };
-        let landing_ring = if let Some(member) = projectile {
-            let row = self.projectiles.member(member)?.clone();
-            let hit = hit.context("missing landing projectile hit")?;
-            Some(super::projectile::prepare(
-                self,
-                &row,
-                hit,
-                None,
-                self.recoil,
-            )?)
-        } else {
-            None
-        };
+        let landing_ring = projectile
+            .map(|shot| super::projectile::callback(self, shot, hits))
+            .transpose()?;
         let landing_effect = self.prepared.effect_member(&self.techniques, effect)?;
         let landing_at = after_contact(attack, 0)?;
         let mut events = Vec::new();

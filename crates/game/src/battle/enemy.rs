@@ -394,7 +394,6 @@ impl super::encounter::resources::Resources<'_> {
             EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. } => attack,
         };
         let mut events = vec![(0, Event::Armor(attack.armor))];
-        let mut dive_landing = None;
         let attack_bank = execution
             .effect_skill()
             .map(|skill| self.enemy_skill_bank(skill))
@@ -420,14 +419,6 @@ impl super::encounter::resources::Resources<'_> {
                 }
                 at
             };
-            if let Some(landing) = common.landing
-                && matches!(
-                    landing.kind,
-                    resonance_content::battle_martial::LandingKind::Chain { .. }
-                )
-            {
-                dive_landing = Some((landing, common.callback_hits.get(&1).copied()));
-            }
             let burst = if let Some(burst) = &common.contact_burst {
                 let at = common
                     .launches
@@ -904,9 +895,11 @@ impl super::encounter::resources::Resources<'_> {
                 .transpose()?,
             ..PreparedAttack::new(attack.duration)
         };
-        if let Some((landing, hit)) = dive_landing {
+        if let EnemyExecution::Physical { physical, .. } = execution
+            && let Some(landing) = physical.landing
+        {
             prepared.chain_at = None;
-            self.finish_landing(&mut prepared, model, landing, hit.as_ref())?;
+            self.finish_landing(&mut prepared, model, landing, &physical.callback_hits)?;
         }
         if prepared
             .events

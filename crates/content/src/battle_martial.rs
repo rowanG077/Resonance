@@ -1,5 +1,8 @@
 //! Party melee techniques with resolved gameplay timelines.
-use crate::{battle_action::ActionPose, battle_normal::Event};
+use crate::{
+    battle_action::{ActionHit, ActionPose},
+    battle_normal::Event,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -146,7 +149,7 @@ pub enum Seal {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chance: Option<SealChance>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pinion: Option<SealProjectile>,
+        pinion: Option<CallbackProjectile>,
     },
     Drain {
         vital: crate::battle_conditions::RecoveryKind,
@@ -160,7 +163,7 @@ pub enum Seal {
     Cyclone {
         marker: u16,
         capture: CycloneCapture,
-        projectiles: [SealProjectile; 2],
+        projectiles: [CallbackProjectile; 2],
         effects: [u16; 2],
     },
 }
@@ -171,10 +174,22 @@ pub struct SealChance {
     pub luck_divisor: u16,
 }
 
+/// A resident projectile and its hit slot in the track's `callback_hits`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct SealProjectile {
+pub struct CallbackProjectile {
     pub member: u16,
     pub hit: u8,
+}
+
+impl CallbackProjectile {
+    pub fn hit_rule(self, hits: &BTreeMap<u8, ActionHit>) -> Result<&ActionHit> {
+        hits.get(&self.hit).with_context(|| {
+            format!(
+                "missing callback hit {} for projectile {}",
+                self.hit, self.member
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -368,7 +383,7 @@ pub enum LandingKind {
     Chain {
         effect: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        projectile: Option<u16>,
+        projectile: Option<CallbackProjectile>,
     },
 }
 
@@ -617,6 +632,30 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn landing_ring_selects_its_own_callback_hit() -> anyhow::Result<()> {
+        use super::{Attack, LandingKind};
+        let mut track: Attack = serde_json::from_value(serde_json::json!({
+            "duration":12,"recovery":3,"events":[],
+            "callback_hits":{"1":{"kind":"slash","power":"normal","sound":4},
+                             "3":{"kind":"slash","power":"normal","sound":8}},
+            "landing":{"pose":{"clip":"landing"},"settle":3,
+                "kind":{"chain":{"effect":16,"projectile":{"member":7,"hit":3}}}}
+        }))?;
+        let LandingKind::Chain {
+            projectile: Some(shot),
+            ..
+        } = track.landing.unwrap().kind
+        else {
+            panic!("missing landing ring")
+        };
+        assert_eq!(shot.member, 7);
+        assert_eq!(shot.hit_rule(&track.callback_hits)?.sound, Some(8));
+        track.callback_hits.remove(&3);
+        assert!(shot.hit_rule(&track.callback_hits).is_err());
+        Ok(())
     }
 
     #[test]

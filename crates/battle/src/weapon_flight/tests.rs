@@ -538,7 +538,7 @@ fn a_chained_swing_only_hits_with_markers_still_carried() -> Result<()> {
         if !frozen {
             sequence.melee = Some(crate::melee::Window {
                 definition: Arc::new(swing.clone()),
-                remaining: 5,
+                end_at: sequence.age + 5,
                 origins: vec![],
                 struck: vec![],
             });

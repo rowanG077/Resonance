@@ -664,7 +664,6 @@ impl PreparedAttack {
                                 event,
                                 AttackEvent::Steal(_)
                                     | AttackEvent::ActionScene { .. }
-                                    | AttackEvent::StealBonus { .. }
                                     | AttackEvent::ChooseLucky { .. }
                                     | AttackEvent::ChooseAirborne(_)
                             )),
@@ -958,7 +957,17 @@ impl Battle {
             };
             let next = match sequence.execution {
                 Execution::Attack(AttackRun::Starting) => 0,
-                Execution::Attack(AttackRun::Active { next_event, .. }) => next_event,
+                Execution::Attack(AttackRun::Active { next_event, delay }) => {
+                    if attack.rearm_on_blend
+                        && let Some(window) = &sequence.melee
+                        && let Some(blend) = &sequence.pose_blend
+                        && blend.end < window.end_at
+                        && (delay == 0 || blend.end < u32::from(attack.end_at))
+                    {
+                        return true;
+                    }
+                    next_event
+                }
                 // A final-tick launch can still hit while the actor recovers.
                 Execution::Attack(AttackRun::Settling { .. }) | Execution::Recovering { .. } => {
                     attack.events.len()
@@ -1002,6 +1011,7 @@ fn advance_contact(
             });
         }
         if waiting {
+            window.end_at += 1;
             contacts.melee_at(
                 actor,
                 id,
@@ -1013,11 +1023,8 @@ fn advance_contact(
             window.origins.clear();
             contacts.melee(actor, id, &window.definition, &window.struck)?;
         }
-        if !waiting {
-            window.remaining -= 1;
-            if window.remaining == 0 {
-                sequence.melee = None;
-            }
+        if sequence.age + 1 >= window.end_at {
+            sequence.melee = None;
         }
     }
     Ok(())
@@ -1348,7 +1355,7 @@ pub(crate) fn step(
             } => {
                 sequence.melee = Some(crate::melee::Window {
                     definition: Arc::clone(contact),
-                    remaining: *duration,
+                    end_at: sequence.age + u32::from(*duration),
                     origins: Vec::new(),
                     struck: Vec::new(),
                 });
@@ -1362,7 +1369,7 @@ pub(crate) fn step(
                     .as_mut()
                     .context("contact continuation has no active window")?;
                 window.definition = Arc::clone(definition);
-                window.remaining = *duration;
+                window.end_at = sequence.age + u32::from(*duration);
             }
             AttackEvent::ChooseLucky { .. } | AttackEvent::ChooseAirborne(_) => {
                 unreachable!("attack variant is selected before its event loop")

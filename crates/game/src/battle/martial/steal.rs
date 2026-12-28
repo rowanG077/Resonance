@@ -23,13 +23,7 @@ impl Technique<'_> {
             self.prepare_track(resources, model, &mut success, Some(recipe.attempt_at))?;
         let mut definition = self.prepare_track(resources, model, &mut timeline, None)?;
         let shared_start = definition.events.len();
-        self.append_callbacks(resources, model, timeline, &mut definition.events)?;
-        append_remaining(
-            &mut success,
-            &definition.events[shared_start..],
-            recipe.attempt_at,
-        );
-        super::default_notice(&mut definition.events);
+        self.append_callbacks(resources, model, &mut timeline, &mut definition.events)?;
         if let Some(bonus) = recipe.bonus {
             let recoil = resources.recoil;
             let mut row = resources.projectiles.member(bonus.member)?.clone();
@@ -46,6 +40,12 @@ impl Technique<'_> {
                 },
             ));
         }
+        append_remaining(
+            &mut success,
+            &definition.events[shared_start..],
+            recipe.attempt_at,
+        );
+        super::default_notice(&mut definition.events);
         let source = crate::battle::model::ModelSource::Party(self.owner.clone());
         let success_voice = resources.voices.absolute(
             source.clone(),
@@ -87,6 +87,15 @@ mod tests {
     #[test]
     fn steal_keeps_success_armor_without_replaying_the_attempt_shockwave() {
         let shockwave = AttackEvent::projectile(Arc::new(Default::default()));
+        let bonus = AttackEvent::StealBonus {
+            odds: resonance_content::battle_martial::StealBonusOdds {
+                minimum_uses: 0,
+                base_percent: 100,
+                luck_divisor: std::num::NonZeroU16::MIN,
+                max_count: std::num::NonZeroU8::MIN,
+            },
+            projectile: Arc::default(),
+        };
         let mut success = PreparedAttack::new(136);
         success.events = vec![
             (64, AttackEvent::ReactionArmor(60)),
@@ -94,13 +103,20 @@ mod tests {
         ];
         append_remaining(
             &mut success,
-            &[(64, shockwave.clone()), (72, shockwave)],
+            &[
+                (64, shockwave.clone()),
+                (72, shockwave),
+                (44, bonus.clone()),
+                (64, bonus.clone()),
+                (65, bonus),
+            ],
             64,
         );
         assert!(matches!(
             success.events.as_slice(),
             [
                 (64, AttackEvent::ReactionArmor(60)),
+                (65, AttackEvent::StealBonus { .. }),
                 (72, AttackEvent::Projectile(_)),
                 (83, AttackEvent::FaceTarget),
             ]

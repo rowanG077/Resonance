@@ -1,9 +1,9 @@
 //! Martial callbacks select a landing pose and rewind the action clock for recovery.
-use crate::pe::{Image, word};
+use crate::pe::Image;
 use anyhow::Result;
 use resonance_content::{
     battle_action::ActionPose,
-    battle_martial::{Landing, LandingKind},
+    battle_martial::{CallbackProjectile, Landing, LandingKind},
 };
 use symphonia_constants::{BattleCue, TechniqueId};
 
@@ -12,6 +12,7 @@ pub(super) fn read(
     id: Option<TechniqueId>,
     member: u16,
     variant: usize,
+    read_projectile: impl FnOnce(u8, u32) -> Result<u16>,
 ) -> Result<Option<Landing>> {
     use TechniqueId::*;
     let (clip_operand, kind) = match id {
@@ -30,10 +31,13 @@ pub(super) fn read(
             )
         }
         Some(EagleDive | EagleRage | EagleFall) => {
-            // Only the matching action member emits the ring. Its projectile
-            // selector is a byte offset into the resident projectile table.
+            // Only Eagle Fall emits the ring, using the second hit rule.
             let projectile = if member == u16::from(image.byte(0x40c0f4)?) {
-                Some((word(image.slice(0x40c142, 4)?, 0)? / 400).try_into()?)
+                let hit = 1;
+                Some(CallbackProjectile {
+                    member: read_projectile(hit, 0x40c142)?,
+                    hit,
+                })
             } else {
                 None
             };

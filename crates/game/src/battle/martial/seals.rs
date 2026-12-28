@@ -2,7 +2,7 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackOrigin, SealDefinition};
-use resonance_content::battle_martial::{Launch, Seal, SealProjectile};
+use resonance_content::battle_martial::{Launch, Seal};
 use std::sync::Arc;
 
 impl Resources<'_> {
@@ -17,11 +17,6 @@ impl Resources<'_> {
         let release = |index: usize| -> Result<u16> {
             let launch = launches.get(index).context("missing seal release")?;
             Ok(clock(launch.at))
-        };
-        let projectile = |resources: &mut Resources<'_>, shot: SealProjectile| {
-            let row = resources.projectiles.member(shot.member)?;
-            let hit = hits.get(&shot.hit).context("missing seal hit")?;
-            super::projectile::prepare(resources, row, hit, None, resources.recoil)
         };
         let tint = || -> Result<[u8; 3]> {
             let [r, g, b, _] = self
@@ -50,7 +45,7 @@ impl Resources<'_> {
                 };
                 events.push((release(0)?, AttackEvent::Seal(definition)));
                 if let Some(shot) = pinion {
-                    let mut projectile = projectile(self, shot)?;
+                    let mut projectile = super::projectile::callback(self, shot, hits)?;
                     Arc::make_mut(&mut projectile).effects.seal = Some(definition);
                     events.push((release(1)?, AttackEvent::projectile(projectile)));
                 }
@@ -102,7 +97,7 @@ impl Resources<'_> {
                     events.push((
                         release(index)?,
                         AttackEvent::CycloneContact {
-                            definition: projectile(self, shot)?,
+                            definition: super::projectile::callback(self, shot, hits)?,
                             appearance: self.prepared.effect_member(&self.techniques, member)?,
                             capture: (index == 0).then_some(capture),
                         },

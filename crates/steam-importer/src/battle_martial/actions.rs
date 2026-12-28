@@ -233,12 +233,9 @@ pub(super) fn prepare(
         Some(FieryDestruction) => Some(sweep(0x40b50e)?),
         Some(FieryInfliction) => Some(sweep(0x40bafe)?),
         Some(EternalDamnation) => Some(sweep(0x40bc0e)?),
-        Some(EagleFall) => {
-            projectile(1, 0x40c142)?;
-            None
-        }
         _ => None,
     };
+    action.landing = super::landing::read(image, id, tracks.member, variant, projectile)?;
     // The initializer looks up the joint by name on the active model
     // and overwrites the opening contact's numeric bone slot.
     let joint = match id {
@@ -676,7 +673,7 @@ fn attack(
         blend_timing: model_timing,
         pose_sequence: pose_sequence.unwrap_or_default(),
         finish_pose,
-        landing: super::landing::read(source.image, id, tracks.member, variant)?,
+        landing: None,
         lucky_alternate: None,
         hammer: None,
         steal: None,

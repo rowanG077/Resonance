@@ -424,6 +424,30 @@ fn recipients(frame: &BattleFrame) -> Vec<ActorId> {
 }
 
 #[test]
+fn mystic_combo_needs_a_contact_tick_after_the_blend() -> anyhow::Result<()> {
+    for (duration, rearm, pending) in [(3, true, false), (4, true, true), (4, false, false)] {
+        let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+        attack.rearm_on_blend = rearm;
+        attack.events = vec![contact(1, duration, &definition())];
+        let mut battle = prepared.finish()?;
+        let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+        caps.family = Some(crate::ArteFamily::Finisher);
+        caps.requires_overlimit = true;
+        battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+        let id = started_action(&battle.step(request(0))?, ActorId(0));
+        battle.sequence_mut(&id).unwrap().begin_pose_blend(3);
+        assert_eq!(
+            recipients(&battle.step(BattleInput::default())?),
+            [ActorId(1)]
+        );
+        assert_eq!(battle.mystic_combo_pending(ActorId(1)), pending);
+    }
+    Ok(())
+}
+
+#[test]
 fn attack_controls_blend_rehits_for_both_party_members_and_forms() -> anyhow::Result<()> {
     for (form, rearm) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
