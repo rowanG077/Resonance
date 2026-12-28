@@ -20,6 +20,7 @@ the operations that program can call.
 | --- | --- |
 | `script assets;` | In a file like `item.patch.sym` or `overlay.sym`, a `patch` function takes the inherited value and returns an edited one. |
 | `script field;` | A field starts a public task from a module under `scripts/`. Overworld rules also use this header with the [world host](world.md#change-travel-music). |
+| `script menu;` | A [menu screen](language-reference.md#menu-screens) starts `pub task run()` to handle input. It can draw directly or request a [paint script](interface.md#edit-a-paint-script) on redraw. |
 | `script library;` | Other modules import its public names. A helper that calls game operations needs a host that supplies them. |
 | `script model;` | A model's behavior script can look up a node by name and change its appearance. |
 | `script scenario;` | In imported scenes, an `events` table connects events to tasks that call `native::` operations. |
@@ -330,6 +331,8 @@ From a checkout, ask the engine which calls a host provides.
 ```sh
 cargo run -p resonance-script -- api field
 cargo run -p resonance-script -- api world
+cargo run -p resonance-script -- api menu
+cargo run -p resonance-script -- api paint
 cargo run -p resonance-script -- api model
 ```
 

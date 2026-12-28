@@ -35,6 +35,7 @@ a new room in Martel Temple with a puzzle, roaming enemies,
 | Give a monster a reward and mark the fight with a beacon | [Enemies and drops](enemies.md) and [visual effects](effects.md) |
 | Add a detour, an arrival event or a skit | [Fields](fields.md), [story events](story.md) and [skits](skits.md) |
 | Change travel or encounters on the map | [Overworld](world.md) |
+| Add a main menu command or change an existing screen | [Write a Notes screen](language-reference.md#menu-screens) or [edit a menu script](interface.md#change-an-existing-menu-screen) |
 | Score a battle or replace a recording | [Music and sound](audio.md) |
 | Repaint the interface or change the intro | [UI and fonts](interface.md) and [movies](movies.md) |
 | Diagnose a conflict or publish a download | [Testing and sharing](sharing.md) |
@@ -92,7 +93,7 @@ to implement an idea.
 | Set the price of an item, its use action and the shops that sell it | Implement a new kind of item effect outside the available actions |
 | Give a new arte custom motion, hit timing, visuals and sound | Change how the battle engine resolves every collision |
 | Add a field with its own terrain, events and exits | Teach the renderer a new mesh format |
-| Repaint menu art, move title artwork and change glyph metrics | Build a new menu screen with custom controls or draw a live 3D party member inside it |
+| Add a menu screen, change controls or draw live 3D party members | Expose a new gameplay operation to menu scripts |
 
 When in doubt, look for a property in the owning document or a call in the
 [script API](scripts.md#choose-a-script-tool). The chapters explain which

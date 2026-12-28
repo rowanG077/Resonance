@@ -37,6 +37,11 @@ Loading a save does not give the player new items or techniques.
 
 | Example | Acquisition | Behaviour |
 | --- | --- | --- |
+| [Aster](aster) | Open Party or enter a battle | Replaces the menu layout and adds personal arte buttons and teammate commands. |
+| [Arte Bindings](arte-bindings) | Open Tech in the field or battle | Restore the combo recorder and use physical button combinations for artes. |
+| [Character Manager](character-manager) | Choose Characters after Status in the field or press Down on the battle command strip | Change equipment, toggle AI artes and edit strategy on one sheet. |
+| [Sidequests](journal) | Choose Synopsis → Sidequests in the field or overworld menu | Reads saved Sword Dancer, Luin and Glass Choir event progress. |
+| [Animated Party](animated-party) | Open the player menu and page to the reserves | Four animated members appear in front of their Status portraits with current costumes and weapons. |
 | [Ossa Duel](ossa-duel) | First Sheena battle | Selects a new track for this encounter only. |
 | [Moonlit Pass](moonlit-pass) | Take the Ossa Trail side path from the Sheena battle area (`0350`) toward `0351` | Adds a field, a textured beacon and a Moon Wolf encounter. |
 | [The Glass Choir](martel-chamber) | Use the altar teleporter in Martel Temple after opening the ring door | Transfer four bands of light and defeat the Glass Golem for the Momentum Ring. It adds 0.3% damage per prior combo hit, capped at 15%. |
@@ -48,6 +53,18 @@ Loading a save does not give the player new items or techniques.
 | [All-Multiply](all-multiply) | Halo | Doubles contact damage for both sides. |
 | [Unison Force](unison-force) | Marble's | Fills the Unison gauge. |
 | [Unlock Limit](unlock-limit) | Belteon | Activates one ally's Over Limit. |
+
+The [menu mods](../docs/moddable-menus.md) work separately or together.
+Use the importer from your game build. [Run a full import](../crates/steam-importer/README.md#rebuild-the-library)
+when the library format or Steam script definitions change. In a complete,
+compatible library, [refresh the screens and scripts](../crates/steam-importer/README.md#update-individual-categories)
+with `--category menu-scripts`. To try Sidequests with Animated Party,
+check both mods together and launch them in the same order.
+
+```sh
+resonance --assets local/steam-assets --no-default-mods --mod mods/journal --mod mods/animated-party --check-mods
+resonance --assets local/steam-assets --no-default-mods --mod mods/journal --mod mods/animated-party
+```
 
 The three Ossa Trail examples work independently. Their unified diffs edit
 different parts of the same installed script. Try them together with
@@ -66,10 +83,12 @@ With a current imported library, these tests run without a display or audio
 device. The first exercises the three Ossa Trail examples together with Ghost
 Wolf and the Glass Choir. The second covers seven mods individually and
 together through acquisition, battle and saving, including the Glass
-Golem's victory reward.
+Golem's victory reward. The third checks menu commands, screen replacements
+and calls to the stock editors.
 
 ```sh
 export RESONANCE_TEST_ASSETS="$PWD/local/steam-assets"
 cargo test -p resonance-presentation --lib scenario_path_mods -- --ignored
 cargo test -p resonance-game --features test-support --test example_mods -- --ignored
+cargo test -p resonance-game --test menu_mods -- --include-ignored
 ```
