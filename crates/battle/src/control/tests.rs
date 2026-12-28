@@ -77,18 +77,22 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
     let mut attack = crate::tests::action(6);
     attack.tp_cost = 100;
     let hidden = actions.insert(attack);
+    let fallback = actions.insert(crate::tests::action(6));
     let spell = actions.insert(crate::tests::cast(1, 40));
     let setup = &mut prepared.resources.actor_setup[0];
     setup.techniques = vec![
         crate::tests::technique(base, 150),
         crate::tests::technique(hidden, 153),
         crate::tests::technique(spell, 124),
+        crate::tests::technique(fallback, 154),
     ];
     setup.techniques[1].capabilities.family = Some(crate::ArteFamily::Finisher);
     setup.techniques[1].capabilities.requires_overlimit = true;
     setup.techniques[1].capabilities.hp_below_percent = Some(15);
     setup.techniques[1].player_range = [0., 2000.];
     setup.techniques[2].capabilities.spell = true;
+    setup.techniques[3].capabilities.family = Some(crate::ArteFamily::Finisher);
+    setup.techniques[3].capabilities.hp_below_percent = Some(15);
     setup.martial_finishers.push(crate::MartialFinisher {
         trigger: crate::MartialTrigger::Overlimit {
             input: TechniqueId(150),
@@ -100,11 +104,16 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
         output: hidden,
         learn_on_victory: Some(TechniqueId(124)),
     });
+    setup.martial_finishers.push(crate::MartialFinisher {
+        trigger: setup.martial_finishers[0].trigger.clone(),
+        output: fallback,
+        learn_on_victory: None,
+    });
     let mut battle = prepared
         .with_technique_learning_members(vec![crate::tests::counted_techniques(
             actor,
             &[150],
-            &[(150, 100), (153, 0), (124, 0)],
+            &[(150, 100), (153, 0), (124, 0), (154, 0)],
         )])?
         .finish()?;
     // At 15% the trigger passes, but the output requires strictly less HP.
@@ -134,7 +143,10 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
     assert_eq!(battle.technique_uses(actor, TechniqueId(153)), Some(1));
     assert_eq!(battle.technique_uses(actor, TechniqueId(150)), Some(100));
     battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
+    // As with Presea's two Beast finishers, the used winner blocks a lower priority move.
     assert_eq!(battle.attack_finisher(actor, base), None);
+    battle.prepared.actor_setup[0].martial_finishers.swap(0, 1);
+    assert_eq!(battle.attack_finisher(actor, base), Some(fallback));
     assert!(!battle.technique_ready(actor, spell));
     battle.terminal.result = Some(crate::BattleResult::Victory);
     battle.retire_combat()?;

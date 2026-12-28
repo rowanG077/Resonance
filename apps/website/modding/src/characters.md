@@ -274,6 +274,9 @@ Watch the HP boundary. `maximum_hp_percent` includes equality and
 `hp_below_percent` requires strictly lower HP. A martial finisher can
 trigger once per battle. To grant a separate arte afterward, use
 `learn_on_victory`. All rules with the same output must agree on it.
+If multiple Over Limit attacks qualify, the first match wins. If that
+finisher has already been used, the original attack runs. For example,
+Presea's stronger Beast finisher takes priority over her other one.
 
 For a martial arte with `family: "finisher"` and `requires_overlimit: true`,
 the target's current combo can span pauses between hits while the attack
