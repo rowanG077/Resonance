@@ -363,17 +363,20 @@ impl State {
         self.run.is_some()
     }
 
-    pub(crate) fn attack_entry(&mut self, action: ActionId, duration: u16) {
-        let Some(run) = &mut self.run else {
+    /// An elemental arte may select a longer timeline at entry or after a successful steal.
+    pub(crate) fn attack_track(&mut self, action: ActionId, sequence: &crate::action::Sequence) {
+        let (Some(run), ActionExecution::Attack(attack)) =
+            (&mut self.run, &sequence.definition.execution)
+        else {
             return;
         };
         if let Some(selection) = run
             .selections
             .iter_mut()
             .find(|s| s.elemental_action == Some(action))
-            && duration > selection.arte.duration
+            && attack.end_at > selection.arte.duration
         {
-            selection.arte.duration = duration;
+            selection.arte.duration = attack.end_at;
             run.schedule_artes(self.definition.as_ref().unwrap().entry_recovery);
         }
     }

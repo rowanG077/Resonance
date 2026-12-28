@@ -3084,11 +3084,7 @@ impl Battle {
             }
             if run == AttackRun::Starting {
                 self.choose_attack_entry(sequence);
-                if sequence.unison
-                    && let crate::ActionExecution::Attack(attack) = &sequence.definition.execution
-                {
-                    self.unison.attack_entry(id, attack.end_at);
-                }
+                self.unison.attack_track(id, sequence);
                 if waiting {
                     sequence.execution = Execution::Attack(AttackRun::WaitingToStart);
                 }

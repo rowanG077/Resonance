@@ -1406,6 +1406,7 @@ pub(crate) fn step(
                         loot: stolen,
                     });
                     sequence.definition = Arc::clone(&recipe.success);
+                    battle.unison.attack_track(id, sequence);
                     sequence.combo = None;
                     sequence.melee = None;
                     return step(

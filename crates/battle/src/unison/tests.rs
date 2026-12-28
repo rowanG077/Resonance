@@ -662,6 +662,24 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
     }
 }
 
+fn elemental_unison(entry: ActionDefinition) -> (Battle, ActionKey) {
+    let mut battle = fixture(true);
+    let ice = battle.prepared.actions.insert(entry);
+    battle.prepared.actor_setup[0]
+        .techniques
+        .push(offensive(ice, 2));
+    battle
+        .prepared
+        .elemental_variants
+        .insert(TechniqueId(2), (TechniqueId(1), crate::Element::Ice, 1));
+    battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
+    battle.learning_members[0] =
+        crate::tests::counted_techniques(ActorId(0), &[1, 2], &[(1, 0), (2, 0)]);
+    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+    definition.entry_recovery = 12;
+    (battle, ice)
+}
+
 #[test]
 fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()> {
     for (manual, airborne, luck, duration) in [
@@ -670,7 +688,6 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
         (true, false, 0, 30),
         (false, true, 0, 80),
     ] {
-        let mut battle = fixture(true);
         let condition = if airborne {
             EntryCondition::Airborne
         } else {
@@ -684,20 +701,9 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
             condition,
             alternate: Arc::new(crate::tests::action(80)),
         });
-        let ice = battle.prepared.actions.insert(entry);
-        battle.prepared.actor_setup[0]
-            .techniques
-            .push(offensive(ice, 2));
-        battle
-            .prepared
-            .elemental_variants
-            .insert(TechniqueId(2), (TechniqueId(1), crate::Element::Ice, 1));
-        battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
+        let (mut battle, ice) = elemental_unison(entry);
         battle.actors[0].equipment.luck = luck;
-        battle.learning_members[0] =
-            crate::tests::counted_techniques(ActorId(0), &[1, 2], &[(1, 0), (2, 0)]);
         let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-        definition.entry_recovery = 12;
         let member = &mut definition.members[0];
         if airborne {
             member.artes[0].altitude = 50.;
@@ -722,6 +728,49 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
         assert_eq!(run.deadline, duration + 12);
         assert_eq!(run.selections[0].arte.native_id, UnisonArteId(1));
     }
+    Ok(())
+}
+
+#[test]
+fn elemental_unison_keeps_the_successful_steal_timeline() -> Result<()> {
+    use crate::item::{ItemLoan, Provider, Release, ScanLoan, StealRequest, Stolen};
+    struct Loot;
+    impl Provider for Loot {
+        fn steal(&mut self, _: StealRequest) -> Result<Option<Stolen>> {
+            Ok(Some(Stolen::Gald(1)))
+        }
+        fn acquire_item(&mut self, _: Release) -> Result<ItemLoan<'_>> {
+            unreachable!()
+        }
+        fn acquire_scan(&mut self, _: Release) -> Result<ScanLoan<'_>> {
+            unreachable!()
+        }
+    }
+
+    let mut entry = crate::tests::action(30);
+    crate::tests::attack_mut(&mut entry).events.push((
+        1,
+        AttackEvent::Steal(Arc::new(crate::StealDefinition {
+            gald: true,
+            luck_divisor: 8u16.try_into()?,
+            success: Arc::new(crate::tests::action(80)),
+            success_voice: None,
+            failure_voice: None,
+        })),
+    ));
+    let (mut battle, _) = elemental_unison(entry);
+    let opener = opening(&mut battle);
+    contact(&mut battle, opener);
+    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+    battle.step(select(1))?;
+    battle.step(Default::default())?;
+    let run = battle.unison.run.as_ref().unwrap();
+    assert_eq!(run.deadline, 42);
+    let id = run.selections[0].elemental_action.unwrap();
+    battle.sequence_mut(&id).unwrap().struck_target = Some(ActorId(2));
+    let cues = battle.update(Default::default(), &mut Loot)?;
+    assert!(cues.iter().any(|cue| matches!(cue, Cue::Stole { .. })));
+    assert_eq!(battle.unison.run.as_ref().unwrap().deadline, 92);
     Ok(())
 }
 
