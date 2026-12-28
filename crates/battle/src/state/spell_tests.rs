@@ -271,7 +271,8 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     casting.set_models(
         crate::Models::new(
             casting.actors(),
-            vec![Some(model); 3],
+            // An invisible target still participates in spirit entry and restoration.
+            vec![Some(Arc::clone(&model)), None, Some(model)],
             Default::default(),
             casting.diagnostics.clone(),
         )
@@ -314,6 +315,11 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     casting.step(BattleInput::default()).unwrap();
     assert!(casting.summon_entry.active());
     assert_eq!(casting.actors[0].tp, 33);
+    for _ in 0..160 {
+        casting.advance_summon_entry(&mut Vec::new()).unwrap();
+    }
+    assert!(!casting.summon_entry.active());
+    assert_eq!(casting.volleys.len(), 1);
 }
 
 #[test]
