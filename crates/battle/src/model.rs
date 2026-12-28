@@ -866,22 +866,10 @@ impl crate::Battle {
         for model in &mut frame.models {
             model.visible &= !self.capture_hidden(model.actor);
         }
-        for index in 0..frame.models.len() {
-            let host = frame.models[index].actor;
-            for actor in self
-                .victim_at_hand(host)
-                .into_iter()
-                .chain(self.attached_defense_arms(host))
-            {
-                let grounded = frame.models[index].sole_points.is_some();
-                if let Some(body) = frame.models.iter_mut().find(|m| m.actor == actor)
-                    && (grounded || body.sole_points.is_some())
-                {
-                    body.grounded_host = Some(GroundedHost::Lift(host));
-                    body.sole_points = None;
-                }
-            }
-        }
+        frame.bind_lifts(|actor| {
+            self.placed_captor(actor)
+                .or_else(|| self.attached_defense_core(actor))
+        });
         // Actors are ordered host first, even when the attachment list is not.
         // A host can itself inherit a lift.
         for index in 0..frame.models.len() {
@@ -1001,8 +989,9 @@ pub enum ModelMaterial {
 pub enum GroundedHost {
     /// A hosted participant follows the complete rendered joint.
     Joint(ActorId, u16),
-    /// Follow only the vertical correction, keeping the actor's own placement and heading.
-    Lift(ActorId),
+    /// Keep the direct host for attachment changes, but take the vertical
+    /// correction from the actor whose soles touch the floor.
+    Lift { host: ActorId, source: ActorId },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1038,14 +1027,39 @@ pub struct ModelFrame {
 }
 
 impl crate::BattleFrame {
+    /// A captor can itself be attached, and either actor may be drawn first.
+    fn bind_lifts(&mut self, parent: impl Fn(ActorId) -> Option<ActorId>) {
+        let count = self.models.len();
+        let source_for = |mut actor| {
+            for _ in 0..count {
+                let Some(host) = parent(actor) else {
+                    return Some(actor);
+                };
+                actor = host;
+            }
+            None
+        };
+        for index in 0..count {
+            if let Some(host) = parent(self.models[index].actor)
+                && let Some(source) = source_for(host)
+                && let Some(root) = self.models.iter().find(|m| m.actor == source)
+                && (root.sole_points.is_some() || self.models[index].sole_points.is_some())
+            {
+                let body = &mut self.models[index];
+                body.grounded_host = Some(GroundedHost::Lift { host, source });
+                body.sole_points = None;
+            }
+        }
+    }
+
     /// Apply the committed attachments to the current draw pose before placing equipment.
     pub fn place_grounded_actors(&mut self) {
         // Captured actors and Defense System arms can precede their hosts.
         for index in 0..self.models.len() {
-            if let Some(GroundedHost::Lift(actor)) = self.models[index].grounded_host
-                && let Some(host) = self.models.iter().find(|m| m.actor == actor)
+            if let Some(GroundedHost::Lift { source, .. }) = self.models[index].grounded_host
+                && let Some(root) = self.models.iter().find(|m| m.actor == source)
             {
-                let lift = host.sole_lift;
+                let lift = root.sole_lift;
                 let body = &mut self.models[index];
                 body.world[3][1] += lift - body.sole_lift;
                 body.sole_lift = lift;

@@ -207,7 +207,7 @@ impl Cache {
                         scalar(a.world[3][1] - a.sole_lift, b.world[3][1] - b.sole_lift, t);
                     out.ground_soles();
                 }
-            } else if matches!(out.grounded_host, Some(GroundedHost::Lift(_))) {
+            } else if matches!(out.grounded_host, Some(GroundedHost::Lift { .. })) {
                 out.sole_lift = scalar(a.sole_lift, b.sole_lift, t);
             }
             out.particle_world = particle_world.sample(t);
@@ -715,7 +715,8 @@ mod tests {
         held.frame.models[0].world[3][1] = 0.;
         held.frame.models[0].ground_soles();
         held.frame.models[1].sole_points = None;
-        held.frame.models[1].grounded_host = Some(GroundedHost::Lift(free.frame.models[0].actor));
+        let host = free.frame.models[0].actor;
+        held.frame.models[1].grounded_host = Some(GroundedHost::Lift { host, source: host });
         held.frame.models[1].sole_lift = held.frame.models[0].sole_lift;
 
         for (from, to) in [(&free, &held), (&held, &free)] {
@@ -726,6 +727,26 @@ mod tests {
                 assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
             }
         }
+
+        // Moving to the core's arm is a cut even though the lift source is unchanged.
+        let mut reassigned = endpoint(free.frame.clone());
+        let arm = ActorId::from_index(2).unwrap();
+        reassigned.frame.models.push(ModelFrame {
+            actor: arm,
+            grounded_host: Some(GroundedHost::Lift { host, source: host }),
+            ..model()
+        });
+        reassigned.frame.models[1].sole_points = None;
+        reassigned.frame.models[1].grounded_host = Some(GroundedHost::Lift {
+            host: arm,
+            source: host,
+        });
+        reassigned.frame.models[1].world[3][1] = 40.;
+        reassigned.frame.weapons[0].world = reassigned.frame.models[1].world;
+        let mut cache = Cache::default();
+        let (drawn, _) = cache.sample((1, 1), &held.frame, &[], &reassigned, 0.5);
+        assert_eq!(drawn.models[1].world[3][1], 20.);
+        assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
 
         let mut hidden = endpoint(held.frame.clone());
         hidden.frame.models[0] = free.frame.models[0].clone();
@@ -804,7 +825,10 @@ mod tests {
             owner.ground_soles();
             let mut victim = ModelFrame {
                 actor: ActorId::from_index(1).unwrap(),
-                grounded_host: Some(GroundedHost::Lift(owner.actor)),
+                grounded_host: Some(GroundedHost::Lift {
+                    host: owner.actor,
+                    source: owner.actor,
+                }),
                 sole_lift: owner.sole_lift,
                 ..model()
             };

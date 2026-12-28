@@ -329,17 +329,12 @@ impl Battle {
     }
 
     /// Only arms placed by the controller share the core's draw lift.
-    pub(crate) fn attached_defense_arms(&self, core: ActorId) -> impl Iterator<Item = ActorId> {
-        self.prepared
-            .defense_system
-            .iter()
-            .filter(move |system| system.core == core && self.actors[core.index()].available())
-            .flat_map(|system| &system.arms)
-            .map(|arm| arm.actor)
-            .filter(move |&actor| {
-                self.defense_system.attached_arms.contains(actor)
-                    && self.actors[actor.index()].available()
-            })
+    pub(crate) fn attached_defense_core(&self, arm: ActorId) -> Option<ActorId> {
+        let core = self.prepared.defense_system.as_ref()?.core;
+        (self.defense_system.attached_arms.contains(arm)
+            && self.actors[arm.index()].available()
+            && self.actors[core.index()].available())
+        .then_some(core)
     }
 
     /// Preserve fixed components and prior arm anchors after ordinary movement and pushing.

@@ -37,10 +37,9 @@ impl Battle {
     }
 
     /// Contact can start a capture after this update's attachment visit.
-    pub(crate) fn victim_at_hand(&self, captor: ActorId) -> Option<ActorId> {
-        let victim = self.held_victim(captor)?;
+    pub(crate) fn placed_captor(&self, victim: ActorId) -> Option<ActorId> {
         let link = self.runtime[victim.index()].capture.held_by?;
-        link.placed.then_some(victim)
+        link.placed.then_some(link.captor)
     }
 
     pub(crate) fn is_captured(&self, victim: ActorId) -> bool {
@@ -427,13 +426,19 @@ mod tests {
                     .find(|model| model.actor == victim)
                     .unwrap();
                 assert_eq!(body.visible, expected);
-                if battle.victim_at_hand(captor) == Some(victim) {
+                if battle.placed_captor(victim) == Some(captor) {
                     let mut placement =
                         battle.models().unwrap().body_placements()[victim.index()].unwrap();
                     if grounded {
                         // The grip takes precedence over the victim's deeper sole.
                         placement[3][1] += 5.;
-                        assert_eq!(body.grounded_host, Some(crate::GroundedHost::Lift(captor)));
+                        assert_eq!(
+                            body.grounded_host,
+                            Some(crate::GroundedHost::Lift {
+                                host: captor,
+                                source: captor,
+                            })
+                        );
                         assert_eq!(frame.weapons[0].world, placement);
                         let carried = crate::WeaponAttachment::Bone(1).world(body);
                         assert_eq!(frame.models[2].world, carried);
@@ -465,7 +470,7 @@ mod tests {
                 continue;
             }
             assert_eq!(battle.held_victim(captor), Some(victim));
-            assert_eq!(battle.victim_at_hand(captor), None);
+            assert_eq!(battle.placed_captor(victim), None);
             visible(&mut battle, true)?;
             let before = match battle.runtime[victim.index()].task() {
                 ActorTask::Hurt { remaining } => *remaining,
@@ -503,7 +508,7 @@ mod tests {
                 matches!(battle.runtime[victim.index()].task(), ActorTask::Hurt { remaining } if *remaining == before)
             );
             assert!(battle.is_captured(victim));
-            assert_eq!(battle.victim_at_hand(captor), Some(victim));
+            assert_eq!(battle.placed_captor(victim), Some(captor));
             visible(&mut battle, false)?;
             if reflected {
                 let actor = &mut battle.actors[victim.index()];
@@ -559,7 +564,7 @@ mod tests {
                     bone: 1,
                 },
             )?;
-            assert_eq!(battle.victim_at_hand(captor), None);
+            assert_eq!(battle.placed_captor(victim), None);
             battle.captured_visibility(captor, false);
             visible(&mut battle, false)?;
             battle.enter_death(captor, &mut Vec::new());

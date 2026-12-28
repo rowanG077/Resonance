@@ -770,6 +770,41 @@ fn hosted_link(actor: u8, host: u8, resource: ResourceId) -> crate::HostedPartic
 }
 
 #[test]
+fn captured_actor_inherits_core_lift_before_the_arm_is_drawn() -> Result<()> {
+    let (core, arm) = (ActorId(1), ActorId(2));
+    let parents = [Some(arm), None, Some(core)];
+    let mut root = definition();
+    Arc::make_mut(&mut root).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
+    let actors = vec![actor(), actor(), actor()];
+    let mut models = models(
+        &actors,
+        [Some(definition()), Some(root), Some(definition())],
+    )?;
+    let mut frame = prepare_actors(actors, 1).finish()?.snapshot();
+    for own_soles in [false, true] {
+        models.advance(&mut frame, crate::BattleClock::Held, false)?;
+        if own_soles {
+            frame.models[0].sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
+            frame.models[0].ground_soles();
+        }
+        frame.bind_lifts(|id| parents[id.index()]);
+        frame.place_grounded_actors();
+        assert_eq!(
+            frame.models[0].grounded_host,
+            Some(GroundedHost::Lift {
+                host: arm,
+                source: core,
+            })
+        );
+        for body in &frame.models {
+            assert_eq!(body.world[3][1], 5.);
+            assert_eq!(body.sole_lift, 5.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_bodies_inherit_sole_lift_with_reversed_links() -> Result<()> {
     let mut root = definition();
     Arc::make_mut(&mut root).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
