@@ -203,6 +203,9 @@ pub struct ProjectileTurn {
     pub ticks: u32,
     pub braking: f32,
     pub acceleration: f32,
+    /// Apply the launch heading twice to a local spread, as in Aqua Edge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rotate_spread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -309,7 +312,7 @@ pub struct ProjectileMotion {
     /// This flight may travel beyond the ordinary arena retirement radius.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlimited_range: bool,
-    /// Apply the launch heading again, then brake, turn and accelerate toward the target.
+    /// Brake, turn and accelerate toward the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<ProjectileTurn>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]

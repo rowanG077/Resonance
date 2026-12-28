@@ -79,16 +79,6 @@ pub struct ProjectileDefinition {
     pub contact: Option<ProjectileContact>,
 }
 
-impl ProjectileContact {
-    /// Projectile contacts follow their flight response, including when an action overrides the hit.
-    pub fn replace_hit(&mut self, mut hit: crate::HitRule, cooldown: u8) {
-        hit.overlimit_pause = false;
-        hit.reaction.direction = self.hit.reaction.direction;
-        self.hit = hit;
-        self.cooldown = cooldown;
-    }
-}
-
 impl ProjectileDefinition {
     /// Bind a physical projectile once its owner has resolved the selected visual and hit resources.
     pub fn from_document<B>(
@@ -357,7 +347,8 @@ impl Projectile {
         actor_count: usize,
     ) -> Self {
         Self {
-            velocity: rotate(definition.velocity, frame.heading),
+            // Launch applies the heading after sampling local jitter.
+            velocity: definition.velocity,
             acceleration: if definition.motion.world_direction {
                 definition.acceleration
             } else {
@@ -408,12 +399,12 @@ impl Projectile {
         &mut self,
         mut draw: impl FnMut(usize, f32) -> Result<u16>,
     ) -> Result<()> {
-        if self.definition.motion.bone_direction.is_none() && !self.definition.motion.aim_at_target
-        {
+        let motion = &self.definition.motion;
+        if motion.bone_direction.is_none() && !motion.aim_at_target {
             let mut local_velocity = self.definition.velocity;
             for (axis, (velocity, amplitude)) in local_velocity
                 .iter_mut()
-                .zip(self.definition.motion.velocity_jitter)
+                .zip(motion.velocity_jitter)
                 .enumerate()
             {
                 if amplitude.abs() >= 1. {
@@ -422,15 +413,13 @@ impl Projectile {
                     *velocity = (sample as f32).mul_add(0.1, *velocity);
                 }
             }
-            self.velocity = if self.definition.motion.world_direction {
-                local_velocity
-            } else {
-                rotate(local_velocity, self.frame.heading)
-            };
-            if self.definition.motion.turn.is_some() {
-                // Turning flights rotate their initial spread again at launch.
-                self.velocity = rotate(self.velocity, self.frame.heading);
+            if !motion.world_direction {
+                local_velocity = rotate(local_velocity, self.frame.heading);
+                if motion.turn.is_some_and(|turn| turn.rotate_spread) {
+                    local_velocity = rotate(local_velocity, self.frame.heading);
+                }
             }
+            self.velocity = local_velocity;
         }
         Ok(())
     }
@@ -1033,6 +1022,36 @@ mod tests {
     }
 
     #[test]
+    fn turning_shots_respect_world_direction_and_optional_spread_rotation() -> Result<()> {
+        let turn: resonance_content::battle_projectile::ProjectileTurn =
+            serde_json::from_str(r#"{"ticks":30,"braking":0.5,"acceleration":0.75}"#)?;
+        assert!(!turn.rotate_spread);
+        for (world_direction, rotate_spread, expected) in [
+            (true, false, [0., 0., 1.]),
+            (true, true, [0., 0., 1.]),
+            (false, false, [1., 0., 0.]),
+            (false, true, [0., 0., -1.]),
+        ] {
+            let mut projectile = instance(
+                [0., 0., 1.],
+                ProjectileMotion {
+                    world_direction,
+                    speed: Some(15.),
+                    turn: Some(resonance_content::battle_projectile::ProjectileTurn {
+                        rotate_spread,
+                        ..turn
+                    }),
+                    ..Default::default()
+                },
+            );
+            projectile.frame.heading = 90.;
+            projectile.initialize(&mut Vec::new(), |_, _| unreachable!(), None)?;
+            crate::tests::assert_vector_close(projectile.frame.velocity, expected, 0.0001);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn water_blade_brakes_then_turns_once_and_accelerates_beyond_the_arena() -> Result<()> {
         let mut projectile = instance(
             [0., 0., 1.],
@@ -1041,6 +1060,7 @@ mod tests {
                     ticks: 30,
                     braking: 0.5,
                     acceleration: 0.75,
+                    rotate_spread: true,
                 }),
                 unlimited_range: true,
                 speed: Some(15.),

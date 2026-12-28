@@ -186,6 +186,7 @@ fn resident_spell(
                 ticks: 30,
                 braking: 0.5,
                 acceleration: 0.75,
+                rotate_spread: true,
             });
             for blade in 0..blades {
                 let angle = f32::from(blade) * std::f32::consts::TAU / f32::from(blades);

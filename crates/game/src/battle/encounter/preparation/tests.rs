@@ -1034,7 +1034,6 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
             contact.hit.sound = Some(cues[0].clone());
         }
     }
-    projectile_hit.sound = Some(cues[1].clone());
     let projectile_key = action::ProjectileKey::new("battle/projectiles/ghost-wolf-test")?;
     let projectile = action::Projectile {
         lifetime: physical.lifetime,
@@ -1047,7 +1046,7 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
         shadow: physical.shadow,
         bindings: action::ProjectileBindings {
             offset: physical.bindings.spawn_offset,
-            hit: projectile_hit,
+            hit: projectile_hit.clone(),
             birth: None,
             ground: None,
             trail: None,
@@ -1055,11 +1054,12 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
             rebound: None,
         },
     };
+    projectile_hit.sound = Some(cues[1].clone());
     attack.events.push((
         16,
         action::Event::Projectile {
             member: projectile_key.clone(),
-            hit: None,
+            hit: Some(projectile_hit),
             feedback: None,
         },
     ));

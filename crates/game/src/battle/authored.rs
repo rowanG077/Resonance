@@ -259,16 +259,21 @@ impl Context<'_> {
                 .transpose()?,
         })
     }
-    pub fn projectile(
+    fn projectile(
         &mut self,
         key: &source::ProjectileKey,
+        mut hit_override: Option<&source::Hit>,
+        mut feedback_override: Option<&source::Feedback>,
     ) -> Result<Arc<engine::ProjectileDefinition>> {
         let catalogue = self.files.catalogue::<source::Projectile>()?;
         let chain = source::Projectile::rebound_chain(catalogue, key)?;
         let mut bindings = Vec::with_capacity(chain.len());
         for (_, doc) in chain {
             let refs = &doc.bindings;
-            let hit = self.hit(&refs.hit)?;
+            // Only the root uses the event overrides. Bind the selected hit
+            // once so contact rules still apply and rebounds keep their own hit.
+            let source = hit_override.take().unwrap_or(&refs.hit);
+            let hit = self.hit(source)?;
             let effects = engine::ProjectileEffects {
                 trail: refs
                     .trail
@@ -276,18 +281,18 @@ impl Context<'_> {
                     .map(|(key, interval)| -> Result<_> { Ok(((self.effect)(key)?, *interval)) })
                     .transpose()?,
                 ground: refs.ground.as_ref().map(&mut self.effect).transpose()?,
-                contact: refs
-                    .feedback
-                    .as_ref()
+                contact: feedback_override
+                    .take()
+                    .or(refs.feedback.as_ref())
                     .map(|feedback| self.feedback(feedback))
                     .transpose()?,
                 ..Default::default()
             };
-            bindings.push((doc, hit, effects));
+            bindings.push((doc, hit, source.cooldown, effects));
         }
         // Bind on the way back from the last rebound, keeping each child's birth effects first.
         let mut rebound = None;
-        for (doc, hit, mut effects) in bindings.into_iter().rev() {
+        for (doc, hit, cooldown, mut effects) in bindings.into_iter().rev() {
             effects.rebound_projectile = rebound;
             let refs = &doc.bindings;
             let birth = refs.birth.as_ref().map(&mut self.effect).transpose()?;
@@ -295,7 +300,7 @@ impl Context<'_> {
                 doc,
                 refs.offset,
                 hit,
-                refs.hit.cooldown,
+                cooldown,
                 birth,
                 effects,
             )));
@@ -358,22 +363,11 @@ impl Context<'_> {
                     member,
                     hit,
                     feedback,
-                } => {
-                    let mut projectile = self.projectile(member)?;
-                    if let Some(hit) = hit {
-                        let contact = Arc::make_mut(&mut projectile)
-                            .contact
-                            .as_mut()
-                            .context("projectile override has no contact")?;
-                        contact.replace_hit(self.hit(hit)?, hit.cooldown);
-                    }
-                    if let Some(feedback) = feedback {
-                        Arc::make_mut(&mut projectile).effects.contact =
-                            Some(self.feedback(feedback)?);
-                    }
-                    projectile.validate()?;
-                    engine::AttackEvent::projectile(projectile)
-                }
+                } => engine::AttackEvent::projectile(self.projectile(
+                    member,
+                    hit.as_ref(),
+                    feedback.as_ref(),
+                )?),
                 Event::Effect(key) => engine::AttackEvent::ActionEffect {
                     appearance: (self.effect)(key)?,
                     origin: engine::AttackOrigin::ActorRoot,
@@ -424,7 +418,7 @@ impl Context<'_> {
             .map(|shot| {
                 Ok(engine::SpellProjectile {
                     at: shot.at,
-                    definition: self.projectile(&shot.projectile)?,
+                    definition: self.projectile(&shot.projectile, None, None)?,
                     origin_offset: shot.offset,
                     launch: engine::SpellLaunch::Live,
                 })
