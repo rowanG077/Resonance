@@ -1127,7 +1127,7 @@ pub(crate) fn step(
     // The impact and pose wait for ground. The commands after the terminal
     // landing use the original action age, even on an early touchdown.
     let age = sequence.age;
-    let step_landing_tail = |battle: &mut Battle, cues: &mut Vec<Cue>| {
+    let step_landing_tail = |battle: &mut Battle, cues: &mut Vec<Cue>, recovering: bool| {
         let terminal = attack.events.iter().rposition(|(_, event)| {
             matches!(
                 event,
@@ -1142,6 +1142,12 @@ pub(crate) fn step(
                 AttackEvent::PassThrough { enabled: false, .. } if age >= u32::from(*at) => {
                     battle.runtime[index].body_bypass = false;
                     battle.runtime[index].body_bypass_ticks = 0;
+                }
+                // Recovery discards the remaining timeline. Honor a pending armor
+                // removal without playing later sounds or portraits early.
+                AttackEvent::ReactionArmor(0) if recovering && age < u32::from(*at) => {
+                    event.run_timed(battle, actor, id, cues);
+                    break;
                 }
                 _ if age == u32::from(*at) => event.run_timed(battle, actor, id, cues),
                 _ => {}
@@ -1167,8 +1173,8 @@ pub(crate) fn step(
         AttackRun::Active { next_event, delay } => (next_event, delay),
         AttackRun::Settling { recover_at } => {
             sequence.execution = crate::action::Execution::Attack(run);
-            let terminal =
-                step_landing_tail(battle, cues).expect("settling attack has a landing event");
+            let terminal = step_landing_tail(battle, cues, age >= recover_at)
+                .expect("settling attack has a landing event");
             if sequence.age < recover_at {
                 advance_contact(id, sequence, contacts, cues, false)?;
                 return Ok(None);
@@ -1956,7 +1962,7 @@ pub(crate) fn step(
                     window.ends_at = landing + tail;
                 }
                 if airborne {
-                    step_landing_tail(battle, cues);
+                    step_landing_tail(battle, cues, false);
                     break;
                 }
             }
@@ -1967,7 +1973,7 @@ pub(crate) fn step(
                 recovery_pose,
             } => {
                 if battle.actors[index].airborne() {
-                    step_landing_tail(battle, cues);
+                    step_landing_tail(battle, cues, false);
                     break;
                 }
                 if let Some(pose) = pose {
@@ -1988,7 +1994,7 @@ pub(crate) fn step(
                     }));
                 }
                 if let Some(settle) = settle {
-                    step_landing_tail(battle, cues);
+                    step_landing_tail(battle, cues, *settle == 0);
                     // Landing changes the pose, not the lifetime of an active strike.
                     advance_contact(id, sequence, contacts, cues, false)?;
                     if battle.runtime[index].body_bypass_ticks == 0 {
@@ -4087,6 +4093,77 @@ mod tests {
         assert_eq!(battle.actors[1].hp, 49);
         assert_eq!(battle.actors[0].tp, 32);
         assert_eq!(battle.activity(ActorId(0)), crate::Activity::Idle);
+    }
+
+    #[test]
+    fn early_landing_only_applies_pending_armor_cleanup_on_recovery() -> Result<()> {
+        use crate::ProtectionMode;
+
+        for settle in [0, 4] {
+            for (protection, before, cleanup, after) in [
+                (
+                    AttackEvent::ReactionArmor(90),
+                    ProtectionMode::Armor,
+                    true,
+                    ProtectionMode::None,
+                ),
+                (
+                    AttackEvent::ReactionArmor(90),
+                    ProtectionMode::Armor,
+                    false,
+                    ProtectionMode::Armor,
+                ),
+                (
+                    AttackEvent::TransitionProtection(90),
+                    ProtectionMode::Escape,
+                    true,
+                    ProtectionMode::Escape,
+                ),
+            ] {
+                let mut events = vec![
+                    (0, protection),
+                    (
+                        2,
+                        AttackEvent::Land {
+                            pose: None,
+                            effect: None,
+                            settle: Some(settle),
+                            recovery_pose: None,
+                        },
+                    ),
+                    (12, AttackEvent::sound(Some(Sound::Cue(1)))),
+                    (
+                        12,
+                        AttackEvent::Cutin {
+                            scene: crate::ArteScene::Skill(7),
+                            image: 0,
+                            duration: 10,
+                            hold_ticks: 2,
+                        },
+                    ),
+                ];
+                if cleanup {
+                    events.push((12, AttackEvent::ReactionArmor(0)));
+                }
+                let mut battle = movement_battle(events)?;
+                battle.step(movement_request())?;
+                for age in 1..=2 + settle {
+                    let frame = battle.step(BattleInput::default())?;
+                    assert!(
+                        !frame
+                            .cues
+                            .iter()
+                            .any(|cue| matches!(cue, Cue::Sound { .. } | Cue::Cutin { .. }))
+                    );
+                    assert_eq!(
+                        battle.actors[0].reaction.protection.mode,
+                        if age < 2 + settle { before } else { after }
+                    );
+                }
+                assert!(battle.timed_hold_remaining().is_none());
+            }
+        }
+        Ok(())
     }
 
     #[test]
