@@ -2891,7 +2891,11 @@ fn capture_field_cached(
         .resource::<super::loading::Resident>()
         .active
         .store(true, std::sync::atomic::Ordering::Release);
-    let render_plugin = super::renderer::plugin(&mut app, false);
+    // Keep all of Bevy's default backends available for offscreen captures on Windows.
+    let render_plugin = bevy::render::RenderPlugin {
+        render_creation: super::renderer::default_settings().into(),
+        ..default()
+    };
     app.add_plugins(
         super::renderer::render_plugins(render_plugin)
             .set(AssetPlugin {

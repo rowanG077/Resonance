@@ -59,12 +59,8 @@ fn resolve(
     }
 }
 
-fn default_settings() -> WgpuSettings {
-    let mut settings = WgpuSettings {
-        #[cfg(target_os = "windows")]
-        backends: Some(wgpu::Backends::DX12.with_env()),
-        ..default()
-    };
+pub(crate) fn default_settings() -> WgpuSettings {
+    let mut settings = WgpuSettings::default();
     // Let Vulkan drivers reporting a zero conformance version (e.g. Borealis)
     // reach the same feature and limit checks as other drivers.
     settings
@@ -105,7 +101,11 @@ pub(crate) fn plugin(app: &mut App, interactive: bool) -> RenderPlugin {
         std::env::var_os("WGPU_BACKEND"),
         std::env::var_os("WGPU_ADAPTER_NAME")
     );
-    let mut settings = default_settings();
+    let mut settings = WgpuSettings {
+        #[cfg(target_os = "windows")]
+        backends: Some(wgpu::Backends::DX12.with_env()),
+        ..default_settings()
+    };
     if interactive {
         // Discover compatible backends once for the player settings menu;
         // headless captures keep Bevy's normal initialization.
@@ -600,6 +600,17 @@ mod tests {
                 &available
             ),
             GraphicsBackend::Vulkan
+        );
+    }
+
+    #[test]
+    fn field_capture_keeps_bevys_backend_selection_and_instance_flags() {
+        let defaults = WgpuSettings::default();
+        let settings = default_settings();
+        assert_eq!(settings.backends, defaults.backends);
+        assert_eq!(
+            settings.instance_flags,
+            defaults.instance_flags | wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER
         );
     }
 

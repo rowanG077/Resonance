@@ -3,7 +3,7 @@ mod backend;
 mod transforms;
 pub(crate) use transforms::{SerialTransformPlugin, Stats as TransformStats};
 mod uploads;
-pub(super) use backend::plugin;
+pub(super) use backend::{default_settings, plugin};
 use bevy::{
     ecs::schedule::{ScheduleLabel, SingleThreadedExecutor},
     prelude::*,
