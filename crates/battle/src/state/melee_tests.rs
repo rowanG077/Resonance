@@ -424,6 +424,28 @@ fn recipients(frame: &BattleFrame) -> Vec<ActorId> {
 }
 
 #[test]
+fn attack_controls_blend_rehits_for_both_party_members_and_forms() -> anyhow::Result<()> {
+    for (form, rearm) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
+        prepared.resources.actor_setup[0].battle_form = form;
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+        attack.rearm_on_blend = rearm;
+        attack.events = vec![contact(1, 5, &definition())];
+        let mut battle = prepared.finish()?;
+        let frame = battle.step(request(0))?;
+        let id = started_action(&frame, ActorId(0));
+        battle.sequence_mut(&id).unwrap().begin_pose_blend(3);
+        let mut hits = 0;
+        for _ in 0..5 {
+            hits += recipients(&battle.step(BattleInput::default())?).len();
+        }
+        assert_eq!(hits, if rearm { 2 } else { 1 }, "form={form}");
+    }
+    Ok(())
+}
+
+#[test]
 fn melee_windows_expire_and_rearm_without_repeating_targets() {
     let mut distant = actor(Side::Enemy);
     distant.position[0] = 1000.;

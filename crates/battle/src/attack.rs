@@ -477,6 +477,8 @@ pub struct StealDefinition {
 
 #[derive(Debug, Clone)]
 pub struct PreparedAttack {
+    /// Completing a pose blend lets an active contact hit the same target again.
+    pub rearm_on_blend: bool,
     pub contact_recovery: Option<crate::ContactRecovery>,
     /// Technique chaining opens at this age; ordinary combos come from the controller.
     pub chain_at: Option<u16>,
@@ -513,6 +515,7 @@ impl PreparedAttack {
     /// An attack with no events or recovery delay; callers supply its gameplay duration.
     pub fn new(end_at: u16) -> Self {
         Self {
+            rearm_on_blend: true,
             contact_recovery: None,
             chain_at: None,
             chain_retry_at: None,
@@ -1163,8 +1166,7 @@ pub(crate) fn step(
             })
         {
             sequence.contact_target = None;
-            // A form's explicit contact events own the hit windows across pose blends.
-            if !battle.prepared.actor_setup[index].battle_form
+            if attack.rearm_on_blend
                 && let Some(window) = &mut sequence.melee
             {
                 window.struck.clear();

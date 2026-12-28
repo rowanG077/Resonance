@@ -1291,18 +1291,13 @@ mod tests {
             for (index, definition) in prepared.resources.actions.entries.iter_mut().enumerate() {
                 std::sync::Arc::make_mut(definition).execution =
                     crate::ActionExecution::Attack(crate::PreparedAttack {
-                        contact_recovery: None,
-                        opening: None,
                         chain_at: (index == 0).then_some(checkpoint),
-                        chain_retry_at: None,
-                        combo_input_until: None,
-                        recovery_pose: None,
-                        end_at: 49,
                         recovery: 30,
                         events: vec![(
                             0,
                             crate::AttackEvent::Armor(if index == 0 { 1 } else { 7 }),
                         )],
+                        ..crate::PreparedAttack::new(49)
                     });
             }
             let mut battle = prepared.finish()?;

@@ -85,6 +85,8 @@ pub struct Attack<E = Event> {
     /// Skip the automatic ribbon on contact when the track owns its trails.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub manual_trails: bool,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub rearm_on_blend: bool,
     pub recovery: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<u16>,

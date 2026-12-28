@@ -389,6 +389,7 @@ impl Technique<'_> {
         events.sort_by_key(|(at, _)| *at);
         Ok(PreparedAttack {
             events,
+            rearm_on_blend: attack.rearm_on_blend,
             chain_at: attack.chain_at,
             recovery: attack.recovery,
             ..PreparedAttack::new(attack.duration)
@@ -512,6 +513,7 @@ mod tests {
             shots: None,
             chain_delay: None,
             manual_trails: false,
+            rearm_on_blend: true,
             landing: None,
             seal: None,
             launches: Vec::new(),

@@ -190,6 +190,12 @@ These tracks count blend holds and earlier contact completions when
 converting to elapsed updates. Remove that flag when authoring elapsed
 times yourself. Launch times are always elapsed.
 
+A melee contact normally hits each target once. Imported technique tracks
+set `rearm_on_blend` to `true` so a contact still open at the end of a
+pose blend can hit the target again. Omit it on a `technique` track or
+`martial` action to keep one hit per target across blends. The same rule
+applies to regular fighters and Narikiri Doll wearers.
+
 The active profile supplies the sound, voice and effect when its
 `special_guard.arte` matches the guard, including a local action.
 

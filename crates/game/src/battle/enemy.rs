@@ -880,13 +880,8 @@ impl super::encounter::resources::Resources<'_> {
         }
         events.sort_by_key(|(at, _)| *at);
         let mut prepared = PreparedAttack {
-            opening: None,
             events,
             chain_at: attack.chain_at,
-            chain_retry_at: None,
-            combo_input_until: None,
-            recovery_pose: None,
-            end_at: attack.duration,
             recovery: u16::from(attack.recovery_ticks),
             contact_recovery: attack
                 .contact_recovery
@@ -910,6 +905,7 @@ impl super::encounter::resources::Resources<'_> {
                     })
                 })
                 .transpose()?,
+            ..PreparedAttack::new(attack.duration)
         };
         if let Some((landing, hit)) = dive_landing {
             prepared.chain_at = None;

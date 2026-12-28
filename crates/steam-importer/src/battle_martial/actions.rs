@@ -665,6 +665,7 @@ fn attack(
         },
         chain_delay,
         manual_trails: false,
+        rearm_on_blend: true,
         skill_effects: false,
         presentation: None,
         events,

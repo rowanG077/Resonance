@@ -401,6 +401,7 @@ impl Context<'_> {
         }
         Ok(engine::PreparedAttack {
             events,
+            rearm_on_blend: source.rearm_on_blend,
             recovery: source.recovery,
             chain_at: source.chain_at,
             ..engine::PreparedAttack::new(source.duration)

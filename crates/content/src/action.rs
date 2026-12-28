@@ -107,6 +107,8 @@ pub enum Release {
 pub struct Martial {
     pub duration: u16,
     pub recovery: u16,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub rearm_on_blend: bool,
     #[serde(default)]
     pub chain_at: Option<u16>,
     #[serde(default)]
