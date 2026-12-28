@@ -42,8 +42,7 @@ impl Battle {
     ) -> Result<bool> {
         let index = actor.index();
         if !self.can_use_aerial_spell(actor, action, height)
-            || self.spell_active(actor, crate::SpellSlot::Secondary)
-            || !self.learned_technique(actor, action).is_some()
+            || !self.secondary_spell_ready(actor, action)
             || !self.actors[index].conditions.arte_queue_allowed()
             || !self.action_family_available(actor, action)
             || !self.chain_count_available(actor, self.runtime[index].combo.normal_links)

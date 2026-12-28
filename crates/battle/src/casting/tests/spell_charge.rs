@@ -304,11 +304,16 @@ fn lucky_storage_waives_payment_but_counts_the_use_once() {
 #[test]
 fn stored_release_uses_current_target_without_another_payment() {
     let mut prepared = charged_prepared(Control::Manual, 0);
+    prepared.resources.actor_setup[0].techniques[0]
+        .capabilities
+        .requires_overlimit = true;
+    prepared.actors[0].overlimit = crate::OverLimit::active(100).unwrap();
     prepared.actors[2].side = Side::Enemy;
     prepared.actors[2].control = Control::Enemy;
     prepared.resources.actor_setup[2] = crate::ActorSetup::default();
     let mut battle = prepared.finish().unwrap();
     store(&mut battle);
+    assert!(!battle.actors[0].overlimit.is_active());
     battle.actors[0].tp = 0;
     battle.runtime[0].target = ActorId(2);
     let frame = enter_recovery(&mut battle);
@@ -400,6 +405,31 @@ fn revenge() -> Battle {
     battle.begin_hurt(ActorId(0), 15, &mut vec![]);
     battle.actors[0].reaction.recoil.kind = crate::RecoilKind::Down;
     battle
+}
+
+#[test]
+fn spell_revenge_checks_activation_before_using_the_counter() -> Result<()> {
+    let actor = ActorId(0);
+    let mut battle = revenge();
+    let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+    caps.hp_below_percent = Some(50);
+    caps.requires_overlimit = true;
+    let mut input = crate::ControlInput::neutral(actor);
+    input.technique.pressed = true;
+    let tp = battle.actors[0].tp;
+    let mut cues = vec![];
+    battle.actors[0].hp = 49;
+    battle.try_spell_revenge(actor, &[input], &mut cues)?;
+    assert!(cues.is_empty());
+    assert!(!battle.actors[0].reaction.spell_revenge_used);
+    battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+    battle.try_spell_revenge(actor, &[input], &mut cues)?;
+    assert!(battle.spell_active(actor, crate::SpellSlot::Secondary));
+    assert!(battle.actors[0].reaction.spell_revenge_used);
+    assert!(!battle.actors[0].overlimit.is_active());
+    assert_eq!(battle.actors[0].tp, tp);
+    assert_eq!(battle.technique_uses(actor, TechniqueId(66)), Some(49));
+    Ok(())
 }
 
 #[test]

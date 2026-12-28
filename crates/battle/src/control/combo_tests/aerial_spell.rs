@@ -126,6 +126,40 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
 }
 
 #[test]
+fn aerial_spell_checks_activation_at_the_link_before_payment() -> Result<()> {
+    let actor = ActorId(0);
+    for (hp, active, released) in [(49, false, false), (50, true, false), (49, true, true)] {
+        let mut battle = fixture(Control::Manual, true);
+        let spell = battle.prepared.actor_setup[0]
+            .techniques
+            .iter_mut()
+            .find(|row| row.catalogue == TechniqueId(213))
+            .unwrap();
+        spell.capabilities.requires_overlimit = true;
+        spell.capabilities.hp_below_percent = Some(50);
+        aerial_normal(&mut battle)?;
+        queue_spell(&mut battle)?;
+        let tp = battle.actors[0].tp;
+        battle.actors[0].hp = hp;
+        if active {
+            battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+        }
+        battle.step(BattleInput::default())?;
+        assert_eq!(
+            battle.spell_active(actor, crate::SpellSlot::Secondary),
+            released
+        );
+        assert_eq!(battle.actors[0].tp, tp - if released { 7 } else { 0 });
+        assert_eq!(
+            battle.technique_uses(actor, TechniqueId(213)),
+            Some(if released { 50 } else { 49 })
+        );
+        assert_eq!(battle.actors[0].overlimit.is_active(), active && !released);
+    }
+    Ok(())
+}
+
+#[test]
 fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Result<()> {
     for buffered in [true, false] {
         let mut battle = fixture(Control::Manual, true);

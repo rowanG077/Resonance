@@ -20,12 +20,19 @@ impl Battle {
         &self,
         actor: ActorId,
         aim: TechniqueTarget,
-        opponent: ActorId,
+        target: ActorId,
     ) -> ActorId {
         match aim {
             TechniqueTarget::Ally => self.runtime[actor.index()].support_target,
             TechniqueTarget::SelfTarget => actor,
-            TechniqueTarget::Enemy | TechniqueTarget::Unavailable => opponent,
+            TechniqueTarget::Enemy | TechniqueTarget::Unavailable => {
+                // An allied action can still release a spell at its owner's opponent.
+                if self.actors[target.index()].side == self.actors[actor.index()].side {
+                    self.runtime[actor.index()].target
+                } else {
+                    target
+                }
+            }
         }
     }
 
@@ -101,6 +108,7 @@ impl Battle {
         }
     }
 
+    /// Spell Charge already admitted and paid for the cast before storage.
     pub(crate) fn discharge_stored_spell(
         &mut self,
         parent: ActionId,
@@ -122,6 +130,19 @@ impl Battle {
         self.actors[index].casting_state.power_percent = 100;
         self.actors[index].stored_spell = None;
         Ok(())
+    }
+
+    /// Aerial Spell and Spell Revenge skip the chant and admit a new cast here.
+    /// Spirit entry needs the primary slot, even for a basic spell.
+    pub(crate) fn secondary_spell_ready(&self, actor: ActorId, action: crate::ActionKey) -> bool {
+        !self.spell_active(actor, SpellSlot::Secondary)
+            && !self.prepared.is_spirit_summon(action)
+            && self
+                .learned_technique(actor, action)
+                .is_some_and(|command| {
+                    self.prepared
+                        .meets_activation_requirements(&self.actors[actor.index()], command)
+                })
     }
 
     /// Starts a resident in the requested independent slot. Failed admission has no side effects.
@@ -187,6 +208,14 @@ impl Battle {
         if !started {
             return Ok(false);
         }
+        if slot == SpellSlot::Secondary
+            && self
+                .prepared
+                .technique(actor, action)
+                .is_some_and(|row| row.capabilities.requires_overlimit)
+        {
+            self.end_overlimit(actor)?;
+        }
         cues.push(Cue::Casting {
             source: parent,
             actor,
@@ -218,7 +247,6 @@ impl Battle {
         if !self.actors[index].equipment.spell_revenge
             || reaction.spell_revenge_used
             || reaction.recoil.kind == crate::RecoilKind::Normal
-            || self.spell_active(actor, SpellSlot::Secondary)
         {
             return Ok(());
         }
@@ -233,8 +261,10 @@ impl Battle {
         let Some(command) = self.prepared.technique(actor, action) else {
             return Ok(());
         };
+        let action = command.action;
         if !command.capabilities.spell
             || command.capabilities.family != Some(crate::ArteFamily::Basic)
+            || !self.secondary_spell_ready(actor, action)
         {
             return Ok(());
         }

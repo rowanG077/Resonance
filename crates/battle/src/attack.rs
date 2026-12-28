@@ -2977,7 +2977,12 @@ mod tests {
         let caster = ActorId(0);
         let opponent = ActorId(1);
         let ally = ActorId(2);
-        for (aim, expected) in [(Ally, ally), (SelfTarget, caster), (Enemy, opponent)] {
+        for (target, aim, expected) in [
+            (opponent, Ally, ally),
+            (opponent, SelfTarget, caster),
+            (opponent, Enemy, opponent),
+            (ally, Enemy, opponent),
+        ] {
             let mut action = crate::tests::action(2);
             crate::tests::attack_mut(&mut action).events =
                 vec![(0, direct_release(crate::SpellSlot::Primary, aim))];
@@ -2996,13 +3001,13 @@ mod tests {
                 crate::ActionRequest {
                     actor: caster,
                     action: crate::ActionKey(0),
-                    target: opponent,
+                    target,
                 },
                 &mut Vec::new(),
             )?;
             let frame = battle.step(BattleInput::default())?;
             let spell = battle.volleys.values().next().expect("embedded spell");
-            assert_eq!(spell.release_target, expected);
+            assert_eq!(spell.target, expected);
             assert!(frame.cues.iter().any(|cue| matches!(
                 cue,
                 Cue::Effect(effect) if effect.appearance.member == 7 && effect.target == expected
