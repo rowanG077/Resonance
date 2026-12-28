@@ -67,6 +67,10 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     write(path, attack)?;
     let path = "battle/scenes/indignation-judgment-0297/scene.jsonc";
     let mut scene = read(path)?;
+    // The scene owns this gesture even though the enemy skipped its chant.
+    scene["spell_recipe"]["policy"] = serde_json::json!({
+        "kind": "caster_pose", "tick": 0, "gesture": {"clip": "hurt", "blend": 17}
+    });
     let cutin = &mut scene["spell_recipe"]["cutin"];
     // A visible portrait can leave the battle clock running.
     cutin.as_object_mut().unwrap().remove("hold_ticks");
@@ -181,6 +185,10 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
         });
         if frame.cues.iter().any(|cue| matches!(cue, Cue::Cutin { scene: ArteScene::Spell(id), .. } if *id == final_fury)) {
             assert!(warned, "missing enemy attack warning");
+            assert!(frame.model_requests.iter().any(|command| matches!(command,
+                resonance_battle::ModelRequest::Play { actor, motion, pose }
+                if *actor == request.actor && motion.clip == 3 && pose.blend == 17
+            )), "embedded spell lost its scene gesture");
             assert!(frame.cues.iter().any(|cue| matches!(cue, Cue::EffectNotice { text, duration: 120, .. } if text == title)));
             return Ok(());
         }

@@ -2259,7 +2259,7 @@ impl Assets {
                             choices: spell
                                 .choices
                                 .iter()
-                                .map(|arte| resources.enemy_spell(enemy, arte))
+                                .map(|arte| resources.enemy_spell(enemy, arte, None))
                                 .collect::<Result<_>>()?,
                         });
                     }

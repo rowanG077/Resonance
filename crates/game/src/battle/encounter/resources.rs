@@ -464,20 +464,34 @@ impl Resources<'_> {
     }
 
     /// The cached choreography can be shared by a party caster and several enemies.
-    /// Bind portraits and fixed character lines only on the caster's copy.
+    /// Bind scene gestures, portraits and fixed lines only on the caster's copy.
     pub(in crate::battle) fn cast_spell(
         &mut self,
         source: &battle::model::ModelSource,
         technique: u16,
         release: &action::Release,
+        motion: Option<(&ModelDefinition, &BTreeSet<u16>)>,
     ) -> Result<Arc<resonance_battle::PreparedSpell>> {
         use battle::stored_spells;
-        use resonance_content::battle_scene::{EnemyPortrait, SpellRecipe};
+        use resonance_content::battle_scene::{EnemyPortrait, PatternPolicy, SpellRecipe};
         let mut spell = self.spell(technique, release)?;
         let recipe = self
             .arte_scenes
             .get(&ArteScene::Spell(technique))
             .and_then(|scene| scene.choreography.spell_recipe.as_ref());
+        if let Some((model, empty)) = motion
+            && let Some(SpellRecipe::FixedPattern(pattern)) = recipe
+            && let PatternPolicy::CasterPose { gesture, .. } = &pattern.policy
+            && !empty.contains(&gesture.clip)
+            && let resonance_battle::SpellPolicy::CasterPose { pose, .. } =
+                &mut Arc::make_mut(&mut spell).policy
+        {
+            *pose = Some(
+                model
+                    .action_pose(*gesture)
+                    .context("caster gesture is not prepared")?,
+            );
+        }
         let Some(cutin) = recipe.and_then(SpellRecipe::cutin) else {
             return Ok(spell);
         };
@@ -548,10 +562,14 @@ impl Resources<'_> {
             _ => anyhow::bail!("expected a casting action for {action}"),
         };
         let core = self.arte_handle(key)?;
-        let spell = self.cast_spell(source, core, release)?;
-        let rule = self.catalogue.definition(key)?;
         let profile = self.voices.profile(source.clone())?;
         let body_motion = !profile.traits.body_motion_disabled;
+        let scene_motion = body_motion || matches!(source, ModelSource::Party(_));
+        let motion = model
+            .filter(|_| scene_motion)
+            .map(|model| (model, null_motions));
+        let spell = self.cast_spell(source, core, release, motion)?;
+        let rule = self.catalogue.definition(key)?;
         let mut cast = resonance_battle::CastingDefinition {
             aim: rule.capabilities.target,
             release_voice: None,
@@ -575,23 +593,9 @@ impl Resources<'_> {
             .arte_scenes
             .get(&ArteScene::Spell(core))
             .and_then(|scene| scene.choreography.spell_recipe.as_ref());
-        let scene_motion = body_motion || matches!(source, ModelSource::Party(_));
         if let Some(SpellRecipe::FixedPattern(pattern)) = recipe {
             cast.hide_primary_weapons =
                 pattern.hide_primary_weapons && cast.release.transition_ticks > 0;
-            if scene_motion
-                && let resonance_content::battle_scene::PatternPolicy::CasterPose {
-                    gesture, ..
-                } = &pattern.policy
-                && !null_motions.contains(&gesture.clip)
-                && let resonance_battle::SpellPolicy::CasterPose { pose, .. } =
-                    &mut Arc::make_mut(&mut cast.release).policy
-            {
-                *pose = Some(
-                    battle::model::action_pose(model, *gesture)
-                        .context("caster gesture is not prepared")?,
-                );
-            }
         }
         if let ModelSource::Party(owner) = source {
             if let Some(model) = model

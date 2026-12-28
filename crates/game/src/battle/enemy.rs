@@ -253,6 +253,10 @@ impl super::encounter::resources::Resources<'_> {
         &mut self,
         enemy: u8,
         key: &resonance_content::arte::document::Key,
+        motion: Option<(
+            &resonance_battle::ModelDefinition,
+            &std::collections::BTreeSet<u16>,
+        )>,
     ) -> Result<std::sync::Arc<resonance_battle::PreparedSpell>> {
         let action = &self.catalogue.entries().get(key)?.action;
         let selected = self
@@ -261,8 +265,12 @@ impl super::encounter::resources::Resources<'_> {
             .context("uncaptured enemy spell action")?;
         match &selected.execution {
             resonance_content::action::Execution::Cast { release } => {
-                let mut spell =
-                    self.cast_spell(&ModelSource::Enemy(enemy), self.arte_handle(key)?, release)?;
+                let mut spell = self.cast_spell(
+                    &ModelSource::Enemy(enemy),
+                    self.arte_handle(key)?,
+                    release,
+                    motion,
+                )?;
                 // Embedded releases have no independent casting action for the HUD
                 // to name. Bind the localized title on the same timed reveal.
                 if spell.cutin.is_some()
@@ -567,7 +575,10 @@ impl super::encounter::resources::Resources<'_> {
                     origin: resonance_battle::AttackOrigin::ActorAim,
                 },
                 EnemyEvent::ReleaseSpell { technique, slot } => {
-                    let definition = self.enemy_spell(enemy, technique)?;
+                    let motion = model
+                        .filter(|_| body_motion)
+                        .map(|model| (model, &source.null_motions));
+                    let definition = self.enemy_spell(enemy, technique, motion)?;
                     let rule = self.catalogue.definition(technique)?;
                     let tint = self
                         .tints
