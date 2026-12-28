@@ -33,6 +33,30 @@ fn timeline_feedback_must_start_by_the_last_update() -> Result<()> {
 }
 
 #[test]
+fn local_pose_sequence_checks_explicit_starts() -> Result<()> {
+    use crate::resources::Resource;
+    for at in [10, 11] {
+        let action: super::Definition = serde_json::from_value(json!({
+            "motions":{"strike":{"file":"battle/artes/test/strike.glb"}},
+            "execution":{"kind":"martial","duration":10,"recovery":3,"events":[],
+                "pose_sequence":[{"start":{"at":at},"pose":{"clip":"strike"}}]}
+        }))?;
+        if at == 10 {
+            action.validate()?;
+        } else {
+            assert!(
+                action
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("pose_sequence[0]")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn rejected_events_identify_the_action_and_index_at_load() {
     let fixture = Fixture::new();
     let projectile = json!({"projectile":{"member":1}});

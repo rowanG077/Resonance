@@ -406,7 +406,7 @@ impl Context<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         append_poses(
-            poses,
+            &poses,
             &mut timeline,
             |clip| {
                 self.model?

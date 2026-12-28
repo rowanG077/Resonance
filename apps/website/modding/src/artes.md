@@ -208,6 +208,8 @@ times yourself. Launch times are always elapsed. List them in tick
 order so an opening shot or capture runs before its follow-up.
 
 Start each explicit event by the track's final tick after timing conversion.
+That includes poses scheduled with `at`. A pose using `after_previous`
+can fall beyond that tick when a clip runs long.
 Shared launches, shockwaves and presentation cues must fit both outcomes
 of a steal. Contacts that start in time can finish after that tick.
 

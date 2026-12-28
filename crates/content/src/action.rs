@@ -481,7 +481,14 @@ impl Resource for Definition {
                         event.validate_for(&self.execution)
                     },
                 )?;
-                for step in &action.pose_sequence {
+                for (index, step) in action.pose_sequence.iter().enumerate() {
+                    if let crate::battle_martial::PoseStart::At(at) = step.start {
+                        ensure!(
+                            at <= action.duration,
+                            "execution.pose_sequence[{index}] starts at tick {at} after the final tick {}",
+                            action.duration
+                        );
+                    }
                     pose(&step.pose)?;
                 }
             }

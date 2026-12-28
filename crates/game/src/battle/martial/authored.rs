@@ -17,7 +17,7 @@ type TimedEvent<H, E, S, V, P, F> = (u16, Event<H, E, S, V, P, F>);
 
 /// Flatten completion-relative poses once the character's motion lengths are known.
 pub(crate) fn append_poses<H, E, S, V, P, F>(
-    sequence: Vec<PoseStep>,
+    sequence: &[PoseStep],
     events: &mut Vec<TimedEvent<H, E, S, V, P, F>>,
     motion_duration: impl Fn(u16) -> Option<f32>,
     blend_timing: bool,
@@ -110,7 +110,7 @@ fn resolve_timing(
     let explicit = attack.events.len();
     let blend_timing = std::mem::take(&mut attack.blend_timing);
     let holds = append_poses(
-        std::mem::take(&mut attack.pose_sequence),
+        &attack.pose_sequence,
         &mut attack.events,
         motion_duration,
         blend_timing,
@@ -147,6 +147,11 @@ fn resolve_timing(
     };
     for (index, (at, _)) in attack.events[..explicit].iter().enumerate() {
         check("events", index, *at)?;
+    }
+    for (index, step) in attack.pose_sequence.drain(..).enumerate() {
+        if matches!(step.start, PoseStart::At(_)) {
+            check("pose_sequence", index, attack.events[explicit + index].0)?;
+        }
     }
     for (index, (at, _)) in attack.presentation.iter().flatten().enumerate() {
         check("presentation", index, *at)?;
@@ -608,9 +613,29 @@ mod tests {
                     pose,
                 },
             ];
-            append_poses(poses, &mut events, |_| Some(2.), false)?;
+            append_poses(&poses, &mut events, |_| Some(2.), false)?;
             assert_eq!(events.last().unwrap().0, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_clip_relative_poses_can_start_after_the_resolved_end() -> Result<()> {
+        let mut track: Attack = serde_json::from_value(serde_json::json!({
+            "duration":10,"recovery":2,"blend_timing":true,"events":[],
+            "pose_sequence":[
+                {"start":{"at":0}, "pose":{"clip":"slot-34","blend":4}},
+                {"start":{"at":10}, "pose":{"clip":"idle"}}
+            ]
+        }))?;
+        let error = resolve_timing(&mut track.clone(), None, |_| None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pose_sequence[1] starts at tick 14 after the final tick 13"
+        );
+        track.pose_sequence[1].start = PoseStart::AfterPrevious;
+        resolve_timing(&mut track, None, |_| Some(24.))?;
+        assert!(track.events[1].0 > track.duration);
         Ok(())
     }
 
