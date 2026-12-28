@@ -750,6 +750,50 @@ fn event_sole_contacts_raise_the_drawn_body_and_weapon_even_when_held() -> Resul
     Ok(())
 }
 
+fn hosted_link(actor: u8, host: u8, resource: ResourceId) -> crate::HostedParticipant {
+    crate::HostedParticipant {
+        actor: ActorId(actor),
+        host: ActorId(host),
+        anchor: MeleeAnchor {
+            resource,
+            bone: 1,
+            group: None,
+        },
+        release: resonance_content::battle_profile::HostedBody {
+            release_on_hurt: true,
+            release_below_half_health: false,
+            release_on_defeat: false,
+            launch_on_release: false,
+        },
+        released_hurt: [None; 2],
+    }
+}
+
+#[test]
+fn nested_bodies_inherit_sole_lift_with_reversed_links() -> Result<()> {
+    let mut root = definition();
+    Arc::make_mut(&mut root).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
+    let middle = definition();
+    let links = vec![
+        hosted_link(2, 1, middle.resource),
+        hosted_link(1, 0, root.resource),
+    ];
+    let actors = vec![actor(), actor(), actor()];
+    let models = models(&actors, [Some(root), Some(middle), Some(definition())])?;
+    let mut battle = prepare_actors(actors, 1)
+        .with_hosted_participants(links)?
+        .finish()?;
+    battle.set_models(models);
+    let mut frame = battle.snapshot();
+    battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+    assert_eq!(frame.models.len(), 3);
+    for pair in frame.models.windows(2) {
+        assert_eq!(pair[1].sole_lift, 5.);
+        assert_eq!(pair[1].world, WeaponAttachment::Bone(1).world(&pair[0]));
+    }
+    Ok(())
+}
+
 #[test]
 fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
     for lift in [0., 5.] {
@@ -759,22 +803,7 @@ fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
         }
         let mut child = crate::tests::model_definition(8, [(0, 10.)]);
         child.sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
-        let link = crate::HostedParticipant {
-            actor: ActorId(1),
-            host: ActorId(0),
-            anchor: MeleeAnchor {
-                resource: host.resource,
-                bone: 1,
-                group: None,
-            },
-            release: resonance_content::battle_profile::HostedBody {
-                release_on_hurt: true,
-                release_below_half_health: false,
-                release_on_defeat: false,
-                launch_on_release: false,
-            },
-            released_hurt: [None; 2],
-        };
+        let link = hosted_link(1, 0, host.resource);
         let mut actors = vec![actor(), actor()];
         let mut models = models(&actors, [Some(host), Some(Arc::new(child))])?;
         models.begin_draw_movement(&actors, 0);

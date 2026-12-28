@@ -859,14 +859,9 @@ impl crate::Battle {
         } else {
             None
         };
+        let hosted = &self.prepared.hosted_participants;
         if let Some(models) = &mut self.models {
-            models.advance_with_release(
-                frame,
-                clock,
-                settle,
-                release_actor,
-                &self.prepared.hosted_participants,
-            )?;
+            models.advance_with_release(frame, clock, settle, release_actor, hosted)?;
         }
         for model in &mut frame.models {
             model.visible &= !self.capture_hidden(model.actor);
@@ -883,14 +878,18 @@ impl crate::Battle {
                 }
             }
         }
-        // Capture can make a host follow a lift even without sole points of its own.
-        for child in &self.prepared.hosted_participants {
-            let grounded = frame.models.iter().any(|m| {
+        // Actors are ordered host first, even when the attachment list is not.
+        // A host can inherit a lift from a captor or another host.
+        for index in 0..frame.models.len() {
+            let (earlier, rest) = frame.models.split_at_mut(index);
+            let body = &mut rest[0];
+            let Some(child) = hosted.iter().find(|child| child.actor == body.actor) else {
+                continue;
+            };
+            let grounded = earlier.iter().any(|m| {
                 m.actor == child.host && (m.sole_points.is_some() || m.grounded_host.is_some())
             });
-            if let Some(body) = frame.models.iter_mut().find(|m| m.actor == child.actor)
-                && (grounded || body.sole_points.is_some())
-            {
+            if grounded || body.sole_points.is_some() {
                 body.grounded_host = Some(GroundedHost::Joint(child.host, child.anchor.bone));
                 body.sole_points = None;
             }
