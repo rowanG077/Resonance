@@ -135,7 +135,12 @@ fn resolve_timing(
         // Explicit success events include the attempt tick. Sequence poses there
         // have already run on the original track, before the attempt.
         let poses = attack.events.split_off(explicit);
-        attack.events.retain(|(at, _)| *at >= attempt);
+        for (index, (at, _)) in attack.events.iter().enumerate() {
+            ensure!(
+                *at >= attempt,
+                "steal.success_events[{index}] at tick {at} precedes the attempt at tick {attempt}"
+            );
+        }
         attack
             .events
             .extend(poses.into_iter().filter(|(at, _)| *at > attempt));
@@ -467,6 +472,26 @@ mod tests {
                 (64, Event::Pose(ActionPose { clip: 55, .. })),
                 (74, Event::Pose(ActionPose { clip: 54, .. })),
             ]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn success_events_must_reach_the_attempt_after_blend_holds() -> Result<()> {
+        let mut track: Attack = serde_json::from_value(serde_json::json!({
+            "duration":136, "recovery":8, "blend_timing":true,
+            "events":[[60, {"reaction_armor":60}]],
+            "pose_sequence":[{"start":{"at":0}, "pose":{"clip":"slot-53", "blend":4}}]
+        }))?;
+        let error = resolve_timing(&mut track.clone(), Some(65), |_| None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "steal.success_events[0] at tick 64 precedes the attempt at tick 65"
+        );
+        resolve_timing(&mut track, Some(64), |_| None)?;
+        assert!(matches!(
+            track.events.as_slice(),
+            [(64, Event::ReactionArmor(60))]
         ));
         Ok(())
     }

@@ -226,7 +226,8 @@ requires Over Limit, the player must trigger it manually.
 - On a steal, `track.steal.luck_divisor` controls how much luck improves
   the item roll. Edit `success_events` to change when protection starts
   and how long it lasts. Events on the attempt tick run before the roll.
-  Success events on that tick then run immediately. Shared callbacks
+  Success events on that tick then run immediately. After blend timing
+  is applied, each success event must fall on or after `attempt_at`. Shared callbacks
   such as shockwaves play only once. Remove `steal.bonus` to skip bonus projectiles,
   or change `bonus.odds` to adjust the use threshold, chance and count.
   A bonus scheduled after the attempt can fire on either outcome.
