@@ -280,14 +280,10 @@ impl Trails {
             }
         }
         let camera = frame.camera.context("battle rope has no camera")?;
-        let fov = frame
-            .camera_fov_degrees
-            .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES)
-            .to_radians();
-        let eye = Vec3::from_array(camera.eye);
-        let rotation = Transform::from_translation(eye)
-            .looking_at(Vec3::from_array(camera.focus), Vec3::Y)
-            .rotation;
+        let fov = frame.vertical_fov_degrees().to_radians();
+        let transform = crate::battle::camera_transform(camera);
+        let eye = transform.translation;
+        let rotation = transform.rotation;
         let mut rope_slot = 0;
         for weapon in &frame.weapons {
             if !weapon.visible
@@ -1003,55 +999,6 @@ mod tests {
     }
 
     #[test]
-    fn smooth_blade_glow_uses_live_variants_unless_fixed() -> Result<()> {
-        let mut frame = crate::test_support::prepare_battle([crate::test_support::actor(
-            Side::Party,
-            100,
-            20,
-        )])?
-        .finish()?
-        .snapshot();
-        let actor = ActorId::from_index(0)?;
-        let blue: [f32; 3] = [0.10, 0.42, 1.0];
-        for fixed in [false, true] {
-            let mut material = serde_json::json!({"smooth": true, "color": blue});
-            if fixed {
-                material["fixed_variant"] = true.into();
-            }
-            let ribbon = Ribbon {
-                bones: vec![0, 1],
-                material: serde_json::from_value(material)?,
-                textures: vec![None],
-                draws: vec![],
-            };
-            let mut trail = Trail {
-                samples: [Vec3::ZERO, Vec3::X, 2. * Vec3::X]
-                    .map(|p| vec![p, p + Vec3::Y])
-                    .into(),
-                ..Default::default()
-            };
-            for (highlight, enchantment, tint) in [
-                (false, None, blue),
-                (true, None, [1.; 3]),
-                (false, Some(resonance_battle::Element::Fire), [0.75; 3]),
-            ] {
-                if highlight {
-                    frame.highlighted_weapon_trails.insert(actor);
-                } else {
-                    frame.highlighted_weapon_trails.remove(actor);
-                }
-                frame.actors[actor.index()].elements.enchantment = enchantment;
-                trail.variant = ribbon.variant(&frame, actor);
-                let mesh = trail.vertices(&ribbon, [1; 2], None, 0., None)?;
-                // The first visible band carries the tint before the white glint.
-                let band = mesh.packed().find(|v| v.color[3] > 0.).unwrap();
-                assert_eq!(band.color[..3], if fixed { blue } else { tint });
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn weapon_ribbons_follow_equipment_hold_fade_and_omit_bad_art() -> Result<()> {
         let mut frame = crate::test_support::prepare_battle([crate::test_support::actor(
             Side::Party,
@@ -1203,6 +1150,11 @@ mod tests {
         trails.advance(&frame, true)?;
         assert_eq!(trails.history[&key].variant, 4);
         assert_eq!(vertices(&trails)?[0].color[..3], [0.75; 3]);
+        // A fixed material keeps its authored color under both highlight and enchantment.
+        let blade = trails.ribbons.get_mut(&ResourceId(7)).unwrap();
+        blade.material.fixed_variant = true;
+        assert_eq!(blade.variant(&frame, actor), 0);
+        blade.material.fixed_variant = false;
         frame.actors[actor.index()].elements.enchantment = None;
         frame.highlighted_weapon_trails.remove(actor);
         trails.advance(&frame, true)?;

@@ -1,5 +1,6 @@
 //! Prepared attacks run resolved events on the actor's gameplay clock.
 use crate::WeaponSlot;
+use crate::action::Sequence;
 use crate::{
     ActionExecution, ActionId, Battle, Cue, MeleeDefinition, MotionBinding, Sound, VoicePriority,
     WeaponFlightDefinition,
@@ -65,7 +66,7 @@ impl AttackEvent {
         }
     }
 
-    fn has_pending_contact(&self, battle: &Battle, sequence: &crate::action::Sequence) -> bool {
+    fn has_pending_contact(&self, battle: &Battle, sequence: &Sequence) -> bool {
         match self {
             // ContinueContact shares the active window's struck list.
             Self::Contact { .. } | Self::Throw(_) => true,
@@ -111,22 +112,13 @@ impl AttackEvent {
     fn run_timed(
         &self,
         battle: &mut Battle,
-        sequence: &mut crate::action::Sequence,
+        sequence: &mut Sequence,
         action: ActionId,
         cues: &mut Vec<Cue>,
     ) {
         let actor = sequence.actor;
         match *self {
-            Self::CameraShot(ref shot) => {
-                if let Some(camera) = &battle.camera {
-                    sequence.camera_shot = Some(crate::camera::AttackShot::new(
-                        shot,
-                        sequence.age,
-                        &battle.actors[actor.index()],
-                        camera.pose.yaw,
-                    ));
-                }
-            }
+            Self::CameraShot(ref shot) => sequence.start_camera_shot(battle, shot),
             Self::Sound {
                 sound: Some(sound),
                 priority,
@@ -950,7 +942,7 @@ pub(crate) enum AttackRun {
 }
 
 impl Battle {
-    fn action_uses(&self, sequence: &crate::action::Sequence) -> u16 {
+    fn action_uses(&self, sequence: &Sequence) -> u16 {
         self.technique_catalogue_for_action(sequence.actor, sequence.action)
             .and_then(|catalogue| self.technique_uses(sequence.actor, catalogue))
             .unwrap_or(0)
@@ -1033,7 +1025,7 @@ impl Battle {
 
 fn advance_contact(
     id: ActionId,
-    sequence: &mut crate::action::Sequence,
+    sequence: &mut Sequence,
     contacts: &mut crate::contact::Contacts,
     cues: &mut Vec<Cue>,
     waiting: bool,
@@ -1109,11 +1101,7 @@ impl Traversal {
 
 impl Battle {
     /// Resolve the entry once before sampling the first combo input.
-    pub(crate) fn choose_attack_entry(
-        &mut self,
-        id: ActionId,
-        sequence: &mut crate::action::Sequence,
-    ) {
+    pub(crate) fn choose_attack_entry(&mut self, id: ActionId, sequence: &mut Sequence) {
         let ActionExecution::Attack(attack) = &sequence.definition.execution else {
             unreachable!("attack entry needs a prepared attack")
         };
@@ -1141,7 +1129,7 @@ impl Battle {
 pub(crate) fn step(
     battle: &mut Battle,
     id: ActionId,
-    sequence: &mut crate::action::Sequence,
+    sequence: &mut Sequence,
     run: AttackRun,
     contacts: &mut crate::contact::Contacts,
     items: &mut dyn crate::item::Provider,
@@ -1171,36 +1159,37 @@ pub(crate) fn step(
     // The impact and pose wait for ground. The commands after the terminal
     // landing use the original action age, even on an early touchdown.
     let age = sequence.age;
-    let step_landing_tail = |battle: &mut Battle, cues: &mut Vec<Cue>, sequence: &mut crate::action::Sequence, recovering: bool| {
-        let (terminal, pose) =
-            attack
-                .events
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(i, (_, event))| match event {
-                    AttackEvent::Land {
-                        settle: Some(_),
-                        recovery_pose,
-                        ..
-                    } => Some((i, *recovery_pose)),
-                    _ => None,
-                })?;
-        for (at, event) in &attack.events[terminal + 1..] {
-            let at = u32::from(*at);
-            // Recovery discards the remaining timeline. Remove pending armor
-            // without playing later sounds or portraits early.
-            let due = match event {
-                AttackEvent::PassThrough { .. } => age >= at,
-                AttackEvent::ReactionArmor(0) if recovering => age <= at,
-                _ => age == at,
-            };
-            if due {
-                event.run_timed(battle, sequence, id, cues);
+    let step_landing_tail =
+        |battle: &mut Battle, cues: &mut Vec<Cue>, sequence: &mut Sequence, recovering: bool| {
+            let (terminal, pose) =
+                attack
+                    .events
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, (_, event))| match event {
+                        AttackEvent::Land {
+                            settle: Some(_),
+                            recovery_pose,
+                            ..
+                        } => Some((i, *recovery_pose)),
+                        _ => None,
+                    })?;
+            for (at, event) in &attack.events[terminal + 1..] {
+                let at = u32::from(*at);
+                // Recovery discards the remaining timeline. Remove pending armor
+                // without playing later feedback early.
+                let due = match event {
+                    AttackEvent::PassThrough { .. } => age >= at,
+                    AttackEvent::ReactionArmor(0) if recovering => age <= at,
+                    _ => age == at,
+                };
+                if due {
+                    event.run_timed(battle, sequence, id, cues);
+                }
             }
-        }
-        pose
-    };
+            pose
+        };
     let (mut next_event, mut delay) = match run {
         AttackRun::Starting | AttackRun::WaitingToStart => {
             let movement = &mut battle.actors[index].movement;
@@ -4100,19 +4089,6 @@ mod tests {
 
     #[test]
     fn terminal_landing_keeps_action_age_and_settles_before_recovery() {
-        use resonance_content::battle_normal::{CameraKey, CameraShot};
-        let shot = CameraShot {
-            vertical_fov_degrees: 30.,
-            keys: [0, 2]
-                .map(|tick| CameraKey {
-                    tick,
-                    focus_offset: [0.; 3],
-                    distance: 500.,
-                    yaw: 0.,
-                    pitch: 0.,
-                })
-                .into(),
-        };
         let landing_effect = crate::EffectAppearance {
             resource: ResourceId(7),
             member: 3,
@@ -4144,7 +4120,7 @@ mod tests {
                         },
                     ),
                     (5, AttackEvent::sound(Some(Sound::Cue(1)))),
-                    (5, AttackEvent::CameraShot(Arc::new(shot))),
+                    (5, crate::tests::camera_shot(2, 30.)),
                     (
                         5,
                         AttackEvent::Cutin {

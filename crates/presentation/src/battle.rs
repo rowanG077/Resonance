@@ -37,9 +37,47 @@ use std::{
 };
 pub(crate) use transition::State as Shatter;
 
-// Positioned effects and voices use the same final frame camera as the world.
-fn audio_camera(frame: &BattleFrame) -> Result<resonance_battle::CameraPose> {
-    frame.camera.context("battle audio frame has no camera")
+pub(crate) fn camera_transform(camera: resonance_battle::CameraPose) -> Transform {
+    Transform::from_translation(camera.eye.into()).looking_at(camera.focus.into(), Vec3::Y)
+}
+
+/// Projection shared by battle HUD elements and positioned audio, in 640 × 480 pixels.
+#[derive(Debug)]
+pub(crate) struct ScreenProjection {
+    view_from_world: bevy::math::Affine3A,
+    focal_length: f32,
+}
+
+impl ScreenProjection {
+    pub fn new(frame: &BattleFrame) -> Option<Self> {
+        let transform = camera_transform(frame.camera?);
+        let fov = frame.vertical_fov_degrees();
+        Some(Self {
+            view_from_world: transform.compute_affine().inverse(),
+            focal_length: 240. / (fov.to_radians() / 2.).tan(),
+        })
+    }
+
+    pub fn point_and_scale(&self, anchor: [f32; 3]) -> Option<([f32; 2], f32)> {
+        let view = self.view_from_world.transform_point3(anchor.into());
+        if view.z >= 0. {
+            return None;
+        }
+        let scale = self.focal_length / -view.z;
+        let point = [320. + view.x * scale, 240. - view.y * scale];
+        point
+            .into_iter()
+            .all(f32::is_finite)
+            .then_some((point, scale))
+    }
+
+    pub fn point(&self, anchor: [f32; 3]) -> Option<[f32; 2]> {
+        self.point_and_scale(anchor).map(|(point, _)| point)
+    }
+}
+
+fn audio_camera(frame: &BattleFrame) -> Result<ScreenProjection> {
+    ScreenProjection::new(frame).context("battle audio frame has no camera")
 }
 
 /// Field-owned inputs captured together before the preparation worker starts.
@@ -1441,11 +1479,7 @@ fn advance(
         playback.update_scene_mix(scene.core.scene_owners())?;
         playback.dispatch(&frame.cues, |point| {
             // None selects the general effects volume. Keep off-camera battle sounds centered.
-            Some(
-                camera
-                    .project_point(point, frame.camera_fov_degrees)
-                    .map_or(320., |[x, _]| x),
-            )
+            Some(camera.point(point).map_or(320., |[x, _]| x))
         })?;
         scene
             .hud
@@ -2453,7 +2487,7 @@ pub(crate) mod tests {
 
     #[test]
     fn positioned_audio_uses_the_final_frame_camera() -> Result<()> {
-        use resonance_battle::{CameraPose, project_screen_x};
+        use resonance_battle::CameraPose;
 
         let world = CameraPose {
             eye: [0., 300., 1000.],
@@ -2474,11 +2508,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let point = [262.11926, 0., 32.63396];
-        let before = project_screen_x(audio_camera(&frame)?, point);
+        let before = audio_camera(&frame)?.point(point).unwrap()[0];
         assert!(before > 320.);
         frame.camera = Some(results);
-        assert_eq!(audio_camera(&frame)?, results);
-        assert!(project_screen_x(audio_camera(&frame)?, point) < 320.);
+        assert!(audio_camera(&frame)?.point(point).unwrap()[0] < 320.);
         frame.camera = None;
         assert_eq!(
             audio_camera(&frame).unwrap_err().to_string(),

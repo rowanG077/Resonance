@@ -1,9 +1,9 @@
 mod attack;
 mod result;
-pub(crate) use attack::AttackShot;
 mod spell;
 use crate::{ActionId, Actor, ActorId, Control, SpellCamera, distance};
 use anyhow::{Result, ensure};
+pub(crate) use attack::AttackShot;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraPose {
@@ -96,7 +96,7 @@ pub(crate) struct Camera {
     displayed_distance: Option<ActionId>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SceneFraming {
     Ordinary,
     Action(ActionId),
@@ -105,11 +105,7 @@ enum SceneFraming {
 
 impl SceneFraming {
     fn allows(self, action: ActionId) -> bool {
-        match self {
-            Self::Ordinary => true,
-            Self::Action(owner) => owner == action,
-            Self::Exclusive => false,
-        }
+        self == Self::Ordinary || self == Self::Action(action)
     }
 }
 
@@ -211,6 +207,12 @@ impl crate::Battle {
 }
 
 impl CameraPose {
+    /// A vertical or degenerate view has no horizontal axis for projection.
+    pub fn is_projectable(self) -> bool {
+        let [x, _, z] = distance::normalize(sub(self.eye, self.focus));
+        x * x + z * z > 0.
+    }
+
     /// Rebuild all Cartesian coordinates from one current spherical pose.
     fn place_eye(&mut self) {
         let (pitch_sin, pitch_cos) = self.pitch.to_radians().sin_cos();

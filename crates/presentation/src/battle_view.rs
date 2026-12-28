@@ -975,8 +975,7 @@ impl View {
         let camera = frame
             .camera
             .context("battle frame has no prepared camera")?;
-        let camera_pose = Transform::from_translation(Vec3::from_array(camera.eye))
-            .looking_at(Vec3::from_array(camera.focus), Vec3::Y);
+        let camera_pose = crate::battle::camera_transform(camera);
         let camera_entity = self.camera.context("missing battle camera")?;
         crate::field_dissolve::battle(
             commands,
@@ -988,9 +987,7 @@ impl View {
         );
         *camera_transforms.get_mut(camera_entity)? = camera_pose;
         *globals.get_mut(camera_entity)? = camera_pose.into();
-        let lens = frame
-            .camera_fov_degrees
-            .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES);
+        let lens = frame.vertical_fov_degrees();
         ensure!(
             lens.is_finite() && lens > 0. && lens < 180.,
             "invalid battle lens"

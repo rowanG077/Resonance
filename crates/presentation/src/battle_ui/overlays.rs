@@ -1,6 +1,6 @@
 //! Actor labels and screen feedback owned by presentation.
 use super::{Art, Batch, BattleFrame, BitmapFont, text};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bevy::math::Vec2;
 use resonance_battle::{ActorId, conditions::ConditionLabel};
 use resonance_content::battle_ui::Captions;
@@ -15,26 +15,18 @@ pub(super) fn project_anchor(
     (committed, rendered): (&BattleFrame, &BattleFrame),
     next: Option<(&BattleFrame, f32)>,
     origin: impl Fn(&BattleFrame) -> Option<[f32; 3]>,
-) -> Result<Option<[f32; 2]>> {
-    let camera = committed.camera.context("battle label has no camera")?;
+) -> Option<[f32; 2]> {
+    // Label positions use the scene's 448 rows before display expansion.
     let project = |frame: &BattleFrame, point| {
-        let (pose, lens) = frame
-            .camera
-            .map(|pose| (pose, frame.camera_fov_degrees))
-            .unwrap_or((camera, committed.camera_fov_degrees));
-        pose.project_point(point, lens).map(Vec2::from)
+        let [x, y] = crate::battle::ScreenProjection::new(frame)?.point(point)?;
+        Some(Vec2::new(x, y * 448. / 480.))
     };
-    let position = origin(committed).context("battle label has no position")?;
-    let Some(shown) = project(rendered, origin(rendered).unwrap_or(position)) else {
-        return Ok(None);
-    };
+    let position = origin(committed)?;
+    let shown = project(rendered, origin(rendered).unwrap_or(position))?;
     let Some((next, fraction)) = next else {
-        return Ok(Some(shown.trunc().to_array()));
+        return Some(shown.trunc().to_array());
     };
-    let target_frame = if next
-        .camera
-        .is_some_and(|c| crate::battle::continuous_camera(camera, c))
-    {
+    let target_frame = if crate::battle::continuous_camera(committed, next).is_some() {
         next
     } else {
         committed
@@ -45,9 +37,7 @@ pub(super) fn project_anchor(
     // At an eye-plane crossing only the rendered point decides visibility.
     let from = project(committed, position).unwrap_or(shown);
     let to = project(target_frame, target).unwrap_or(shown);
-    Ok(Some(
-        super::super::pixel_aligned_position(from, to, shown, fraction).to_array(),
-    ))
+    Some(super::super::pixel_aligned_position(from, to, shown, fraction).to_array())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -415,7 +405,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn labels_follow_the_displayed_lens_and_hold_it_across_camera_cuts() -> Result<()> {
+    fn labels_follow_the_displayed_lens_and_hold_it_across_camera_cuts() {
         use super::super::fixtures;
         let mut frame = fixtures::frame(fixtures::actor(Default::default()));
         let camera = frame.camera.as_mut().unwrap();
@@ -423,10 +413,10 @@ mod tests {
         camera.focus = [0.; 3];
         frame.camera_fov_degrees = Some(90.);
         let origin = |_: &BattleFrame| Some([51., 50., 0.]);
-        let fixed = project_anchor((&frame, &frame), None, origin)?;
+        let fixed = project_anchor((&frame, &frame), None, origin);
         assert_eq!(fixed, Some([344., 201.]));
         for z in [500., 600.] {
-            let hidden = project_anchor((&frame, &frame), None, |_| Some([0., 0., z]))?;
+            let hidden = project_anchor((&frame, &frame), None, |_| Some([0., 0., z]));
             assert_eq!(hidden, None);
         }
 
@@ -434,15 +424,14 @@ mod tests {
         next.camera_fov_degrees = Some(60.);
         let mut shown = frame.clone();
         shown.camera_fov_degrees = Some(75.);
-        let middle = project_anchor((&frame, &shown), Some((&next, 0.5)), origin)?;
+        let middle = project_anchor((&frame, &shown), Some((&next, 0.5)), origin);
         assert!((middle.unwrap()[0] - 351.463).abs() < 0.001);
-        let end = project_anchor((&frame, &next), Some((&next, 1.)), origin)?;
+        let end = project_anchor((&frame, &next), Some((&next, 1.)), origin);
         assert_eq!(end, Some([362., 185.]));
 
         next.camera.as_mut().unwrap().eye[2] += 300.;
-        let cut = project_anchor((&frame, &frame), Some((&next, 1.)), origin)?;
+        let cut = project_anchor((&frame, &frame), Some((&next, 1.)), origin);
         assert_eq!(cut, fixed);
-        Ok(())
     }
 
     #[test]
@@ -539,12 +528,12 @@ mod tests {
         let pixel = 500. * (resonance_battle::VERTICAL_FOV_DEGREES.to_radians() / 2.).tan() / 240.;
         frame.actors[0].position = [0.25 * pixel, 0., 0.];
         let origin = |frame: &BattleFrame| Some(frame.actors[0].condition_label_origin());
-        let fixed = project_anchor((&frame, &frame), None, origin)?.unwrap();
+        let fixed = project_anchor((&frame, &frame), None, origin).unwrap();
         let mut next = frame.clone();
         next.actors[0].position[0] += pixel;
         let mut shown = frame.clone();
         shown.actors[0].position[0] += pixel / 2.;
-        let midpoint = project_anchor((&frame, &shown), Some((&next, 0.5)), origin)?.unwrap();
+        let midpoint = project_anchor((&frame, &shown), Some((&next, 0.5)), origin).unwrap();
         assert_eq!((fixed[0], midpoint[0]), (320., 320.5));
         let mut warning = TpWarning::new();
         let mut batch = Batch::default();

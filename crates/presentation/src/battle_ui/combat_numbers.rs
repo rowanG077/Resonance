@@ -287,21 +287,15 @@ impl super::Artwork {
     ) -> Result<()> {
         let mut floating = Batch::default();
         let mut recovered = Batch::default();
+        let projection = crate::battle::ScreenProjection::new(frame);
         for (actor, numbers) in frame.actors.iter().zip(&self.numbers.actors) {
             for hit in &numbers.floating {
-                let camera = frame
-                    .camera
+                let camera = projection
+                    .as_ref()
                     .context("floating number requires battle camera")?;
-                let Some([x, scene_y]) = camera.project_point(hit.origin, frame.camera_fov_degrees)
-                else {
+                let Some(projected) = camera.point(hit.origin) else {
                     continue;
                 };
-                // Floating feedback shares the scene's expanded display, like target markers.
-                let projected = [
-                    x,
-                    scene_y * resonance_content::HEIGHT as f32
-                        / resonance_content::SCENE_HEIGHT as f32,
-                ];
                 draw_floating(
                     &mut floating,
                     &self.art,

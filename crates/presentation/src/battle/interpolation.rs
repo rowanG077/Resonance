@@ -21,30 +21,14 @@ pub(crate) fn nearby(a: [f32; 3], b: [f32; 3]) -> bool {
     Vec3::from_array(a).distance_squared(Vec3::from_array(b)) <= 128. * 128.
 }
 pub(crate) fn continuous_camera(
-    a: resonance_battle::CameraPose,
-    b: resonance_battle::CameraPose,
-) -> bool {
+    from: &BattleFrame,
+    to: &BattleFrame,
+) -> Option<(resonance_battle::CameraPose, resonance_battle::CameraPose)> {
+    let (a, b) = (from.camera?, to.camera?);
     // World-space rounding can hide a reversal that passes directly over the focus.
     let yaw_delta = (b.yaw - a.yaw).rem_euclid(360.);
-    nearby(a.eye, b.eye) && nearby(a.focus, b.focus) && (yaw_delta - 180.).abs() > 0.0001
-}
-fn sample_camera(
-    a: resonance_battle::CameraPose,
-    b: resonance_battle::CameraPose,
-    t: f32,
-) -> Option<resonance_battle::CameraPose> {
-    let eye = vector(a.eye, b.eye, t);
-    let focus = vector(a.focus, b.focus, t);
-    // Rounding can put the sampled eye directly over the focus even on a passing sweep.
-    let view = (Vec3::from(eye) - Vec3::from(focus)).try_normalize()?;
-    view.cross(Vec3::Y).try_normalize()?;
-    Some(resonance_battle::CameraPose {
-        eye,
-        focus,
-        pitch: angle(a.pitch, b.pitch, t),
-        yaw: angle(a.yaw, b.yaw, t),
-        radius: scalar(a.radius, b.radius, t),
-    })
+    (nearby(a.eye, b.eye) && nearby(a.focus, b.focus) && (yaw_delta - 180.).abs() > 0.0001)
+        .then_some((a, b))
 }
 struct Skeleton {
     world: MatrixEndpoint,
@@ -179,22 +163,25 @@ impl Cache {
                 }
             }
         }
-        if let (Some(a), Some(b)) = (from.camera, to.frame.camera)
-            && continuous_camera(a, b)
-            && let Some(camera) = sample_camera(a, b, t)
-        {
-            self.frame.camera = Some(camera);
-            self.frame.camera_fov_degrees = Some(scalar(
-                from.camera_fov_degrees
-                    .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES),
-                to.frame
-                    .camera_fov_degrees
-                    .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES),
-                t,
-            ));
-        } else {
-            self.frame.camera = from.camera;
-            self.frame.camera_fov_degrees = from.camera_fov_degrees;
+        // A cut or a rounded midpoint directly above the focus holds both pose and lens.
+        self.frame.camera = from.camera;
+        self.frame.camera_fov_degrees = from.camera_fov_degrees;
+        if let Some((a, b)) = continuous_camera(from, &to.frame) {
+            let camera = resonance_battle::CameraPose {
+                eye: vector(a.eye, b.eye, t),
+                focus: vector(a.focus, b.focus, t),
+                pitch: angle(a.pitch, b.pitch, t),
+                yaw: angle(a.yaw, b.yaw, t),
+                radius: scalar(a.radius, b.radius, t),
+            };
+            if camera.is_projectable() {
+                self.frame.camera = Some(camera);
+                self.frame.camera_fov_degrees = Some(scalar(
+                    from.vertical_fov_degrees(),
+                    to.frame.vertical_fov_degrees(),
+                    t,
+                ));
+            }
         }
         for (pair, particle_world) in &mut self.models {
             let a = &from.models[pair.from];
@@ -784,35 +771,6 @@ mod tests {
     }
 
     #[test]
-    fn steep_camera_reversal_holds_the_committed_view_at_midpoint() {
-        let pose = |yaw: f32| {
-            let (sin, cos) = yaw.to_radians().sin_cos();
-            let (rise, run) = 87_f32.to_radians().sin_cos();
-            resonance_battle::CameraPose {
-                eye: [600. + 500. * run * cos, 500. * rise, 500. * run * sin],
-                focus: [600., 0., 0.],
-                pitch: 87.,
-                yaw,
-                radius: 500.,
-            }
-        };
-        let from = BattleFrame {
-            camera: Some(pose(146.)),
-            ..Default::default()
-        };
-        let mut to = endpoint(from.clone());
-        to.frame.camera = Some(pose(-34.));
-        let mut cache = Cache::default();
-        let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
-        assert_eq!(frame.camera, from.camera);
-
-        // A sweep past the side of the focus still interpolates.
-        to.frame.camera = Some(pose(-4.));
-        let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.5);
-        assert_eq!(frame.camera.unwrap().yaw, 71.);
-    }
-
-    #[test]
     fn rounded_vertical_sample_restores_the_committed_pose_and_lens() {
         let from = BattleFrame {
             camera: Some(resonance_battle::CameraPose {
@@ -828,7 +786,10 @@ mod tests {
         let mut to = endpoint(from.clone());
         let end = to.frame.camera.as_mut().unwrap();
         end.eye = [3981.5112, 298.85843, 3981.5117];
-        end.yaw = 224.9989;
+        // Reversals cut even when translation hides the crossing in world coordinates.
+        end.yaw = 225.;
+        assert!(continuous_camera(&from, &to.frame).is_none());
+        to.frame.camera.as_mut().unwrap().yaw = 224.9989;
         to.frame.camera_fov_degrees = Some(50.);
         let mut cache = Cache::default();
         let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.25);

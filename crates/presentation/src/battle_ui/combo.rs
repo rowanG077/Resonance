@@ -15,7 +15,7 @@ struct Summary {
     victim: ActorId,
     hits: i32,
     damage: i32,
-    origin: Option<[f32; 2]>,
+    origin: [f32; 2],
     pop_age: u32,
     finish_age: Option<u32>,
 }
@@ -25,22 +25,16 @@ pub(super) struct Combos {
     displayed: [Option<Summary>; 2],
 }
 
-fn victim_position(frame: &BattleFrame, victim: ActorId) -> Option<[f32; 2]> {
-    let camera = frame.camera?;
-    let position = frame.actors[victim.index()].position;
-    let [x, y] = camera.project_point(position, frame.camera_fov_degrees)?;
-    Some([
-        x,
-        y * resonance_content::HEIGHT as f32 / resonance_content::SCENE_HEIGHT as f32,
-    ])
-}
-
 impl Combos {
     pub fn advance(&mut self, frame: &BattleFrame, elapsed: u32) -> Result<()> {
         if frame.recognized_result.is_some() || frame.enemy_defeat_started {
             self.displayed = Default::default();
             return Ok(());
         }
+        let project = |victim: ActorId| {
+            crate::battle::ScreenProjection::new(frame)?
+                .point(frame.actors[victim.index()].position)
+        };
         if elapsed > 0 {
             for displayed in &mut self.displayed {
                 let Some(summary) = displayed else { continue };
@@ -51,7 +45,7 @@ impl Combos {
                         *displayed = None;
                     }
                 } else {
-                    summary.origin = victim_position(frame, summary.victim).or(summary.origin);
+                    summary.origin = project(summary.victim).unwrap_or(summary.origin);
                     if frame.actors[summary.victim.index()].reaction.combo_hits == 0 {
                         summary.finish_age = Some(0);
                     }
@@ -76,12 +70,12 @@ impl Combos {
                 let prior_origin = self.displayed[side]
                     .as_ref()
                     .filter(|s| s.victim == actor && s.finish_age.is_none())
-                    .and_then(|s| s.origin);
+                    .map(|s| s.origin);
                 self.displayed[side] = Some(Summary {
                     victim: actor,
                     hits,
                     damage,
-                    origin: victim_position(frame, actor).or(prior_origin),
+                    origin: project(actor).or(prior_origin).unwrap_or([320., 240.]),
                     pop_age: 0,
                     finish_age: None,
                 });
@@ -149,10 +143,9 @@ impl Combos {
             }
             if let Some(age) = finish_age {
                 let travel = (age / TRAVEL as f32).min(1.);
-                let [start_x, start_y] = summary.origin.unwrap_or([320., 240.]);
                 let point = [
-                    start_x + (x - start_x) * travel,
-                    start_y + (TOP - start_y) * travel + DAMAGE_ROW,
+                    summary.origin[0] + (x - summary.origin[0]) * travel,
+                    summary.origin[1] + (TOP - summary.origin[1]) * travel + DAMAGE_ROW,
                 ];
                 let damage = summary.damage.to_string();
                 let left = point[0] - 8. - damage.len() as f32 * 16.;
@@ -231,45 +224,11 @@ mod tests {
     use resonance_battle::Cue;
 
     #[test]
-    fn finished_combo_keeps_a_visible_origin_across_camera_cuts() -> Result<()> {
-        let actor = ActorId::from_index(0)?;
-        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
-        frame.actors[0].position = [50., 0., 0.];
-        frame.camera.as_mut().unwrap().eye = [0., 0., 500.];
-        let visible = frame.camera.unwrap();
-        let mut hidden = visible;
-        hidden.focus[2] = 1000.;
-        for (start, start_fov, end) in [
-            (hidden, 90., visible),
-            (visible, 90., hidden),
-            (visible, 60., visible),
-        ] {
-            let mut combos = Combos::default();
-            frame.camera_fov_degrees = Some(start_fov);
-            for (hits, camera) in [(2, start), (3, hidden)] {
-                frame.camera = Some(camera);
-                frame.actors[0].reaction.combo_hits = hits;
-                frame.cues = vec![Cue::Combo {
-                    actor,
-                    hits,
-                    damage: 25,
-                }];
-                combos.advance(&frame, 1)?;
-            }
-            frame.cues.clear();
-            frame.camera = Some(end);
-            frame.camera_fov_degrees = Some(90.);
-            frame.actors[0].reaction.combo_hits = 0;
-            combos.advance(&frame, 1)?;
-            let summary = combos.displayed[0].as_ref().unwrap();
-            assert_eq!(summary.origin, Some([344., 240.]));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn completed_damage_travels_holds_and_fades_without_advancing_while_paused() -> Result<()> {
         let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        frame.camera.as_mut().unwrap().eye = [0., 0., 500.];
+        frame.camera_fov_degrees = Some(90.);
+        frame.actors[0].position = [50., 0., 0.];
         frame.actors[0].reaction.combo_hits = 3;
         let hit = Cue::Combo {
             actor: ActorId::from_index(0)?,
@@ -279,6 +238,10 @@ mod tests {
         frame.cues.push(hit.clone());
         let mut combos = Combos::default();
         combos.advance(&frame, 1)?;
+        // A hit behind the eye keeps the last visible origin.
+        frame.camera.as_mut().unwrap().focus[2] = 1000.;
+        combos.advance(&frame, 1)?;
+        assert_eq!(combos.displayed[0].as_ref().unwrap().origin, [344., 240.]);
         frame.cues.clear();
         combos.advance(&frame, 200)?;
         assert!(combos.displayed[0].as_ref().unwrap().finish_age.is_none());
@@ -286,7 +249,11 @@ mod tests {
         frame.actors[0].reaction.combo_hits = 0;
         combos.advance(&frame, 0)?;
         assert!(combos.displayed[0].as_ref().unwrap().finish_age.is_none());
+        // Reproject if the victim reappears on the final tick.
+        frame.camera.as_mut().unwrap().focus[2] = 0.;
+        frame.actors[0].position[0] = 100.;
         combos.advance(&frame, 1)?;
+        assert_eq!(combos.displayed[0].as_ref().unwrap().origin, [368., 240.]);
         assert_eq!(combos.displayed[0].as_ref().unwrap().finish_age, Some(0));
         combos.advance(&frame, 109)?;
         assert!(combos.displayed[0].is_some());

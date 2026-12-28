@@ -356,6 +356,21 @@ pub(crate) fn attack(end_at: u16) -> PreparedAttack {
     PreparedAttack::new(end_at)
 }
 
+pub(crate) fn camera_shot(duration: u16, vertical_fov_degrees: f32) -> AttackEvent {
+    use resonance_content::battle_normal::{CameraKey, CameraShot};
+    let keys = [(0, 700.), (duration, 500.)].map(|(tick, distance)| CameraKey {
+        tick,
+        focus_offset: [0.; 3],
+        distance,
+        yaw: 0.,
+        pitch: 5.,
+    });
+    AttackEvent::CameraShot(Arc::new(CameraShot {
+        vertical_fov_degrees,
+        keys: keys.into(),
+    }))
+}
+
 pub(crate) fn action(end_at: u16) -> ActionDefinition {
     ActionDefinition::attack(attack(end_at), 0)
 }

@@ -1904,13 +1904,8 @@ impl<'a> DialogueCamera<'a> {
         let camera = frame.camera.context("battle dialogue has no camera")?;
         Ok(Self {
             world,
-            transform: Some(
-                Transform::from_translation(Vec3::from_array(camera.eye))
-                    .looking_at(Vec3::from_array(camera.focus), Vec3::Y),
-            ),
-            fov_degrees: frame
-                .camera_fov_degrees
-                .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES),
+            transform: Some(crate::battle::camera_transform(camera)),
+            fov_degrees: frame.vertical_fov_degrees(),
             up: Vec3::Y,
         })
     }

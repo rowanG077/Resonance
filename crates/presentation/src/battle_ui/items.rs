@@ -98,7 +98,7 @@ fn draw_inspection(
         .actors
         .get(target.index())
         .context("inspection target is not in battle frame")?;
-    let Some(camera) = frame.camera.filter(|_| {
+    let Some(camera) = crate::battle::ScreenProjection::new(frame).filter(|_| {
         actor.available()
             && actor.hp > 0
             && !frame
@@ -108,14 +108,12 @@ fn draw_inspection(
     }) else {
         return Ok(());
     };
-    let Some([x, scene_y]) = camera.project_point(anchor, frame.camera_fov_degrees) else {
+    let Some([x, y]) = camera.point(anchor) else {
         return Ok(());
     };
-    let y = scene_y * 480. / 448. + 16.;
+    let y = y + 16.;
     let ground = [actor.position[0], 0., actor.position[2]];
-    let ground_x = camera
-        .project_point(ground, frame.camera_fov_degrees)
-        .map_or(x, |[x, _]| x);
+    let ground_x = camera.point(ground).map_or(x, |[x, _]| x);
     let direction = if ground_x <= 400. { 1. } else { -1. };
     let phase = ((presentation_tick % 90) as f32 + fraction) * 4.;
     let color = [
