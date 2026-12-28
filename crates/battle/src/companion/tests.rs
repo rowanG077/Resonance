@@ -328,6 +328,41 @@ fn companion_healing_checks_who_receives_the_hp_pulse() -> Result<()> {
 }
 
 #[test]
+fn companion_heals_the_weakest_reachable_ally_with_one_draw() -> Result<()> {
+    use crate::RecoveryTargets::{Caster, Target};
+    use crate::TechniqueTarget::{Ally, SelfTarget};
+
+    let owner = ActorId(2);
+    for (aim, targets, owner_hp, expected) in [
+        (SelfTarget, Caster, 2, owner),
+        (Ally, Target, 2, ActorId(0)),
+        (Ally, Target, 1, owner),
+    ] {
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            target: aim,
+            ..spell_capabilities(true)
+        })?;
+        let spell = prepared.resources.actor_setup[owner.index()].techniques[0].action;
+        prepared.resources.actions.entries[spell.0] =
+            Arc::new(recovery_cast(crate::SpellBenefit::Hp(30), targets, 0));
+        prepared.actors[0].hp = 1;
+        prepared.actors[owner.index()].hp = owner_hp;
+        let mut battle = prepared.finish()?;
+        battle.refresh_strategy(&rows(&battle, [1, 8, 2]))?;
+        let mut random = battle.random;
+        let opening = selector(&battle, owner, &mut random, None).opening()?;
+        let OpeningAction::Action { request, .. } = opening.action else {
+            panic!("expected a heal");
+        };
+        assert_eq!((request.action, request.target), (spell, expected));
+        let mut one_draw = battle.random;
+        one_draw.next_u16();
+        assert_eq!(random.state(), one_draw.state());
+    }
+    Ok(())
+}
+
+#[test]
 fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
     use crate::SpellOrigin::{SceneCasterRoot, SceneFixed};
     let fixed = SceneFixed { position: [0.; 3] };

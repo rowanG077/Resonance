@@ -299,13 +299,14 @@ impl Selection<'_, '_> {
 
     fn healing(&mut self, threshold: u8) -> Option<ActionRequest> {
         use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck};
-        let wounded = self
+        let mut wounded: Vec<_> = self
             .allies()
-            .filter(|(_, actor)| actor.available() && actor.hp_percent() <= i16::from(threshold));
+            .filter(|(_, actor)| actor.available() && actor.hp_percent() <= i16::from(threshold))
+            .collect();
         // A self-heal can only help its owner.
         if wounded
-            .clone()
-            .any(|(id, actor)| id == self.owner && actor.hp < actor.hp_recovery_cap())
+            .iter()
+            .any(|&(id, actor)| id == self.owner && actor.hp < actor.hp_recovery_cap())
             && let Some(row) = self.non_revival_techniques().copied().find(|row| {
                 row.capabilities.target == TechniqueTarget::SelfTarget
                     && !row.capabilities.spell
@@ -315,22 +316,29 @@ impl Selection<'_, '_> {
         {
             return Some(self.request(row.action, self.owner));
         }
-        let needs_group = wounded.clone().count() >= 2;
-        let (target, _) = wounded
-            .min_by_key(|(index, actor)| (actor.hp_percent(), std::cmp::Reverse(index.index())))?;
-        let mut choices: Vec<_> = self
-            .support_spells(target)
-            .filter(|(row, _, _)| row.capabilities.healing)
-            .filter_map(|(row, request, spell)| {
-                let heals = spell.recovery.iter().any(|pulse| {
+        let needs_group = wounded.len() >= 2;
+        wounded.sort_unstable_by_key(|(id, actor)| {
+            (actor.hp_percent(), std::cmp::Reverse(id.index()))
+        });
+        let mut choices = Vec::new();
+        for (target, _) in wounded {
+            for (row, request, spell) in self.support_spells(target) {
+                if !row.capabilities.healing {
+                    continue;
+                }
+                if spell.recovery.iter().any(|pulse| {
                     self.reaches_ally(request, spell, pulse, target)
                         && pulse.benefits.iter().any(|benefit| {
                             matches!(benefit, Hp(_) | HpWithoutLuck(_) | HpByDistance { .. })
                         })
-                });
-                heals.then_some((row.capabilities.ai_target_scope, request))
-            })
-            .collect();
+                }) {
+                    choices.push((row.capabilities.ai_target_scope, request));
+                }
+            }
+            if !choices.is_empty() {
+                break;
+            }
+        }
         let group = needs_group && choices.iter().any(|(scope, _)| scope.group());
         choices.retain(|(scope, _)| if group { scope.group() } else { scope.single() });
         sample(&choices, self.random).map(|(_, request)| request)
