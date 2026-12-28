@@ -45,6 +45,43 @@ fn start() -> BattleInput {
 }
 
 #[test]
+fn mystic_combo_waits_for_a_throw_until_it_hits_or_is_caught() -> Result<()> {
+    let mut battle = battle(2, definition(0, 8, 0.));
+    let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+    caps.family = Some(crate::ArteFamily::Finisher);
+    caps.requires_overlimit = true;
+    battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+    battle.step(start())?;
+    let victim = ActorId(1);
+    let key = (ActorId(0), WeaponSlot(0));
+    battle.actors[1].reaction.combo_hits = 1;
+    battle.actors[1].reaction.contributor_hits[0] = 1;
+    assert!(battle.weapon_flights.is_empty());
+    assert!(battle.mystic_combo_pending(victim));
+
+    crate::tests::step_idle(&mut battle, 2)?;
+    assert!(battle.weapon_flights.contains_key(&key));
+    assert!(battle.mystic_combo_pending(victim));
+    let mut hit = battle.clone();
+    hit.weapon_flights.get_mut(&key).unwrap().hit(victim);
+    assert!(!hit.mystic_combo_pending(victim));
+
+    // An unstruck target can still be hit on the return trip.
+    crate::tests::step_idle(&mut battle, 8)?;
+    assert!(battle.weapon_flights[&key].age > 8);
+    assert!(battle.mystic_combo_pending(victim));
+    for _ in 0..100 {
+        battle.step(Default::default())?;
+        if battle.weapon_flights[&key].caught {
+            break;
+        }
+    }
+    assert!(battle.weapon_flights[&key].caught);
+    assert!(!battle.mystic_combo_pending(victim));
+    Ok(())
+}
+
+#[test]
 fn native_launch_point_scales_and_turns_then_returns_to_the_moving_owner() -> Result<()> {
     let mut actor = crate::tests::actor(Side::Party);
     actor.position = [10., 200., 30.];

@@ -67,7 +67,7 @@ impl AttackEvent {
 
     fn has_pending_contact(&self, sequence: &crate::action::Sequence) -> bool {
         match self {
-            Self::Contact { .. } | Self::ContinueContact { .. } => true,
+            Self::Contact { .. } | Self::ContinueContact { .. } | Self::Throw(_) => true,
             Self::Projectile(definition) | Self::ProjectileAt { definition, .. } => {
                 definition.contact.is_some()
             }
@@ -930,7 +930,7 @@ impl Battle {
     }
 
     /// Only a live combo on the finisher's own target spans the cinematic pauses.
-    /// Follow the attack clock and its released projectiles, so interruption or
+    /// Follow the attack clock, projectiles and thrown weapons, so interruption or
     /// the last contact releases the victim without waiting for the outro.
     pub(crate) fn mystic_combo_pending(&self, victim: crate::ActorId) -> bool {
         let reaction = &self.actors[victim.index()].reaction;
@@ -973,6 +973,10 @@ impl Battle {
                     .projectiles
                     .values()
                     .any(|shot| shot.action == *id && shot.has_pending_hit(victim))
+                || self
+                    .weapon_flights
+                    .values()
+                    .any(|flight| flight.action == *id && !flight.caught && flight.can_hit(victim))
         })
     }
 }
