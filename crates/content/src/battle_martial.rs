@@ -475,6 +475,10 @@ pub(crate) fn validate_launches(
     };
     for (index, launch) in launches.iter().enumerate() {
         ensure!(
+            index == 0 || launches[index - 1].at <= launch.at,
+            "{path}.launches[{index}] precedes the previous launch"
+        );
+        ensure!(
             !launch.secondary || secondary,
             "{path}.launches[{index}].secondary requires rain or a non-rebound volley burst"
         );

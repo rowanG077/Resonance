@@ -289,6 +289,20 @@ fn fixed_callbacks_require_exactly_the_launches_they_consume() -> Result<()> {
             let result = validate_launches("track", &releases[..count], None, hammer, seal, burst);
             assert_eq!(result.is_ok(), count == expected, "{result:?}");
         }
+        if expected == 2 {
+            let mut pair = releases[..2].to_vec();
+            pair.reverse();
+            let check =
+                |pair: &[Launch]| validate_launches("track", pair, None, hammer, seal, burst);
+            assert!(
+                check(&pair)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("launches[1]")
+            );
+            pair[0].at = pair[1].at;
+            check(&pair)?;
+        }
     }
     Ok(())
 }

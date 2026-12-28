@@ -135,6 +135,28 @@ fn resolve_timing(
             *at = elapsed(*at)?;
         }
     }
+    // Both steal paths share these releases. Check them against each resolved
+    // clock, excluding generated pose continuations and contact lifetimes.
+    let end = attack.duration;
+    let check = |field: &str, index, at| {
+        ensure!(
+            at <= end,
+            "{field}[{index}] starts at tick {at} after the final tick {end}"
+        );
+        Ok(())
+    };
+    for (index, (at, _)) in attack.events[..explicit].iter().enumerate() {
+        check("events", index, *at)?;
+    }
+    for (index, (at, _)) in attack.presentation.iter().flatten().enumerate() {
+        check("presentation", index, *at)?;
+    }
+    for (index, launch) in attack.launches.iter().enumerate() {
+        check("launches", index, launch.at)?;
+    }
+    for (index, wave) in attack.shockwaves.iter().enumerate() {
+        check("shockwaves", index, wave.at)?;
+    }
     if let Some(attempt) = continuation {
         // Explicit success events include the attempt tick. Sequence poses there
         // have already run on the original track, before the attempt.
@@ -462,10 +484,6 @@ impl Technique<'_> {
             )?;
         }
         for (at, event) in attack.presentation.take().into_iter().flatten() {
-            ensure!(
-                at <= attack.duration,
-                "authored presentation exceeds action duration"
-            );
             events.push((
                 at,
                 resources.skill_presentation(
@@ -488,6 +506,43 @@ impl Technique<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolved_deadline_bounds_starts_but_not_contact_lifetimes() -> Result<()> {
+        let track: Attack = serde_json::from_value(serde_json::json!({
+            "duration":10, "recovery":2, "blend_timing":true,
+            "events":[[10, {"reaction_armor":0}]],
+            "launches":[{"at":9}],
+            "shockwaves":[{"at":9,"hit":{"kind":"slash","power":"normal"},
+                "offset":[0,20,40],"lifetime":20,"size":90.0}]
+        }))?;
+        let resolve = |mut track: Attack| resolve_timing(&mut track, Some(4), |_| None);
+        assert!(
+            resolve(track.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("events[0]")
+        );
+        let mut track = track;
+        track.events[0].0 = 9;
+        resolve(track.clone())?;
+        track.launches[0].at = 10;
+        assert!(
+            resolve(track.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("launches[0]")
+        );
+        track.launches[0].at = 9;
+        track.shockwaves[0].at = 10;
+        assert!(
+            resolve(track)
+                .unwrap_err()
+                .to_string()
+                .contains("shockwaves[0]")
+        );
+        Ok(())
+    }
 
     #[test]
     fn success_events_replace_same_tick_sequence_poses() -> Result<()> {
