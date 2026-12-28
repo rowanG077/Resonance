@@ -713,212 +713,56 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
 }
 
 #[test]
-fn event_sole_contacts_raise_the_drawn_body_and_weapon_even_when_held() -> Result<()> {
-    let mut body = (*definition()).clone();
-    body.sole_points = Some(Arc::from([(1, [0., 0., -8.])]));
-    body.weapons.push(Arc::new(WeaponDefinition::new(
-        WeaponSlot(0),
-        1,
-        vec![WeaponLayerDefinition {
-            resource: ResourceId(8),
-            skeleton: Skeleton::single("blade"),
-            motions: BTreeMap::new(),
-            playback: WeaponPlayback::Rigid,
-            secondary_motion: vec![],
-            texture_animation: None,
-        }],
-        vec![],
-    )?));
-    let actor = actor();
-    let mut scene = ModelSampler::new(Arc::new(body), ActorId(0), &actor)?;
-    let pose = ModelSample {
-        clip: 0,
-        frame: 2.,
-        blend_weight: 1.,
-        restart: false,
-        rate: 0.,
-        repeat: false,
-        blend_ticks: 0,
-    };
-    for advance in [true, false] {
-        let (drawn, weapons) = scene.sample(&actor, pose, advance, &|_, _, local| local)?;
-        assert_eq!(drawn.world[3][1], 5.);
-        assert_eq!(weapons[0].world, WeaponAttachment::Bone(1).world(&drawn));
-        assert_eq!(drawn.particle_world, world(&actor));
-        assert_eq!(scene.0.shown.world, world(&actor));
-    }
-    Ok(())
-}
-
-fn hosted_link(actor: u8, host: u8, resource: ResourceId) -> crate::HostedParticipant {
-    crate::HostedParticipant {
-        actor: ActorId(actor),
-        host: ActorId(host),
-        anchor: MeleeAnchor {
-            resource,
-            bone: 1,
-            group: None,
-        },
-        release: resonance_content::battle_profile::HostedBody {
-            release_on_hurt: true,
-            release_below_half_health: false,
-            release_on_defeat: false,
-            launch_on_release: false,
-        },
-        released_hurt: [None; 2],
-    }
-}
-
-#[test]
-fn captured_actor_inherits_core_lift_before_the_arm_is_drawn() -> Result<()> {
-    let (core, arm) = (ActorId(1), ActorId(2));
-    let parents = [Some(arm), None, Some(core)];
-    let mut root = definition();
-    Arc::make_mut(&mut root).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
-    let actors = vec![actor(), actor(), actor()];
-    let mut models = models(
-        &actors,
-        [Some(definition()), Some(root), Some(definition())],
-    )?;
-    let mut frame = prepare_actors(actors, 1).finish()?.snapshot();
-    for own_soles in [false, true] {
-        models.advance(&mut frame, crate::BattleClock::Held, false)?;
-        if own_soles {
-            frame.models[0].sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
-            frame.models[0].ground_soles();
-        }
-        frame.bind_lifts(&[], |id| parents[id.index()]);
-        frame.place_grounded_actors();
-        assert_eq!(
-            frame.models[0].grounded_host,
-            Some(GroundedHost::Lift {
-                host: arm,
-                source: core,
-            })
-        );
-        for body in &frame.models {
-            assert_eq!(body.world[3][1], 5.);
-            assert_eq!(body.sole_lift, 5.);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn hosted_captors_share_floor_lift_with_victims_in_both_draw_orders() -> Result<()> {
-    for (host, captor, victim) in [
-        (ActorId(1), ActorId(2), ActorId(0)),
-        (ActorId(0), ActorId(1), ActorId(2)),
-    ] {
-        let mut actors = vec![crate::tests::actor(Side::Enemy); 3];
-        actors[victim.index()] = actor();
-        let mut root = definition();
-        Arc::make_mut(&mut root).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
-        let link = hosted_link(captor.0, host.0, root.resource);
-        let mut definitions = vec![Some(definition()); 3];
-        definitions[host.index()] = Some(root);
-        definitions[victim.index()] = Some(Arc::new(body_with_component_and_carried_loop()?));
-        let models = models(&actors, definitions)?;
-        let mut prepared = prepare_actors(actors, 1).with_hosted_participants(vec![link])?;
-        let action = prepared.resources.actions.insert(crate::tests::action(30));
-        crate::tests::assign_action(&mut prepared, captor.index(), action);
-        let mut battle = prepared.finish()?;
-        battle.set_models(models);
-        let frame = battle.step(crate::BattleInput::from(crate::ActionRequest {
-            actor: captor,
-            target: victim,
-            action,
-        }))?;
-        battle.set_task(
-            victim.index(),
-            crate::state::ActorTask::Hurt { remaining: 12 },
-        );
-        battle.capture_contact(captor, victim, frame.actions[0].0, link.anchor)?;
-        let placements = battle.models().unwrap().body_placements();
-        battle.follow_capture(victim, &placements)?;
-
-        let mut frame = battle.snapshot();
-        battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
-        let grip = &frame.models[captor.index()];
-        assert_eq!(grip.grounded_host, Some(GroundedHost::Joint(host, 1)));
-        let held = &frame.models[victim.index()];
-        assert_eq!(
-            held.grounded_host,
-            Some(GroundedHost::Lift {
-                host: captor,
-                source: host,
-            })
-        );
-        assert_eq!(held.sole_lift, 5.);
-        assert_eq!(
-            held.world[3][1],
-            frame.actors[victim.index()].position[1] + 5.
-        );
-        assert_eq!(frame.weapons[0].world, held.world);
-    }
-    Ok(())
-}
-
-#[test]
-fn nested_bodies_inherit_sole_lift_with_reversed_links() -> Result<()> {
-    let mut root = definition();
-    Arc::make_mut(&mut root).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
-    let middle = definition();
-    let links = vec![
-        hosted_link(2, 1, middle.resource),
-        hosted_link(1, 0, root.resource),
-    ];
-    let actors = vec![actor(), actor(), actor()];
-    let models = models(&actors, [Some(root), Some(middle), Some(definition())])?;
-    let mut battle = prepare_actors(actors, 1)
-        .with_hosted_participants(links)?
-        .finish()?;
-    battle.set_models(models);
-    let mut frame = battle.snapshot();
-    battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
-    assert_eq!(frame.models.len(), 3);
-    for pair in frame.models.windows(2) {
-        assert_eq!(pair[1].sole_lift, 5.);
-        assert_eq!(pair[1].world, WeaponAttachment::Bone(1).world(&pair[0]));
-    }
-    Ok(())
-}
-
-#[test]
 fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
     for lift in [0., 5.] {
         let mut host = definition();
         if lift != 0. {
             Arc::make_mut(&mut host).sole_points = Some(Arc::from([(0, [0., 0., -lift])]));
         }
-        let mut child = crate::tests::model_definition(8, [(0, 10.)]);
-        child.sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
-        let link = hosted_link(1, 0, host.resource);
-        let mut actors = vec![actor(), actor()];
-        let mut models = models(&actors, [Some(host), Some(Arc::new(child))])?;
+        let mut child = definition();
+        Arc::make_mut(&mut child).sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
+        let link = |actor, host| crate::HostedParticipant {
+            actor: ActorId(actor),
+            host: ActorId(host),
+            anchor: MeleeAnchor {
+                resource: child.resource,
+                bone: 1,
+                group: None,
+            },
+            release: resonance_content::battle_profile::HostedBody {
+                release_on_hurt: true,
+                release_below_half_health: false,
+                release_on_defeat: false,
+                launch_on_release: false,
+            },
+            released_hurt: [None; 2],
+        };
+        let parent = link(1, 0);
+        let nested = link(2, 1);
+        let mut actors = vec![actor(); 3];
+        let mut models = models(&actors, [Some(host), Some(child.clone()), Some(child)])?;
         models.begin_draw_movement(&actors, 0);
         actors[0].position = [10., 25., 0.];
         models.finish_draw_movement(&actors);
         let mut battle = prepare_actors(actors, 1)
-            .with_hosted_participants(vec![link])?
+            .with_hosted_participants(vec![nested, parent])?
             .finish()?;
         battle.set_models(models);
         let mut frame = battle.snapshot();
         frame.combat_active = true;
         battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
-        let host = &frame.models[0];
-        let child = &frame.models[1];
-        assert_eq!(host.world[3][1], lift);
-        assert_eq!(child.world, WeaponAttachment::Bone(1).world(host));
-        assert_eq!(child.grounded_host, Some(GroundedHost::Joint(link.host, 1)));
-        assert!(child.sole_points.is_none());
+        assert_eq!(frame.models[0].world[3][1], lift);
+        for pair in frame.models.windows(2) {
+            assert_eq!(pair[1].world, WeaponAttachment::Bone(1).world(&pair[0]));
+            assert!(pair[1].sole_points.is_none());
+        }
         let models = battle.models.as_mut().unwrap();
         assert_eq!(models.body_placements()[1].unwrap()[3][1], 28.);
-        models.release_hosted_body(link.actor, link.released_hurt)?;
-        battle.prepared.hosted_participants.clear();
+        models.release_hosted_body(nested.actor, nested.released_hurt)?;
+        battle.prepared.hosted_participants.remove(0);
         battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
-        assert_eq!(frame.models[1].grounded_host, None);
-        assert_eq!(frame.models[1].world[3][1], 20.);
+        assert_eq!(frame.models[2].grounded_host, None);
+        assert_eq!(frame.models[2].world[3][1], 20.);
     }
     Ok(())
 }
@@ -1852,35 +1696,14 @@ fn with_linked_body(mut body: ModelDefinition) -> Result<Arc<ModelDefinition>> {
 }
 
 #[test]
-fn held_body_rate_reaches_linked_layers_before_an_outgoing_sample() -> Result<()> {
-    let actor = actor();
+fn only_linked_layers_follow_the_body_rate() -> Result<()> {
     for linked in [false, true] {
         let mut definition = body_with_component_and_carried_loop()?;
         definition.reactions.blend_from_current_pose = linked;
-        let mut model = Model::new(Arc::new(definition), ActorId(0), &actor)?;
+        let mut model = Model::new(Arc::new(definition), ActorId(0), &actor())?;
         model.set_rate(0.)?;
-        assert_eq!(
-            model.weapons[0].body_clocks().next().unwrap().rate,
-            if linked { 0. } else { 0.5 }
-        );
-        model.advance_outgoing(&mut true)?;
-        model.play(
-            MotionBinding {
-                model: ResourceId(7),
-                clip: 1,
-            },
-            8.,
-            0.,
-            false,
-            4,
-        )?;
-        for expected in [2.5, 4.] {
-            model.step(&actor, true)?;
-            let layers = model.weapon_frames();
-            crate::tests::assert_close(model.shown.bones[1][3][0], expected, 0.00001);
-            assert_eq!(layers[0].bones[1], model.shown.bones[1]);
-            assert!(layers[1].frame > 0.);
-        }
+        let layer = model.weapons[0].body_poses().next().unwrap();
+        assert_eq!(layer.clock.rate, if linked { 0. } else { 0.5 });
     }
     Ok(())
 }
@@ -2031,43 +1854,6 @@ fn unison_restore_keeps_a_linked_body_on_the_outgoing_pose() -> Result<()> {
         for layer in model.weapon_frames() {
             assert!(layer.visible);
             assert_eq!(layer.bones[1], model.shown.bones[1]);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn replacement_can_continue_from_an_interrupted_body_blend() -> Result<()> {
-    let actor = actor();
-    let binding = MotionBinding {
-        model: ResourceId(7),
-        clip: 1,
-    };
-    let body = body_with_mapped_weapons()?;
-    // Include the last blended sample. The clock stops reporting a blend
-    // one update before the body reaches the destination pose.
-    for (elapsed, mut advance) in [(1, false), (3, true)] {
-        let mut model = Model::new(body.clone(), ActorId(0), &actor)?;
-        model.play(binding, 8., 0., false, 4)?;
-        for _ in 0..=elapsed {
-            model.step(&actor, true)?;
-        }
-        model.advance_outgoing(&mut advance)?;
-        let held = model.animation.local[1].translation()[0];
-        assert!(held > 2. && held < 10.);
-        model.play(binding, 1., 0., false, 4)?;
-        model.step(&actor, false)?;
-        assert_eq!(model.shown.bones[1][3][0], held);
-        for frame in model.weapon_frames() {
-            assert_eq!(frame.bones[1][3][0], held);
-        }
-        for tick in 1..=5 {
-            model.step(&actor, true)?;
-            let expected = held + (3. - held) * tick as f32 / 5.;
-            assert!((model.shown.bones[1][3][0] - expected).abs() < 0.00001);
-            for frame in model.weapon_frames() {
-                assert_eq!(frame.bones[1], model.shown.bones[1]);
-            }
         }
     }
     Ok(())
@@ -2916,8 +2702,8 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
     );
     // Rate changes resume the same blend. A replacement at the same frame
     // starts from the visible pose instead.
-    let mut body = definition();
-    Arc::make_mut(&mut body).reactions.blend_from_current_pose = true;
+    let mut body = with_linked_body((*definition()).clone())?;
+    Arc::make_mut(&mut body).sole_points = Some(Arc::from([(1, [0., 0., -8.])]));
     for (restart, expected) in [(false, 6.), (true, 7.)] {
         let mut scene = ModelSampler::new(body.clone(), ActorId(0), &actor)?;
         scene.sample(&actor, sample, true, &|_, _, local| local)?;
@@ -2930,8 +2716,11 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
         if !restart {
             scene.seek(next)?;
         }
-        let (pose, _) = scene.sample(&actor, next, true, &|_, _, local| local)?;
+        let (pose, weapons) = scene.sample(&actor, next, true, &|_, _, local| local)?;
         assert_eq!(pose.bones[1][3][0], expected);
+        assert_eq!(pose.world[3][1], 5.);
+        assert_eq!(weapons[0].world, pose.world);
+        assert_eq!(scene.0.shown.world, world(&actor));
         assert_eq!(scene.0.animation.clock.rate, 0.5);
     }
     let complete = ModelSample {

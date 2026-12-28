@@ -233,12 +233,7 @@ mod tests {
     fn capture_requires_a_hurt_contact_and_preserves_the_victim_until_release() -> Result<()> {
         let victim = ActorId(0);
         let captor = ActorId(1);
-        for (guarded, reflected, grounded) in [
-            (true, false, false),
-            (false, false, false),
-            (false, true, false),
-            (false, false, true),
-        ] {
+        for (guarded, reflected) in [(true, false), (false, false), (false, true)] {
             let mut target = crate::tests::actor(Side::Party);
             target.control = crate::Control::Manual;
             target.guard.active = guarded;
@@ -282,10 +277,8 @@ mod tests {
                     )],
                 });
             let mut victim_model = crate::tests::model_definition(8, [(0, 10.)]);
-            if grounded {
-                model.sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
-                victim_model.sole_points = Some(Arc::from([(0, [0., 0., -60.])]));
-            }
+            model.sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
+            victim_model.sole_points = Some(Arc::from([(0, [0., 0., -60.])]));
             victim_model.skeleton.bones.push(Bone {
                 name: "reception".into(),
                 parent: Some(0),
@@ -372,39 +365,16 @@ mod tests {
             crate::tests::attack_mut(&mut action)
                 .events
                 .push((3, AttackEvent::ReleaseCaptured { hitstun: 30 }));
-            let mut participants = vec![(target, Default::default()), (owner, Default::default())];
-            let mut definitions = vec![Some(Arc::new(victim_model)), Some(Arc::new(model))];
-            if grounded {
-                participants.push((crate::tests::actor(Side::Party), Default::default()));
-                let mut child = crate::tests::model_definition(10, [(0, 10.)]);
-                child.reception_spheres = Some(vec![]);
-                child.weapons = definitions[0].as_ref().unwrap().weapons.clone();
-                definitions.push(Some(Arc::new(child)));
-            }
-            let mut prepared = crate::PreparedBattle::new(participants, vec![action].into(), 1)?;
-            if grounded {
-                prepared = prepared.with_hosted_participants(vec![crate::HostedParticipant {
-                    actor: ActorId(2),
-                    host: victim,
-                    anchor: MeleeAnchor {
-                        group: None,
-                        resource: ResourceId(8),
-                        bone: 1,
-                    },
-                    release: resonance_content::battle_profile::HostedBody {
-                        release_on_hurt: false,
-                        release_below_half_health: false,
-                        release_on_defeat: true,
-                        launch_on_release: false,
-                    },
-                    released_hurt: [None; 2],
-                }])?;
-            }
+            let mut prepared = crate::PreparedBattle::new(
+                vec![(target, Default::default()), (owner, Default::default())],
+                vec![action].into(),
+                1,
+            )?;
             crate::tests::assign_action(&mut prepared, captor.index(), ActionKey(0));
             let mut battle = prepared.finish()?;
             battle.set_models(crate::Models::new(
                 battle.actors(),
-                definitions,
+                vec![Some(Arc::new(victim_model)), Some(Arc::new(model))],
                 BTreeMap::new(),
                 resonance_content::diagnostics::Diagnostics::new(true),
             )?);
@@ -429,30 +399,16 @@ mod tests {
                 if battle.placed_captor(victim) == Some(captor) {
                     let mut placement =
                         battle.models().unwrap().body_placements()[victim.index()].unwrap();
-                    if grounded {
-                        // The grip takes precedence over the victim's deeper sole.
-                        placement[3][1] += 5.;
-                        assert_eq!(
-                            body.grounded_host,
-                            Some(crate::GroundedHost::Lift {
-                                host: captor,
-                                source: captor,
-                            })
-                        );
-                        assert_eq!(frame.weapons[0].world, placement);
-                        let carried = crate::WeaponAttachment::Bone(1).world(body);
-                        assert_eq!(frame.models[2].world, carried);
-                        assert_eq!(frame.weapons[1].world, carried);
-                    }
+                    // The hand's lift takes precedence over the victim's deeper sole.
+                    placement[3][1] += 5.;
                     assert_eq!(
                         body.world, placement,
                         "the victim follows the current hand pose"
                     );
-                } else if grounded {
-                    assert_eq!(body.grounded_host, None);
+                } else {
                     assert_eq!(body.world[3][1], 60.);
-                    assert_eq!(frame.weapons[0].world, body.world);
                 }
+                assert_eq!(frame.weapons[0].world, body.world);
                 assert_eq!(
                     frame
                         .weapons

@@ -859,27 +859,24 @@ impl crate::Battle {
         } else {
             None
         };
-        let hosted = &self.prepared.hosted_participants;
         if let Some(models) = &mut self.models {
-            models.advance_with_release(frame, clock, settle, release_actor, hosted)?;
+            models.advance_with_release(
+                frame,
+                clock,
+                settle,
+                release_actor,
+                &self.prepared.hosted_participants,
+            )?;
         }
         for model in &mut frame.models {
             model.visible &= !self.capture_hidden(model.actor);
-        }
-        frame.bind_lifts(hosted, |actor| {
-            self.placed_captor(actor)
-                .or_else(|| self.attached_defense_core(actor))
-        });
-        frame.place_grounded_actors();
-        for weapon in &mut frame.weapons {
-            if let Some(attachment) = weapon.attachment
-                && let Some(owner) = frame
-                    .models
-                    .iter()
-                    .find(|m| m.actor == weapon.owner && m.grounded_host.is_some())
-            {
-                weapon.world = attachment.world(owner);
+            if let Some(host) = self.grounded_host(model.actor) {
+                model.grounded_host = Some(host);
+                model.sole_points = None;
             }
+        }
+        frame.place_attachments();
+        for weapon in &mut frame.weapons {
             if self.capture_hidden(weapon.owner)
                 || weapon.slot.is_some_and(WeaponSlot::is_primary)
                     && self.cast_hides_primary_weapons(weapon.owner)
@@ -889,6 +886,38 @@ impl crate::Battle {
             }
         }
         Ok(())
+    }
+
+    /// Read the simulation links before moving any drawings. Captors can
+    /// follow another actor and may be drawn before or after their victim.
+    fn grounded_host(&self, actor: ActorId) -> Option<GroundedHost> {
+        let parent = |actor| {
+            self.prepared
+                .hosted_participants
+                .iter()
+                .find(|child| child.actor == actor)
+                .map(|child| (child.host, Some(child.anchor.bone)))
+                .or_else(|| {
+                    self.placed_captor(actor)
+                        .or_else(|| self.attached_defense_core(actor))
+                        .map(|host| (host, None))
+                })
+        };
+        let (host, joint) = parent(actor)?;
+        let models = self.models()?;
+        let mut source = host;
+        let mut grounded = models.definition(actor)?.sole_points.is_some();
+        for _ in 0..self.actors.len() {
+            grounded |= models.definition(source)?.sole_points.is_some();
+            let Some((next, _)) = parent(source) else {
+                return grounded.then_some(match joint {
+                    Some(bone) => GroundedHost::Joint(host, bone),
+                    None => GroundedHost::Lift { host, source },
+                });
+            };
+            source = next;
+        }
+        None
     }
 }
 
@@ -1011,69 +1040,41 @@ pub struct ModelFrame {
 }
 
 impl crate::BattleFrame {
-    /// Follow every attachment to the root, keeping the direct host for draw cuts.
-    fn bind_lifts(
-        &mut self,
-        hosted: &[crate::HostedParticipant],
-        lift_host: impl Fn(ActorId) -> Option<ActorId>,
-    ) {
-        let parent = |actor| {
-            hosted
-                .iter()
-                .find(|child| child.actor == actor)
-                .map(|child| (child.host, Some(child.anchor.bone)))
-                .or_else(|| lift_host(actor).map(|host| (host, None)))
-        };
-        let resolve = |body: &ModelFrame, models: &[ModelFrame]| {
-            let (host, bone) = parent(body.actor)?;
-            let mut source = host;
-            let mut grounded = body.sole_points.is_some();
-            for _ in 0..models.len() {
-                let owner = models.iter().find(|model| model.actor == source)?;
-                // An earlier binding may already have replaced this owner's soles.
-                grounded |= owner.sole_points.is_some() || owner.grounded_host.is_some();
-                let Some((next, _)) = parent(source) else {
-                    return grounded.then_some(match bone {
-                        Some(bone) => GroundedHost::Joint(host, bone),
-                        None => GroundedHost::Lift { host, source },
-                    });
-                };
-                source = next;
-            }
-            None
-        };
+    /// Rebuild attachments from the final pose, including between simulation ticks.
+    pub fn place_attachments(&mut self) {
+        // A joint's host is drawn first. A capture or arm can come first,
+        // so its binding names the root whose lift is already known.
         for index in 0..self.models.len() {
-            if let Some(binding) = resolve(&self.models[index], &self.models) {
-                let body = &mut self.models[index];
-                body.grounded_host = Some(binding);
-                body.sole_points = None;
+            let Some(binding) = self.models[index].grounded_host else {
+                continue;
+            };
+            let (source, joint) = match binding {
+                GroundedHost::Joint(actor, bone) => (actor, Some(bone)),
+                GroundedHost::Lift { source, .. } => (source, None),
+            };
+            let Some(host) = self.models.iter().find(|m| m.actor == source) else {
+                continue;
+            };
+            let lift = host.sole_lift;
+            let world = joint.map(|bone| WeaponAttachment::Bone(bone).world(host));
+            let child = &mut self.models[index];
+            if let Some(world) = world {
+                child.world = world;
+            } else {
+                child.world[3][1] += lift - child.sole_lift;
             }
+            child.sole_lift = lift;
         }
+        place_weapons(&mut self.weapons, &self.models);
     }
+}
 
-    /// Apply the committed attachments to the current draw pose before placing equipment.
-    pub fn place_grounded_actors(&mut self) {
-        // Captured actors and Defense System arms can precede their hosts.
-        for index in 0..self.models.len() {
-            if let Some(GroundedHost::Lift { source, .. }) = self.models[index].grounded_host
-                && let Some(root) = self.models.iter().find(|m| m.actor == source)
-            {
-                let lift = root.sole_lift;
-                let body = &mut self.models[index];
-                body.world[3][1] += lift - body.sole_lift;
-                body.sole_lift = lift;
-            }
-        }
-        // Hosts precede their children and may themselves have inherited a lift.
-        for index in 0..self.models.len() {
-            let (earlier, rest) = self.models.split_at_mut(index);
-            let child = &mut rest[0];
-            if let Some(GroundedHost::Joint(actor, bone)) = child.grounded_host
-                && let Some(host) = earlier.iter().find(|m| m.actor == actor)
-            {
-                child.world = WeaponAttachment::Bone(bone).world(host);
-                child.sole_lift = host.sole_lift;
-            }
+fn place_weapons(weapons: &mut [WeaponFrame], models: &[ModelFrame]) {
+    for weapon in weapons {
+        if let Some(attachment) = weapon.attachment
+            && let Some(owner) = models.iter().find(|m| m.actor == weapon.owner)
+        {
+            weapon.world = attachment.world(owner);
         }
     }
 }
@@ -1233,6 +1234,18 @@ impl AnimatedPose {
     fn start(&mut self, clock: Clock) {
         self.clock = clock;
         self.pending_sample = true;
+    }
+
+    fn start_blend(&mut self, clock: Clock, from_current: bool) {
+        if from_current && clock.blending() {
+            // Simulated chains resume from their last authored targets.
+            for (bone, from) in self.blend_from.iter_mut().enumerate() {
+                if !self.secondary_bones[bone] {
+                    *from = self.local[bone];
+                }
+            }
+        }
+        self.start(clock);
     }
 
     fn uses_pose_target(&self, bone: usize, selected: Option<(&ModelDefinition, u16)>) -> bool {
@@ -1764,31 +1777,15 @@ impl Model {
             });
             self.parts.clear();
         }
-        if self.definition.reactions.blend_from_current_pose && prepared.clock.blending() {
-            // A guard or jump can be cancelled midway through its blend.
-            // Keep the outgoing sample, including the final blended tick.
-            // Simulated chains retain their own last authored targets.
-            for pose in std::iter::once(&mut self.animation).chain(
-                self.weapons
-                    .iter_mut()
-                    .flat_map(|weapon| weapon.mapped_poses(true)),
-            ) {
-                for (bone, from) in pose.blend_from.iter_mut().enumerate() {
-                    if !pose.secondary_bones[bone] {
-                        *from = pose.local[bone];
-                    }
-                }
-            }
-        }
-        self.start_play(prepared);
+        self.start_play(prepared, self.definition.reactions.blend_from_current_pose);
     }
 
-    fn start_play(&mut self, prepared: PreparedPlay) {
+    fn start_play(&mut self, prepared: PreparedPlay, from_current: bool) {
         self.clip = prepared.clip;
         self.bound_clip = prepared.bound_clip;
-        self.animation.start(prepared.clock);
+        self.animation.start_blend(prepared.clock, from_current);
         for (weapon, prepared) in self.weapons.iter_mut().zip(prepared.weapons) {
-            weapon.apply_play(prepared);
+            weapon.apply_play(prepared, from_current);
         }
     }
 
@@ -2018,14 +2015,6 @@ impl Model {
             .collect()
     }
 
-    fn place_equipment(&self, body: &ModelFrame, weapon: &mut WeaponFrame) {
-        if body.world[3] != self.shown.world[3]
-            && let Some(attachment) = weapon.attachment
-        {
-            weapon.world = attachment.world(body);
-        }
-    }
-
     pub(crate) fn weapon_visible(&mut self, slot: Option<WeaponSlot>, visible: bool) -> Result<()> {
         let Some(weapon) = self.weapons.iter_mut().find(|weapon| weapon.slot() == slot) else {
             ensure!(
@@ -2227,23 +2216,24 @@ impl Model {
         }
     }
 
+    fn body_clocks(&mut self) -> impl Iterator<Item = &mut Clock> {
+        std::iter::once(&mut self.animation.clock).chain(
+            self.weapons
+                .iter_mut()
+                .flat_map(weapon::Weapon::body_poses)
+                .map(|pose| &mut pose.clock),
+        )
+    }
+
     pub fn set_loop_start(&mut self, frame: f32) -> Result<()> {
         ensure!(
             frame.is_finite()
-                && (0. ..=self.animation.clock.end).contains(&frame)
                 && self
-                    .weapons
-                    .iter_mut()
-                    .flat_map(weapon::Weapon::body_clocks)
+                    .body_clocks()
                     .all(|clock| (0. ..=clock.end).contains(&frame)),
             "invalid battle animation loop start"
         );
-        self.animation.clock.loop_start = frame;
-        for clock in self
-            .weapons
-            .iter_mut()
-            .flat_map(weapon::Weapon::body_clocks)
-        {
+        for clock in self.body_clocks() {
             clock.loop_start = frame;
         }
         Ok(())
@@ -2251,11 +2241,7 @@ impl Model {
 
     /// Resume a bound idle pose without replacing its current sample or phase.
     fn loop_idle(&mut self) {
-        for clock in std::iter::once(&mut self.animation.clock).chain(
-            self.weapons
-                .iter_mut()
-                .flat_map(weapon::Weapon::body_clocks),
-        ) {
+        for clock in self.body_clocks() {
             clock.loop_start = 0.;
             clock.repeat = true;
             clock.stopped = false;
@@ -2264,29 +2250,23 @@ impl Model {
 
     pub fn set_rate(&mut self, rate: f32) -> Result<()> {
         ensure!(valid_animation_rate(rate), "invalid battle animation rate");
-        self.animation.clock.rate = rate;
         if self.definition.reactions.blend_from_current_pose {
-            for clock in self
-                .weapons
-                .iter_mut()
-                .flat_map(weapon::Weapon::body_clocks)
-            {
+            for clock in self.body_clocks() {
                 clock.rate = rate;
             }
+        } else {
+            self.animation.clock.rate = rate;
         }
         Ok(())
     }
 
     pub fn set_end(&mut self, end: f32) -> Result<()> {
         // Playback intervals may span more than one cycle of their motion curves.
-        for clock in std::iter::once(&mut self.animation.clock).chain(
-            self.weapons
-                .iter_mut()
-                .flat_map(weapon::Weapon::body_clocks),
-        ) {
+        let clip = self.clip;
+        for clock in self.body_clocks() {
             Clock::new(
                 Playback {
-                    clip: self.clip,
+                    clip,
                     frame: clock.frame,
                     rate: clock.rate,
                     repeat: clock.repeat,
@@ -2295,12 +2275,7 @@ impl Model {
                 clock.blend,
             )?;
         }
-        self.animation.clock.end = end;
-        for clock in self
-            .weapons
-            .iter_mut()
-            .flat_map(weapon::Weapon::body_clocks)
-        {
+        for clock in self.body_clocks() {
             clock.end = end;
         }
         Ok(())
@@ -2699,6 +2674,21 @@ pub struct ModelSample {
     pub blend_ticks: u8,
 }
 
+impl ModelSample {
+    fn prepare(self, model: &Model) -> Result<PreparedPlay> {
+        model.prepare_play(
+            MotionBinding {
+                model: model.definition.resource,
+                clip: self.clip,
+            },
+            self.frame,
+            self.rate,
+            self.repeat,
+            self.blend_ticks,
+        )
+    }
+}
+
 /// Independent presentation playback using the same poses and attachments as combat.
 /// Sampling never changes the live battle's actor or animation state.
 #[derive(Clone)]
@@ -2710,18 +2700,7 @@ impl ModelSampler {
 
     /// A script seek or rate change resets playback clocks without starting a new blend.
     pub fn seek(&mut self, sample: ModelSample) -> Result<()> {
-        let model = &mut self.0;
-        let prepared = model.prepare_play(
-            MotionBinding {
-                model: model.definition.resource,
-                clip: sample.clip,
-            },
-            sample.frame,
-            sample.rate,
-            sample.repeat,
-            sample.blend_ticks,
-        )?;
-        model.start_play(prepared);
+        self.0.start_play(sample.prepare(&self.0)?, false);
         Ok(())
     }
 
@@ -2733,11 +2712,10 @@ impl ModelSampler {
         adjust: &impl Fn(u16, &resonance_content::animation::Bone, pose::LocalPose) -> pose::LocalPose,
     ) -> Result<(ModelFrame, Vec<WeaponFrame>)> {
         let model = &mut self.0;
-        let motion = model.definition.motion(
-            model
-                .resolve_clip(sample.clip)
-                .context("empty scene motion")?,
-        )?;
+        let bound = model
+            .resolve_clip(sample.clip)
+            .context("empty scene motion")?;
+        let motion = model.definition.motion(bound)?;
         ensure!(
             sample.frame.is_finite()
                 && (0. ..=motion.duration_frames).contains(&sample.frame)
@@ -2745,26 +2723,11 @@ impl ModelSampler {
             "invalid scene actor sample"
         );
         if sample.restart {
-            model.play(
-                MotionBinding {
-                    model: model.definition.resource,
-                    clip: sample.clip,
-                },
-                sample.frame,
-                sample.rate,
-                sample.repeat,
-                sample.blend_ticks,
-            )?;
+            model.apply_play(sample.prepare(model)?);
         }
-        let motion = model.definition.motion(
-            model
-                .resolve_clip(sample.clip)
-                .context("empty scene motion")?,
-        )?;
+        let motion = model.definition.motion(bound)?;
         model.clip = sample.clip;
-        model.bound_clip = model
-            .resolve_clip(sample.clip)
-            .context("empty scene motion")?;
+        model.bound_clip = bound;
         model.animation.clock.frame = sample.frame;
         model.animation.sample(
             &model.definition.skeleton,
@@ -2795,9 +2758,7 @@ impl ModelSampler {
         let mut body = model.shown.clone();
         let mut weapons = model.weapon_frames();
         body.ground_soles();
-        for weapon in &mut weapons {
-            model.place_equipment(&body, weapon);
-        }
+        place_weapons(&mut weapons, std::slice::from_ref(&body));
         Ok((body, weapons))
     }
 }

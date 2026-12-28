@@ -387,43 +387,33 @@ impl Weapon {
         self.layers.iter_mut().map(|layer| &mut layer.shown)
     }
 
-    fn mapped_layers(&mut self, include_owner: bool) -> impl Iterator<Item = &mut Layer> {
+    pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
         self.layers
             .iter_mut()
             .zip(&self.definition.layers)
-            .filter(move |(_, definition)| match definition.playback {
-                WeaponPlayback::Body { .. } => true,
-                WeaponPlayback::Owner { .. } => include_owner,
-                _ => false,
-            })
-            .map(|(layer, _)| layer)
+            .filter(|(_, definition)| matches!(definition.playback, WeaponPlayback::Body { .. }))
+            .filter_map(|(layer, _)| layer.animation.as_mut().map(|(_, pose)| pose))
     }
 
-    pub(super) fn mapped_poses(
-        &mut self,
-        include_owner: bool,
-    ) -> impl Iterator<Item = &mut AnimatedPose> {
-        self.mapped_layers(include_owner)
-            .filter_map(|layer| layer.animation.as_mut().map(|(_, animation)| animation))
-    }
-
-    /// Keep the outgoing skeleton when restoring saved equipment and visibility.
+    /// Restore saved visibility and texture time without rewinding mapped animation.
     pub(super) fn retain_mapped_poses(&mut self, live: &mut Self) {
-        for (saved, current) in self.mapped_layers(true).zip(live.mapped_layers(true)) {
-            std::mem::swap(&mut saved.animation, &mut current.animation);
-            std::mem::swap(&mut saved.secondary, &mut current.secondary);
-            saved.shown.clip = current.shown.clip;
-            saved.shown.frame = current.shown.frame;
-            saved.shown.bones = Arc::clone(&current.shown.bones);
+        for ((saved, current), definition) in self
+            .layers
+            .iter_mut()
+            .zip(&mut live.layers)
+            .zip(&self.definition.layers)
+        {
+            if matches!(
+                definition.playback,
+                WeaponPlayback::Body { .. } | WeaponPlayback::Owner { .. }
+            ) {
+                std::mem::swap(&mut saved.animation, &mut current.animation);
+                std::mem::swap(&mut saved.secondary, &mut current.secondary);
+                saved.shown.clip = current.shown.clip;
+                saved.shown.frame = current.shown.frame;
+                saved.shown.bones = Arc::clone(&current.shown.bones);
+            }
         }
-    }
-
-    pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
-        self.mapped_poses(false)
-    }
-
-    pub(super) fn body_clocks(&mut self) -> impl Iterator<Item = &mut Clock> {
-        self.body_poses().map(|pose| &mut pose.clock)
     }
 
     pub(super) fn with_body_link(mut self, enabled: bool) -> Self {
@@ -561,7 +551,7 @@ impl Weapon {
             return Ok(next);
         }
         let mut next = Self::new(definition, owner)?;
-        next.apply_play(next.prepare_play(body, duration, 0)?);
+        next.apply_play(next.prepare_play(body, duration, 0)?, false);
         for (layer, definition) in next.layers.iter_mut().zip(&next.definition.layers) {
             if let Some((clip, animation)) = &mut layer.animation {
                 animation.sample(
@@ -592,7 +582,7 @@ impl Weapon {
     #[cfg(test)]
     pub fn play(&mut self, body: Playback, duration: f32, blend: u8) -> Result<()> {
         let prepared = self.prepare_play(body, duration, blend)?;
-        self.apply_play(prepared);
+        self.apply_play(prepared, false);
         Ok(())
     }
 
@@ -654,12 +644,12 @@ impl Weapon {
             .map(PreparedPlay)
     }
 
-    pub(super) fn apply_play(&mut self, prepared: PreparedPlay) {
+    pub(super) fn apply_play(&mut self, prepared: PreparedPlay, from_current: bool) {
         for (layer, prepared) in self.layers.iter_mut().zip(prepared.0) {
             if let (Some((current, animation)), Some((clip, clock))) =
                 (&mut layer.animation, prepared)
             {
-                animation.start(clock);
+                animation.start_blend(clock, from_current);
                 *current = clip;
             }
         }

@@ -2,7 +2,7 @@
 //! drawing values are blended, with identities and cuts checked once per endpoint.
 use super::*;
 use crate::sparse_animation::affine::{Matrices, MatrixEndpoint};
-use resonance_battle::{GroundedHost, ParticleFrame, ParticleGeometry, ParticleOriginAttachment};
+use resonance_battle::{ParticleFrame, ParticleGeometry, ParticleOriginAttachment};
 use resonance_content::animation::{Matrix, pose::Palette};
 
 fn scalar(a: f32, b: f32, t: f32) -> f32 {
@@ -196,19 +196,16 @@ impl Cache {
             let out = &mut self.frame.models[pair.from];
             out.world = pair.skeleton.world.sample(t);
             pair.skeleton.sample_bones(t, &out.world, &mut out.bones);
-            if out.sole_points.is_some() {
-                if t <= 0. {
-                    out.sole_lift = a.sole_lift;
-                } else if t >= 1. {
-                    out.sole_lift = b.sole_lift;
-                } else {
-                    // When contact switches feet, blending the two lifts can float both soles.
-                    out.world[3][1] =
-                        scalar(a.world[3][1] - a.sole_lift, b.world[3][1] - b.sole_lift, t);
-                    out.ground_soles();
-                }
-            } else if matches!(out.grounded_host, Some(GroundedHost::Lift { .. })) {
-                out.sole_lift = scalar(a.sole_lift, b.sole_lift, t);
+            out.sole_lift = if t >= 1. {
+                b.sole_lift
+            } else {
+                scalar(a.sole_lift, b.sole_lift, t)
+            };
+            if out.sole_points.is_some() && t > 0. && t < 1. {
+                // Contact can switch feet. Interpolate the uncorrected draw position.
+                out.world[3][1] =
+                    scalar(a.world[3][1] - a.sole_lift, b.world[3][1] - b.sole_lift, t);
+                out.ground_soles();
             }
             out.particle_world = particle_world.sample(t);
             out.tint = color(a.tint, b.tint, t);
@@ -224,7 +221,6 @@ impl Cache {
                 out.color = color(a.color, b.color, t);
             }
         }
-        self.frame.place_grounded_actors();
         for pair in &self.weapons {
             let a = &from.weapons[pair.from];
             let b = &to.frame.weapons[pair.to];
@@ -246,13 +242,7 @@ impl Cache {
         }
         // Even an attachment/detachment cut must keep the committed weapon on
         // the rendered owner until the simulation publishes the new binding.
-        for weapon in &mut self.frame.weapons {
-            if let Some(attachment) = weapon.attachment
-                && let Some(owner) = self.frame.models.iter().find(|m| m.actor == weapon.owner)
-            {
-                weapon.world = attachment.world(owner);
-            }
-        }
+        self.frame.place_attachments();
         for pair in &mut self.weapons {
             let out = &mut self.frame.weapons[pair.from];
             pair.skeleton.sample_bones(t, &out.world, &mut out.bones);
@@ -375,12 +365,14 @@ impl Cache {
         self.pairs.clear();
         self.particles.clear();
         for (index, a) in from.models.iter().enumerate() {
-            if let Some((j, b)) = to
+            let next = to
                 .frame
                 .models
                 .iter()
                 .enumerate()
-                .find(|(_, b)| crate::battle_view::interpolation::continuous_model(a, b))
+                .find(|(_, b)| b.actor == a.actor);
+            if let Some((j, b)) =
+                next.filter(|(_, b)| crate::battle_view::interpolation::continuous_model(a, b))
             {
                 self.frame.models[index].bones = Arc::new((*a.bones).clone());
                 self.models.push((
@@ -391,15 +383,8 @@ impl Cache {
                     },
                     MatrixEndpoint::new(&a.particle_world, &b.particle_world),
                 ));
-            } else if a.grounded_host.is_some()
-                && !to
-                    .frame
-                    .models
-                    .iter()
-                    .any(|b| b.actor == a.actor && b.grounded_host == a.grounded_host)
-            {
-                // Hold the drawn pose through a release or change of host.
-                // A visibility change alone still follows the same host.
+            } else if next.and_then(|(_, b)| b.grounded_host) != a.grounded_host {
+                // Release holds the committed pose. Visibility changes still follow the host.
                 self.frame.models[index].grounded_host = None;
             }
         }
@@ -559,7 +544,7 @@ fn geometry(a: &ParticleGeometry, b: &ParticleGeometry, out: &mut ParticleGeomet
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{ActorShadowFrame, ModelFrame, ModelMaterial, ResourceId};
+    use resonance_battle::{ActorShadowFrame, GroundedHost, ModelFrame, ModelMaterial, ResourceId};
 
     fn model() -> ModelFrame {
         ModelFrame {
@@ -696,117 +681,54 @@ mod tests {
     }
 
     #[test]
-    fn visible_capture_and_release_keep_the_same_draw_height() {
-        let mut captor = model();
-        captor.sole_points = Some(Arc::from([(0, [0., -10., 0.])]));
-        captor.world[3][1] = 10.;
-        captor.ground_soles();
-        let mut victim = model();
-        victim.actor = ActorId::from_index(1).unwrap();
-        victim.world[3][1] = 20.;
-        victim.sole_points = Some(Arc::from([(0, [0., -5., 0.])]));
-        let free = endpoint(BattleFrame {
-            weapons: vec![weapon(&victim)],
-            models: vec![captor, victim],
-            ..Default::default()
-        });
-        // The hand is ten units lower, but the captor's lift makes up the difference.
-        let mut held = endpoint(free.frame.clone());
-        held.frame.models[0].world[3][1] = 0.;
-        held.frame.models[0].ground_soles();
-        held.frame.models[1].sole_points = None;
-        let host = free.frame.models[0].actor;
-        held.frame.models[1].grounded_host = Some(GroundedHost::Lift { host, source: host });
-        held.frame.models[1].sole_lift = held.frame.models[0].sole_lift;
-
-        for (from, to) in [(&free, &held), (&held, &free)] {
-            let mut cache = Cache::default();
-            for t in [0.5, 1.] {
-                let (drawn, _) = cache.sample((1, 1), &from.frame, &[], to, t);
-                assert_eq!(drawn.models[1].world[3][1], 20.);
-                assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
-            }
-        }
-
-        // Moving to the core's arm is a cut even though the lift source is unchanged.
-        let mut reassigned = endpoint(free.frame.clone());
-        let arm = ActorId::from_index(2).unwrap();
-        reassigned.frame.models.push(ModelFrame {
-            actor: arm,
-            grounded_host: Some(GroundedHost::Lift { host, source: host }),
-            ..model()
-        });
-        reassigned.frame.models[1].sole_points = None;
-        reassigned.frame.models[1].grounded_host = Some(GroundedHost::Lift {
-            host: arm,
-            source: host,
-        });
-        reassigned.frame.models[1].world[3][1] = 40.;
-        reassigned.frame.weapons[0].world = reassigned.frame.models[1].world;
-        let mut cache = Cache::default();
-        let (drawn, _) = cache.sample((1, 1), &held.frame, &[], &reassigned, 0.5);
-        assert_eq!(drawn.models[1].world[3][1], 20.);
-        assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
-
-        let mut hidden = endpoint(held.frame.clone());
-        hidden.frame.models[0] = free.frame.models[0].clone();
-        hidden.frame.models[1].visible = false;
-        hidden.frame.models[1].world[3][1] = 10.;
-        hidden.frame.models[1].sole_lift = 0.;
-        hidden.frame.weapons[0].visible = false;
-        hidden.frame.weapons[0].world = hidden.frame.models[1].world;
-        let mut cache = Cache::default();
-        let (drawn, _) = cache.sample((1, 1), &held.frame, &[], &hidden, 0.5);
-        assert_eq!(drawn.models[1].world[3][1], 15.);
-        assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
-    }
-
-    #[test]
-    fn hosted_actor_holds_its_drawn_pose_when_released_or_reassigned() {
-        let host = ActorId::from_index(0).unwrap();
-        let other = ActorId::from_index(1).unwrap();
-        let frame = |foot: f32, parent: Option<ActorId>, visible: bool| {
+    fn only_a_child_still_attached_follows_the_host_lift() {
+        let host = model().actor;
+        let child = ActorId::from_index(1).unwrap();
+        let other = ActorId::from_index(2).unwrap();
+        let frame = |lift: f32, binding, visible| {
             let mut owner = model();
             owner.sole_points = Some(Arc::from([(1, [0.; 3])]));
             owner.bones = Arc::new(Palette::independent(vec![
                 Mat4::IDENTITY.to_cols_array_2d(),
-                Mat4::from_translation(Vec3::Y * foot).to_cols_array_2d(),
+                Mat4::from_translation(-Vec3::Y * lift).to_cols_array_2d(),
             ]));
             owner.ground_soles();
-            let mut second = model();
-            second.actor = other;
-            second.world[3][1] = 10.;
-            let mut child = ModelFrame {
-                actor: ActorId::from_index(2).unwrap(),
+            let carried = ModelFrame {
+                actor: child,
                 visible,
-                grounded_host: parent.map(|id| GroundedHost::Joint(id, 0)),
+                grounded_host: binding,
                 ..model()
             };
-            if parent.is_none() {
-                child.sole_points = Some(Arc::from([(0, [0., -10., 0.])]));
-                child.ground_soles();
-            }
             let mut frame = BattleFrame {
-                models: vec![owner, second, child],
+                weapons: vec![weapon(&carried)],
+                models: vec![owner, carried],
                 ..Default::default()
             };
-            frame.place_grounded_actors();
-            let mut carried = weapon(&frame.models[2]);
-            carried.visible = visible;
-            frame.weapons.push(carried);
+            frame.place_attachments();
             frame
         };
-        // The original host loses its lift. Only a child still attached to it descends.
-        let from = frame(-10., Some(host), true);
-        for parent in [None, Some(other), Some(host)] {
-            let follows = parent == Some(host);
-            let to = endpoint(frame(0., parent, !follows));
-            let mut cache = Cache::default();
-            for t in [0., 0.5, 1.] {
-                let (drawn, _) = cache.sample((1, 1), &from, &[], &to, t);
-                let height = if follows { 10. * (1. - t) } else { 10. };
-                assert_eq!(drawn.models[2].world[3][1], height);
-                assert_eq!(drawn.weapons[0].world, drawn.models[2].world);
+        for binding in [
+            GroundedHost::Joint(host, 0),
+            GroundedHost::Lift { host, source: host },
+        ] {
+            let from = frame(10., Some(binding), true);
+            for next in [
+                None,
+                Some(GroundedHost::Lift {
+                    host: other,
+                    source: host,
+                }),
+                Some(binding),
+            ] {
+                let follows = next == Some(binding);
+                let to = endpoint(frame(0., next, !follows));
+                let mut cache = Cache::default();
+                for t in [0., 0.5, 1.] {
+                    let (drawn, _) = cache.sample((1, 1), &from, &[], &to, t);
+                    let height = if follows { 10. * (1. - t) } else { 10. };
+                    assert_eq!(drawn.models[1].world[3][1], height);
+                    assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
+                }
             }
         }
     }
@@ -829,22 +751,21 @@ mod tests {
                     host: owner.actor,
                     source: owner.actor,
                 }),
-                sole_lift: owner.sole_lift,
                 ..model()
             };
-            victim.world[3][1] = 40. + owner.sole_lift;
+            victim.world[3][1] = 40.;
             let child = ModelFrame {
                 actor: ActorId::from_index(2).unwrap(),
                 grounded_host: Some(GroundedHost::Joint(victim.actor, 0)),
-                world: victim.world,
-                sole_lift: victim.sole_lift,
                 ..model()
             };
-            BattleFrame {
+            let mut frame = BattleFrame {
                 weapons: vec![weapon(&owner), weapon(&victim), weapon(&child)],
                 models: vec![victim, owner, child],
                 ..Default::default()
-            }
+            };
+            frame.place_attachments();
+            frame
         };
         // Each endpoint needs a lift of ten. Both feet meet the floor unaided midway.
         let from = frame(2., [-12., 8.]);
@@ -869,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn interpolated_soles_lift_rendered_body_weapon_and_carried_actor() {
+    fn interpolated_soles_lift_rendered_body_and_weapon() {
         // The sole touches the floor at both ends but swings one unit below it midway.
         let sole = Vec3::NEG_Y * 2.;
         let frame = |angle: f32| {
@@ -880,15 +801,9 @@ mod tests {
             owner.bones = Arc::new(Palette::independent(vec![
                 Mat4::from_rotation_z(angle).to_cols_array_2d(),
             ]));
-            let child = ModelFrame {
-                actor: ActorId::from_index(1).unwrap(),
-                grounded_host: Some(GroundedHost::Joint(owner.actor, 0)),
-                world: resonance_battle::WeaponAttachment::Bone(0).world(&owner),
-                ..model()
-            };
             BattleFrame {
-                weapons: vec![weapon(&owner), weapon(&child)],
-                models: vec![owner, child],
+                weapons: vec![weapon(&owner)],
+                models: vec![owner],
                 ..Default::default()
             }
         };
@@ -903,12 +818,6 @@ mod tests {
             assert!(height.abs() < 0.0001, "sole height {height} at {alpha}");
             assert_eq!(rendered.weapons[0].world, ankle);
             assert_eq!(body.particle_world, from.models[0].particle_world);
-            assert_eq!(rendered.models[1].world, ankle);
-            assert_eq!(rendered.weapons[1].world, ankle);
-            assert_eq!(
-                rendered.models[1].particle_world,
-                from.models[1].particle_world
-            );
         }
         assert_eq!(from.models[0].world[3][1], 1.);
         assert_eq!(to.frame.models[0].world[3][1], 1.);

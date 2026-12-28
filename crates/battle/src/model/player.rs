@@ -538,7 +538,9 @@ impl Models {
         clock: BattleClock,
         settle: bool,
     ) -> Result<()> {
-        self.advance_with_release(frame, clock, settle, None, &[])
+        self.advance_with_release(frame, clock, settle, None, &[])?;
+        frame.place_attachments();
+        Ok(())
     }
 
     pub(crate) fn advance_with_release(
@@ -883,7 +885,6 @@ impl Models {
                     hidden
                 };
                 for mut weapon in equipment.frames().cloned() {
-                    model.place_equipment(&body, &mut weapon);
                     weapon.visible &= visible;
                     if weapon.visible && draw_hidden != hidden {
                         weapon.normal_draw_override = Some(!draw_hidden);

@@ -218,8 +218,15 @@ Changing `profile.size` changes positioning, recoil and framing while
 leaving the model's scale alone. After editing a rig, check the head,
 target and Over Limit anchors against its joint names.
 
-For a separate air guard pose, set `profile.aerial_guard_motion` to a
-clip on the combat model. Preparation checks that the clip exists.
+Set `profile.aerial_guard_motion` to a combat clip such as `"guard"` to
+change the air guard without changing the hurt animation. To start an
+interrupted transition from the pose on screen, enable
+`profile.traits.blend_from_current_pose`.
+
+If feet dip through the floor, list contact points relative to each
+joint in `profile.sole_points`, for example `{"left_foot": [[0, 0, -2]]}`.
+Use the joint names from your rig. The correction raises the drawing
+and its attachments without moving the collision capsule.
 
 Set `special_guard.arte` to assign a defensive move to this profile.
 Once learned, the guard costs 10% of that fighter’s maximum TP before
