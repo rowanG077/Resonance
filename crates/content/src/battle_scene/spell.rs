@@ -396,12 +396,6 @@ impl PatternSpell {
             "pattern effect exceeds lifetime"
         );
         ensure!(
-            !self.contacts.is_empty()
-                || self.opponent_stop_ticks > 0
-                || matches!(self.policy, PatternPolicy::CasterPose { .. }),
-            "invalid pattern spell contact count"
-        );
-        ensure!(
             self.opponent_stop_ticks <= lifetime
                 && self.opponent_stop_at < lifetime
                 && (self.opponent_stop_at == 0 || self.opponent_stop_ticks > 0),
@@ -483,6 +477,29 @@ mod tests {
             attack.rise_speed = speed;
             assert!(attack.validate(10, 100).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_pattern_can_keep_recovery_without_attacking() -> Result<()> {
+        let entry = serde_json::json!({
+            "duration": 100,
+            "spell_recipe": {
+                "kind": "fixed_pattern", "origin": {"kind": "scene_fixed", "position": [0, 0, 0]},
+                "heading_offset": 0, "startup_member": 0, "startup_deferred": true,
+                "contacts": []
+            },
+            "recovery": {
+                "ticks": [30], "duration": 1, "origin": "center",
+                "targets": {"kind": "living_allies"},
+                "benefits": [{"kind": "hp", "percent": 75}]
+            }
+        });
+        super::super::document::read(
+            "scene.json",
+            &crate::diagnostics::Diagnostics::new(true),
+            |_| Ok(serde_json::to_vec(&entry)?.into()),
+        )?;
         Ok(())
     }
 

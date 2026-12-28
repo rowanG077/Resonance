@@ -429,8 +429,8 @@ pub fn patch(original: Scene) -> Scene {
 ```
 
 Look for armor 75 and launch ticks **18, 28, 36**. The match leaves other
-recipe kinds intact. This edit assumes a fixed pattern still has at least
-one contact. In this scene all three contacts use projectile row 1,
+recipe kinds intact. You can also remove all contacts and keep the
+scene's effects and recovery. Here all three contacts use projectile row 1,
 the second row. Changing that projectile would affect all three feathers.
 
 Count 60 opening ticks from release. The scene initializes on tick 61,
@@ -443,6 +443,9 @@ Other scene clocks have different starting points. For a healing spell,
 `recovery.ticks` counts initialization as 0. Each listed tick opens a
 window lasting `recovery.duration` updates. A `scene_target` stays bound
 to the original ally while an `area` checks current positions each update.
+When mixing an attack and an area heal, give them the same anchor.
+For example, pair the pattern's `scene_caster_root` with `caster_root`
+on the recovery. A conflicting origin fails preparation.
 The game applies `recovery.benefits` in order to each recipient with
 one flash and one effect. Fairy Circle starts with these operations.
 
@@ -498,6 +501,7 @@ fourth entry to keep the eight-tick spacing and change the launch direction.
 Release is tick 0. Keep contacts in tick order. Several can share a tick,
 as in Aqua Edge. The fourth shot starts moving on tick 28, so `duration`
 must be at least 28. The caster's current body height sets the launch height.
+Add an `offset` to spread shots around that point in the spell's local axes.
 For a fixed pattern, use `"aim": "captured"` and an `offset` from the
 spell's `origin` instead.
 
@@ -509,3 +513,8 @@ and requires an effect cue, such as Fire Ball's `"sound": {"cue": 81}`.
 Set `hits[0].sound` to a numeric effect cue ID to play it on impact.
 Use `startup` for the opening effect or `effects` for independently timed
 visuals with their own placement.
+
+Turning shots apply the launch heading once by default, while Aqua Edge
+sets `turn.rotate_spread` to `true` to apply it twice.
+Set `motion.world_direction` to `true` on the projectile to skip both
+rotations and launch along the supplied velocity.

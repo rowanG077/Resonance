@@ -127,6 +127,10 @@ pub(super) fn attach(
     techniques: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !matches!(rule.targets, RecoveryTargets::Area { .. }) || spell.origin == origin(rule),
+        "area recovery and its attack pattern must share a scene origin"
+    );
     spell.aid_response = rule.aid_response;
     if let Some(member) = rule.startup_member {
         let appearance = resources.effect_member(bank, member)?;
@@ -249,6 +253,17 @@ mod tests {
             assert_eq!(pulse.duration, 3);
             assert_eq!(pulse.targets, RecoveryTargets::SceneTarget);
         }
+        let area = Recovery {
+            targets: RecoveryTargets::Area {
+                radius: 90.,
+                inclusive: true,
+            },
+            origin: RecoveryOrigin::CasterRoot,
+            ..rule
+        };
+        assert!(attach(&mut spell, &area, &bank, &bank, &bank, &mut resources).is_err());
+        spell.origin = SpellOrigin::SceneCasterRoot;
+        attach(&mut spell, &area, &bank, &bank, &bank, &mut resources)?;
         Ok(())
     }
 

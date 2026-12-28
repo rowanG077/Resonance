@@ -1467,9 +1467,9 @@ impl Volley {
                 }
             }
         }
-        let placed = |offset| {
+        let placed = |anchor: [f32; 3], offset| {
             let offset = crate::geometry::rotate(offset, self.heading);
-            std::array::from_fn(|axis| origin[axis] + offset[axis])
+            std::array::from_fn(|axis| anchor[axis] + offset[axis])
         };
         self.emit_sounds(origin, cues);
         self.effect_positions.clear();
@@ -1480,7 +1480,7 @@ impl Volley {
             let Some(&offset) = path.positions.get(age as usize) else {
                 continue;
             };
-            let position = placed(offset);
+            let position = placed(origin, offset);
             self.effect_positions.push((index as u16, position));
             if age == 0 {
                 cues.push(Cue::DeferredEffect(crate::EffectRequest {
@@ -1535,7 +1535,7 @@ impl Volley {
                                 .captured_heading_offset
                                 .map_or(0., |offset| self.heading + offset)
                         };
-                        emit(self.target, placed(offset), heading, None);
+                        emit(self.target, placed(origin, offset), heading, None);
                     }
                     SpellEffectPlacement::CasterRoot => {
                         let actor = &battle.actors[self.actor.index()];
@@ -1612,7 +1612,7 @@ impl Volley {
             if !has_recipient {
                 continue;
             }
-            let position = match projectile.launch {
+            let anchor = match projectile.launch {
                 SpellLaunch::CasterAbove {
                     center_height_scale,
                     height_offset,
@@ -1622,8 +1622,9 @@ impl Volley {
                     point[1] += actor.body.center_offset[1] * center_height_scale + height_offset;
                     point
                 }
-                _ => placed(projectile.origin_offset),
+                _ => origin,
             };
+            let position = placed(anchor, projectile.origin_offset);
             let live_heading = battle.actors[self.actor.index()].heading;
             let heading = match projectile.launch {
                 SpellLaunch::Captured(offset) => self.heading + offset,
@@ -2355,6 +2356,28 @@ mod advanced_tests {
                 transfer_phase: TransferPhase::default(),
             },
         )
+    }
+
+    #[test]
+    fn caster_above_offsets_follow_the_live_caster_with_the_retained_heading() -> Result<()> {
+        let (mut battle, mut volley) = fixture(SpellPolicy::Static);
+        let shot = &mut Arc::make_mut(&mut volley.definition).projectiles[0];
+        shot.launch = SpellLaunch::CasterAbove {
+            center_height_scale: 2.,
+            height_offset: 7.,
+        };
+        shot.origin_offset = [2., 3., 5.];
+        battle.actors[0].heading = 90.;
+        for _ in 0..3 {
+            volley.step(&mut battle, ActionId(400), &mut Vec::new())?;
+        }
+        battle.actors[0].position = [10., 20., 30.];
+        battle.actors[0].body.center_offset[1] = 4.;
+        battle.actors[0].heading = 0.;
+        volley.step(&mut battle, ActionId(400), &mut Vec::new())?;
+        let shot = battle.projectiles.values().next().unwrap();
+        crate::tests::assert_vector_close(shot.frame.position, [15., 38., 28.], 0.0001);
+        Ok(())
     }
 
     #[test]
