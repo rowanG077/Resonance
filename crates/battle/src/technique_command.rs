@@ -62,8 +62,8 @@ impl crate::prepare::BattleResources {
 
     pub(crate) fn elemental_base(&self, variant: TechniqueId) -> Option<TechniqueId> {
         self.elemental_variants
-            .iter()
-            .find_map(|(&(base, _), &(id, _))| (id == variant).then_some(base))
+            .get(&variant)
+            .map(|&(base, _, _)| base)
     }
 
     pub(crate) fn technique(
@@ -87,11 +87,10 @@ impl PreparedBattle {
         for (base, element, variant, minimum) in variants {
             ensure!(
                 base != variant
-                    && self.resources.elemental_base(variant).is_none()
                     && self
                         .resources
                         .elemental_variants
-                        .insert((base, element), (variant, minimum))
+                        .insert(variant, (base, element, minimum))
                         .is_none(),
                 "ambiguous elemental arte relationship"
             );
@@ -99,18 +98,23 @@ impl PreparedBattle {
         Ok(self)
     }
     pub(crate) fn validate_actor_techniques(&self) -> Result<()> {
-        for (&(base, element), &(variant, _)) in &self.resources.elemental_variants {
+        let mut substitutions = std::collections::BTreeSet::new();
+        for (&variant, &(base, element, _)) in &self.resources.elemental_variants {
             ensure!(
                 self.resources.elemental_base(base).is_none(),
                 "an elemental variant cannot itself be a base"
             );
             let mut admitted = false;
-            for setup in &self.resources.actor_setup {
+            for (index, setup) in self.resources.actor_setup.iter().enumerate() {
                 let technique = |id| setup.techniques.iter().find(|row| row.catalogue == id);
                 let Some(row) = technique(variant) else {
                     continue;
                 };
                 let source = technique(base).context("elemental variant has no prepared base")?;
+                ensure!(
+                    substitutions.insert((index, base, element)),
+                    "ambiguous elemental arte relationship for actor {index}, base {base}, element {element:?}"
+                );
                 ensure!(
                     row.element == Some(element),
                     "elemental variant has no matching element"
@@ -231,11 +235,11 @@ impl Battle {
             crate::HitElement::Inherited,
             &self.actors[actor.index()],
         )?;
-        let &(variant, minimum) = self
-            .prepared
-            .elemental_variants
-            .get(&(base.catalogue, element))?;
-        let variant = self.prepared_technique(actor, variant)?;
+        let links = &self.prepared.elemental_variants;
+        let (variant, minimum) = self.prepared_techniques(actor).iter().find_map(|row| {
+            let &(source, required, minimum) = links.get(&row.catalogue)?;
+            (source == base.catalogue && required == element).then_some((row, minimum))
+        })?;
         // Guard startup and self-targeting belong to the actor's exact action.
         let guard = self.prepared.special_guard(actor);
         if uses < minimum || guard == Some(base.action) || guard == Some(variant.action) {
@@ -635,6 +639,58 @@ mod elemental_tests {
     }
 
     #[test]
+    fn elemental_variants_are_unique_per_fighter() -> Result<()> {
+        let ice = crate::Element::Ice;
+        let base = crate::tests::technique(ActionKey(0), 0);
+        let [first, second] = [1, 2].map(|id| PreparedTechnique {
+            element: Some(ice),
+            ..crate::tests::technique(ActionKey(id as usize), id)
+        });
+        let fighter = |techniques| {
+            let mut actor = crate::tests::actor(Side::Party);
+            actor.equipment.base_element = Some(ice);
+            let setup = crate::ActorSetup {
+                techniques,
+                battle_form: true,
+                ..Default::default()
+            };
+            (actor, setup)
+        };
+        let prepare = |techniques| {
+            PreparedBattle::new(
+                vec![
+                    fighter(techniques),
+                    fighter(vec![base, second]),
+                    fighter(vec![base, first]),
+                    fighter(vec![base]),
+                    (crate::tests::actor(Side::Enemy), Default::default()),
+                ],
+                vec![crate::tests::action(1); 3].into(),
+                1,
+            )?
+            .with_elemental_variants([
+                (base.catalogue, ice, first.catalogue, 1),
+                (base.catalogue, ice, second.catalogue, 1),
+            ])?
+            .finish()
+        };
+        let mut battle = prepare(vec![base, first])?;
+        for (index, expected) in [first, second, first, base].into_iter().enumerate() {
+            let actor = ActorId(index as u8);
+            assert_eq!(battle.selection_technique(actor, base), expected);
+            assert_eq!(
+                battle.elemental_action(actor, base.action).0,
+                expected.action
+            );
+        }
+        let error = prepare(vec![base, first, second])
+            .err()
+            .expect("ambiguous variants");
+        assert!(error.to_string().contains("ambiguous elemental arte"));
+        Ok(())
+    }
+
+    #[test]
     fn elemental_substitution_cannot_replace_or_select_a_guard() -> Result<()> {
         let actor = ActorId(0);
         for guard in [None, Some(ActionKey(0)), Some(ActionKey(1))] {
@@ -653,7 +709,7 @@ mod elemental_tests {
 
     #[test]
     fn elemental_use_learns_at_fifty_and_remains_available_without_equipment() -> Result<()> {
-        for enabled in [false, true] {
+        for (battle_form, enabled) in [(false, false), (false, true), (true, false), (true, true)] {
             for variant in elemental::VARIANTS {
                 let mut owner = crate::tests::actor(Side::Party);
                 owner.control = crate::Control::Auto;
@@ -688,6 +744,7 @@ mod elemental_tests {
                         (
                             owner,
                             crate::ActorSetup {
+                                battle_form,
                                 techniques: vec![
                                     crate::tests::technique(ActionKey(0), 0),
                                     promoted,

@@ -197,8 +197,9 @@ pub(crate) struct BattleResources {
     pub(crate) grade_rank: crate::Difficulty,
     pub(crate) arena_boundary: bool,
     pub(crate) actions: ActionDefinitions,
+    /// Each variant has one base, but fighters may use different variants for the same element.
     pub(crate) elemental_variants:
-        std::collections::BTreeMap<(crate::TechniqueId, crate::Element), (crate::TechniqueId, u16)>,
+        std::collections::BTreeMap<crate::TechniqueId, (crate::TechniqueId, crate::Element, u16)>,
 }
 
 impl PreparedBattle {
