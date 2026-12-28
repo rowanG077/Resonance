@@ -137,6 +137,8 @@ impl Resources<'_> {
                 let mut landing_at = 0;
                 for (at, event) in &attack.events {
                     let end = match event {
+                        // A late camera cue must not delay landing or recovery.
+                        AttackEvent::CameraShot(_) => continue,
                         AttackEvent::Contact { duration, .. } => at
                             .checked_add(*duration)
                             .context("strike exceeds landing timeline")?,
@@ -144,6 +146,7 @@ impl Resources<'_> {
                     };
                     landing_at = landing_at.max(end);
                 }
+                attack.events.retain(|(at, _)| *at <= landing_at);
                 attack.events.push((
                     landing_at,
                     AttackEvent::Land {

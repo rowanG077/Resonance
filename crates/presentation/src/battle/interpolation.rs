@@ -29,9 +29,11 @@ pub(crate) fn continuous_camera(
         Vec2::new(pose.eye[0] - pose.focus[0], pose.eye[2] - pose.focus[2])
     };
     let (from, to) = (horizontal(a), horizontal(b));
+    // Opposite yaw angles can leave a small residual after sin_cos.
+    let dot = from.dot(to);
     nearby(a.eye, b.eye)
         && nearby(a.focus, b.focus)
-        && (from.dot(to) >= 0. || from.perp_dot(to) != 0.)
+        && (dot >= 0. || from.perp_dot(to).abs() > -dot * (8. * f32::EPSILON))
 }
 fn sample_camera(
     a: resonance_battle::CameraPose,
@@ -790,9 +792,14 @@ mod tests {
 
     #[test]
     fn steep_camera_reversal_holds_the_committed_view_at_midpoint() {
+        let eye = |yaw: f32| {
+            let (sin, cos) = yaw.to_radians().sin_cos();
+            let (rise, run) = 85_f32.to_radians().sin_cos();
+            [500. * run * cos, 500. * rise, 500. * run * sin]
+        };
         let from = BattleFrame {
             camera: Some(resonance_battle::CameraPose {
-                eye: [0., 498., 44.],
+                eye: eye(90.),
                 focus: [0.; 3],
                 pitch: 85.,
                 yaw: 90.,
@@ -802,16 +809,17 @@ mod tests {
         };
         let mut to = endpoint(from.clone());
         let camera = to.frame.camera.as_mut().unwrap();
-        camera.eye[2] = -44.;
+        camera.eye = eye(-90.);
         camera.yaw = -90.;
         let mut cache = Cache::default();
         let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
         assert_eq!(frame.camera, from.camera);
 
         // A sweep past the side of the focus still interpolates.
-        to.frame.camera.as_mut().unwrap().eye[0] = 24.;
+        to.frame.camera.as_mut().unwrap().eye[0] += 24.;
         let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.5);
-        assert_eq!(frame.camera.unwrap().eye, [12., 498., 0.]);
+        let [x, y, _] = eye(90.);
+        assert_eq!(frame.camera.unwrap().eye, [x + 12., y, 0.]);
     }
 
     #[test]
