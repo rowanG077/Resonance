@@ -46,19 +46,30 @@ impl Definition {
         self.stage_color.context("missing spell stage color")?;
         Ok(())
     }
+}
 
-    pub(crate) fn validate_unison_phase(&self, phase: u8) -> Result<()> {
+impl<W> Scene<W> {
+    /// Validate only selected phases. Other scene slots can contain unsupported native actions.
+    pub fn unison_phase(&self, phase: u8) -> Result<&UnisonTrack> {
         let track = self
             .actions
             .get(&phase)
             .context("missing Unison scene phase")?
             .prepared()?;
+        ensure!(
+            track
+                .shockwaves
+                .iter()
+                .all(|pulse| pulse.at <= track.duration),
+            "Unison actions[{phase}].shockwaves contains a late release"
+        );
         crate::action::validate_track(
             &format!("actions[{phase}].events"),
             track.duration,
             &track.events,
             crate::battle_normal::Event::validate_unison,
-        )
+        )?;
+        Ok(track)
     }
 }
 

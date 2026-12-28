@@ -1,8 +1,8 @@
 use super::*;
-use crate::{action::Execution, battle_scene::SceneAction, resources::Resource};
+use crate::{action::Execution, resources::Resource};
 use serde_json::{Value, json};
 
-type Variants = BTreeMap<u8, SceneAction>;
+type Variants = BTreeMap<u8, Attack>;
 
 fn variants(contact_power: Value, projectile_override: bool) -> Result<Variants> {
     let hit = json!({"kind":"slash","power":"normal","element":"inherited","guard_pressure":1,
@@ -17,7 +17,7 @@ fn variants(contact_power: Value, projectile_override: bool) -> Result<Variants>
     }
     let pose = json!({"clip":"idle","blend":0,"rate":0.0});
     let attack = json!({
-        "status":"prepared",
+
         "skill_effects":true, "presentation":[],
         "duration":50,"recovery":10,"events":[[0,contact],[0,shot],[3,{"projectile":{"member":3,"hit":hit}}]],
         "callback_hits":{"1":hit},"pose_sequence":[{"start":{"at":0},"pose":pose}],
@@ -31,20 +31,20 @@ fn variants(contact_power: Value, projectile_override: bool) -> Result<Variants>
     });
     Ok(serde_json::from_value(json!({
         "0":attack,
-        "1":{"status":"prepared","duration":50,"recovery":10,"events":[[2,contact],[4,shot]],
-            "steal":{"attempt_at":10,"bonus_at":15,"success_duration":60,"success_events":[[13,contact]],
-                "bonus_member":7,"bonus_effect":14,"bonus_hit":hit,
-                "bonus_offset":[0.0,0.0,0.0],"bonus_forward_speed":1.0,"bonus_velocity_jitter":[0.0,0.0,0.0]}},
-        "2":{"status":"prepared","duration":55,"recovery":15,"events":[[6,shot]],"launches":[{"at":6}]},
-        "3":{"status":"unsupported","reason":"unresolved authored command"}
+        "1":{"duration":50,"recovery":10,"events":[[2,contact],[4,shot]],
+            "steal":{"attempt_at":10,"luck_divisor":5,"success_duration":60,"success_events":[[13,contact]],
+                "bonus":{"at":15,"member":7,"effect":14,"hit":hit,
+                    "odds":{"minimum_uses":8,"base_percent":24,"luck_divisor":2,"max_count":4},
+                    "offset":[0.0,0.0,0.0],"forward_speed":1.0,"velocity_jitter":[0.0,0.0,0.0]}}},
+        "2":{"duration":55,"recovery":15,"events":[[6,shot]],"launches":[{"at":6}]},
     }))?)
 }
 
 fn action(tracks: &Variants) -> Result<crate::action::Definition> {
     Ok(serde_json::from_value(json!({"execution":{
-        "kind":"technique", "track":tracks[&0].prepared()?,
-        "variants":{"characters/thief":tracks[&1].prepared()?},
-        "alternates":{"2":tracks[&2].prepared()?}
+        "kind":"technique", "track":tracks[&0],
+        "variants":{"characters/thief":tracks[&1]},
+        "alternates":{"2":tracks[&2]}
     }}))?)
 }
 
@@ -112,7 +112,8 @@ fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() ->
     assert!(attack.presentation.as_ref().is_some_and(Vec::is_empty));
     assert_eq!(hammer.hits.len(), 3);
     assert_eq!(theft.success_duration, 60);
-    assert!(original[&3].prepared().is_err());
+    assert_eq!(theft.luck_divisor.get(), 5);
+    assert_eq!(theft.bonus.as_ref().unwrap().odds.max_count.get(), 4);
     Ok(())
 }
 
@@ -154,9 +155,7 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
 #[test]
 fn secondary_track_changes_remain_local_without_equal_recipe_aliases() -> Result<()> {
     let mut original = variants(json!("normal"), true)?;
-    let SceneAction::Prepared(thief) = original.get_mut(&1).unwrap() else {
-        panic!()
-    };
+    let thief = original.get_mut(&1).unwrap();
     let Event::Contact(contact) = &mut thief.events[0].1 else {
         panic!()
     };
@@ -166,21 +165,14 @@ fn secondary_track_changes_remain_local_without_equal_recipe_aliases() -> Result
         serde_json::to_value(&decoded)?,
         serde_json::to_value(&original)?
     );
-    let attack = decoded[&0].prepared()?;
+    let attack = &decoded[&0];
     let Event::Contact(main) = &attack.events[0].1 else {
         panic!()
     };
-    let Event::Contact(alternate) = &decoded[&1].prepared()?.events[0].1 else {
+    let Event::Contact(alternate) = &decoded[&1].events[0].1 else {
         panic!()
     };
-    let Event::Contact(theft) = &decoded[&1]
-        .prepared()?
-        .steal
-        .as_ref()
-        .unwrap()
-        .success_events[0]
-        .1
-    else {
+    let Event::Contact(theft) = &decoded[&1].steal.as_ref().unwrap().success_events[0].1 else {
         panic!()
     };
     assert_eq!(alternate.radius, main.radius + 1.);

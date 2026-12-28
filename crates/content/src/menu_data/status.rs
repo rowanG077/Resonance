@@ -239,6 +239,8 @@ impl BattleForm {
                 "invalid substitution {base_id} -> {id}"
             );
         }
+        // A reassigned guard is self-targeted, even if its shared arte has a placement.
+        self.unison_artes.retain(|id| id != &self.guard);
         for id in std::iter::once(&self.guard)
             .chain(self.shortcuts.iter().flatten())
             .chain(self.unison_artes.first())

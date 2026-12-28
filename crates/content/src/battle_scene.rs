@@ -153,15 +153,32 @@ impl EffectPath {
     }
 }
 
+/// A stored participant track. The Unison role supplies its callbacks and equipment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonTrack {
+    pub duration: u16,
+    pub recovery: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_pose: Option<crate::battle_action::ActionPose>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub manual_trails: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shockwaves: Vec<crate::battle_martial::Shockwave>,
+    pub events: Vec<(u16, crate::battle_normal::Event)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SceneAction {
-    Prepared(Box<crate::battle_martial::Attack>),
+    Prepared(Box<UnisonTrack>),
     Unsupported { reason: String },
 }
 
 impl SceneAction {
-    pub fn prepared(&self) -> Result<&crate::battle_martial::Attack> {
+    pub fn prepared(&self) -> Result<&UnisonTrack> {
         match self {
             Self::Prepared(attack) => Ok(attack),
             Self::Unsupported { reason } => bail!("scene action is not prepared: {reason}"),

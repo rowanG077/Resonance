@@ -394,12 +394,6 @@ impl WeaponTrailDuration {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MartialNotice {
-    TossHammer,
-    Stole(crate::item::Stolen),
-}
-
 /// Speech decisions sampled during contact, before later hits or healing change the actor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefenderVoice {
@@ -706,10 +700,9 @@ pub enum Cue {
         text: String,
         duration: u16,
     },
-    /// A variant or result selected after the attack started.
-    MartialNotice {
+    Stole {
         actor: ActorId,
-        kind: MartialNotice,
+        loot: crate::item::Stolen,
     },
     Rescued {
         actor: ActorId,
@@ -3073,32 +3066,31 @@ impl Battle {
             return Ok(SequenceStep::Finished);
         }
         let index = sequence.actor.index();
+        let waiting = actor_action && self.actors[index].hit_stop != 0
+            || sequence.learning && self.timed_hold.is_some();
+        if matches!(
+            sequence.execution,
+            Execution::Attack(crate::attack::AttackRun::Starting)
+        ) {
+            // Hit stop delays payment and playback, but the selected track already owns input.
+            if !waiting && !sequence.learning && !sequence.unison {
+                let cost = self.action_quote(sequence.actor, sequence.tp_action);
+                let owner = &mut self.actors[index];
+                let paid = cost.min(u32::from(owner.tp));
+                owner.tp -= paid as u16;
+                if sequence.definition.normal.is_none() {
+                    self.settle_arte_payment(sequence.actor, paid);
+                }
+            }
+            self.choose_attack_entry(sequence);
+        }
         if actor_action && self.action_substep.is_none() && !sequence.at_admission(self.update) {
             self.sample_action_combo(sequence);
         }
-        if actor_action && self.actors[index].hit_stop != 0 {
+        if waiting {
             return Ok(SequenceStep::Continue);
         }
-        if sequence.learning {
-            if self.timed_hold.is_some() {
-                return Ok(SequenceStep::Continue);
-            }
-            sequence.learning = false;
-        } else if !sequence.unison
-            && matches!(
-                sequence.execution,
-                Execution::Attack(crate::attack::AttackRun::Starting)
-            )
-        {
-            // A linked attack is selected one update before it plays its opening pose.
-            let cost = self.action_quote(sequence.actor, sequence.tp_action);
-            let owner = &mut self.actors[index];
-            let paid = cost.min(u32::from(owner.tp));
-            owner.tp -= paid as u16;
-            if sequence.definition.normal.is_none() {
-                self.settle_arte_payment(sequence.actor, paid);
-            }
-        }
+        sequence.learning = false;
         let landing_combo_visit = sequence.in_normal_landing_window();
         if let Execution::Recovering { remaining } = &mut sequence.execution {
             let landing = sequence.normal == Some(crate::control::NormalState::Landing);
@@ -3477,23 +3469,23 @@ impl Battle {
                     .is_some_and(|row| row.capabilities.target == crate::TechniqueTarget::Enemy),
                 "Unison arte is not a learned offensive technique"
             );
-            let selected = self.elemental_action(request.actor, request.action, cues);
+            let selected = self.elemental_action(request.actor, request.action);
             self.record_unison_use(request.actor, request.action)?;
             selected
         } else {
             (request.action, None)
         };
         let (id, mut sequence) = self.allocate_sequence(action, request.actor, request.target)?;
+        sequence.unison = true;
+        sequence.combo = None;
         if let Some(definition) = variation {
-            sequence.definition = definition;
+            sequence.select_attack_track(definition);
         }
         let duration = match (&sequence.definition.execution, action != request.action) {
             (crate::ActionExecution::Attack(attack), true) => attack.end_at,
             _ => 0,
         };
-        sequence.unison = true;
         sequence.elemental_change = action != request.action;
-        sequence.combo = None;
         self.cancel_pending_item(request.actor);
         self.interrupt_actor(request.actor, cues);
         self.clear_cast_memory(request.actor);
@@ -3560,7 +3552,7 @@ impl Battle {
             request.action = output;
             (output, None)
         } else {
-            self.elemental_action(request.actor, request.action, cues)
+            self.elemental_action(request.actor, request.action)
         };
         let selected = action;
         let mut learning = false;
@@ -3597,7 +3589,7 @@ impl Battle {
         if action == selected
             && let Some(definition) = variation
         {
-            sequence.definition = definition;
+            sequence.select_attack_track(definition);
         }
         self.select_weapon_trail_palette(request.actor, action);
         sequence.elemental_change = selected != request.action && action == selected;

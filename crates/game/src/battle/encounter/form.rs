@@ -254,6 +254,7 @@ mod tests {
             attack.events.push((
                 2,
                 AttackEvent::Steal(Arc::new(StealDefinition {
+                    luck_divisor: 10u16.try_into()?,
                     success: track(8),
                     success_voice: None,
                     failure_voice: None,

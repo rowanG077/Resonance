@@ -605,9 +605,10 @@ impl Assets {
         }
         let unison_keys = crate::battle::unison::scene_keys(
             &rules.unison,
-            snapshot.library(),
             &catalogue,
-            party_actors.iter().map(|input| &input.character),
+            party_actors
+                .iter()
+                .filter_map(|input| party.member(&input.character)),
         )?;
         let scene_keys: BTreeSet<_> = unison_keys
             .iter()
@@ -699,9 +700,10 @@ impl Assets {
             input.actions.extend(crate::battle::unison::scene_actions(
                 &rules.unison,
                 &scenes,
-                snapshot.library(),
-                &input.character,
-                catalogue.learned_by(&input.character)?,
+                &catalogue,
+                party
+                    .member(&input.character)
+                    .context("missing battle member")?,
             )?);
         }
         for bank in stage_effects.iter_mut().chain(enemy_effects.values_mut()) {

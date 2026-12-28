@@ -73,12 +73,7 @@ pub(super) fn prepare(
             let Some(variant) = phase(role, index, actor.owner, actor.track) else {
                 continue;
             };
-            let mut source = scene
-                .actions
-                .get(&variant)
-                .context("missing authored Unison participant phase")?
-                .prepared()?
-                .clone();
+            let mut source = scene.unison_phase(variant)?.clone();
             if actor.track.is_none() {
                 action::remove_empty_blends(&mut source, actor.null_motions)?;
             }
@@ -167,7 +162,7 @@ pub(super) fn prepare(
 /// from a repeated release can share a tick even when the release starts earlier.
 fn prepare_callbacks(
     role: &battle_unison::Role,
-    source: &mut resonance_content::battle_martial::Attack,
+    source: &mut battle_scene::UnisonTrack,
     scene: &Scene,
     bank: Option<&EffectResource>,
     resources: &mut Resources<'_>,

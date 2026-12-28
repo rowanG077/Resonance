@@ -21,14 +21,23 @@ impl Technique<'_> {
         success.events = recipe.success_events;
         let mut success = self.prepare_authored_attack(resources, model, success)?;
         success.events.retain(|(at, _)| *at >= recipe.attempt_at);
-        let recoil = resources.recoil;
-        let mut row = resources.projectiles.member(recipe.bonus_member)?.clone();
-        row.bindings.birth_effect.member = recipe.bonus_effect;
-        row.bindings.spawn_offset = recipe.bonus_offset;
-        row.velocity[2] = recipe.bonus_forward_speed;
-        row.motion.velocity_jitter = recipe.bonus_velocity_jitter;
-        let projectile =
-            super::projectile::prepare(resources, &row, &recipe.bonus_hit, None, recoil)?;
+        let mut definition = self.prepare_authored_attack(resources, model, timeline)?;
+        if let Some(bonus) = recipe.bonus {
+            let recoil = resources.recoil;
+            let mut row = resources.projectiles.member(bonus.member)?.clone();
+            row.bindings.birth_effect.member = bonus.effect;
+            row.bindings.spawn_offset = bonus.offset;
+            row.velocity[2] = bonus.forward_speed;
+            row.motion.velocity_jitter = bonus.velocity_jitter;
+            let projectile = super::projectile::prepare(resources, &row, &bonus.hit, None, recoil)?;
+            definition.events.push((
+                bonus.at,
+                AttackEvent::StealBonus {
+                    odds: bonus.odds,
+                    projectile,
+                },
+            ));
+        }
         let source = resources.source()?;
         let success_voice = resources.voices.absolute(
             source.clone(),
@@ -39,19 +48,16 @@ impl Technique<'_> {
             resources
                 .voices
                 .absolute(source, recipe.failure_voice, &mut resources.sound)?;
-        let mut definition = self.prepare_authored_attack(resources, model, timeline)?;
-        definition.events.extend([
-            (recipe.bonus_at, AttackEvent::StealBonus(projectile)),
-            (
-                recipe.attempt_at,
-                AttackEvent::Steal(Arc::new(StealDefinition {
-                    success: Arc::new(super::attack_definition(success, tp_cost)),
-                    success_voice,
-                    failure_voice,
-                    gald: recipe.gald,
-                })),
-            ),
-        ]);
+        definition.events.push((
+            recipe.attempt_at,
+            AttackEvent::Steal(Arc::new(StealDefinition {
+                luck_divisor: recipe.luck_divisor,
+                success: Arc::new(super::attack_definition(success, tp_cost)),
+                success_voice,
+                failure_voice,
+                gald: recipe.gald,
+            })),
+        ));
         definition.events.sort_by_key(|(at, _)| *at);
         Ok(definition)
     }

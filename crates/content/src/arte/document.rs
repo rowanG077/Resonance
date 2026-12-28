@@ -18,19 +18,23 @@ impl crate::resources::Resource for Entry {
         let action = library
             .catalogue::<action::Definition>()?
             .get(&self.action)?;
-        let valid = matches!(
-            action.execution,
-            Execution::Technique { .. }
-                | Execution::Cast { .. }
-                | Execution::Martial(_)
-                | Execution::Spell(_)
-                | Execution::Unavailable
-        );
+        let spell = self.rules.capabilities.spell;
+        let valid = match action.execution {
+            Execution::Technique { .. } | Execution::Martial(_) => !spell,
+            Execution::Cast { .. } | Execution::Spell(_) => spell,
+            Execution::Unavailable => true,
+            _ => false,
+        };
         crate::resources::property(
             r#"$["action"]"#,
             valid.then_some(()).with_context(|| {
+                let expected = if spell {
+                    "cast or spell"
+                } else {
+                    "technique or martial"
+                };
                 format!(
-                    "arte action {} must be technique, cast, martial, spell or unavailable",
+                    "rules.capabilities.spell={spell} requires a {expected} action, got {}",
                     self.action
                 )
             }),

@@ -13,6 +13,14 @@ mod schedule;
 mod seals;
 use schedule::Callback;
 
+/// Steam takes the upper 32 bits of the product before the final right shift.
+pub(crate) fn luck_divisor(multiplier: u32, shift: u8) -> Result<u16> {
+    ensure!(multiplier > 0 && shift < 32, "invalid luck division");
+    Ok((1u64 << (32 + shift))
+        .div_ceil(u64::from(multiplier))
+        .try_into()?)
+}
+
 /// The same callbacks run on enemies with their own pose tracks. Keep raw
 /// callback ages here so the enemy compiler applies those blend holds once.
 pub(crate) fn enemy_finisher(

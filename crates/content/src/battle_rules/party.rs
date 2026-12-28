@@ -204,15 +204,8 @@ impl Resource for Character {
             for key in rule.required_artes() {
                 let arte = artes.get(key)?;
                 ensure!(
-                    matches!(
-                        (
-                            &actions.get(&arte.action)?.execution,
-                            arte.rules.capabilities.spell
-                        ),
-                        (Execution::Cast { .. } | Execution::Spell(_), true)
-                            | (Execution::Technique { .. } | Execution::Martial(_), false)
-                    ),
-                    "profile {owner} finishers[{index}] requires {key} with a compatible action, got {}",
+                    !matches!(actions.get(&arte.action)?.execution, Execution::Unavailable),
+                    "profile {owner} finishers[{index}] requires {key}, but {} is unavailable",
                     arte.action
                 );
             }

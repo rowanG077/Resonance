@@ -104,13 +104,20 @@ impl Common {
                 _ => {}
             }
         }
-        sounds.extend(
-            self.scenes
-                .values()
-                .flat_map(|scene| scene.choreography.actions.values())
-                .filter_map(|action| action.prepared().ok())
-                .flat_map(Attack::sounds),
-        );
+        for track in self
+            .scenes
+            .values()
+            .flat_map(|scene| scene.choreography.actions.values())
+            .filter_map(|action| action.prepared().ok())
+        {
+            sounds.extend(track.events.iter().flat_map(|(_, event)| event.sounds()));
+            sounds.extend(
+                track
+                    .shockwaves
+                    .iter()
+                    .filter_map(|pulse| pulse.hit.sound.map(Sound::Cue)),
+            );
+        }
         sounds.remove(&Sound::Cue(0));
         for sound in sounds {
             self.audio

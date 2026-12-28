@@ -370,6 +370,35 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
 }
 
 #[test]
+fn linked_arte_samples_its_first_input_against_the_selected_track() -> Result<()> {
+    for stop in [0, 2] {
+        let mut prepared = shared_prepared(Control::Manual);
+        let action = Arc::make_mut(&mut prepared.resources.actions.entries[7]);
+        let ground = Arc::new(action.clone());
+        let entry = crate::tests::attack_mut(action);
+        entry.chain_at = None;
+        entry.events = vec![(
+            0,
+            crate::AttackEvent::ChooseAirborne([ground, Arc::new(crate::tests::action(12))]),
+        )];
+        let mut battle = prepared.finish()?;
+        normal(&mut battle)?;
+        battle.step(player_buttons(false, true, false, [0; 2]))?;
+        until_age(&mut battle, 15)?;
+        battle.step(BattleInput::default())?;
+        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(7));
+        assert_eq!(actor_sequence(&battle).1.age, 0);
+
+        battle.actors[0].hit_stop = stop;
+        battle.step(player_buttons(false, true, false, [0, 80]))?;
+        until_age(&mut battle, 3)?;
+        battle.step(BattleInput::default())?;
+        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(8));
+    }
+    Ok(())
+}
+
+#[test]
 fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()> {
     for (affordable, survives, pause) in [
         (false, true, false),

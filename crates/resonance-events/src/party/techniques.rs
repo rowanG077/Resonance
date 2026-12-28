@@ -19,6 +19,13 @@ impl Member {
         self.form_in(&self.rules.as_ref()?.items)
     }
 
+    pub fn special_guard(&self) -> Option<&ArteKey> {
+        match self.battle_form() {
+            Some(form) => Some(&form.guard),
+            None => self.rules.as_ref()?.special_guards.get(&self.character),
+        }
+    }
+
     pub(super) fn form_in<'a>(
         &self,
         items: &'a resonance_content::menu_data::MenuItems,
@@ -47,6 +54,7 @@ impl Member {
         self.doll_progress
             .as_ref()
             .map_or(self.unison_arte.as_ref(), |d| d.unison_arte.as_ref())
+            .filter(|id| Some(*id) != self.special_guard())
     }
 
     /// The wearer's choice stays dormant while a doll is equipped.
@@ -63,7 +71,8 @@ impl Member {
     }
 
     pub fn can_assign_unison(&self, id: &ArteKey) -> bool {
-        self.active_arte(id)
+        self.special_guard() != Some(id)
+            && self.active_arte(id)
             && self
                 .battle_form()
                 .is_none_or(|f| f.unison_artes.contains(id))

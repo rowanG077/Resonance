@@ -524,7 +524,7 @@ impl super::encounter::resources::Resources<'_> {
                             .context("enemy callback has no stored skill artwork")?
                             .bank
                             .clone();
-                        Event::Projectile(super::martial::projectile_with_local(
+                        Event::projectile(super::martial::projectile_with_local(
                             self,
                             definition,
                             hit,
@@ -773,7 +773,7 @@ impl super::encounter::resources::Resources<'_> {
                                 },
                             });
                     }
-                    Event::Projectile(projectile)
+                    Event::projectile(projectile)
                 }
                 EnemyEvent::GroundProjectiles {
                     definitions,

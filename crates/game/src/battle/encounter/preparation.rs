@@ -561,12 +561,7 @@ impl ActorRow<'_> {
         if let model::ModelSource::Party(character) = source {
             let member = party.member(character).context("missing party actor")?;
             setup.battle_form = member.battle_form().is_some();
-            let guard = table
-                .member(character)?
-                .special_guard
-                .as_ref()
-                .filter(|_| !setup.battle_form)
-                .map(|guard| &guard.arte);
+            let guard = member.special_guard();
             let actions = actions.as_ref().context("missing party actions")?;
             let techniques = &actions.techniques;
             setup.techniques = battle::control::techniques(
@@ -587,12 +582,11 @@ impl ActorRow<'_> {
             setup.companion = Some(battle::companion::prepare(table, member)?);
             let definition =
                 battle::control::party(profile, actions.normals, battle::control::motions(model));
+            if let Some(guard) = guard {
+                setup.special_guard = techniques.get(&inputs.arte_handle(guard)?).copied();
+            }
             if let Some(form) = member.battle_form() {
-                setup.special_guard = Some(
-                    *techniques
-                        .get(&inputs.arte_handle(&form.guard)?)
-                        .context("missing form guard")?,
-                );
+                ensure!(setup.special_guard.is_some(), "missing form guard");
                 for link in &form.overlimit_links {
                     setup.overlimit_links.push(resonance_battle::OverlimitLink {
                         after: link
@@ -604,8 +598,6 @@ impl ActorRow<'_> {
                         hold_attack: link.hold_attack,
                     });
                 }
-            } else if let Some(guard) = guard {
-                setup.special_guard = techniques.get(&inputs.arte_handle(guard)?).copied();
             }
             setup.control = Some(Arc::new(definition));
         }
@@ -2178,16 +2170,13 @@ impl Assets {
             match row.source.clone() {
                 model::ModelSource::Party(character) => {
                     let null_motions = &self.party_actors[row_index].source.null_motions;
+                    let member = party.member(&character).context("missing party member")?;
                     let actions = resources.party(
-                        &character,
+                        member,
                         row.model.as_deref(),
                         null_motions,
-                        party
-                            .member(&character)
-                            .and_then(|member| member.battle_form()),
                         &mut bindings,
                     )?;
-                    let member = party.member(&character).context("missing party member")?;
                     for technique in member.techniques.iter().filter(|key| {
                         self.arte_handle(key)
                             .is_ok_and(|id| !actions.techniques.contains_key(&id))
@@ -2456,11 +2445,6 @@ impl Assets {
                     .techniques,
                 temporary_weapons: unison_weapons.get(&slot).unwrap_or(&empty_weapons),
                 short_weapon: row.actor.equipment.dagger_reach,
-                selected: party
-                    .member(character)
-                    .context("missing Unison party owner")?
-                    .unison_arte
-                    .as_ref(),
             });
         }
         let immune_targets = rows

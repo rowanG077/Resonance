@@ -288,7 +288,16 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
     for (prior, luck, toss) in [(15, 800, false), (16, 800, true), (16, 0, false)] {
         let mut setup = prepared(prior);
         setup.actors[0].equipment.luck = luck;
-        let variants = [20, 40].map(|ticks| Arc::new(crate::tests::action(ticks)));
+        let mut variants = [20, 40].map(|ticks| Arc::new(crate::tests::action(ticks)));
+        crate::tests::attack_mut(Arc::make_mut(&mut variants[1]))
+            .events
+            .push((
+                0,
+                crate::AttackEvent::EffectNotice {
+                    text: "Lucky Toss".into(),
+                    duration: 60,
+                },
+            ));
         let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
         crate::tests::attack_mut(action).events = vec![(
             0,
@@ -314,13 +323,60 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
         assert_eq!(
             frame.cues.iter().any(|cue| matches!(
                 cue,
-                Cue::MartialNotice {
-                    actor: ActorId(0),
-                    kind: crate::MartialNotice::TossHammer,
-                }
+                Cue::EffectNotice { actor: ActorId(0), text, duration: 60 } if text == "Lucky Toss"
             )),
             toss
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn toss_hammer_uses_its_own_combo_window_unless_unison_owns_the_action() -> Result<()> {
+    for preselected in [false, true] {
+        let mut setup = prepared(16);
+        setup.actors[0].equipment.luck = 800;
+        if preselected {
+            // An elemental alternative makes the luck roll happen at admission.
+            setup.actors[0].equipment.base_element = Some(crate::Element::Ice);
+            let ice = setup.resources.actions.insert(crate::tests::action(30));
+            let mut row = crate::tests::technique(ice, 2);
+            row.element = Some(crate::Element::Ice);
+            setup.resources.actor_setup[0].techniques.push(row);
+            setup = setup.with_elemental_variants([(
+                TechniqueId(1),
+                crate::Element::Ice,
+                TechniqueId(2),
+                17,
+            )])?;
+        }
+        let mut toss = crate::tests::action(40);
+        crate::tests::attack_mut(&mut toss).chain_at = Some(8);
+        let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
+        crate::tests::attack_mut(action).events = vec![(
+            0,
+            crate::AttackEvent::ChooseHammer {
+                variants: [Arc::new(crate::tests::action(20)), Arc::new(toss)],
+                minimum_uses: 17,
+                toss_luck_divisor: 8,
+            },
+        )];
+        let mut battle = setup.finish()?;
+        let mut unison = battle.clone();
+        battle.start(request(), &mut vec![])?;
+        unison.start_unison_arte(request(), &mut vec![])?;
+        battle.step(BattleInput::default())?;
+        unison.step(BattleInput::default())?;
+        assert_eq!(
+            battle.sequences().next().unwrap().1.combo,
+            Some(crate::control::ComboWindow {
+                opens_at: 8,
+                retry_at: None,
+                ends_at: 40,
+                closed_input_ticks: 0,
+            })
+        );
+        assert!(unison.sequences().next().unwrap().1.combo.is_none());
     }
     Ok(())
 }

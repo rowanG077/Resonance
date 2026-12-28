@@ -6,10 +6,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_action::{ActionPose, ContactAttachments, MeleeContact},
-    battle_martial::{Attack, animation_rate_tick, gameplay_tick, pose_tick},
+    battle_martial::{animation_rate_tick, gameplay_tick, pose_tick},
     battle_normal::Event,
     battle_projectile::HitShape,
-    battle_scene::SceneAction,
+    battle_scene::{SceneAction, UnisonTrack},
 };
 use resonance_importer::battle_party_native::{action_pose, damage_kind};
 use std::collections::BTreeMap;
@@ -71,7 +71,7 @@ fn variant(
     contacts: &[u8],
     poses: &[u8],
     commands: &[u8],
-) -> Result<Attack> {
+) -> Result<UnisonTrack> {
     let mut events = Vec::new();
     let mut holds = Vec::new();
     let mut finish_pose = None;
@@ -214,36 +214,16 @@ fn variant(
     let duration = gameplay_tick(half(row, 0)?, 0, &holds)?
         .checked_sub(1)
         .context("empty combination duration")?;
-    let raw_chain = half(row, 6)?;
-    let chain_at = if raw_chain == 0 {
-        0
-    } else {
-        gameplay_tick(raw_chain, 0, &holds)?
-    };
-    Ok(Attack {
+    Ok(UnisonTrack {
         duration,
-        chain_at: (chain_at <= duration).then_some(chain_at),
         recovery: half(row, 2)?,
-        skill_effects: false,
-        presentation: None,
         effect: match half(row, 8)? {
             u16::MAX => None,
             value => Some(value),
         },
         events,
-        launches: Vec::new(),
-        callback_hits: BTreeMap::new(),
-        pose_sequence: None,
         finish_pose,
-        hammer: None,
-        steal: None,
-        shockwaves: Vec::new(),
-        contact_burst: None,
-        shots: None,
-        chain_delay: None,
-        manual_trails: false,
-        landing: None,
-        seal: None,
+        ..Default::default()
     })
 }
 

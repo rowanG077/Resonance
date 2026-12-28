@@ -154,14 +154,27 @@ impl Resources<'_> {
         })
     }
 
-    /// Ordinary martial and Unison participant tracks share the same sound and effect opcodes.
+    /// A technique can use shared effects while its projectiles use local skill artwork.
     pub(in crate::battle) fn martial_event(
         &mut self,
         event: &Event,
         bank: Option<&crate::battle::EffectResource>,
+        local: Option<&crate::battle::EffectResource>,
         voice_owner: impl Fn(&Self) -> Result<crate::battle::model::ModelSource>,
     ) -> Result<Option<AttackEvent>> {
         Ok(Some(match event {
+            Event::EmitProjectile {
+                definition,
+                hit,
+                feedback,
+            } => AttackEvent::projectile(super::projectile_with_local(
+                self,
+                definition,
+                hit,
+                *feedback,
+                self.recoil,
+                local,
+            )?),
             Event::Sound { cue, priority } => AttackEvent::Sound {
                 sound: (self.sound)(Sound::Cue(*cue))?,
                 priority: *priority,
@@ -246,10 +259,7 @@ impl Technique<'_> {
                     let hit = resources.native_hit(&contact.hit, |resources, member| {
                         resources.prepared.effect_member(&effect_bank, member)
                     })?;
-                    // Explicit timelines supply their own weapon ribbon commands.
-                    if !attack.manual_trails
-                        && let Some(trail) = normal::contact_trail(contact)?
-                    {
+                    if let Some(trail) = normal::contact_trail(contact, attack.manual_trails)? {
                         events.push((*at, trail));
                     }
                     normal::contact_event(contact, Some(model), hit)?
@@ -261,39 +271,20 @@ impl Technique<'_> {
                 } => {
                     let row = resources.projectiles.member(u16::from(*member))?.clone();
                     let hit = hit.as_ref().context("missing martial projectile hit")?;
-                    AttackEvent::Projectile(super::projectile::prepare(
+                    AttackEvent::projectile(super::projectile::prepare(
                         resources, &row, hit, *feedback, recoil,
                     )?)
-                }
-                Event::EmitProjectile {
-                    definition,
-                    hit,
-                    feedback,
-                } => {
-                    let projectile = super::projectile::projectile_with_local(
-                        resources,
-                        definition,
-                        hit,
-                        *feedback,
-                        recoil,
-                        local.as_ref(),
-                    )?;
-                    if definition.motion.origin == resonance_battle::ProjectileOrigin::ContactFloor
-                    {
-                        AttackEvent::ContactBurst {
-                            definition: projectile,
-                            appearance: None,
-                        }
-                    } else {
-                        AttackEvent::Projectile(projectile)
-                    }
                 }
                 Event::Throw { .. } => {
                     bail!("unsupported martial action event")
                 }
                 other => {
-                    let Some(event) =
-                        resources.martial_event(other, Some(&effect_bank), Resources::source)?
+                    let Some(event) = resources.martial_event(
+                        other,
+                        Some(&effect_bank),
+                        local.as_ref(),
+                        Resources::source,
+                    )?
                     else {
                         continue;
                     };

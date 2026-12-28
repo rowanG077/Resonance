@@ -1,7 +1,7 @@
 //! Shared melee and Pinion handlers dispatch by action member, independent of
 //! the catalogue row or the character executing the attack.
 use super::{Attack, Callback, pe, projectile_hit, schedule};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_content::{
     battle_conditions::{Duration, RecoveryKind},
     battle_martial::{CycloneCapture, Launch, Seal, SealChance, SealProjectile},
@@ -112,13 +112,9 @@ fn stat(image: &pe::Image, script: &Callback<'_>, pinion: Option<SealProjectile>
         } else {
             code[0xfd]
         };
-        let multiplier = u64::from(pe::word(code, 0xce)?);
-        let shift = code[0xd6];
-        ensure!(multiplier > 0 && shift < 32, "invalid seal luck division");
         Some(SealChance {
             base_percent: u16::from(100 - threshold),
-            // Only the upper 32 bits of the product enter the final right shift.
-            luck_divisor: (1u64 << (32 + shift)).div_ceil(multiplier).try_into()?,
+            luck_divisor: super::luck_divisor(pe::word(code, 0xce)?, code[0xd6])?,
         })
     };
     Ok(Seal::Stat {

@@ -11,7 +11,7 @@ use resonance_content::{
     battle_martial::{
         Attack, BurstProjectile, ChainDelay, ContactBurst, Hammer, HammerOdds, HammerPattern,
         Launch, PoseStart, PoseStep, ProjectileFeedback, Shockwave, ShotBurst, Shots, Steal,
-        animation_rate_tick, gameplay_tick, pose_tick,
+        StealBonus, StealBonusOdds, animation_rate_tick, gameplay_tick, pose_tick,
     },
     battle_normal::Event,
     battle_projectile::{DamageKind, Effect, ProjectileOrigin},
@@ -1156,7 +1156,7 @@ fn steal(
     tracks: &Tracks<'_>,
     primary: &Attack,
 ) -> Result<Steal> {
-    let success = attack(Some(id), 0, tracks, source, true)?;
+    let mut success = attack(Some(id), 0, tracks, source, true)?;
     let opening_blend = primary
         .events
         .iter()
@@ -1172,6 +1172,16 @@ fn steal(
     let image = source.image;
     let jitter = image.float(0x72f418)?;
     ensure!(jitter >= 0., "invalid Item Thief bonus motion");
+    let attempt_at = u16::from(image.byte(0x408cf0)?) + opening_blend;
+    let armor = half(image.slice(0x408dbe, 2)?, 0)?;
+    success.events.insert(
+        success.events.partition_point(|(at, _)| *at < attempt_at),
+        (attempt_at, Event::ReactionArmor(armor)),
+    );
+    let luck_divisor = |multiplier, shift| -> Result<std::num::NonZeroU16> {
+        let multiplier = word(image.slice(multiplier, 4)?, 0)?;
+        Ok(battle_callbacks::luck_divisor(multiplier, image.byte(shift)?)?.try_into()?)
+    };
     use symphonia_constants::BattleStream;
     Ok(Steal {
         success_voice: Some(BattleStream::ColetteStealSuccess.into()),
@@ -1179,15 +1189,24 @@ fn steal(
         // The steal variants share the acquisition logic. Only the matching
         // arte awards extra gald.
         gald: id.raw() == half(image.slice(0x408d79, 2)?, 0)?,
-        attempt_at: u16::from(image.byte(0x408cf0)?) + opening_blend,
-        bonus_at: u16::from(image.byte(0x408b6b)?) + opening_blend,
+        attempt_at,
+        luck_divisor: luck_divisor(0x408d2b, 0x408d3b)?,
         success_duration: success.duration,
         success_events: success.events,
-        bonus_member,
-        bonus_effect: image.byte(0x408ca9)?,
-        bonus_hit: hit_rule(rules, 2, DamageKind::Slash, projectile[0x13])?,
-        bonus_offset: [0., 0., image.float(0x882ea4)?],
-        bonus_forward_speed: image.float(0x882bd0)?,
-        bonus_velocity_jitter: [jitter; 3],
+        bonus: Some(StealBonus {
+            at: u16::from(image.byte(0x408b6b)?) + opening_blend,
+            odds: StealBonusOdds {
+                minimum_uses: half(image.slice(0x408be7, 2)?, 0)?,
+                base_percent: image.byte(0x408bf7)?,
+                luck_divisor: luck_divisor(0x408bbe, 0x408bd2)?,
+                max_count: image.byte(0x408c1e)?.try_into()?,
+            },
+            member: bonus_member,
+            effect: image.byte(0x408ca9)?,
+            hit: hit_rule(rules, 2, DamageKind::Slash, projectile[0x13])?,
+            offset: [0., 0., image.float(0x882ea4)?],
+            forward_speed: image.float(0x882bd0)?,
+            velocity_jitter: [jitter; 3],
+        }),
     })
 }

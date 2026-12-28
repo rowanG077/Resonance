@@ -5,7 +5,7 @@ use resonance_content::{
     action::Execution,
     arte::elemental,
     battle_action::ActionHit,
-    battle_martial::{Attack, HammerPattern, LandingKind},
+    battle_martial::{Attack, HammerPattern, LandingKind, Presentation},
     battle_normal::Event,
 };
 use std::{borrow::Cow, collections::BTreeMap};
@@ -61,7 +61,11 @@ impl Catalogue {
     }
 }
 
-pub(crate) fn execution(catalogue: &Catalogue, id: u16) -> Result<Execution> {
+pub(crate) fn execution(
+    catalogue: &Catalogue,
+    id: u16,
+    menu: &crate::text::Menu<'_>,
+) -> Result<Execution> {
     let Some(owners) = catalogue.bindings.get(&id) else {
         return Ok(Execution::Unavailable);
     };
@@ -82,18 +86,21 @@ pub(crate) fn execution(catalogue: &Catalogue, id: u16) -> Result<Execution> {
     // Only callback-selected siblings belong to this action. Other tracks
     // in the same source member can belong to entirely different artes.
     let mut alternates = BTreeMap::new();
-    let mut alternate = |variant| -> Result<()> {
-        let attack = catalogue.variant(Binding { variant, ..binding })?;
-        alternates.insert(variant, attack.clone());
-        Ok(())
-    };
+    let alternate = |variant| catalogue.variant(Binding { variant, ..binding }).cloned();
     if let Some(HammerPattern::Single { toss, .. }) =
         track.hammer.as_ref().map(|hammer| &hammer.pattern)
     {
-        alternate(*toss)?;
+        let mut attack = alternate(*toss)?;
+        let title = menu.word(0x86bdcc + (menu.slot - 1) * 12)?;
+        let text = menu.bank.plain(title, encoding_rs::WINDOWS_1252)?;
+        attack
+            .presentation
+            .get_or_insert_default()
+            .insert(0, (0, Presentation::Notice { text, duration: 90 }));
+        alternates.insert(*toss, attack);
     }
     if let Some(LandingKind::Dive { airborne, .. }) = track.landing.map(|landing| landing.kind) {
-        alternate(airborne)?;
+        alternates.insert(airborne, alternate(airborne)?);
     }
     let weapon_model = match id {
         // Ray Thrust, Ray Satellite and Grand Chariot launch projectiles
@@ -314,7 +321,9 @@ fn sounds(attack: &mut Attack) -> Result<()> {
     }
     if let Some(steal) = &mut attack.steal {
         track_sounds(&mut steal.success_events)?;
-        hit_sound(&mut steal.bonus_hit)?;
+        if let Some(bonus) = &mut steal.bonus {
+            hit_sound(&mut bonus.hit)?;
+        }
     }
     Ok(())
 }

@@ -677,13 +677,34 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                 assert_eq!(weapon_model.is_some(), matches!(id, 35..=39 | 50 | 261));
                 match id {
                     29 => assert!(alternates.keys().copied().eq([1])),
-                    40 => assert!(alternates.keys().copied().eq([2])),
+                    40 => {
+                        assert!(alternates.keys().copied().eq([2]));
+                        assert!(matches!(alternates[&2].presentation.as_deref(),
+                            Some([(0, Presentation::Notice { text, duration: 90 })]) if text == "Toss Hammer"));
+                    }
                     259 => {
                         assert!(alternates.keys().copied().eq([3]));
                         assert_eq!(track.effect, Some(137));
                         assert_eq!(alternates[&3].effect, Some(138));
                     }
                     _ => assert!(alternates.is_empty()),
+                }
+                if matches!(id, 223 | 224) {
+                    use resonance_content::battle_normal::Event;
+                    let steal = track.steal.as_ref().context("missing steal attempt")?;
+                    assert_eq!(steal.gald, id == 224);
+                    assert_eq!(steal.luck_divisor.get(), 10);
+                    assert!(
+                        steal
+                            .success_events
+                            .contains(&(steal.attempt_at, Event::ReactionArmor(60)))
+                    );
+                    let bonus = steal.bonus.as_ref().context("missing steal bonus")?;
+                    assert!(bonus.at < steal.attempt_at);
+                    assert_eq!(bonus.odds.minimum_uses, 200);
+                    assert_eq!(bonus.odds.base_percent, 10);
+                    assert_eq!(bonus.odds.luck_divisor.get(), 10);
+                    assert_eq!(bonus.odds.max_count.get(), 3);
                 }
                 if id == 257 {
                     use resonance_content::battle_normal::Event;
@@ -817,6 +838,14 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     assert_eq!(
         notices["/execution/track/presentation/6/1/notice/text"],
         "Emblème du faucon"
+    );
+    let toss: BTreeMap<String, String> = json(
+        base.path(),
+        "localization/french/battle/artes/pow-hammer/action.jsonc",
+    )?;
+    assert_eq!(
+        toss["/execution/alternates/2/presentation/0/1/notice/text"],
+        "Lancer de marteau"
     );
     Ok(())
 }

@@ -197,10 +197,10 @@ impl Battle {
     fn elemental_variant(
         &self,
         actor: ActorId,
-        base: TechniqueId,
+        base: &PreparedTechnique,
     ) -> Option<(PreparedTechnique, u16)> {
         let uses = self
-            .technique_uses(actor, base)
+            .technique_uses(actor, base.catalogue)
             .unwrap_or(0)
             .saturating_add(1)
             .min(resonance_content::arte::MAX_USES);
@@ -208,11 +208,17 @@ impl Battle {
             crate::HitElement::Inherited,
             &self.actors[actor.index()],
         )?;
-        let &(variant, minimum) = self.prepared.elemental_variants.get(&(base, element))?;
-        if uses < minimum {
+        let &(variant, minimum) = self
+            .prepared
+            .elemental_variants
+            .get(&(base.catalogue, element))?;
+        let variant = self.prepared_technique(actor, variant)?;
+        // Guard startup and self-targeting belong to the actor's exact action.
+        let guard = self.prepared.special_guard(actor);
+        if uses < minimum || guard == Some(base.action) || guard == Some(variant.action) {
             return None;
         }
-        Some((*self.prepared_technique(actor, variant)?, uses))
+        Some((*variant, uses))
     }
 
     /// A form's deterministic substitution sets reach and combo identity.
@@ -223,7 +229,7 @@ impl Battle {
         row: PreparedTechnique,
     ) -> PreparedTechnique {
         if self.prepared.actor_setup[actor.index()].battle_form
-            && let Some((variant, _)) = self.elemental_variant(actor, row.catalogue)
+            && let Some((variant, _)) = self.elemental_variant(actor, &row)
         {
             return variant;
         }
@@ -235,13 +241,13 @@ impl Battle {
         &mut self,
         actor: ActorId,
         action: crate::ActionKey,
-        cues: &mut Vec<crate::Cue>,
     ) -> (
         crate::ActionKey,
         Option<std::sync::Arc<crate::ActionDefinition>>,
     ) {
         let Some((variant, uses)) = self
-            .technique_catalogue_for_action(actor, action)
+            .prepared
+            .technique(actor, action)
             .and_then(|base| self.elemental_variant(actor, base))
         else {
             return (action, None);
@@ -258,13 +264,11 @@ impl Battle {
                 },
             )) = attack.events.first()
             && crate::attack::toss_hammer(
-                actor,
                 uses,
                 *minimum_uses,
                 self.actors[actor.index()].equipment.luck,
                 *toss_luck_divisor,
                 &mut self.random,
-                cues,
             )
         {
             return (action, Some(std::sync::Arc::clone(&variants[1])));
@@ -543,6 +547,41 @@ mod elemental_tests {
     use crate::{ActionKey, ActionRequest, BattleInput, Side};
     use resonance_content::arte::elemental;
     use std::sync::Arc;
+
+    #[test]
+    fn elemental_substitution_cannot_replace_or_select_a_guard() -> Result<()> {
+        let actor = ActorId(0);
+        let base = crate::tests::technique(ActionKey(0), 0);
+        let mut variant = crate::tests::technique(ActionKey(1), 1);
+        variant.element = Some(crate::Element::Ice);
+        for guard in [None, Some(base.action), Some(variant.action)] {
+            let mut owner = crate::tests::actor(Side::Party);
+            owner.equipment.base_element = variant.element;
+            let setup = crate::ActorSetup {
+                techniques: vec![base, variant],
+                battle_form: true,
+                special_guard: guard,
+                ..Default::default()
+            };
+            let mut battle = PreparedBattle::new(
+                vec![
+                    (owner, setup),
+                    (crate::tests::actor(Side::Enemy), Default::default()),
+                ],
+                vec![crate::tests::action(1), crate::tests::action(1)].into(),
+                1,
+            )?
+            .with_elemental_variants([(base.catalogue, crate::Element::Ice, variant.catalogue, 1)])?
+            .finish()?;
+            let expected = if guard.is_some() { base } else { variant };
+            assert_eq!(battle.selection_technique(actor, base), expected);
+            assert_eq!(
+                battle.elemental_action(actor, base.action).0,
+                expected.action
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn elemental_use_learns_at_fifty_and_remains_available_without_equipment() -> Result<()> {

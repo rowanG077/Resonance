@@ -140,7 +140,7 @@ impl Unison {
                             format!(
                                 r#"$["combinations"][{index}]["execution"]["roles"][{role_index}]{field}"#
                             ),
-                            scene.validate_unison_phase(phase).with_context(|| {
+                            scene.unison_phase(phase).with_context(|| {
                                 format!("Unison scene {} phase {phase}", row.scene)
                             }),
                         )

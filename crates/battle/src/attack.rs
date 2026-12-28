@@ -7,7 +7,8 @@ use crate::{
 #[cfg(test)]
 use crate::{ResourceId, TechniqueId};
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use resonance_content::battle_martial::StealBonusOdds;
+use std::{num::NonZeroU16, sync::Arc};
 
 mod hammer;
 mod shot;
@@ -50,6 +51,18 @@ impl AttackPose {
 impl AttackEvent {
     pub fn sound(sound: Option<Sound>) -> Self {
         Self::Sound { sound, priority: 1 }
+    }
+
+    /// Only a connected melee hit supplies a victim for a contact-floor launch.
+    pub fn projectile(definition: Arc<crate::ProjectileDefinition>) -> Self {
+        if definition.motion.origin == crate::ProjectileOrigin::ContactFloor {
+            Self::ContactBurst {
+                definition,
+                appearance: None,
+            }
+        } else {
+            Self::Projectile(definition)
+        }
     }
 
     /// Events after a terminal landing keep their own times during the wait and settle.
@@ -207,7 +220,10 @@ pub enum AttackEvent {
     },
     /// Select ground or airborne entry once after payment.
     ChooseAirborne([Arc<crate::ActionDefinition>; 2]),
-    StealBonus(Arc<crate::ProjectileDefinition>),
+    StealBonus {
+        odds: StealBonusOdds,
+        projectile: Arc<crate::ProjectileDefinition>,
+    },
     UseItem(u16),
     Steal(Arc<StealDefinition>),
     Seal(crate::SealDefinition),
@@ -443,6 +459,7 @@ impl AttackOrigin {
 #[derive(Debug, Clone)]
 pub struct StealDefinition {
     pub gald: bool,
+    pub luck_divisor: NonZeroU16,
     pub success: Arc<crate::ActionDefinition>,
     pub success_voice: Option<Sound>,
     pub failure_voice: Option<Sound>,
@@ -586,7 +603,7 @@ impl PreparedAttack {
                             && !matches!(
                                 event,
                                 AttackEvent::Steal(_)
-                                    | AttackEvent::StealBonus(_)
+                                    | AttackEvent::StealBonus { .. }
                                     | AttackEvent::ChooseHammer { .. }
                                     | AttackEvent::ChooseAirborne(_)
                             )),
@@ -594,8 +611,11 @@ impl PreparedAttack {
                     );
                     success.validate()?;
                 }
+                AttackEvent::StealBonus { odds, projectile } => {
+                    ensure!(odds.base_percent <= 100, "invalid steal bonus chance");
+                    projectile.validate()?;
+                }
                 AttackEvent::Projectile(projectile)
-                | AttackEvent::StealBonus(projectile)
                 | AttackEvent::ContactBurst {
                     definition: projectile,
                     ..
@@ -808,38 +828,33 @@ impl PreparedAttack {
     }
 }
 
-fn steal_roll(luck: u16, random: &mut crate::Random) -> u16 {
-    (random.next_u16() % 100).saturating_sub(luck / 10)
+fn steal_roll(luck: u16, divisor: NonZeroU16, random: &mut crate::Random) -> u16 {
+    (random.next_u16() % 100).saturating_sub(luck / divisor)
 }
 
-fn steal_bonus_count(uses: u16, luck: u16, random: &mut crate::Random) -> u16 {
-    const EXPERIENCED_USES: u16 = 200;
+fn steal_bonus_count(
+    odds: StealBonusOdds,
+    uses: u16,
+    luck: u16,
+    random: &mut crate::Random,
+) -> u16 {
     // Paid attempts consume this draw before the use threshold is checked.
-    let chance = steal_roll(luck, random);
-    if uses >= EXPERIENCED_USES && chance < 10 {
-        random.next_u16() % 3 + 1
+    let chance = steal_roll(luck, odds.luck_divisor, random);
+    if uses >= odds.minimum_uses && chance < u16::from(odds.base_percent) {
+        random.next_u16() % u16::from(odds.max_count.get()) + 1
     } else {
         0
     }
 }
 
 pub(crate) fn toss_hammer(
-    actor: crate::ActorId,
     uses: u16,
     minimum_uses: u16,
     luck: u16,
     divisor: u16,
     random: &mut crate::Random,
-    cues: &mut Vec<Cue>,
 ) -> bool {
-    if uses < minimum_uses || random.next_u16() % 100 >= luck / divisor {
-        return false;
-    }
-    cues.push(Cue::MartialNotice {
-        actor,
-        kind: crate::MartialNotice::TossHammer,
-    });
-    true
+    uses >= minimum_uses && random.next_u16() % 100 < luck / divisor
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -983,6 +998,40 @@ impl Traversal {
     }
 }
 
+impl Battle {
+    /// Resolve the entry once before sampling the first combo input.
+    pub(crate) fn choose_attack_entry(&mut self, sequence: &mut crate::action::Sequence) {
+        let ActionExecution::Attack(attack) = &sequence.definition.execution else {
+            unreachable!("attack entry needs a prepared attack")
+        };
+        let owner = &self.actors[sequence.actor.index()];
+        let variant = match attack.events.first() {
+            Some((0, AttackEvent::ChooseAirborne(variants))) => {
+                &variants[usize::from(owner.airborne())]
+            }
+            Some((
+                0,
+                AttackEvent::ChooseHammer {
+                    variants,
+                    minimum_uses,
+                    toss_luck_divisor,
+                },
+            )) => {
+                let toss = toss_hammer(
+                    self.action_uses(sequence),
+                    *minimum_uses,
+                    owner.equipment.luck,
+                    *toss_luck_divisor,
+                    &mut self.random,
+                );
+                &variants[usize::from(toss)]
+            }
+            _ => return,
+        };
+        sequence.select_attack_track(Arc::clone(variant));
+    }
+}
+
 pub(crate) fn step(
     battle: &mut Battle,
     id: ActionId,
@@ -998,34 +1047,6 @@ pub(crate) fn step(
     };
     let actor = sequence.actor;
     let index = actor.index();
-    if run == AttackRun::Starting
-        && let Some((0, AttackEvent::ChooseAirborne(variants))) = attack.events.first()
-    {
-        sequence.definition = Arc::clone(&variants[usize::from(battle.actors[index].airborne())]);
-        return step(battle, id, sequence, run, contacts, items, cues);
-    }
-    if run == AttackRun::Starting
-        && let Some((
-            0,
-            AttackEvent::ChooseHammer {
-                variants,
-                minimum_uses,
-                toss_luck_divisor,
-            },
-        )) = attack.events.first()
-    {
-        let toss = toss_hammer(
-            actor,
-            battle.action_uses(sequence),
-            *minimum_uses,
-            battle.actors[index].equipment.luck,
-            *toss_luck_divisor,
-            &mut battle.random,
-            cues,
-        );
-        sequence.definition = Arc::clone(&variants[usize::from(toss)]);
-        return step(battle, id, sequence, run, contacts, items, cues);
-    }
     let combo_recovery = if sequence.normal.is_some() && !battle.actors[index].airborne() {
         battle.runtime[index].combo.normal_recovery_ticks()
     } else {
@@ -1287,9 +1308,10 @@ pub(crate) fn step(
             AttackEvent::SecondaryWind { enabled, duration } => {
                 battle.actors[index].secondary_wind.set(*enabled, *duration);
             }
-            AttackEvent::StealBonus(projectile) => {
+            AttackEvent::StealBonus { odds, projectile } => {
                 let uses = battle.action_uses(sequence);
                 let count = steal_bonus_count(
+                    *odds,
                     uses,
                     battle.actors[index].equipment.luck,
                     &mut battle.random,
@@ -1314,18 +1336,17 @@ pub(crate) fn step(
                         target,
                         guaranteed,
                         gald: recipe.gald,
-                        adjusted_roll: steal_roll(luck, &mut battle.random),
+                        adjusted_roll: steal_roll(luck, recipe.luck_divisor, &mut battle.random),
                     })?,
                     None => None,
                 };
                 if let Some(stolen) = item {
-                    battle.actors[index].reaction.protection.armor(60);
                     if let Some(voice) = recipe.success_voice {
                         cues.push(battle.voice_cue(actor, voice, VoicePriority::Action, None));
                     }
-                    cues.push(Cue::MartialNotice {
+                    cues.push(Cue::Stole {
                         actor,
-                        kind: crate::MartialNotice::Stole(stolen),
+                        loot: stolen,
                     });
                     sequence.definition = Arc::clone(&recipe.success);
                     sequence.combo = None;
@@ -2171,6 +2192,28 @@ mod tests {
     use crate::{ActorId, ActorSetup, BattleInput, HitCondition, Side, conditions::Condition};
 
     #[test]
+    fn steal_bonus_draws_before_the_use_gate_and_only_counts_on_success() -> Result<()> {
+        let odds = StealBonusOdds {
+            minimum_uses: 7,
+            base_percent: 30,
+            luck_divisor: 4u16.try_into()?,
+            max_count: 5u8.try_into()?,
+        };
+        // The first roll is 35. Luck of 24 lowers it just below the threshold.
+        for (uses, luck, count) in [(6, 24, 0), (7, 23, 0), (7, 24, 5)] {
+            let mut random = crate::Random::new(3);
+            let mut expected = random;
+            expected.next_u16();
+            if count > 0 {
+                expected.next_u16();
+            }
+            assert_eq!(steal_bonus_count(odds, uses, luck, &mut random), count);
+            assert_eq!(random, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn target_traversal_eases_across_the_ground_to_its_endpoint() {
         for direction in [[1., 0., 0.], [-1., 0., 0.], [0.6, 0., 0.8]] {
             let mut actor = crate::tests::actor(Side::Party);
@@ -2973,10 +3016,16 @@ mod tests {
     #[test]
     fn airborne_entry_is_selected_once_without_repaying() -> Result<()> {
         for airborne in [false, true] {
-            let variant = |sound| {
-                let mut action = crate::tests::action(3);
+            let variant = |sound, chain| {
+                let mut action = crate::tests::action(12);
                 action.tp_cost = 7;
-                crate::tests::attack_mut(&mut action).events = vec![
+                let attack = crate::tests::attack_mut(&mut action);
+                if chain {
+                    attack.chain_at = Some(3);
+                    attack.chain_retry_at = Some(7);
+                    attack.combo_input_until = Some(10);
+                }
+                attack.events = vec![
                     (0, AttackEvent::sound(Some(Sound::Cue(sound)))),
                     (1, AttackEvent::sound(Some(Sound::Cue(sound + 10)))),
                 ];
@@ -2984,8 +3033,12 @@ mod tests {
             };
             let mut entry = crate::tests::action(3);
             entry.tp_cost = 7;
-            crate::tests::attack_mut(&mut entry).events =
-                vec![(0, AttackEvent::ChooseAirborne([variant(1), variant(2)]))];
+            let attack = crate::tests::attack_mut(&mut entry);
+            attack.chain_at = Some(1);
+            attack.events = vec![(
+                0,
+                AttackEvent::ChooseAirborne([variant(1, false), variant(2, true)]),
+            )];
             let mut owner = crate::tests::actor(Side::Party);
             owner.position[1] = if airborne { 100. } else { 0. };
             let mut battle = crate::PreparedBattle::new(
@@ -3021,6 +3074,15 @@ mod tests {
                     .collect();
                 assert_eq!(sounds, [sound]);
                 assert_eq!(battle.actors[0].tp, 33);
+                assert_eq!(
+                    battle.sequences().next().unwrap().1.combo,
+                    airborne.then_some(crate::control::ComboWindow {
+                        opens_at: 3,
+                        retry_at: Some(7),
+                        ends_at: 12,
+                        closed_input_ticks: 2,
+                    })
+                );
                 // A changed height cannot replace the already selected action.
                 battle.actors[0].position[1] = if airborne { 0. } else { 100. };
             }
@@ -3141,7 +3203,7 @@ mod tests {
                     !frame
                         .cues
                         .iter()
-                        .any(|cue| matches!(cue, Cue::Sound { .. } | Cue::MartialNotice { .. }))
+                        .any(|cue| matches!(cue, Cue::Sound { .. } | Cue::Stole { .. }))
                 );
                 assert_eq!(
                     battle.actors[0].secondary_wind.force[1],
@@ -3582,9 +3644,14 @@ mod tests {
                 ),
                 (
                     2,
-                    AttackEvent::ContactBurst {
-                        definition: Arc::new(projectile),
-                        appearance: with_impact.then_some(appearance),
+                    if with_impact {
+                        AttackEvent::ContactBurst {
+                            definition: Arc::new(projectile),
+                            appearance: Some(appearance),
+                        }
+                    } else {
+                        projectile.motion.origin = crate::ProjectileOrigin::ContactFloor;
+                        AttackEvent::projectile(Arc::new(projectile))
                     },
                 ),
             ];

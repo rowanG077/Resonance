@@ -188,14 +188,14 @@ fn invalid_cast_replacements_fail_at_load() -> Result<()> {
     spell["action"] = json!("battle/artes/pow-hammer");
     for (path, edit, reason) in [
         (profile, colette, "invalid cast replacement"),
-        (output, spell, "compatible action"),
+        (output, spell, "rules.capabilities.spell"),
     ] {
         let layer = tempfile::tempdir()?;
         common::write_mod(layer.path(), path, &edit)?;
         let error = common::mod_library("broken replacement", layer.path()).unwrap_err();
         let message = format!("{error:#}");
         assert!(
-            message.contains(reason) && message.contains("finishers[0]"),
+            message.contains(reason) && message.contains(path),
             "{message}"
         );
     }
@@ -440,7 +440,13 @@ fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
     profile.special_guard.as_mut().unwrap().arte = hammer.clone();
     common::write_mod(layer.path(), path, &profile)?;
     let library = common::mod_library("hammer guard", layer.path())?;
-    let prepared = encounter(&library, vec![common::original::<characters::Entry>(2)])?;
+    let prepared = encounter(
+        &library,
+        vec![
+            common::original::<characters::Entry>(2),
+            common::original::<characters::Entry>(1),
+        ],
+    )?;
     let actor = prepared.results.actors[0].0;
     let mut battle = prepared.core;
     battle.set_actor_vitals(actor, 999, 999, 999, 999)?;
@@ -448,6 +454,9 @@ fn assigning_pow_hammer_as_a_guard_keeps_the_throw() -> Result<()> {
         library.catalogue::<arte::Entry>()?.resolve(&hammer)?,
     )?);
     let action = battle.record_technique_acquisition(actor, id)?;
+    assert!(battle.technique_target_eligible(actor, action, actor));
+    assert!(!battle.can_assign_unison_arte(actor, id));
+    assert_ne!(battle.unison_arte(actor), Some(id));
     battle.step(
         ActionRequest {
             actor,
@@ -502,6 +511,11 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
     let dive = "battle/artes/rising-falcon";
     let spell = "battle/artes/fire-ball-genis";
     for i in 0..2 {
+        let guard = if i == 0 {
+            attack
+        } else {
+            "battle/artes/guardian"
+        };
         let cutin = json!({"at":5,"duration":10+i,"portrait":{
             "image":format!("battle/cutins/falcons-crest-0228-{i}.ktx2"),"size":[1920,480]
         }});
@@ -514,7 +528,8 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
                 "properties":{"battle_form":{
                     "profile":"battle/profiles/duelist", "model":"battle/party/lloyd/default",
                     "weapon":"meshes/equipment/wooden-blade",
-                    "artes":[attack, dive, spell, crest, reward, "battle/artes/guardian"], "guard":"battle/artes/guardian",
+                    "artes":[attack, dive, spell, crest, reward, "battle/artes/guardian"],
+                    "guard":guard, "unison_artes":[attack],
                     "shortcuts":[attack,null,null,null], "normal_combo_limit":4,
                     "ex_skills":{"name":"Duelist", "board":{"levels":levels,"compounds":{}},
                         "initial":levels.iter().map(|row| &row[0]).collect::<Vec<_>>()},
@@ -544,6 +559,10 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
         let doll = items::Key::new(format!("items/duelist-{i}"))?;
         party.items.insert(doll.clone(), 1);
         assert!(party.equip_slot(session, slot, NARIKIRI_SLOT, Some(&doll))?);
+        assert_eq!(
+            party.members[slot].active_unison_arte(),
+            (i == 1).then_some(&arte::Key::new(attack)?)
+        );
         let loadout =
             resonance_game::battle::party::loadout(&resources.data, &party.members[slot], session)?;
         assert_eq!(loadout.arte_chain_limit, Some(2));
@@ -585,7 +604,20 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
                 .prepared_technique(actor, TechniqueId(arte))
                 .context("missing doll technique")?
                 .action;
-            let target = battle.target(actor).context("missing battle target")?;
+            let mut target = battle.target(actor).context("missing battle target")?;
+            if key == attack {
+                assert_eq!(
+                    battle.can_assign_unison_arte(actor, TechniqueId(arte)),
+                    index == 1
+                );
+                assert_eq!(
+                    battle.technique_target_eligible(actor, action, actor),
+                    index == 0
+                );
+                if index == 0 {
+                    target = actor;
+                }
+            }
             let input: resonance_battle::BattleInput = if key == crest {
                 assert_eq!(
                     battle.technique_is_current(actor, TechniqueId(arte)),

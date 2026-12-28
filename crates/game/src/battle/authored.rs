@@ -279,7 +279,7 @@ impl Context<'_> {
                             Some(self.feedback(feedback)?);
                     }
                     projectile.validate()?;
-                    engine::AttackEvent::Projectile(projectile)
+                    engine::AttackEvent::projectile(projectile)
                 }
                 Event::Effect(key) => engine::AttackEvent::ActionEffect {
                     appearance: (self.effect)(key)?,

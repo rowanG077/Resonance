@@ -21,7 +21,6 @@ pub(crate) struct HostMember<'a> {
         Vec<Arc<WeaponDefinition>>,
     >,
     pub short_weapon: bool,
-    pub selected: Option<&'a arte::document::Key>,
 }
 
 pub(crate) fn prepare_host(
@@ -51,6 +50,10 @@ pub(crate) fn prepare_host(
     let mut members = Vec::with_capacity(party.len());
     let mut prelude_voices = Vec::new();
     for actor in party {
+        let owner = resources
+            .party
+            .member(actor.character)
+            .context("missing Unison party owner")?;
         let source = crate::battle::model::ModelSource::Party(actor.character.clone());
         let settings = catalogue
             .members
@@ -86,8 +89,12 @@ pub(crate) fn prepare_host(
             anyhow::bail!("Unison opener must prepare an attack");
         };
         let mut artes = Vec::new();
+        let guard = owner.special_guard();
         for (&handle, &action) in actor.techniques {
             let key = arte_catalogue.key(usize::from(handle))?;
+            if guard == Some(key) {
+                continue;
+            }
             let entry = arte_catalogue.get(key)?;
             let Some((ingredient, placement)) = catalogue.eligible_ingredient(key, entry) else {
                 continue;
@@ -134,8 +141,8 @@ pub(crate) fn prepare_host(
             },
             windup_voice,
             artes,
-            selected: actor
-                .selected
+            selected: owner
+                .active_unison_arte()
                 .map(|key| -> Result<_> { Ok(resonance_battle::TechniqueId(arte_id(key)?.0)) })
                 .transpose()?,
             short_weapon: actor.short_weapon,
@@ -201,10 +208,10 @@ pub(crate) fn prepare_host(
                 )?
             } else {
                 ordinary(
-                    combination,
+                    &ingredients,
                     &scene.choreography,
                     party,
-                    catalogue,
+                    &members,
                     resources,
                     actions,
                 )?
@@ -269,10 +276,10 @@ pub(crate) fn prepare_host(
 }
 
 fn ordinary(
-    combination: &resonance_content::battle_rules::unison::Combination,
+    ingredients: &[[UnisonArteId; 2]],
     scene: &resonance_content::battle_scene::Scene,
     party: &[HostMember<'_>],
-    catalogue: &battle_unison::Catalogue,
+    members: &[UnisonMember],
     resources: &mut Resources<'_>,
     actions: &mut ActionDefinitions,
 ) -> Result<Option<UnisonCombination>> {
@@ -280,31 +287,15 @@ fn ordinary(
         .unison
         .as_ref()
         .context("missing ordinary Unison choreography")?;
-    let library = resources
-        .files
-        .library()
-        .context("battle namespace missing")?;
-    let entries = library.catalogue::<arte::document::Entry>()?;
     let mut roles: [Vec<resonance_battle::UnisonRole>; 2] = Default::default();
     for (group, declarations) in performance.roles.iter().enumerate() {
         for role in declarations {
-            for actor in party {
-                let eligible = actor
-                    .techniques
-                    .keys()
-                    .map(|handle| entries.key(usize::from(*handle)))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .map(|key| ingredient(catalogue, library, key))
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .flatten()
-                    .any(|(key, _)| {
-                        combination
-                            .recipes
-                            .iter()
-                            .any(|row| row.get(usize::from(role.participant)) == Some(key))
-                    });
+            for (actor, member) in party.iter().zip(members) {
+                let eligible = member.artes.iter().any(|arte| {
+                    ingredients
+                        .iter()
+                        .any(|row| row.get(usize::from(role.participant)) == Some(&arte.native_id))
+                });
                 if !eligible {
                     continue;
                 }

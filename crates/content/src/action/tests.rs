@@ -94,6 +94,33 @@ fn alternate_tracks_cannot_start_another_branch() {
 }
 
 #[test]
+fn ordinary_artes_must_agree_with_their_final_action_kind() {
+    let fixture = Fixture::new();
+    for (spell, execution) in [
+        (
+            true,
+            json!({"kind":"technique", "track":{"duration":20,"recovery":1,"events":[]}}),
+        ),
+        (
+            false,
+            json!({"kind":"spell","cast_ticks":1,"recovery_ticks":2,"duration":5,"origin":{"kind":"caster"}}),
+        ),
+    ] {
+        fixture.publish(
+            "base",
+            ARTE,
+            json!({"action":"battle/artes/test","rules":{"capabilities":{"spell":spell}}}),
+        );
+        fixture.publish("mod", ACTION, json!({"execution":execution}));
+        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
+        assert!(
+            error.contains(ARTE) && error.contains("rules.capabilities.spell"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn consumers_check_the_final_action_kind() -> Result<()> {
     let fixture = Fixture::new();
     let arte = json!({"action":"battle/artes/test","rules":{"capabilities":{"spell":true}}});
@@ -134,7 +161,12 @@ fn consumers_check_the_final_action_kind() -> Result<()> {
     }
     fixture.publish("base", ENEMY, enemy);
     fixture.open(&["mod"])?;
-    // The base layer still points at the martial action written by the enemy fixture.
+    // A valid martial arte still cannot serve as an enemy spell.
+    fixture.publish(
+        "base",
+        ARTE,
+        json!({"action":"battle/artes/test","rules":{}}),
+    );
     let error = format!("{:#}", fixture.open(&[]).unwrap_err());
     assert!(
         error.contains(ENEMY)

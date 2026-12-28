@@ -174,11 +174,17 @@ move. A `martial` action supplies its own named motion files.
 - `alternates` holds tracks chosen during combat. A diving attack checks
   whether the actor is already airborne. Keep the referenced slots when
   copying an action. Alternates play directly and cannot start another
-  `hammer`, `steal` or `landing` branch.
+  `hammer`, `steal` or `landing` branch. The selected track supplies its
+  own combo window. A Unison placement controls its own timing.
 - Pow Hammer starts rolling for Toss Hammer on the use specified by
   `track.hammer.pattern.minimum_uses`. Set it to 1 to roll from the first
   use. The roll uses the actor's luck and `toss_luck_divisor`. It also
-  works on a copy without an Ice Hammer link.
+  works on a copy without an Ice Hammer link. To rename the successful
+  throw, edit the tick 0 `notice` in the alternate's `presentation`.
+- On a steal, `track.steal.luck_divisor` controls how much luck improves
+  the item roll. Edit `success_events` to change when protection starts
+  and how long it lasts. Remove `steal.bonus` to skip bonus projectiles,
+  or change `bonus.odds` to adjust the use threshold, chance and count.
 - Ice Hammer and Rising Phoenix have their own tracks. For a standalone
   move, point a new arte at either action and leave out
   `menu.elemental_base`. Add that link only if you want elemental
@@ -243,6 +249,10 @@ flash at the target's position. For a temporary weapon, `duplicate` equips
 the first part in both hands and `release_bones` lists the attachment
 points for the release effect.
 
+A prepared participant track has its own poses, contacts, effects and
+shockwaves. Set `manual_trails` to true to supply your own trail events.
+The loader rejects party-only fields such as `steal` on these tracks.
+
 To adjust pauses, look under `host`. An arte that ends after the current
 deadline extends it by `entry_recovery` past that arte's end. An earlier
 finish leaves the deadline alone. `prelude.duration` times the joint pose
@@ -281,7 +291,8 @@ the actor's voice channel is free.
 ## Retime Angel Feathers
 
 Follow `action` from the arte to the spell's `action.jsonc`. A `cast`
-uses the caster's gestures and chant. To share the release between two
+uses the caster's gestures and chant. Set `rules.capabilities.spell` to
+true for a cast and false for a physical action. To share the release between two
 artes, set both `action` keys to the same value. Each arte keeps its own
 targeting rules and TP cost. The release has three forms.
 
@@ -346,6 +357,11 @@ Other scene clocks have different starting points. For a healing spell,
 window lasting `recovery.duration` updates. A `scene_target` stays bound
 to the original ally while an `area` checks current positions each update.
 A summon starts its own clock after its entry animation.
+
+For Sacrifice, `rise_speed` sets the distance in world units per active
+tick, both rising and falling. Each entry in `contacts` selects its own
+`tick`, `projectile` and optional `hit_variant`. Repeat a tick for
+simultaneous hits.
 
 ## Edit a resident spell
 

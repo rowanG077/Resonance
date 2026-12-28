@@ -223,7 +223,9 @@ impl Attack {
                     .iter()
                     .flat_map(|(_, event)| event.sounds()),
             );
-            extra.extend(steal.bonus_hit.sound.map(Sound::Cue));
+            if let Some(bonus) = &steal.bonus {
+                extra.extend(bonus.hit.sound.map(Sound::Cue));
+            }
         }
         self.events
             .iter()
@@ -232,7 +234,7 @@ impl Attack {
     }
 }
 
-// Internally tagged SceneAction buffers JSON keys as strings before reading Attack.
+// Internally tagged actions buffer JSON keys as strings before reading the track.
 pub(crate) fn read_slots<'de, D, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<u8, T>, D::Error>
@@ -443,15 +445,34 @@ pub struct Steal<E = Event> {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gald: bool,
     pub attempt_at: u16,
-    pub bonus_at: u16,
+    /// Subtract luck divided by this value from the roll against the monster's steal chance.
+    pub luck_divisor: std::num::NonZeroU16,
     pub success_duration: u16,
     pub success_events: Vec<(u16, E)>,
-    pub bonus_member: u16,
-    pub bonus_effect: u8,
-    pub bonus_hit: crate::battle_action::ActionHit,
-    pub bonus_offset: [f32; 3],
-    pub bonus_forward_speed: f32,
-    pub bonus_velocity_jitter: [f32; 3],
+    /// Omit to skip both the bonus roll and its projectiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bonus: Option<StealBonus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct StealBonus {
+    pub at: u16,
+    pub odds: StealBonusOdds,
+    pub member: u16,
+    pub effect: u8,
+    pub hit: crate::battle_action::ActionHit,
+    pub offset: [f32; 3],
+    pub forward_speed: f32,
+    pub velocity_jitter: [f32; 3],
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct StealBonusOdds {
+    pub minimum_uses: u16,
+    pub base_percent: u8,
+    pub luck_divisor: std::num::NonZeroU16,
+    /// A successful roll releases one through this many projectiles.
+    pub max_count: std::num::NonZeroU8,
 }
 
 #[cfg(test)]
@@ -516,11 +537,12 @@ mod tests {
             "hammer":{"member":7,"birth_effects":[15,16,17],
                 "pattern":{"kind":"single","minimum_uses":200,"toss_luck_divisor":8,"toss":2},
                 "hits":[hit(6),hit(7),hit(8)],"impact_effect":0,"impact_sound":9},
-            "steal":{"attempt_at":0,"bonus_at":1,"success_duration":10,
+            "steal":{"attempt_at":0,"luck_divisor":10,"success_duration":10,
                 "success_voice":{"stream":18},"failure_voice":{"stream":19},
                 "success_events":[[0,{"sound":{"cue":10,"priority":2}}],[0,{"voice":{"stream":15}}]],
-                "bonus_member":7,"bonus_effect":14,"bonus_hit":hit(11),
-                "bonus_offset":[0,0,0],"bonus_forward_speed":0,"bonus_velocity_jitter":[0,0,0]},
+                "bonus":{"at":1,"member":7,"effect":14,"hit":hit(11),
+                    "odds":{"minimum_uses":200,"base_percent":10,"luck_divisor":10,"max_count":3},
+                    "offset":[0,0,0],"forward_speed":0,"velocity_jitter":[0,0,0]}},
             "shockwaves":[
                 {"at":1,"hit":hit(12),"offset":[0,20,40],"lifetime":2,"size":90.0},
                 {"at":3,"hit":hit(13),"offset":[0,20,80],"lifetime":1,"size":60.0}
@@ -533,6 +555,8 @@ mod tests {
             .chain([15, 17, 18, 19].map(Sound::Stream))
             .collect();
         assert_eq!(observed, expected);
+        attack.steal.as_mut().unwrap().bonus = None;
+        assert!(!attack.sounds().any(|sound| sound == Sound::Cue(11)));
         attack.hammer.as_mut().unwrap().pattern = HammerPattern::Ring {
             odds: HammerOdds {
                 minimum_uses: 200,
@@ -641,10 +665,8 @@ mod authored_tests {
             (
                 "steal",
                 serde_json::json!({
-                    "attempt_at": 2, "bonus_at": 3, "success_duration": 10,
-                    "success_events": [], "bonus_member": 7, "bonus_effect": 14,
-                    "bonus_hit": hit.clone(), "bonus_offset": [0.0, 0.0, 0.0],
-                    "bonus_forward_speed": 1.0, "bonus_velocity_jitter": [0.0, 0.0, 0.0]
+                    "attempt_at": 2, "luck_divisor": 4, "success_duration": 10,
+                    "success_events": [[2, {"reaction_armor": 18}]]
                 }),
             ),
             (

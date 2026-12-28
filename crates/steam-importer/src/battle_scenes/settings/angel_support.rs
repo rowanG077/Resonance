@@ -3,8 +3,8 @@ use super::{Definition, Result, pe};
 use crate::battle_projectiles::call;
 use anyhow::ensure;
 use resonance_content::battle_scene::{
-    RecipientEffect, Recovery, RecoveryBenefit, RecoveryEffectPlacement, RecoveryOrigin,
-    RecoveryTargets, SacrificeAttack, SacrificeRecovery, SpellRecipe,
+    PatternContact, RecipientEffect, Recovery, RecoveryBenefit, RecoveryEffectPlacement,
+    RecoveryOrigin, RecoveryTargets, SacrificeAttack, SacrificeRecovery, SpellRecipe,
 };
 
 pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Result<()> {
@@ -53,17 +53,40 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
         }
         0x41e9b0 => (word(0x41f0cb)?, song(0x41f198)?, 0x41f16b, 0x41f1aa),
         0x418700 => {
+            // FLD1 starts the rise. The fall loads its negative from the constant table.
+            let rise_speed = -image.float(word(0x418bdc)?)?;
+            ensure!(
+                image.slice(0x418a8c, 2)? == [0xd9, 0xe8] && rise_speed == 1.,
+                "unknown Sacrifice lift"
+            );
+            // Steam selects projectile and hit rows by byte displacement.
+            let contact = |timer, row, hit: u8| -> Result<_> {
+                let offset = word(row)?;
+                ensure!(
+                    offset.is_multiple_of(400) && hit.is_multiple_of(28),
+                    "misaligned Sacrifice contact"
+                );
+                Ok(PatternContact::new(
+                    word(timer)?.try_into()?,
+                    (offset / 400).try_into()?,
+                    Some(hit / 28),
+                ))
+            };
             rules.spell_recipe = Some(SpellRecipe::Prayer {
                 tick: image.byte(0x418a57)?.into(),
                 gesture: gesture(0x418a79, 0x418a60)?,
                 startup_member: image.byte(0x418809)?.into(),
                 sacrifice: Some(SacrificeAttack {
                     caster_member: image.byte(0x418856)?.into(),
+                    rise_speed,
                     burst_tick: word(0x418a9a)?.try_into()?,
                     burst_member: image.byte(0x418ae1)?.into(),
                     enemy_member: image.byte(0x418b88)?.into(),
                     fall_tick: word(0x418bcf)?.try_into()?,
-                    contacts: [word(0x418936)?.try_into()?, word(0x4189bb)?.try_into()?],
+                    contacts: vec![
+                        contact(0x418936, 0x4189a0, 0)?,
+                        contact(0x4189bb, 0x418a22, image.byte(0x418a38)?)?,
+                    ],
                 }),
             });
             // Sacrifice converts horizontal distance to an integer, divides
@@ -109,5 +132,30 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
         aid_response: false,
         flash: Some(image.slice(flash, 3)?.try_into()?),
     });
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_STEAM with the installed spell tables"]
+fn sacrifice_imports_lift_and_contact_rows() -> Result<()> {
+    let source = crate::tests::english_source()?;
+    let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
+    super::spell_style(&source.executable, 270, &mut scene)?;
+    let Some(SpellRecipe::Prayer {
+        tick,
+        sacrifice: Some(attack),
+        ..
+    }) = scene.spell_recipe
+    else {
+        anyhow::bail!("missing Sacrifice recipe")
+    };
+    assert_eq!(attack.lift_height(tick), 120.);
+    assert_eq!(
+        attack.contacts,
+        [
+            PatternContact::new(152, 1, Some(0)),
+            PatternContact::new(198, 2, Some(1))
+        ]
+    );
     Ok(())
 }

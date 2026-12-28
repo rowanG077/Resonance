@@ -6,10 +6,8 @@ use resonance_battle::{
     ActorId, AttackEvent, ModelDefinition, Sound, UnisonCombination, WeaponDefinition,
 };
 use resonance_content::battle_scene::Scene;
-use resonance_content::{
-    arte::document::Key as ArteKey, battle_rules::unison::Placement, battle_scene, battle_unison,
-    characters,
-};
+use resonance_content::{arte, battle_scene, battle_unison, characters};
+use resonance_events::party::Member;
 use std::{collections::BTreeSet, sync::Arc};
 
 mod action;
@@ -52,38 +50,37 @@ pub(crate) fn phase(
     }
 }
 
-/// Match source arte keys through the declared Unison ingredient identity.
-fn ingredient<'a>(
+/// Resolve the owner's repertoire before applying ingredient aliases.
+fn ingredients<'a>(
     catalogue: &'a battle_unison::Catalogue,
-    library: &resonance_content::library::Library,
-    key: &ArteKey,
-) -> Result<Option<(&'a ArteKey, &'a Placement)>> {
-    let entries = library.catalogue::<resonance_content::arte::document::Entry>()?;
-    Ok(catalogue.eligible_ingredient(key, entries.get(key)?))
+    artes: &arte::Catalogue,
+    owner: &Member,
+) -> Result<BTreeSet<&'a arte::document::Key>> {
+    let mut keys = BTreeSet::new();
+    let guard = owner.special_guard();
+    for key in artes.learned_by(&owner.character)? {
+        if guard != Some(key)
+            && let Some((ingredient, _)) =
+                catalogue.eligible_ingredient(key, artes.entries().get(key)?)
+        {
+            keys.insert(ingredient);
+        }
+    }
+    Ok(keys)
 }
 
 /// Capture latent combinations through the same ingredient aliases used by the host.
 pub(crate) fn scene_keys<'a>(
     unison: &battle_unison::Catalogue,
-    library: &resonance_content::library::Library,
-    artes: &resonance_content::arte::Catalogue,
-    owners: impl IntoIterator<Item = &'a characters::Key>,
+    artes: &arte::Catalogue,
+    owners: impl IntoIterator<Item = &'a Member>,
 ) -> Result<BTreeSet<battle_scene::document::Key>> {
-    let learned = owners
-        .into_iter()
-        .filter(|owner| unison.members.contains_key(*owner))
-        .map(|owner| artes.learned_by(owner))
-        .collect::<Result<Vec<_>>>()?;
-    let ingredients = learned
-        .into_iter()
-        .flatten()
-        .map(|key| ingredient(unison, library, key))
-        .collect::<Result<Vec<_>>>()?;
-    let available: BTreeSet<_> = ingredients
-        .into_iter()
-        .flatten()
-        .map(|(key, _)| key)
-        .collect();
+    let mut available = BTreeSet::new();
+    for owner in owners {
+        if unison.members.contains_key(&owner.character) {
+            available.extend(ingredients(unison, artes, owner)?);
+        }
+    }
     Ok(unison
         .combinations
         .iter()
@@ -104,18 +101,14 @@ pub(crate) fn scene_actions(
             Option<Arc<resonance_content::battle_effect::SourceBank>>,
         >,
     >,
-    library: &resonance_content::library::Library,
-    owner: &characters::Key,
-    learned: &[resonance_content::arte::document::Key],
+    artes: &arte::Catalogue,
+    owner: &Member,
 ) -> Result<BTreeSet<resonance_content::action::Key>> {
     let mut result = BTreeSet::new();
-    if !catalogue.members.contains_key(owner) {
+    if !catalogue.members.contains_key(&owner.character) {
         return Ok(result);
     }
-    let ingredients = learned
-        .iter()
-        .map(|key| ingredient(catalogue, library, key))
-        .collect::<Result<Vec<_>>>()?;
+    let ingredients = ingredients(catalogue, artes, owner)?;
     for combination in catalogue
         .combinations
         .iter()
@@ -134,10 +127,9 @@ pub(crate) fn scene_actions(
             .flatten()
         {
             if combination.recipes.iter().any(|recipe| {
-                ingredients
-                    .iter()
-                    .flatten()
-                    .any(|&(key, _)| recipe.get(usize::from(role.participant)) == Some(key))
+                recipe
+                    .get(usize::from(role.participant))
+                    .is_some_and(|key| ingredients.contains(key))
             }) {
                 result.insert(role.action.clone());
             }

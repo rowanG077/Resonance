@@ -158,7 +158,6 @@ fn captions(menu: &Menu<'_>) -> Result<Captions> {
         cancel_orders: hud(7)?,
         acquired_skill: text(0x7e4db0 + language * 8)?,
         acquired_spell: text(0x7e4db4 + language * 8)?,
-        toss_hammer: text(0x86bdcc + language * 12)?,
         stole: text(0x7d28b0 + language * 20)?.trim_end().into(),
         stolen_gald: text(0x7d28ac + language * 20)?,
         compound_attack: text(0x7bdb5c + language * 8)?,

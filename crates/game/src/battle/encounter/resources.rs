@@ -123,13 +123,15 @@ impl Resources<'_> {
     }
     pub(super) fn party(
         &mut self,
-        character: &resonance_content::characters::Key,
+        owner: &resonance_events::party::Member,
         model: Option<&ModelDefinition>,
         null_motions: &BTreeSet<u16>,
-        form: Option<&resonance_content::menu_data::BattleForm>,
         bindings: &mut battle::ActionDefinitions,
     ) -> Result<PartyActions> {
         use resonance_content::{action::Execution, battle_normal::document::Role};
+        let character = &owner.character;
+        let form = owner.battle_form();
+        let guard = owner.special_guard();
         let source = battle::model::ModelSource::Party(character.clone());
         self.current_source = Some(source.clone());
         let member = self.voices.party_table().member(character)?;
@@ -198,16 +200,14 @@ impl Resources<'_> {
                 .with_context(|| format!("uncaptured arte action {}", entry.action))?;
             let cost = u16::from(entry.rules.tp_cost);
             let core = u16::try_from(entries.resolve(key)?)?;
-            let guard = profile_guard.as_ref().filter(|guard| &guard.arte == key);
-            let form_guard = form.is_some_and(|f| &f.guard == key);
-            let special_guard = guard.is_some() || form_guard;
+            let special_guard = guard == Some(key);
             anyhow::ensure!(
-                !form_guard
+                !special_guard
                     || matches!(
                         selected.execution,
                         Execution::Martial(_) | Execution::Technique { .. }
                     ),
-                "battle form guard {key} must be a martial action"
+                "special guard {key} must be a martial action"
             );
             let cutin = if let Some(cutin) = form.and_then(|f| f.cutins.get(key)) {
                 let owner = self
@@ -273,10 +273,12 @@ impl Resources<'_> {
                 let local = matches!(selected.execution, Execution::Martial(_));
                 if special_guard || cutin.is_some() {
                     use battle::martial::Guard;
-                    let guard = match guard {
-                        Some(profile) if !local => Some(Guard::profile(self, model, profile)?),
-                        _ if special_guard => Some(Guard::Plain),
-                        _ => None,
+                    let guard = match (special_guard, &member.special_guard) {
+                        (true, Some(profile)) if !local && form.is_none() => {
+                            Some(Guard::profile(self, model, profile)?)
+                        }
+                        (true, _) => Some(Guard::Plain),
+                        (false, _) => None,
                     };
                     super::form::apply_attack(attack, guard.as_ref(), cutin)
                         .with_context(|| format!("preparing {key}"))?;

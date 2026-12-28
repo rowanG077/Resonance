@@ -94,9 +94,7 @@ impl Technique<'_> {
                     Ok(definition)
                 };
                 let plain = prepare(source, 0)?;
-                let mut toss = prepare(self.alternate(*toss)?, 2)?;
-                toss.events
-                    .retain(|(_, event)| !matches!(event, AttackEvent::Notice { .. }));
+                let toss = prepare(self.alternate(*toss)?, 2)?;
                 let mut definition = plain.clone();
                 definition.events = vec![(
                     0,

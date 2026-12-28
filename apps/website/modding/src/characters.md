@@ -218,6 +218,10 @@ Changing `profile.size` changes positioning, recoil and framing while
 leaving the model's scale alone. After editing a rig, check the head,
 target and Over Limit anchors against its joint names.
 
+Set `special_guard.arte` to assign a defensive move to this profile.
+That fighter cannot assign it to Unison or swap it through elemental
+substitution. Another fighter can still use the same arte offensively.
+
 A new character can reuse a battle profile or point to an edited copy.
 Two optional sections at the top level of `profile.jsonc` control the
 fighter's combat rules and automatic decisions. For example, these

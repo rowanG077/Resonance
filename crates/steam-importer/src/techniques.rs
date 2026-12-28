@@ -631,7 +631,7 @@ pub(crate) fn cook(
         }
         let action = action::Definition {
             motions: BTreeMap::new(),
-            execution: battle_martial::execution(&martial, id.try_into()?)
+            execution: battle_martial::execution(&martial, id.try_into()?, &menu)
                 .with_context(|| format!("technique action {key}"))?,
         };
         output::resource(library, &entry.action, &action)?;

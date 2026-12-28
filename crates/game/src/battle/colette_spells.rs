@@ -1,8 +1,8 @@
 //! Prayer poses and bursts use the stored scene clock.
 //! Party benefits are attached independently by stored_recovery.
 use super::{
-    ActionResources, EffectResource, encounter::EncounterScene, recoil, stored_recovery,
-    stored_spells,
+    ActionResources, EffectResource, encounter::EncounterScene, pattern_spells, recoil,
+    stored_recovery, stored_spells,
 };
 use anyhow::Result;
 use resonance_battle::{
@@ -37,8 +37,7 @@ pub(super) fn prayer(
         at: at(tick),
         pose: None,
         lift: sacrifice.map(|attack| SpellLift {
-            // The caster rises at one world unit per active tick.
-            height: f32::from(attack.burst_tick) - f32::from(tick),
+            height: attack.lift_height(tick),
             rise_until: at(attack.burst_tick),
             fall_at: at(attack.fall_tick),
         }),
@@ -77,12 +76,61 @@ pub(super) fn prayer(
         files,
         recoil,
         resources,
-        attack
-            .contacts
-            .iter()
-            .enumerate()
-            .map(|(i, &tick)| (tick, i + 1, Some(i))),
+        pattern_spells::launches(&attack.contacts),
         &[(0, bank), (2, bank), (6, bank)],
     )?;
+    pattern_spells::place(
+        &mut spell,
+        at(0),
+        0.,
+        &attack.contacts,
+        &[],
+        bank,
+        resources,
+    )?;
     Ok(spell)
+}
+
+#[test]
+#[ignore = "requires cooked Sacrifice at RESONANCE_TEST_ASSETS"]
+fn sacrifice_uses_custom_speed_and_repeated_contact_rows() -> Result<()> {
+    use resonance_content::battle_scene::{PatternContact, SpellRecipe};
+    use std::sync::Arc;
+
+    let (files, mut selected) = pattern_spells::tests::cooked_scene(270)?;
+    let scene = Arc::make_mut(&mut selected.choreography);
+    let Some(SpellRecipe::Prayer {
+        sacrifice: Some(attack),
+        ..
+    }) = &mut scene.spell_recipe
+    else {
+        anyhow::bail!("missing Sacrifice recipe")
+    };
+    attack.rise_speed = 1.5;
+    attack.contacts.push(PatternContact {
+        offset: [0., 20., 0.],
+        ..PatternContact::new(220, 1, Some(0))
+    });
+    let spell = stored_spells::prepare(
+        &files,
+        &recoil::Parameters::load(&files)?,
+        &selected,
+        &selected.bank,
+        &selected.bank,
+        &mut ActionResources::default(),
+    )?;
+    let SpellPolicy::CasterPose {
+        lift: Some(lift), ..
+    } = spell.policy
+    else {
+        anyhow::bail!("missing Sacrifice lift")
+    };
+    assert_eq!(lift.height, 180.);
+    let [first, _, third] = spell.projectiles.as_slice() else {
+        anyhow::bail!("expected three Sacrifice contacts")
+    };
+    assert!(Arc::ptr_eq(&first.definition, &third.definition));
+    assert_eq!(third.at, at(220) + 1);
+    assert_eq!(third.origin_offset, [0., 20., 0.]);
+    Ok(())
 }

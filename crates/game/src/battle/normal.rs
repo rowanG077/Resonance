@@ -76,7 +76,7 @@ pub fn prepare(
                 AttackEvent::Pose(pose)
             }
             Event::Contact(contact) => {
-                if let Some(trail) = contact_trail(contact)? {
+                if let Some(trail) = contact_trail(contact, false)? {
                     events.push((*at, trail));
                 }
                 let hit = prepare_hit(actor, &contact.hit, resources, sound)?;
@@ -170,7 +170,13 @@ pub(super) fn contact_event<H>(
 
 /// Activate the first carried slot's ribbon for four updates per authored
 /// contact tick (the cooked duration includes its last tick).
-pub(super) fn contact_trail(contact: &MeleeContact) -> Result<Option<AttackEvent>> {
+pub(super) fn contact_trail(
+    contact: &MeleeContact,
+    manual_trails: bool,
+) -> Result<Option<AttackEvent>> {
+    if manual_trails {
+        return Ok(None);
+    }
     let resonance_content::battle_action::ContactAttachments::Groups(groups) = &contact.attachments
     else {
         return Ok(None);
@@ -480,7 +486,8 @@ mod tests {
             "height": 10.,
             "hit": { "kind": "slash", "power": "normal" }
         }))?;
-        let Some(AttackEvent::Trail { slot, duration }) = contact_trail(&contact)? else {
+        assert!(contact_trail(&contact, true)?.is_none());
+        let Some(AttackEvent::Trail { slot, duration }) = contact_trail(&contact, false)? else {
             panic!("carried contact must request a ribbon");
         };
         assert_eq!(slot, WeaponSlot(4));

@@ -270,6 +270,20 @@ fn ordinary_recipes_require_two_participants_and_two_ingredients() -> Result<()>
 }
 
 #[test]
+fn scene_tracks_reject_party_only_fields() {
+    for field in [
+        "skill_effects",
+        "pose_sequence",
+        "callback_hits",
+        "chain_at",
+    ] {
+        let value = json!({"status":"prepared","duration":90,"recovery":0,"events":[], (field):[]});
+        let error = serde_json::from_value::<crate::battle_scene::SceneAction>(value).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}
+
+#[test]
 fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bindings() -> Result<()>
 {
     let (mut document, root) = fixture()?;
@@ -280,7 +294,9 @@ fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bin
             "2":{"status":"prepared","duration":80,"recovery":0,"events":[]},
             "3":{"status":"unsupported","reason":"missing motion"},
             "4":{"status":"prepared","duration":80,"recovery":0,"events":[[1,{"projectile":{"member":1}}]]},
-            "7":{"status":"prepared","duration":90,"recovery":0,"events":[]}
+            "7":{"status":"prepared","duration":90,"recovery":0,"events":[],
+                 "manual_trails":true,"shockwaves":[{"at":4,"offset":[0,20,40],"lifetime":2,
+                    "size":90,"hit":{"kind":"slash","power":"normal"}}]},
         }}),
     )?;
     let row = &mut document.combinations[0];

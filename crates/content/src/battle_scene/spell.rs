@@ -21,11 +21,32 @@ pub enum SpellRecipe {
 #[serde(deny_unknown_fields)]
 pub struct SacrificeAttack {
     pub caster_member: u16,
+    /// World units per active tick. The descent uses the same speed.
+    pub rise_speed: f32,
     pub burst_tick: u16,
     pub burst_member: u16,
     pub enemy_member: u16,
     pub fall_tick: u16,
-    pub contacts: [u16; 2],
+    pub contacts: Vec<PatternContact>,
+}
+
+impl SacrificeAttack {
+    pub fn lift_height(&self, gesture_tick: u16) -> f32 {
+        self.rise_speed * (f32::from(self.burst_tick) - f32::from(gesture_tick))
+    }
+
+    fn validate(&self, gesture_tick: u16, lifetime: u16) -> Result<()> {
+        let rise = self.burst_tick.saturating_sub(gesture_tick);
+        ensure!(
+            rise > 0
+                && self.fall_tick >= self.burst_tick
+                && u32::from(self.fall_tick) + u32::from(rise) <= u32::from(lifetime)
+                && self.rise_speed > 0.
+                && self.lift_height(gesture_tick).is_finite(),
+            "invalid sacrifice lift"
+        );
+        validate_contacts(&self.contacts, lifetime)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -287,7 +308,16 @@ impl SpellRecipe {
         }
         match self {
             Self::FixedPattern(pattern) => pattern.validate_scene(scene),
-            Self::Prayer { .. } => Ok(()),
+            Self::Prayer {
+                tick, sacrifice, ..
+            } => {
+                ensure!(*tick < scene.duration, "prayer gesture exceeds lifetime");
+                if let Some(attack) = sacrifice {
+                    attack.validate(*tick, scene.duration)?;
+                    validate_projectiles(&attack.contacts, scene)?;
+                }
+                Ok(())
+            }
             Self::Summon(_) => Ok(()),
         }
     }
@@ -344,18 +374,7 @@ impl PatternSpell {
 
     pub fn validate_scene(&self, scene: &Scene) -> Result<()> {
         self.validate(scene.duration)?;
-        for contact in &self.contacts {
-            let projectile = scene
-                .projectiles
-                .get(usize::from(contact.projectile))
-                .context("spell recipe projectile is missing")?;
-            if let Some(variant) = contact.hit_variant {
-                projectile.hit_variant(usize::from(variant))?;
-            } else {
-                projectile.hit()?;
-            }
-        }
-        Ok(())
+        validate_projectiles(&self.contacts, scene)
     }
 
     fn validate(&self, lifetime: u16) -> Result<()> {
@@ -379,8 +398,7 @@ impl PatternSpell {
             cutin.validate(lifetime)?;
         }
         ensure!(
-            self.contacts.len() <= 64
-                && (!self.contacts.is_empty() || self.opponent_stop_ticks > 0),
+            !self.contacts.is_empty() || self.opponent_stop_ticks > 0,
             "invalid pattern spell contact count"
         );
         ensure!(
@@ -389,21 +407,39 @@ impl PatternSpell {
                 && (self.opponent_stop_at == 0 || self.opponent_stop_ticks > 0),
             "invalid opponent stop schedule"
         );
-        ensure!(
-            self.contacts
-                .windows(2)
-                .all(|pair| pair[0].tick < pair[1].tick),
-            "pattern spell contacts are not strictly ordered"
-        );
-        for contact in &self.contacts {
-            ensure!(
-                contact.tick < lifetime,
-                "pattern spell contact exceeds lifetime"
-            );
-            validate_point(contact.offset)?;
-        }
-        Ok(())
+        validate_contacts(&self.contacts, lifetime)
     }
+}
+
+fn validate_contacts(contacts: &[PatternContact], lifetime: u16) -> Result<()> {
+    ensure!(contacts.len() <= 64, "invalid pattern spell contact count");
+    ensure!(
+        contacts.windows(2).all(|pair| pair[0].tick < pair[1].tick),
+        "pattern spell contacts are not strictly ordered"
+    );
+    for contact in contacts {
+        ensure!(
+            contact.tick < lifetime,
+            "pattern spell contact exceeds lifetime"
+        );
+        validate_point(contact.offset)?;
+    }
+    Ok(())
+}
+
+fn validate_projectiles(contacts: &[PatternContact], scene: &Scene) -> Result<()> {
+    for contact in contacts {
+        let projectile = scene
+            .projectiles
+            .get(usize::from(contact.projectile))
+            .context("spell recipe projectile is missing")?;
+        if let Some(variant) = contact.hit_variant {
+            projectile.hit_variant(usize::from(variant))?;
+        } else {
+            projectile.hit()?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_point(point: [f32; 3]) -> Result<()> {
@@ -429,6 +465,25 @@ mod tests {
             ..PatternContact::new(15, 1, Some(0))
         });
         pattern
+    }
+
+    #[test]
+    fn sacrifice_requires_a_finite_lift_and_room_to_land() -> Result<()> {
+        let mut attack: SacrificeAttack = serde_json::from_value(serde_json::json!({
+            "caster_member": 3, "burst_member": 4, "enemy_member": 5,
+            "rise_speed": 1.5, "burst_tick": 40, "fall_tick": 70,
+            "contacts": [{"tick": 99, "projectile": 3, "hit_variant": 1}]
+        }))?;
+        attack.validate(10, 100)?;
+        assert_eq!(attack.lift_height(10), 45.);
+        assert_eq!(attack.contacts, [PatternContact::new(99, 3, Some(1))]);
+        assert!(attack.validate(9, 100).is_err());
+        assert!(attack.validate(40, 100).is_err());
+        for speed in [0., -1., f32::NAN, f32::MAX] {
+            attack.rise_speed = speed;
+            assert!(attack.validate(10, 100).is_err());
+        }
+        Ok(())
     }
 
     #[test]
