@@ -415,6 +415,7 @@ impl Context<'_> {
                     .map(|motion| motion.duration_frames)
             },
             false,
+            Vec::new(),
         )?;
         // Preserve explicit commands before sequence poses on ties.
         timeline.sort_by_key(|(at, _)| *at);

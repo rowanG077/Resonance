@@ -1,5 +1,5 @@
 //! Stealing keeps authored contacts and exchanges its tail on acquisition.
-use super::{PreparedAttack, Technique};
+use super::{PreparedAttack, Technique, authored::Continuation};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Result, ensure};
 use resonance_battle::{AttackEvent, StealDefinition};
@@ -20,12 +20,12 @@ impl Technique<'_> {
         recipe: Steal<TechniqueEvent, sound::Key>,
     ) -> Result<PreparedAttack> {
         let mut success = timeline.clone();
+        let mut definition = self.prepare_track(resources, model, &mut timeline, None)?;
+        let branch = Continuation::at_steal(recipe.attempt_at, &success, &timeline);
         success.duration = recipe.success_duration;
         success.chain_at = None;
         success.events = recipe.success_events;
-        let mut success =
-            self.prepare_track(resources, model, &mut success, Some(recipe.attempt_at))?;
-        let mut definition = self.prepare_track(resources, model, &mut timeline, None)?;
+        let mut success = self.prepare_track(resources, model, &mut success, Some(branch))?;
         let end = definition.end_at.min(success.end_at);
         ensure!(
             recipe.attempt_at <= end,

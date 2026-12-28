@@ -199,6 +199,13 @@ alternate tracks, in `voice_choice` and `weighted_voice`, and for the
 success and failure lines of a steal. The cue must point to an effect.
 Impact sounds inside a hit rule still use effect cue numbers.
 
+For custom artwork on a copied technique, set the arte's `skill` to a
+scene in your mod. Its `effects` file supplies a private numbered bank.
+Set `track.skill_effects` to `true` for timeline effects and melee hits.
+For a custom projectile, use `emit_projectile` and set `bank` to 2 on
+its birth, trail or ground effect. Member 0 disables that effect.
+Projectile hit feedback still uses the shared technique bank.
+
 Keep gameplay times in elapsed updates. Adding a `pose_sequence` only
 schedules poses. A few imported tracks use `blend_timing: true` because
 their callbacks depend on the length of the equipped model's clips.
@@ -249,7 +256,9 @@ requires Over Limit, the player must trigger it manually.
 - On a steal, `track.steal.luck_divisor` controls how much luck improves
   the item roll. Edit `success_events` to change when protection starts
   and how long it lasts. Events on the attempt tick run before the roll.
-  Success events on that tick then run immediately. After blend timing
+  Success events on that tick then run immediately. Poses that use
+  `after_previous` keep the speed changes already applied before the roll.
+  After blend timing
   is applied, each success event must fall on or after `attempt_at`. Shared callbacks
   such as shockwaves play only once. Remove `steal.bonus` to skip bonus projectiles,
   or change `bonus.odds` to adjust the use threshold, chance and count.

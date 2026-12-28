@@ -15,23 +15,46 @@ use resonance_content::{
 
 type TimedEvent<H, E, S, V, P, F> = (u16, Event<H, E, S, V, P, F>);
 
+pub(super) struct Continuation {
+    attempt: u16,
+    rates: Vec<(u16, f32)>,
+}
+
+fn rate_change<H, E, S, V, P, F>((at, event): &TimedEvent<H, E, S, V, P, F>) -> Option<(u16, f32)> {
+    match event {
+        Event::AnimationRate(rate) => Some((*at, *rate)),
+        _ => None,
+    }
+}
+
+impl Continuation {
+    pub(super) fn at_steal(attempt: u16, original: &Attack, resolved: &Attack) -> Self {
+        // The attempt uses elapsed ticks, but clip completion needs the original
+        // rate clock. Blend holds preserve the order of rate changes.
+        let rates = original
+            .events
+            .iter()
+            .filter_map(rate_change)
+            .zip(resolved.events.iter().filter_map(rate_change))
+            .take_while(|(_, (tick, _))| *tick <= attempt)
+            .map(|(source, _)| source)
+            .collect();
+        Self { attempt, rates }
+    }
+}
+
 /// Flatten completion-relative poses once the character's motion lengths are known.
 pub(crate) fn append_poses<H, E, S, V, P, F>(
     sequence: &[PoseStep],
     events: &mut Vec<TimedEvent<H, E, S, V, P, F>>,
     motion_duration: impl Fn(u16) -> Option<f32>,
     blend_timing: bool,
+    mut rate_controls: Vec<(u16, f32)>,
 ) -> Result<Vec<(u16, u8)>> {
     if sequence.is_empty() {
         return Ok(Vec::new());
     }
-    let mut rate_controls: Vec<_> = events
-        .iter()
-        .filter_map(|(at, event)| match event {
-            Event::AnimationRate(rate) => Some((*at, *rate)),
-            _ => None,
-        })
-        .collect();
+    rate_controls.extend(events.iter().filter_map(rate_change));
     // Source rate commands follow their sample. Elapsed commands already
     // name the update on which the model applies the new rate.
     if blend_timing {
@@ -104,16 +127,18 @@ fn bind_motions(attack: &mut Attack, motions: &std::collections::BTreeMap<u16, u
 /// Imported recipes defer their native clock conversion until clip lengths are known.
 fn resolve_timing(
     attack: &mut Attack,
-    continuation: Option<u16>,
+    continuation: Option<Continuation>,
     motion_duration: impl Fn(u16) -> Option<f32>,
 ) -> Result<()> {
     let explicit = attack.events.len();
+    let attempt = continuation.as_ref().map(|branch| branch.attempt);
     let blend_timing = std::mem::take(&mut attack.blend_timing);
     let holds = append_poses(
         &attack.pose_sequence,
         &mut attack.events,
         motion_duration,
         blend_timing,
+        continuation.map(|branch| branch.rates).unwrap_or_default(),
     )?;
     if blend_timing {
         let elapsed = |at: u16| -> Result<u16> {
@@ -162,7 +187,7 @@ fn resolve_timing(
     for (index, wave) in attack.shockwaves.iter().enumerate() {
         check("shockwaves", index, wave.at)?;
     }
-    if let Some(attempt) = continuation {
+    if let Some(attempt) = attempt {
         // Explicit success events include the attempt tick. Sequence poses there
         // have already run on the original track, before the attempt.
         let poses = attack.events.split_off(explicit);
@@ -291,9 +316,10 @@ impl Technique<'_> {
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
         attack: &mut Attack,
-        continuation: Option<u16>,
+        continuation: Option<Continuation>,
     ) -> Result<PreparedAttack> {
         let model = model.context("missing martial action model")?;
+        let opening = continuation.is_none();
         bind_motions(attack, self.motions);
         resolve_timing(attack, continuation, |clip| {
             model
@@ -321,7 +347,7 @@ impl Technique<'_> {
         // Grounded arte movement loses this speed each gameplay tick.
         const GROUND_BRAKING: f32 = 0.55;
         let mut events = Vec::new();
-        if continuation.is_none() {
+        if opening {
             events.push((0, AttackEvent::Braking(GROUND_BRAKING)));
             if let Some(delay) = &attack.chain_delay {
                 events.push((
@@ -440,10 +466,7 @@ impl Technique<'_> {
                 })?),
             ));
         }
-        if let Some(member) = attack
-            .effect
-            .filter(|_| attack.skill_effects && continuation.is_none())
-        {
+        if let Some(member) = attack.effect.filter(|_| attack.skill_effects && opening) {
             events.push((
                 0,
                 AttackEvent::InitializedActionEffect {
@@ -512,6 +535,13 @@ impl Technique<'_> {
 mod tests {
     use super::*;
 
+    fn after(attempt: u16) -> Option<Continuation> {
+        Some(Continuation {
+            attempt,
+            rates: Vec::new(),
+        })
+    }
+
     #[test]
     fn resolved_deadline_bounds_starts_but_not_contact_lifetimes() -> Result<()> {
         let track: Attack = serde_json::from_value(serde_json::json!({
@@ -521,7 +551,7 @@ mod tests {
             "shockwaves":[{"at":9,"hit":{"kind":"slash","power":"normal"},
                 "offset":[0,20,40],"lifetime":20,"size":90.0}]
         }))?;
-        let resolve = |mut track: Attack| resolve_timing(&mut track, Some(4), |_| None);
+        let resolve = |mut track: Attack| resolve_timing(&mut track, after(4), |_| None);
         assert!(
             resolve(track.clone())
                 .unwrap_err()
@@ -550,6 +580,39 @@ mod tests {
     }
 
     #[test]
+    fn steal_keeps_prior_rate_changes_on_the_pose_clock_only() -> Result<()> {
+        for blend_timing in [false, true] {
+            let mut primary: Attack = serde_json::from_value(serde_json::json!({
+                "duration":60, "recovery":3, "blend_timing":blend_timing,
+                "events":[[1, {"animation_rate":1.0}], [18, {"animation_rate":0.25}]],
+                "pose_sequence":[
+                    {"start":{"at":0}, "pose":{"clip":"slot-34","rate":0.5,"blend":3}},
+                    {"start":"after_previous", "pose":{"clip":"slot-35","rate":0.5}},
+                    {"start":"after_previous", "pose":{"clip":"idle"}}
+                ]
+            }))?;
+            let mut success = primary.clone();
+            resolve_timing(&mut primary, None, |_| Some(10.))?;
+            let branch = Continuation::at_steal(16, &success, &primary);
+            success.events = vec![(17, Event::AnimationRate(1.0))];
+            resolve_timing(&mut success, Some(branch), |_| Some(10.))?;
+            assert!(
+                matches!(
+                    success.events.as_slice(),
+                    [
+                        (_, Event::AnimationRate(1.0)),
+                        (_, Event::Pose(ActionPose { clip: 0, .. }))
+                    ]
+                ),
+                "{:?}",
+                success.events
+            );
+            assert!(success.events[1].0 < primary.events.last().unwrap().0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn success_events_replace_same_tick_sequence_poses() -> Result<()> {
         let mut track: Attack = serde_json::from_value(serde_json::json!({
             "duration":136, "recovery":8,
@@ -559,7 +622,7 @@ mod tests {
                 {"start":{"at":74}, "pose":{"clip":"slot-54"}}
             ]
         }))?;
-        resolve_timing(&mut track, Some(64), |_| None)?;
+        resolve_timing(&mut track, after(64), |_| None)?;
         assert!(matches!(
             track.events.as_slice(),
             [
@@ -578,12 +641,12 @@ mod tests {
             "events":[[60, {"reaction_armor":60}]],
             "pose_sequence":[{"start":{"at":0}, "pose":{"clip":"slot-53", "blend":4}}]
         }))?;
-        let error = resolve_timing(&mut track.clone(), Some(65), |_| None).unwrap_err();
+        let error = resolve_timing(&mut track.clone(), after(65), |_| None).unwrap_err();
         assert_eq!(
             error.to_string(),
             "steal.success_events[0] at tick 64 precedes the attempt at tick 65"
         );
-        resolve_timing(&mut track, Some(64), |_| None)?;
+        resolve_timing(&mut track, after(64), |_| None)?;
         assert!(matches!(
             track.events.as_slice(),
             [(64, Event::ReactionArmor(60))]
@@ -613,7 +676,7 @@ mod tests {
                     pose,
                 },
             ];
-            append_poses(&poses, &mut events, |_| Some(2.), false)?;
+            append_poses(&poses, &mut events, |_| Some(2.), false, Vec::new())?;
             assert_eq!(events.last().unwrap().0, expected);
         }
         Ok(())
