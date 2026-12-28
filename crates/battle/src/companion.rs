@@ -186,7 +186,11 @@ impl Battle {
             OpeningAction::None => Ok(()),
             OpeningAction::Formation => self.maintain_companion_formation(owner),
             OpeningAction::Action { opponent, request } => {
-                self.runtime[owner.index()].support_target = request.target;
+                // An offensive opening can become an ally-targeted finisher.
+                let allied =
+                    self.actors[request.target.index()].side == self.actors[owner.index()].side;
+                self.runtime[owner.index()].support_target =
+                    if allied { request.target } else { owner };
                 let range = match self.prepared.technique(owner, request.action) {
                     Some(row) => self.selection_technique(owner, *row).ai_range,
                     None => self.selection_range(owner, request.action),
