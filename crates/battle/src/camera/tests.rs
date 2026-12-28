@@ -248,25 +248,38 @@ fn command_strip_reframes_the_leader_without_spending_attack_shot_ticks() -> Res
     assert_eq!(battle.action_age(action), age);
     let resumed = battle.step(Default::default())?;
     assert_eq!(resumed.camera_fov_degrees, Some(40.));
+
+    battle.request_timed_hold(3, None);
+    let held = battle.camera.as_ref().unwrap().frame();
+    battle.frame_command_menu()?;
+    let menu = battle.step(pause())?;
+    assert_eq!(menu.camera_fov_degrees, None);
+    assert_eq!(menu.camera, Some(held));
+    assert_eq!(battle.timed_hold_remaining(), Some(3));
+    assert_eq!(battle.step(Default::default())?.camera, resumed.camera);
     Ok(())
 }
 
 #[test]
-fn overflowing_attack_shot_falls_back_to_tracking() -> Result<()> {
-    let mut prepared = prepare_attack_shots()?;
-    let action = std::sync::Arc::make_mut(&mut prepared.resources.actions.entries[0]);
-    let crate::AttackEvent::CameraShot(shot) = &mut crate::tests::attack_mut(action).events[0].1
-    else {
-        unreachable!()
-    };
-    // Both keys are finite, but their difference overflows during interpolation.
-    let keys = &mut std::sync::Arc::make_mut(shot).keys;
-    keys[0].yaw = f32::MAX;
-    keys[1].yaw = -f32::MAX;
-    let mut battle = prepared.finish()?;
-    let frame = battle.step(start_shot(0).into())?;
-    assert_eq!(frame.camera_fov_degrees, None);
-    assert_eq!(frame.camera, Some(battle.camera.as_ref().unwrap().frame()));
+fn unusable_attack_shot_falls_back_to_tracking() -> Result<()> {
+    // Finite keys can overflow during interpolation or produce a degenerate view.
+    for (distance, yaw) in [(500., f32::MAX), (1e20, 0.), (1e-30, 0.)] {
+        let mut prepared = prepare_attack_shots()?;
+        let action = std::sync::Arc::make_mut(&mut prepared.resources.actions.entries[0]);
+        let crate::AttackEvent::CameraShot(shot) =
+            &mut crate::tests::attack_mut(action).events[0].1
+        else {
+            unreachable!()
+        };
+        let keys = &mut std::sync::Arc::make_mut(shot).keys;
+        keys[0].yaw = yaw;
+        keys[1].yaw = -yaw;
+        keys[0].distance = distance;
+        let mut battle = prepared.finish()?;
+        let frame = battle.step(start_shot(0).into())?;
+        assert_eq!(frame.camera_fov_degrees, None);
+        assert_eq!(frame.camera, Some(battle.camera.as_ref().unwrap().frame()));
+    }
     Ok(())
 }
 
@@ -278,16 +291,20 @@ fn fixed_focus_from_another_action_suspends_an_ordinary_shot() -> Result<()> {
         0,
         crate::AttackEvent::CameraDistance {
             distance: 2200.,
-            duration: 2,
+            duration: 1,
             focus_offset: Some([0., 270., 0.]),
         },
     )];
     let mut battle = prepared.finish()?;
     let start = battle.step(start_shot(0).into())?;
     assert_eq!(start.camera_fov_degrees, Some(40.));
-    let fixed = battle.step(start_shot(1).into())?;
+    // The request runs after tracking. Only the next pose uses its raised focus.
+    let requested = battle.step(start_shot(1).into())?;
+    assert_eq!(requested.camera_fov_degrees, Some(40.));
+    let fixed = battle.step(Default::default())?;
     assert_eq!(fixed.camera_fov_degrees, None);
-    assert_eq!(battle.step(Default::default())?.camera_fov_degrees, None);
+    assert!(fixed.camera.unwrap().focus[1] > FOCUS_HEIGHT);
+    assert!(battle.camera.as_ref().unwrap().distance_override.is_none());
     let resumed = battle.step(Default::default())?;
     assert_eq!(resumed.camera_fov_degrees, Some(40.));
     Ok(())
@@ -304,6 +321,7 @@ fn enemy_scene_has_priority_over_an_ordinary_attack_shot() -> Result<()> {
             .as_mut()
             .unwrap()
             .request_distance(2200., 10, owner, None);
+        battle.step_camera(Update::Tracking)?;
         assert_eq!(battle.snapshot().camera_fov_degrees, Some(40.));
     }
     let scene = battle.step(start_shot(1).into())?;
@@ -362,13 +380,19 @@ fn assert_spell_priority(actor: u8, fov: f32) -> Result<()> {
         .request_scene(ONE_TICK_SCENE);
     assert_eq!(battle.snapshot().camera_fov_degrees, None);
     battle.step_camera(Update::Tracking)?;
+    assert_eq!(battle.snapshot().camera_fov_degrees, None);
+    battle.step_camera(Update::Tracking)?;
     assert_eq!(battle.snapshot().camera_fov_degrees, Some(fov));
     battle
         .camera
         .as_mut()
         .unwrap()
-        .request_summon_focus([0.; 3], 2450., 10);
+        .request_summon_focus([0.; 3], 2450., 1);
     assert_eq!(battle.snapshot().camera_fov_degrees, None);
+    battle.step_camera(Update::Tracking)?;
+    assert_eq!(battle.snapshot().camera_fov_degrees, None);
+    battle.step_camera(Update::Tracking)?;
+    assert_eq!(battle.snapshot().camera_fov_degrees, Some(fov));
     Ok(())
 }
 

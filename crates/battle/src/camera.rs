@@ -91,6 +91,26 @@ pub(crate) struct Camera {
     scene_action: Option<ActionId>,
     distance_override: Option<DistanceOverride>,
     summon_focus: Option<SummonFocus>,
+    /// Ownership of the displayed pose survives consumption of the last timer tick.
+    displayed_scene: SceneFraming,
+    displayed_distance: Option<ActionId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SceneFraming {
+    Ordinary,
+    Action(ActionId),
+    Exclusive,
+}
+
+impl SceneFraming {
+    fn allows(self, action: ActionId) -> bool {
+        match self {
+            Self::Ordinary => true,
+            Self::Action(owner) => owner == action,
+            Self::Exclusive => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +132,10 @@ impl crate::Battle {
     /// Let the battle command strip frame the current leader while combat is held.
     pub fn frame_command_menu(&mut self) -> Result<()> {
         if self.timed_hold.is_some() {
+            // The strip still owns the view, but a held camera must not advance.
+            if let Some(camera) = &mut self.camera {
+                camera.paused_tracking = true;
+            }
             return Ok(());
         }
         self.step_camera(Update::PausedTracking)
@@ -187,14 +211,6 @@ impl crate::Battle {
 }
 
 impl CameraPose {
-    fn is_finite(self) -> bool {
-        self.eye
-            .into_iter()
-            .chain(self.focus)
-            .chain([self.radius])
-            .all(f32::is_finite)
-    }
-
     /// Rebuild all Cartesian coordinates from one current spherical pose.
     fn place_eye(&mut self) {
         let (pitch_sin, pitch_cos) = self.pitch.to_radians().sin_cos();
@@ -339,6 +355,8 @@ impl Camera {
             scene_action: None,
             distance_override: None,
             summon_focus: None,
+            displayed_scene: SceneFraming::Ordinary,
+            displayed_distance: None,
         };
         camera.pose.focus =
             controlled_focus(leader, &actors[target.index()], camera.definition.auto_zoom);
@@ -415,11 +433,24 @@ impl Camera {
         });
     }
 
+    fn scene_framing(&self) -> SceneFraming {
+        if self.summon_focus.is_some() {
+            SceneFraming::Exclusive
+        } else if self.scene.is_some_and(|scene| scene.duration != 0) {
+            self.scene_action
+                .map_or(SceneFraming::Exclusive, SceneFraming::Action)
+        } else {
+            SceneFraming::Ordinary
+        }
+    }
+
     pub(crate) fn clear_scene(&mut self) {
         self.spell = None;
         self.scene = None;
         self.distance_override = None;
         self.summon_focus = None;
+        self.displayed_scene = SceneFraming::Ordinary;
+        self.displayed_distance = None;
     }
 
     pub(crate) fn step(
@@ -620,6 +651,8 @@ impl Camera {
             self.pending_radius = self.pose.radius;
             self.spell = None;
         }
+        self.displayed_scene = self.scene_framing();
+        self.displayed_distance = shot.and_then(|request| request.action);
         // Selection and the caster close-up can move the camera without spending
         // the active scene's framing interval. Retain expiry only for pitch return.
         if matches!(update, Update::Tracking)
@@ -650,7 +683,16 @@ impl Camera {
     }
 
     fn validate_frame(&self) -> Result<()> {
-        ensure!(self.frame().is_finite(), "battle camera overflow");
+        let frame = self.frame();
+        ensure!(
+            frame
+                .eye
+                .into_iter()
+                .chain(frame.focus)
+                .chain([frame.radius])
+                .all(f32::is_finite),
+            "battle camera overflow"
+        );
         Ok(())
     }
 

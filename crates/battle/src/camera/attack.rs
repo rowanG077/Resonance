@@ -3,6 +3,7 @@
 use super::{CameraDefinition, CameraPose};
 use crate::{Actor, Battle, BattlePhase};
 use anyhow::{Result, ensure};
+use glam::Vec3;
 use resonance_content::battle_normal::CameraShot;
 use std::sync::Arc;
 
@@ -72,8 +73,10 @@ impl AttackShot {
             radius: lerp(a.distance, b.distance),
         };
         pose.place_eye();
-        pose.is_finite()
-            .then_some((pose, self.shot.vertical_fov_degrees))
+        // Projection needs both the view direction and a horizontal right axis.
+        let view = (Vec3::from(pose.eye) - Vec3::from(pose.focus)).try_normalize()?;
+        view.cross(Vec3::Y).try_normalize()?;
+        Some((pose, self.shot.vertical_fov_degrees))
     }
 }
 
@@ -84,7 +87,6 @@ impl Battle {
             || self.unison.active()
             || camera.paused_tracking
             || camera.spell.is_some()
-            || camera.summon_focus.is_some()
             || self.target_selector_active()
         {
             return None;
@@ -94,15 +96,12 @@ impl Battle {
             if action.unison || !action.running() {
                 return None;
             }
-            // Scene framing and admission reservations have independent lifetimes.
-            if camera.scene.is_some_and(|scene| scene.duration != 0)
-                && camera.scene_action != Some(*id)
-            {
+            // New scenes reserve the view immediately, even before the next camera step.
+            if !camera.scene_framing().allows(*id) || !camera.displayed_scene.allows(*id) {
                 return None;
             }
             if self.action_scenes.is_empty() {
-                let owner = camera.distance_override.and_then(|request| request.action);
-                if owner.is_some_and(|owner| owner != *id) {
+                if camera.displayed_distance.is_some_and(|owner| owner != *id) {
                     return None;
                 }
             } else if !self.action_scenes.iter().any(|scene| scene.action == *id) {
