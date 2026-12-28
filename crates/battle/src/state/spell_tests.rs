@@ -111,6 +111,16 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     let projectile = Arc::clone(&definition.projectiles[0].definition);
     definition.projectiles.clear();
     definition.duration = 100;
+    let scene = crate::ArteScene::Form { arte: 7, owner: 2 };
+    definition.cutin = Some(crate::SpellCutin {
+        scene,
+        at: 0,
+        duration: 10,
+        hold_ticks: 0,
+        enemy_image: None,
+        reveal: None,
+        deferred_notice: None,
+    });
     definition.summon = Some(Arc::new(PreparedSummon {
         entry: crate::SummonEntryDefinition {
             effect,
@@ -149,6 +159,11 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     let mut volley = volley(definition, &battle);
     let mut cues = Vec::new();
     volley.step(&mut battle, ActionId(42), &mut cues).unwrap();
+    assert!(cues.iter().any(|cue| matches!(cue,
+        Cue::Cutin { scene: actual, action: ActionId(42), duration: 10, image: 0 }
+            if *actual == scene
+    )));
+    assert_eq!(battle.timed_hold_remaining(), None);
     assert!(cues.iter().any(
         |c| matches!(c, Cue::DeferredEffect(e) if e.origin == [200., 0., 100.] && e.heading == 90.)
     ));
@@ -600,7 +615,7 @@ fn delayed_volley_preserves_shot_spacing() {
             volley.cutin = Some(crate::SpellCutin {
                 at: 8,
                 enemy_image,
-                catalogue: crate::TechniqueId(251),
+                scene: crate::ArteScene::Spell(251),
                 duration: 71,
                 hold_ticks,
                 reveal: enemy_image

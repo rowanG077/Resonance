@@ -85,17 +85,13 @@ impl NativeCatalogue {
         }
         for (index, row) in self.combinations.iter().enumerate() {
             if let Some(execution) = &row.execution {
-                ensure!(
-                    row.participants == 2,
-                    "authored Unison requires exactly two participants"
-                );
                 execution.validate()?;
             }
             ensure!(
                 usize::from(row.id) == index + 1
                     && !row.name.is_empty()
                     && row.native_id != 0
-                    && (2..=4).contains(&row.participants)
+                    && row.participants == 2
                     && row.duration > 0
                     && row.camera_pitch.is_finite()
                     && row.recipes.iter().all(|recipe| {

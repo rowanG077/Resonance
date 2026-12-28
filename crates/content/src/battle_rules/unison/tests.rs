@@ -77,7 +77,7 @@ fn fixture() -> Result<(Unison, tempfile::TempDir)> {
             "battle/artes/lightning":{"altitude":200,"distance":400,"duration":0}},
         "combinations":[
             {"name":"Duet","scene":"battle/scenes/duet","participants":2,"recipes":[["battle/artes/thrust","battle/artes/lightning"]],"duration":100},
-            {"name":"Trio","scene":"battle/scenes/duet","participants":3,"recipes":[["battle/artes/lightning","battle/artes/thrust","battle/artes/thrust"]],"duration":120}]
+            {"name":"Reverse Duet","scene":"battle/scenes/duet","participants":2,"recipes":[["battle/artes/lightning","battle/artes/thrust"]],"duration":120}]
     }))?;
     Ok((document, root))
 }
@@ -111,10 +111,10 @@ fn named_groups_preserve_shared_matching_and_order_without_native_table_sizes() 
         document.combinations[0].recipes,
         [vec![key("thrust")?, key("lightning")?]]
     );
-    assert_eq!(document.combinations[1].participants, 3);
+    assert_eq!(document.combinations[1].participants, 2);
     assert_eq!(
         document.combinations[1].recipes,
-        [vec![key("lightning")?, key("thrust")?, key("thrust")?]]
+        [vec![key("lightning")?, key("thrust")?]]
     );
     assert_eq!(document.placements[&key("lightning")?].altitude, 200);
     let first = &document.members[&characters::Key::new("characters/first")?];
@@ -243,7 +243,7 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
             d.combinations[0].recipes[0][0] =
                 arte::document::Key::new("battle/artes/missing").unwrap()
         },
-        |d: &mut Unison| d.combinations[0].participants = 3,
+        |d: &mut Unison| d.combinations[0].recipes[0].truncate(1),
         |d: &mut Unison| {
             d.combinations[0].scene =
                 crate::battle_scene::document::Key::new("battle/scenes/missing").unwrap()
@@ -252,6 +252,21 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
         let mut edited = document.clone();
         change(&mut edited);
         assert!(admit(root.path(), &edited).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_recipes_require_two_participants_even_when_ingredient_counts_match() -> Result<()> {
+    let (mut document, root) = fixture()?;
+    for participants in [3, 4] {
+        let row = &mut document.combinations[0];
+        row.participants = participants;
+        row.recipes[0].resize(
+            usize::from(participants),
+            arte::document::Key::new("battle/artes/thrust")?,
+        );
+        assert!(admit(root.path(), &document).is_err());
     }
     Ok(())
 }

@@ -174,7 +174,7 @@ pub fn decode_combinations(
         .map(|(index, row)| {
             let participants = usize::from(half(row, 6)?);
             ensure!(
-                (2..=4).contains(&participants) && row[0x3a..0x3c] == [0; 2],
+                participants == 2 && row[0x3a..0x3c] == [0; 2],
                 "invalid Unison combination row"
             );
             let mut recipes = Vec::new();

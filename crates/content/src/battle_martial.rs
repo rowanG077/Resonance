@@ -406,6 +406,8 @@ pub struct HammerOdds {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HammerPattern {
     Single {
+        /// First use eligible for Toss Hammer, independent of elemental substitution.
+        minimum_uses: u16,
         toss_luck_divisor: u16,
         toss: u8,
     },
@@ -467,7 +469,7 @@ mod tests {
         );
         assert!(
             from_value::<super::HammerPattern>(json!({
-                "kind":"single","toss_luck_divisor":8,"toss":2,"ice":1
+                "kind":"single","minimum_uses":200,"toss_luck_divisor":8,"toss":2,"ice":1
             }))
             .is_err()
         );
@@ -511,8 +513,8 @@ mod tests {
                 [0,{"weighted_voice":{"sounds":[null,{"stream":17}],"first_chance":25}}],
                 [1,{"projectile":{"member":0,"hit":hit(2),"feedback":{"effect":0,"sound":3,"on_guard":false}}}]],
             "callback_hits":{"0":hit(4),"1":hit(5)},
-            "hammer":{"member":7,"birth_effects":[15,16,17],"pattern":{"kind":"single","toss_luck_divisor":8,
-                "toss":2},
+            "hammer":{"member":7,"birth_effects":[15,16,17],
+                "pattern":{"kind":"single","minimum_uses":200,"toss_luck_divisor":8,"toss":2},
                 "hits":[hit(6),hit(7),hit(8)],"impact_effect":0,"impact_sound":9},
             "steal":{"attempt_at":0,"bonus_at":1,"success_duration":10,
                 "success_voice":{"stream":18},"failure_voice":{"stream":19},
@@ -630,8 +632,8 @@ mod authored_tests {
                 "hammer",
                 serde_json::json!({
                     "member": 7, "birth_effects": [15, 16, 17],
-                    "pattern": {"kind": "single", "toss_luck_divisor": 8,
-                        "toss": 2},
+                    "pattern": {"kind": "single", "minimum_uses": 200,
+                        "toss_luck_divisor": 8, "toss": 2},
                     "hits": [hit.clone(), hit.clone(), hit.clone()],
                     "impact_effect": 0, "impact_sound": 60
                 }),

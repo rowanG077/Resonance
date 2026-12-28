@@ -194,11 +194,16 @@ impl Battle {
     }
 
     /// Project the next use without spending TP, incrementing counts or rolling luck.
-    fn elemental_variant(&self, actor: ActorId, base: TechniqueId) -> Option<PreparedTechnique> {
+    fn elemental_variant(
+        &self,
+        actor: ActorId,
+        base: TechniqueId,
+    ) -> Option<(PreparedTechnique, u16)> {
         let uses = self
             .technique_uses(actor, base)
             .unwrap_or(0)
-            .saturating_add(1);
+            .saturating_add(1)
+            .min(resonance_content::arte::MAX_USES);
         let element = crate::damage::resolve_element(
             crate::HitElement::Inherited,
             &self.actors[actor.index()],
@@ -207,7 +212,7 @@ impl Battle {
         if uses < minimum {
             return None;
         }
-        self.prepared_technique(actor, variant).copied()
+        Some((*self.prepared_technique(actor, variant)?, uses))
     }
 
     /// A form's deterministic substitution sets reach and combo identity.
@@ -218,7 +223,7 @@ impl Battle {
         row: PreparedTechnique,
     ) -> PreparedTechnique {
         if self.prepared.actor_setup[actor.index()].battle_form
-            && let Some(variant) = self.elemental_variant(actor, row.catalogue)
+            && let Some((variant, _)) = self.elemental_variant(actor, row.catalogue)
         {
             return variant;
         }
@@ -235,7 +240,7 @@ impl Battle {
         crate::ActionKey,
         Option<std::sync::Arc<crate::ActionDefinition>>,
     ) {
-        let Some(variant) = self
+        let Some((variant, uses)) = self
             .technique_catalogue_for_action(actor, action)
             .and_then(|base| self.elemental_variant(actor, base))
         else {
@@ -248,11 +253,14 @@ impl Battle {
                 0,
                 crate::AttackEvent::ChooseHammer {
                     variants,
+                    minimum_uses,
                     toss_luck_divisor,
                 },
             )) = attack.events.first()
             && crate::attack::toss_hammer(
                 actor,
+                uses,
+                *minimum_uses,
                 self.actors[actor.index()].equipment.luck,
                 *toss_luck_divisor,
                 &mut self.random,

@@ -177,6 +177,7 @@ pub enum AttackEvent {
     /// Choose the normal or lucky hammer. Ice has its own elemental action.
     ChooseHammer {
         variants: [Arc<crate::ActionDefinition>; 2],
+        minimum_uses: u16,
         toss_luck_divisor: u16,
     },
     /// Postpone the first follow-up for an actor below the specified proficiency.
@@ -804,12 +805,14 @@ fn steal_bonus_count(uses: u16, luck: u16, random: &mut crate::Random) -> u16 {
 
 pub(crate) fn toss_hammer(
     actor: crate::ActorId,
+    uses: u16,
+    minimum_uses: u16,
     luck: u16,
     divisor: u16,
     random: &mut crate::Random,
     cues: &mut Vec<Cue>,
 ) -> bool {
-    if random.next_u16() % 100 >= luck / divisor {
+    if uses < minimum_uses || random.next_u16() % 100 >= luck / divisor {
         return false;
     }
     cues.push(Cue::MartialNotice {
@@ -986,29 +989,20 @@ pub(crate) fn step(
             0,
             AttackEvent::ChooseHammer {
                 variants,
+                minimum_uses,
                 toss_luck_divisor,
             },
         )) = attack.events.first()
     {
-        // With no ice substitution, the same imported use gate still unlocks Toss Hammer.
-        let toss = battle
-            .technique_catalogue_for_action(actor, sequence.action)
-            .is_some_and(|base| {
-                battle
-                    .prepared
-                    .elemental_variants
-                    .iter()
-                    .any(|(&(id, _), &(_, minimum))| {
-                        id == base && battle.action_uses(sequence) >= minimum
-                    })
-            })
-            && toss_hammer(
-                actor,
-                battle.actors[index].equipment.luck,
-                *toss_luck_divisor,
-                &mut battle.random,
-                cues,
-            );
+        let toss = toss_hammer(
+            actor,
+            battle.action_uses(sequence),
+            *minimum_uses,
+            battle.actors[index].equipment.luck,
+            *toss_luck_divisor,
+            &mut battle.random,
+            cues,
+        );
         sequence.definition = Arc::clone(&variants[usize::from(toss)]);
         return step(battle, id, sequence, run, contacts, items, cues);
     }

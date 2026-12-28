@@ -41,6 +41,26 @@ fn rejected_events_identify_the_action_and_index_at_load() {
 }
 
 #[test]
+fn alternate_tracks_cannot_start_another_branch() {
+    let fixture = Fixture::new();
+    let dive = json!({"duration":12,"recovery":3,"events":[],
+        "landing":{"pose":{"clip":"landing"},"settle":3,
+            "kind":{"dive":{"sound":7,"airborne":5}}}});
+    fixture.publish(
+        "base",
+        ACTION,
+        json!({"execution":{"kind":"technique","track":dive,"alternates":{"5":dive}}}),
+    );
+    let error = format!("{:#}", fixture.open(&[]).unwrap_err());
+    assert!(
+        error.contains(ACTION)
+            && error.contains("execution.alternates[5]")
+            && error.contains("landing"),
+        "{error}"
+    );
+}
+
+#[test]
 fn consumers_check_the_final_action_kind() -> Result<()> {
     let fixture = Fixture::new();
     let arte = json!({"action":"battle/artes/test","rules":{"capabilities":{"spell":true}}});

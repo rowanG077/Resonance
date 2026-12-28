@@ -22,8 +22,8 @@ fn variants(contact_power: Value, projectile_override: bool) -> Result<Variants>
         "duration":50,"recovery":10,"events":[[0,contact],[0,shot],[3,{"projectile":{"member":3,"hit":hit}}]],
         "callback_hits":{"1":hit},"pose_sequence":[{"start":{"at":0},"pose":pose}],
         "finish_pose":pose,
-        "hammer":{"member":7,"birth_effects":[15,16,17],"pattern":{"kind":"single","toss_luck_divisor":8,
-            "toss":2},
+        "hammer":{"member":7,"birth_effects":[15,16,17],
+            "pattern":{"kind":"single","minimum_uses":17,"toss_luck_divisor":8,"toss":2},
             "hits":[hit,hit,hit],"impact_effect":1,"impact_sound":2},
         "launches":[{"at":5}],
         "shockwaves":[{"at":5,"hit":hit,"offset":[0,20,40],"lifetime":2,"size":90.0}],
@@ -71,7 +71,12 @@ fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() ->
         unreachable!()
     };
     let hammer = attack.hammer.as_ref().unwrap();
-    let HammerPattern::Single { toss, .. } = &hammer.pattern else {
+    let HammerPattern::Single {
+        toss,
+        minimum_uses: 17,
+        ..
+    } = &hammer.pattern
+    else {
         panic!("expected single hammer pattern")
     };
     let thief = variants.values().next().unwrap();

@@ -121,6 +121,12 @@ using full resource keys.
 | `ex_skills` | Set a display `name`, a `board` and four `initial` skill keys, one from each gem level in ascending order. |
 | `unison_artes` | List eligible [Unison](artes.md#put-ghost-wolf-in-unison) choices in menu order. The first is the default and must be a base arte. Use `unison` for this form's events by scene and `battle/unison.patch.sym` for new combinations. |
 
+For each cut-in, set `portrait`, `at` and a positive `duration` in ticks.
+Count `at` from the start of the selected attack track or from spell
+release, including the opening transition. Choose a tick before the end
+of every possible track. For Rising Falcon, check both the grounded and
+airborne versions. Form portraits do not pause combat.
+
 For the board, take the four rows of choices from a character's `ex.levels`
 and put them in `board.levels` as an array of four arrays. Use 16 distinct
 skills. Start with `"compounds": {}` inside the board. To add a compound,

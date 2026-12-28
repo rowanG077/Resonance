@@ -348,11 +348,6 @@ impl Resource for Definition {
                             .iter()
                             .map(|(key, row)| (format!("execution.variants[{key}]"), row)),
                     )
-                    .chain(
-                        alternates
-                            .iter()
-                            .map(|(key, row)| (format!("execution.alternates[{key}]"), row)),
-                    )
                 {
                     ensure!(
                         [
@@ -383,6 +378,7 @@ impl Resource for Definition {
                     if let Some(HammerPattern::Single {
                         toss,
                         toss_luck_divisor,
+                        ..
                     }) = row.hammer.as_ref().map(|hammer| &hammer.pattern)
                     {
                         ensure!(
@@ -402,6 +398,20 @@ impl Resource for Definition {
                             "{path} is missing airborne dive alternate {airborne}"
                         );
                     }
+                }
+                // Alternates are played directly after the entry track makes its choice.
+                for (key, row) in alternates {
+                    let path = format!("execution.alternates[{key}]");
+                    ensure!(
+                        row.hammer.is_none() && row.steal.is_none() && row.landing.is_none(),
+                        "{path}: alternate tracks cannot use hammer, steal or landing"
+                    );
+                    validate_track(
+                        &format!("{path}.events"),
+                        row.duration,
+                        &row.events,
+                        model_event,
+                    )?;
                 }
             }
             Execution::Enemy { track } => {

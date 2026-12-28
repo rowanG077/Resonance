@@ -695,6 +695,15 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                         anyhow::bail!("missing Pow Hammer technique");
                     };
                     let hammer = pow.hammer.context("missing Pow Hammer callback")?;
+                    let resonance_content::battle_martial::HammerPattern::Single {
+                        minimum_uses,
+                        ..
+                    } = hammer.pattern
+                    else {
+                        anyhow::bail!("missing single hammer pattern");
+                    };
+                    assert_eq!(minimum_uses, 200);
+                    assert_eq!(minimum_uses, entry.menu.elemental_uses);
                     let (definition, hit, feedback) = track
                         .events
                         .iter()

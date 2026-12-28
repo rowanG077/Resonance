@@ -1,6 +1,6 @@
 //! Team recipes use ordinary character, arte, action and scene identities.
 use crate::{action, arte, battle_unison::Host, characters, resources::NativeBindings, sound};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -100,9 +100,13 @@ impl Unison {
         let mut names = BTreeSet::new();
         for row in &self.combinations {
             ensure!(
+                row.participants == 2,
+                "Unison recipe {} requires exactly two participants",
+                row.name
+            );
+            ensure!(
                 !row.name.is_empty()
                     && names.insert(&row.name)
-                    && (2..=4).contains(&row.participants)
                     && row.duration > 0
                     && row.camera_pitch.is_finite()
                     && row
@@ -119,10 +123,6 @@ impl Unison {
                 );
             }
             if let Some(execution) = &row.execution {
-                ensure!(
-                    row.participants == 2,
-                    "Unison participant tracks require two participants"
-                );
                 execution.validate()?;
             }
         }
@@ -179,22 +179,10 @@ impl Unison {
                     );
                 }
             } else {
-                let performance = scene.unison.as_ref().with_context(|| {
-                    format!("Unison scene {} has no ordinary choreography", row.scene)
-                })?;
                 ensure!(
-                    performance
-                        .roles
-                        .iter()
-                        .flatten()
-                        .all(|role| role.participant < row.participants)
-                        && performance
-                            .voices
-                            .iter()
-                            .all(|voice| voice.speaker < row.participants
-                                && voice.participants.iter().all(|id| *id < row.participants)),
-                    "Unison recipe {} references an absent participant",
-                    row.name
+                    scene.unison.is_some(),
+                    "Unison scene {} has no ordinary choreography",
+                    row.scene
                 );
             }
         }

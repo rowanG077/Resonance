@@ -114,9 +114,13 @@ fn encounter(library: &Library, formation: Vec<characters::Key>) -> Result<Prepa
         diagnostics,
         &|| false,
     )?;
-    let mut prepared = assets.prepare(&resources.data, PrepareOptions::default(), |sound| {
+    let prepared = assets.prepare(&resources.data, PrepareOptions::default(), |sound| {
         Ok(Some(sound))
     })?;
+    start_combat(prepared)
+}
+
+fn start_combat(mut prepared: Prepared) -> Result<Prepared> {
     let battle = &mut prepared.core;
     battle.suppress_automatic_decisions();
     for _ in 0..600 {
@@ -134,6 +138,41 @@ fn encounter(library: &Library, formation: Vec<characters::Key>) -> Result<Prepa
     }
     assert_eq!(battle.phase(), BattlePhase::Combat);
     Ok(prepared)
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
+fn copied_profile_requires_its_finisher_before_the_story_unlocks_it() -> Result<()> {
+    let edits = tempfile::tempdir()?;
+    let lloyd = common::original::<characters::Entry>(1);
+    let rook = add_fighter(edits.path(), &lloyd)?;
+    let crest = common::original::<arte::Entry>(228);
+    let mut learning =
+        common::library()
+            .snapshot()
+            .capture_resource(&Key::<characters::Learning>::new(lloyd.as_str())?)?;
+    assert!(learning.remove(&crest).is_some());
+    let sheet = Key::<characters::Learning>::new(rook.as_str())?;
+    common::write_mod(edits.path(), &sheet.entry_path(), &learning)?;
+
+    // Lloyd can still use Falcon's Crest. Rook's copied profile also needs it,
+    // even though event flag 13 would hide the command in an early battle.
+    let error = common::mod_library("missing finisher", edits.path()).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(&sheet.entry_path())
+            && message.contains("battle/profiles/rook finishers[0]")
+            && message.contains(crest.as_str()),
+        "{message}"
+    );
+
+    let path = "battle/profiles/rook/profile.jsonc";
+    let mut profile: battle_rules::Character =
+        common::cooked("battle/profiles/lloyd/profile.jsonc");
+    profile.finishers.clear();
+    common::write_mod(edits.path(), path, &profile)?;
+    common::mod_library("no finisher", edits.path())?;
+    Ok(())
 }
 
 #[test]
@@ -384,7 +423,12 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
         &profile,
     )?;
     let attack = "battle/artes/demon-fang-lloyd";
+    let dive = "battle/artes/rising-falcon";
+    let spell = "battle/artes/fire-ball-genis";
     for i in 0..2 {
+        let cutin = json!({"at":1,"duration":10+i,"portrait":{
+            "image":format!("battle/cutins/falcons-crest-0228-{i}.ktx2"),"size":[1920,480]
+        }});
         common::write_mod(
             layer.path(),
             &format!("items/duelist-{i}/item.jsonc"),
@@ -394,13 +438,11 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
                 "properties":{"battle_form":{
                     "profile":"battle/profiles/duelist", "model":"battle/party/lloyd/default",
                     "weapon":"meshes/equipment/wooden-blade",
-                    "artes":[attack, "battle/artes/guardian"], "guard":"battle/artes/guardian",
+                    "artes":[attack, dive, spell, "battle/artes/guardian"], "guard":"battle/artes/guardian",
                     "shortcuts":[attack,null,null,null], "normal_combo_limit":4,
                     "ex_skills":{"name":"Duelist", "board":{"levels":levels,"compounds":{}},
                         "initial":levels.iter().map(|row| &row[0]).collect::<Vec<_>>()},
-                    "cutins":{(attack):{"at":1,"duration":10,"portrait":{
-                        "image":format!("battle/cutins/falcons-crest-0228-{i}.ktx2"),"size":[1920,480]
-                    }}}
+                    "cutins":{(attack):cutin, (dive):cutin, (spell):cutin}
                 }}
             }),
         )?;
@@ -432,6 +474,7 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
         assert_eq!(loadout.attributes.normal_combo_limit, 4);
     }
     party.formation = formation;
+    party.settings.battle_controls.fill(0);
     let assets = Assets::capture(
         &mut library.snapshot_with(&resources.files)?,
         &resources.data,
@@ -441,15 +484,56 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
         diagnostics,
         &|| false,
     )?;
-    assert_eq!(assets.authored_cutins.len(), 2);
+    assert_eq!(assets.authored_cutins.len(), 6);
     for (scene, portrait) in &assets.authored_cutins {
         let ArteScene::Form { owner, .. } = scene else {
             bail!("expected a form portrait")
         };
         assert!(portrait.path.ends_with(&format!("-{owner}.ktx2")));
     }
-    assets.prepare(&resources.data, PrepareOptions::default(), |sound| {
+    let prepared = assets.prepare(&resources.data, PrepareOptions::default(), |sound| {
         Ok(Some(sound))
     })?;
+    let prepared = start_combat(prepared)?;
+    let catalogue = library.catalogue::<arte::Entry>()?;
+    for (index, &(actor, _)) in prepared.results.actors.iter().enumerate() {
+        let owner = u16::try_from(index)?;
+        for key in [attack, dive, spell] {
+            let arte = u16::try_from(catalogue.resolve(&arte::Key::new(key)?)?)?;
+            let mut battle = prepared.core.clone();
+            battle.set_actor_vitals(actor, 999, 999, 999, 999)?;
+            let action = battle
+                .prepared_technique(actor, TechniqueId(arte))
+                .context("missing doll technique")?
+                .action;
+            let target = battle.target(actor).context("missing battle target")?;
+            let mut frame = battle.step(
+                ActionRequest {
+                    actor,
+                    action,
+                    target,
+                }
+                .into(),
+            )?;
+            let mut portrait = None;
+            for _ in 0..300 {
+                portrait = frame.cues.iter().find_map(|cue| match cue {
+                    Cue::Cutin {
+                        scene, duration, ..
+                    } if scene.arte() == arte => Some((*scene, *duration)),
+                    _ => None,
+                });
+                if portrait.is_some() {
+                    break;
+                }
+                frame = battle.step(Default::default())?;
+            }
+            assert_eq!(
+                portrait,
+                Some((ArteScene::Form { arte, owner }, 10 + owner)),
+                "{key}"
+            );
+        }
+    }
     Ok(())
 }

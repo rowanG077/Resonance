@@ -171,9 +171,14 @@ works for any compatible skeleton. An entry in `variants` replaces that
 track for a named character. Check those overrides when editing a shared
 move. A `martial` action supplies its own named motion files.
 
-- `alternates` holds tracks chosen during combat. Pow Hammer can roll
-  Toss Hammer based on luck. A diving attack checks whether the actor
-  is already airborne. Keep the referenced slots when copying an action.
+- `alternates` holds tracks chosen during combat. A diving attack checks
+  whether the actor is already airborne. Keep the referenced slots when
+  copying an action. Alternates play directly and cannot start another
+  `hammer`, `steal` or `landing` branch.
+- Pow Hammer starts rolling for Toss Hammer on the use specified by
+  `track.hammer.pattern.minimum_uses`. Set it to 1 to roll from the first
+  use. The roll uses the actor's luck and `toss_luck_divisor`. It also
+  works on a copy without an Ice Hammer link.
 - Ice Hammer and Rising Phoenix have their own tracks. For a standalone
   move, point a new arte at either action and leave out
   `menu.elemental_base`. Add that link only if you want elemental
@@ -190,8 +195,8 @@ move. A `martial` action supplies its own named motion files.
   These entries require level 256. Set achievable learning requirements
   and add the arte to the character's learning list if it's missing.
 
-A technique track can use one of `hammer`, `steal` or `landing`.
-This also applies to each variant and alternate. A `voice_choice`
+The default track and each character variant can use one of
+`hammer`, `steal` or `landing`. A `voice_choice`
 needs at least one take. Repeating a take increases its chance of
 selection. The loader reports the affected track and event index
 when a command is incompatible with its action kind.
@@ -228,8 +233,9 @@ as another ingredient while retaining its timing.
 Elemental variants use their base placement. Summons are excluded.
 Preserve recipe order and repeated ingredients. For example, Cross Thrust
 accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
-disables it. Each combination selects a scene, participant count and
-duration. In `execution.roles`, each participant's `phases` map selects
+disables it. Set `participants` to 2 and supply exactly two arte keys
+per recipe, even in a larger party. Each combination also selects a scene
+and duration. In `execution.roles`, each participant's `phases` map selects
 a scene phase by character key. Use `form_phase` for an interchangeable
 form. The role's `events` pair an update number with a callback, such as a
 flash at the target's position. For a temporary weapon, `duplicate` equips

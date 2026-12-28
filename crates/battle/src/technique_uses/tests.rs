@@ -284,6 +284,48 @@ fn usage_totals_and_proficiency_are_bounded() -> Result<()> {
 }
 
 #[test]
+fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result<()> {
+    for (prior, luck, toss) in [(15, 800, false), (16, 800, true), (16, 0, false)] {
+        let mut setup = prepared(prior);
+        setup.actors[0].equipment.luck = luck;
+        let variants = [20, 40].map(|ticks| Arc::new(crate::tests::action(ticks)));
+        let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
+        crate::tests::attack_mut(action).events = vec![(
+            0,
+            crate::AttackEvent::ChooseHammer {
+                variants: variants.clone(),
+                minimum_uses: 17,
+                toss_luck_divisor: 8,
+            },
+        )];
+        let mut battle = setup.finish()?;
+        battle.start(request(), &mut vec![])?;
+        let mut expected_random = battle.random;
+        if prior + 1 >= 17 {
+            expected_random.next_u16();
+        }
+        let frame = battle.step(BattleInput::default())?;
+        assert_eq!(battle.random, expected_random);
+        let sequence = battle.sequences().next().unwrap().1;
+        assert!(Arc::ptr_eq(
+            &sequence.definition,
+            &variants[usize::from(toss)]
+        ));
+        assert_eq!(
+            frame.cues.iter().any(|cue| matches!(
+                cue,
+                Cue::MartialNotice {
+                    actor: ActorId(0),
+                    kind: crate::MartialNotice::TossHammer,
+                }
+            )),
+            toss
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn death_during_approach_does_not_count_an_unstarted_action() -> Result<()> {
     let mut battle = prepared(49).finish().unwrap();
     battle.actors[0].heading = -90.;

@@ -276,11 +276,6 @@ fn ordinary(
     resources: &mut Resources<'_>,
     actions: &mut ActionDefinitions,
 ) -> Result<Option<UnisonCombination>> {
-    anyhow::ensure!(
-        combination.participants == 2,
-        "ordinary Unison execution supports two participants: {}",
-        combination.name
-    );
     let performance = scene
         .unison
         .as_ref()

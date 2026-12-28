@@ -84,6 +84,26 @@ pub struct Finisher {
     pub learn_on_victory: Option<crate::arte::document::Key>,
 }
 
+impl Finisher {
+    /// Hidden commands need prepared actions even before the character learns them.
+    pub(crate) fn required_artes(&self) -> impl Iterator<Item = &crate::arte::document::Key> {
+        let (input, training) = match &self.trigger {
+            FinisherTrigger::ChanceCast {
+                input,
+                required_uses,
+                ..
+            } => (Some(input), Some(required_uses.keys())),
+            FinisherTrigger::OverlimitCast { input, .. }
+            | FinisherTrigger::OverlimitAttack { input, .. } => (Some(input), None),
+            FinisherTrigger::Buttons { .. } => (None, None),
+        };
+        std::iter::once(&self.output)
+            .chain(&self.learn_on_victory)
+            .chain(input)
+            .chain(training.into_iter().flatten())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FinisherTrigger {

@@ -261,3 +261,9 @@ Watch the HP boundary. `maximum_hp_percent` includes equality and
 `hp_below_percent` requires strictly lower HP. A martial finisher can
 trigger once per battle. To grant a separate arte afterward, use
 `learn_on_victory`. All rules with the same output must agree on it.
+
+When copying a profile, include each finisher's output, trigger arte,
+required-use artes and victory reward in the new character's learning
+list. Each needs a playable action, even when a story flag hides the
+finisher. Remove unused rules from `finishers` or set it to `[]` to
+remove them all.

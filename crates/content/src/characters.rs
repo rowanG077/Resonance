@@ -106,6 +106,38 @@ pub(crate) fn validate_bindings<T: crate::resources::Resource>(
     Ok(())
 }
 
+fn validate_finishers(
+    library: &crate::library::Library,
+    owner: &Key,
+    key: &crate::battle_rules::ProfileKey,
+) -> Result<()> {
+    use crate::{action, arte::document as arte, battle_rules};
+
+    let profile = library.catalogue::<battle_rules::Character>()?.get(key)?;
+    let sheet = crate::resources::Key::<Learning>::new(owner.as_str())?;
+    let learning = library.catalogue::<Learning>()?.get(&sheet).ok();
+    let artes = library.catalogue::<arte::Entry>()?;
+    let actions = library.catalogue::<action::Definition>()?;
+    for (index, rule) in profile.finishers.iter().enumerate() {
+        for arte in rule.required_artes() {
+            ensure!(
+                learning.is_some_and(|list| list.contains_key(arte)),
+                "{key} finishers[{index}] requires {arte} in {}",
+                sheet.entry_path()
+            );
+            let action = &artes.get(arte)?.action;
+            ensure!(
+                !matches!(
+                    actions.get(action)?.execution,
+                    action::Execution::Unavailable
+                ),
+                "{key} finishers[{index}] for {owner} requires {arte}, but action {action} is unavailable"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl crate::resources::Resource for Entry {
     const FAMILY: &'static str = "character";
     const ROOT: &'static str = "characters";
@@ -126,6 +158,12 @@ impl crate::resources::Resource for Entry {
                 r#"$["initial"]["costume"]"#,
                 require_owner(library, owner, &initial.costume, |row| &row.character),
             )?;
+            if let Some(key) = &self.battle {
+                crate::resources::property(
+                    r#"$["battle"]"#,
+                    validate_finishers(library, owner, key),
+                )?;
+            }
         }
         if let Some(costume) = &self.title_carry_reset_costume {
             crate::resources::property(

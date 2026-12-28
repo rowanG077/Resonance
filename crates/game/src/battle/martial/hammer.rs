@@ -68,6 +68,7 @@ impl Technique<'_> {
             }
             HammerPattern::Single {
                 toss,
+                minimum_uses,
                 toss_luck_divisor,
             } => {
                 let mut prepare = |timeline: Attack, index: usize| -> Result<PreparedAttack> {
@@ -102,6 +103,7 @@ impl Technique<'_> {
                     AttackEvent::ChooseHammer {
                         variants: [plain, toss]
                             .map(|attack| Arc::new(super::attack_definition(attack, tp_cost))),
+                        minimum_uses: *minimum_uses,
                         toss_luck_divisor: *toss_luck_divisor,
                     },
                 )];

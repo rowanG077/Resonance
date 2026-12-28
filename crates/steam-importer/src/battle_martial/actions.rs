@@ -1067,8 +1067,15 @@ fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<
     };
     let pattern = match id {
         PowHammer => {
+            // Steam gates both Toss and Ice Hammer with the same use count.
+            let ice = source
+                .elemental
+                .iter()
+                .find(|v| v.id == elemental::ICE_HAMMER)
+                .context("missing Ice Hammer variant")?;
             // The high nibble selects the track for a successful luck check.
             HammerPattern::Single {
+                minimum_uses: ice.uses,
                 toss_luck_divisor: divisor(0x408417)?,
                 toss: image.byte(0x40842a)? >> 4,
             }

@@ -209,12 +209,43 @@ impl Resources<'_> {
                     ),
                 "battle form guard {key} must be a martial action"
             );
+            let cutin = if let Some(cutin) = form.and_then(|f| f.cutins.get(key)) {
+                let owner = self
+                    .party
+                    .member_index(character)
+                    .map_err(anyhow::Error::msg)?;
+                Some((
+                    ArteScene::Form {
+                        arte: core,
+                        owner: owner.try_into()?,
+                    },
+                    cutin,
+                ))
+            } else {
+                None
+            };
             let mut feedback = None;
             let mut action = match &selected.execution {
                 Execution::Unavailable => continue,
                 Execution::Cast { .. } | Execution::Spell(_) => {
                     let mut cast =
                         self.casting(&entry.action, &selected.execution, model, null_motions)?;
+                    if let Some((scene, cutin)) = cutin {
+                        anyhow::ensure!(
+                            cutin.duration > 0 && cutin.at < cast.release.duration,
+                            "invalid spell cut-in timing for {key}"
+                        );
+                        Arc::make_mut(&mut cast.release).cutin =
+                            Some(resonance_battle::SpellCutin {
+                                scene,
+                                at: cutin.at,
+                                duration: cutin.duration,
+                                enemy_image: None,
+                                hold_ticks: 0,
+                                deferred_notice: None,
+                                reveal: None,
+                            });
+                    }
                     feedback = Some(self.casting_feedback(source.clone(), key, &mut cast)?);
                     battle::ActionDefinition {
                         normal: None,
@@ -240,36 +271,9 @@ impl Resources<'_> {
             };
             if let battle::ActionExecution::Attack(attack) = &mut action.execution {
                 let local = matches!(selected.execution, Execution::Martial(_));
-                if form_guard || (local && guard.is_some()) {
-                    attack
-                        .events
-                        .insert(0, (0, resonance_battle::AttackEvent::SpecialGuard));
-                }
-                if let Some(cutin) = form.and_then(|f| f.cutins.get(key)) {
-                    anyhow::ensure!(
-                        cutin.duration > 0 && cutin.at < attack.end_at,
-                        "invalid cut-in timing for {key}"
-                    );
-                    let index = attack.events.partition_point(|(at, _)| *at <= cutin.at);
-                    attack.events.insert(
-                        index,
-                        (
-                            cutin.at,
-                            resonance_battle::AttackEvent::Cutin {
-                                scene: ArteScene::Form {
-                                    arte: core,
-                                    owner: self
-                                        .party
-                                        .member_index(character)
-                                        .map_err(anyhow::Error::msg)?
-                                        .try_into()?,
-                                },
-                                image: 0,
-                                duration: cutin.duration,
-                                hold_ticks: 0,
-                            },
-                        ),
-                    );
+                if form_guard || (local && guard.is_some()) || cutin.is_some() {
+                    super::form::apply_attack(attack, special_guard, cutin)
+                        .with_context(|| format!("preparing {key}"))?;
                 }
                 if local {
                     battle::martial::default_notice(&mut attack.events);
@@ -487,7 +491,7 @@ impl Resources<'_> {
         if enemy_image.is_some() || matches!(source, ModelSource::Party(_)) {
             Arc::make_mut(&mut spell).cutin = Some(resonance_battle::SpellCutin {
                 at: start + cutin.tick,
-                catalogue: resonance_battle::TechniqueId(technique),
+                scene: ArteScene::Spell(technique),
                 enemy_image,
                 duration: cutin.duration,
                 hold_ticks: cutin.hold_ticks,

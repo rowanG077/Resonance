@@ -541,7 +541,12 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
 fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
     use resonance_content::arte::elemental;
 
-    for luck in [0, 800] {
+    for (prior, minimum_uses, luck, toss) in [
+        (199, 200, 0, false),
+        (199, 200, 800, true),
+        (199, 201, 800, false),
+        (999, 1000, 800, false),
+    ] {
         let mut battle = fixture(false);
         battle.prepared.elemental_variants.insert(
             (TechniqueId(40), crate::Element::Ice),
@@ -562,6 +567,7 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
                 0,
                 AttackEvent::ChooseHammer {
                     variants: [variants[0].clone(), variants[2].clone()],
+                    minimum_uses,
                     toss_luck_divisor: 8,
                 },
             )];
@@ -572,10 +578,13 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         battle.learning_members[0] = crate::tests::counted_techniques(
             ActorId(0),
             &[40],
-            &[(40, 199), (elemental::ICE_HAMMER, 49)],
+            &[(40, prior), (elemental::ICE_HAMMER, 49)],
         );
         let mut expected_random = battle.random;
-        expected_random.next_u16();
+        let uses = (prior + 1).min(999);
+        if minimum_uses <= uses {
+            expected_random.next_u16();
+        }
         let duration = battle
             .start_unison_arte(
                 ActionRequest {
@@ -588,12 +597,12 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
             .unwrap();
         assert_eq!(battle.random, expected_random);
         let sequence = battle.sequences().next().unwrap().1;
-        assert_eq!(sequence.action, if luck == 0 { ice } else { ActionKey(0) });
-        assert_eq!(duration, if luck == 0 { 30 } else { 0 });
+        assert_eq!(sequence.action, if toss { ActionKey(0) } else { ice });
+        assert_eq!(duration, if toss { 0 } else { 30 });
         let ActionExecution::Attack(attack) = &sequence.definition.execution else {
             unreachable!()
         };
-        assert_eq!(attack.end_at, if luck == 0 { 30 } else { 40 });
+        assert_eq!(attack.end_at, if toss { 40 } else { 30 });
         assert!(
             !attack
                 .events
@@ -602,7 +611,7 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         );
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(40)),
-            Some(200)
+            Some(uses)
         );
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(elemental::ICE_HAMMER)),

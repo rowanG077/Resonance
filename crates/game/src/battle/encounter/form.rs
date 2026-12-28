@@ -1,11 +1,78 @@
 //! Apply a form only to this encounter's private party and rule tables.
 use crate::battle::unison::{FormTrack, FormTracks};
 use anyhow::{Context, Result, ensure};
+use resonance_battle::{ActionExecution, ArteScene, AttackEvent, PreparedAttack};
 use resonance_content::{
-    arte::Catalogue, battle_normal::document::Role, battle_rules::Captured, characters,
-    library::Snapshot, menu_data::BattleForm, sound,
+    arte::Catalogue,
+    battle_normal::document::Role,
+    battle_rules::Captured,
+    characters,
+    library::Snapshot,
+    menu_data::{BattleForm, FormCutin},
+    sound,
 };
 use resonance_events::party::Member;
+use std::sync::Arc;
+
+/// Entry choices must remain the only event on their track. Apply the form's
+/// events to each playable track, which can have its own recovery time.
+pub(super) fn apply_attack(
+    attack: &mut PreparedAttack,
+    guard: bool,
+    cutin: Option<(ArteScene, &FormCutin)>,
+) -> Result<()> {
+    fn track(
+        definition: &mut Arc<resonance_battle::ActionDefinition>,
+    ) -> Result<&mut PreparedAttack> {
+        match &mut Arc::make_mut(definition).execution {
+            ActionExecution::Attack(attack) => Ok(attack),
+            _ => anyhow::bail!("attack choice requires attacks"),
+        }
+    }
+
+    if let [
+        (0, AttackEvent::ChooseAirborne(variants) | AttackEvent::ChooseHammer { variants, .. }),
+    ] = attack.events.as_mut_slice()
+    {
+        for variant in variants {
+            apply_attack(track(variant)?, guard, cutin)?;
+        }
+        return Ok(());
+    }
+
+    if guard {
+        attack.events.insert(0, (0, AttackEvent::SpecialGuard));
+    }
+    let Some((scene, portrait)) = cutin else {
+        return Ok(());
+    };
+    let at = portrait.at;
+    ensure!(
+        portrait.duration > 0 && at < attack.end_at,
+        "invalid cut-in timing at tick {at} for track ending at {}",
+        attack.end_at
+    );
+    let index = attack.events.partition_point(|(tick, _)| *tick <= at);
+    // Success replaces the rest of the track on the attempt tick itself.
+    for (_, event) in &mut attack.events[..index] {
+        if let AttackEvent::Steal(recipe) = event {
+            apply_attack(track(&mut Arc::make_mut(recipe).success)?, false, cutin)?;
+        }
+    }
+    attack.events.insert(
+        index,
+        (
+            at,
+            AttackEvent::Cutin {
+                scene,
+                image: 0,
+                duration: portrait.duration,
+                hold_ticks: 0,
+            },
+        ),
+    );
+    Ok(())
+}
 
 pub(super) fn apply(
     snapshot: &mut Snapshot,
@@ -73,4 +140,94 @@ pub(super) fn apply(
         );
     }
     Ok(tracks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use resonance_battle::{ActionDefinition, StealDefinition};
+
+    fn track(end: u16) -> Arc<ActionDefinition> {
+        Arc::new(ActionDefinition {
+            normal: None,
+            execution: ActionExecution::Attack(PreparedAttack::new(end)),
+            tp_cost: 0,
+        })
+    }
+
+    fn portrait(at: u16) -> FormCutin {
+        FormCutin {
+            at,
+            duration: 10,
+            portrait: resonance_content::font::UiTexture {
+                path: "portrait.ktx2".into(),
+                width: 10,
+                height: 10,
+            },
+        }
+    }
+
+    const SCENE: ArteScene = ArteScene::Form { arte: 7, owner: 1 };
+
+    #[test]
+    fn hammer_branches_receive_guard_and_check_their_own_cut_in_time() -> Result<()> {
+        let mut attack = PreparedAttack::new(10);
+        attack.events.push((
+            0,
+            AttackEvent::ChooseHammer {
+                variants: [track(10), track(5)],
+                minimum_uses: 20,
+                toss_luck_divisor: 8,
+            },
+        ));
+        assert!(apply_attack(&mut attack.clone(), true, Some((SCENE, &portrait(5)))).is_err());
+        apply_attack(&mut attack, true, Some((SCENE, &portrait(4))))?;
+        let [(0, AttackEvent::ChooseHammer { variants, .. })] = attack.events.as_slice() else {
+            panic!("the entry must remain a single choice")
+        };
+        for variant in variants {
+            let ActionExecution::Attack(track) = &variant.execution else {
+                unreachable!()
+            };
+            assert!(matches!(
+                track.events.as_slice(),
+                [
+                    (0, AttackEvent::SpecialGuard),
+                    (4, AttackEvent::Cutin { scene: SCENE, .. }),
+                ]
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn successful_steal_keeps_only_portraits_due_from_the_attempt_onward() -> Result<()> {
+        for at in [1, 2, 3] {
+            let mut attack = PreparedAttack::new(10);
+            attack.events.push((
+                2,
+                AttackEvent::Steal(Arc::new(StealDefinition {
+                    success: track(8),
+                    success_voice: None,
+                    failure_voice: None,
+                    gald: false,
+                })),
+            ));
+            apply_attack(&mut attack, true, Some((SCENE, &portrait(at))))?;
+            let success = attack.events.iter().find_map(|(_, event)| match event {
+                AttackEvent::Steal(recipe) => Some(&recipe.success.execution),
+                _ => None,
+            });
+            let Some(ActionExecution::Attack(success)) = success else {
+                unreachable!()
+            };
+            assert_eq!(success.events.len(), usize::from(at >= 2));
+            if at >= 2 {
+                assert!(
+                    matches!(success.events[0], (tick, AttackEvent::Cutin { scene: SCENE, .. }) if tick == at)
+                );
+            }
+        }
+        Ok(())
+    }
 }

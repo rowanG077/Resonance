@@ -103,7 +103,7 @@ pub enum SpellPolicy {
 #[derive(Debug, Clone)]
 pub struct SpellCutin {
     pub at: u16,
-    pub catalogue: crate::TechniqueId,
+    pub scene: crate::ArteScene,
     /// Enemy portraits are opt-in and may select a different scene image.
     pub enemy_image: Option<u8>,
     pub duration: u16,
@@ -625,6 +625,7 @@ impl PreparedSpell {
             "invalid spell policy"
         );
         if let Some(SpellCutin {
+            scene,
             at,
             duration,
             hold_ticks,
@@ -634,10 +635,10 @@ impl PreparedSpell {
         }) = self.cutin
         {
             ensure!(
-                at > self.transition_ticks
-                    && at < self.duration
+                at < self.duration
                     && duration > 0
-                    && hold_ticks > 0
+                    && (matches!(scene, crate::ArteScene::Form { .. })
+                        || (at > self.transition_ticks && hold_ticks > 0))
                     && deferred_notice.is_none_or(|(tick, duration)| {
                         reveal.is_none()
                             && tick > self.transition_ticks
@@ -1000,6 +1001,22 @@ impl Volley {
                 self.cast_pose = None;
             }
         }
+        // A form portrait can precede the active phase or accompany a summon.
+        let cutin = self.definition.cutin.as_ref().filter(|cutin| {
+            cutin.enemy_image.is_some()
+                || battle.actors[self.actor.index()].side == crate::Side::Party
+        });
+        if let Some(cutin) = cutin
+            && self.age == u32::from(cutin.at)
+        {
+            battle.request_timed_hold(cutin.hold_ticks, None);
+            cues.push(Cue::Cutin {
+                action: id,
+                scene: cutin.scene,
+                image: cutin.enemy_image.unwrap_or_default(),
+                duration: cutin.duration,
+            });
+        }
         if let Some(definition) = &self.definition.summon {
             if self.summon.is_none() {
                 self.summon = Some(crate::summon::ActiveSummon::begin(
@@ -1199,19 +1216,8 @@ impl Volley {
                 ));
             }
         }
-        if let Some(SpellCutin {
-            at,
-            catalogue,
-            enemy_image,
-            duration,
-            hold_ticks,
-            ref reveal,
-            deferred_notice,
-        }) = self.definition.cutin
-            && (enemy_image.is_some()
-                || battle.actors[self.actor.index()].side == crate::Side::Party)
-        {
-            if let Some((tick, text, duration)) = reveal
+        if let Some(cutin) = cutin {
+            if let Some((tick, text, duration)) = &cutin.reveal
                 && self.age == u32::from(*tick)
             {
                 cues.push(Cue::EffectNotice {
@@ -1220,22 +1226,13 @@ impl Volley {
                     duration: *duration,
                 });
             }
-            if let Some((tick, duration)) = deferred_notice
+            if let Some((tick, duration)) = cutin.deferred_notice
                 && self.age == u32::from(tick)
                 && let Some(scene) = &self.scene_action
             {
                 cues.push(Cue::Notice {
                     actor: self.actor,
                     action: scene.key,
-                    duration,
-                });
-            }
-            if self.age == u32::from(at) {
-                battle.request_timed_hold(hold_ticks, None);
-                cues.push(Cue::Cutin {
-                    action: id,
-                    scene: crate::ArteScene::Spell(catalogue.0),
-                    image: enemy_image.unwrap_or_default(),
                     duration,
                 });
             }
