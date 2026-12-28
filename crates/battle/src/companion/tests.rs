@@ -134,6 +134,28 @@ fn recovery_cast(
     action
 }
 
+fn area_cast(
+    benefit: crate::SpellBenefit,
+    origin: crate::SpellOrigin,
+    inclusive: bool,
+) -> crate::ActionDefinition {
+    let mut action = recovery_cast(
+        benefit,
+        crate::RecoveryTargets::Area {
+            radius: 10.,
+            inclusive,
+        },
+        0,
+    );
+    let crate::ActionExecution::Casting(cast) = &mut action.execution else {
+        unreachable!()
+    };
+    let release = Arc::make_mut(&mut Arc::make_mut(cast).release);
+    release.origin = origin;
+    release.recovery[0].at = release.transition_ticks + 1;
+    action
+}
+
 fn rows(battle: &Battle, choices: [u8; 3]) -> Vec<StrategyRefresh> {
     battle
         .actors
@@ -270,6 +292,49 @@ fn revival_prefers_the_player_controlled_fallen_ally_then_the_formation_leader()
     Ok(())
 }
 
+#[test]
+fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
+    use crate::SpellBenefit::{Hp, Resurrect};
+
+    for (benefit, positions, expected) in [
+        (Some(Resurrect(30)), [10., 5.], Some(ActorId(0))),
+        (Some(Resurrect(30)), [11., 5.], Some(ActorId(1))),
+        (Some(Resurrect(30)), [11., 12.], None),
+        (Some(Hp(30)), [10., 5.], None),
+        (None, [10., 5.], None),
+    ] {
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            revives: true,
+            ..spell_capabilities(true)
+        })?;
+        if let Some(benefit) = benefit {
+            prepared.resources.actions.entries[7] = Arc::new(area_cast(
+                benefit,
+                crate::SpellOrigin::SceneCasterRoot,
+                true,
+            ));
+        } else {
+            prepared.resources.actor_setup[2].techniques.clear();
+        }
+        for (actor, x) in prepared.actors.iter_mut().zip(positions) {
+            actor.hp = 0;
+            actor.availability = crate::ActorAvailability::Dead;
+            actor.position = [x, 0., 0.];
+        }
+        let battle = prepared.finish()?;
+        let mut random = battle.random;
+        let request = selector(&battle, ActorId(2), &mut random, None).revival();
+        assert_eq!(request.map(|request| request.target), expected);
+        let mut draws = battle.random;
+        draws.next_u16();
+        if expected.is_some() {
+            draws.next_u16();
+        }
+        assert_eq!(random.state(), draws.state());
+    }
+    Ok(())
+}
+
 fn support_opening(prepared: PreparedBattle) -> Result<crate::ActionRequest> {
     let mut battle = prepared.finish()?;
     battle.refresh_strategy(&rows(&battle, [1, 8, 2]))?;
@@ -376,21 +441,8 @@ fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
             target: crate::TechniqueTarget::SelfTarget,
             ..spell_capabilities(true)
         })?;
-        let mut action = recovery_cast(
-            crate::SpellBenefit::Hp(30),
-            crate::RecoveryTargets::Area {
-                radius: 10.,
-                inclusive,
-            },
-            0,
-        );
-        let crate::ActionExecution::Casting(cast) = &mut action.execution else {
-            unreachable!()
-        };
-        let release = Arc::make_mut(&mut Arc::make_mut(cast).release);
-        release.origin = origin;
-        release.recovery[0].at = release.transition_ticks + 1;
-        prepared.resources.actions.entries[7] = Arc::new(action);
+        prepared.resources.actions.entries[7] =
+            Arc::new(area_cast(crate::SpellBenefit::Hp(30), origin, inclusive));
         prepared.actors[2].hp = 100;
         prepared.actors[2].position = [100., 0., 0.];
         prepared.actors[0].hp = 1;

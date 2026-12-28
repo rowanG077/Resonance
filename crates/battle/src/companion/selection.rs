@@ -222,38 +222,47 @@ impl Selection<'_, '_> {
         .then_some(BufferedAction::Normal(next))
     }
 
-    fn revival(&mut self) -> Option<ActionRequest> {
-        let fallen: Vec<_> = self
+    pub(super) fn revival(&mut self) -> Option<ActionRequest> {
+        let mut fallen: Vec<_> = self
             .allies()
             .filter(|(_, actor)| actor.availability == crate::ActorAvailability::Dead)
             .map(|(id, _)| id)
             .collect();
+        // Retail draws a fallen target even when the leader wins or no spell is ready.
         let sampled = sample(&fallen, self.random)?;
-        let target = self
-            .battle
-            .preferred_party_leader()
-            .filter(|leader| fallen.contains(leader))
-            .unwrap_or(sampled);
-        let choices: Vec<_> = self
-            .techniques()
-            .filter(|row| row.capabilities.revives && row.capabilities.ai_target_scope.single())
-            .map(|row| self.request(row.action, target))
-            .collect();
+        let leader = self.battle.preferred_party_leader();
+        fallen.sort_unstable_by_key(|&id| (Some(id) != leader, id != sampled));
+        let mut choices = Vec::new();
+        for target in fallen {
+            for (row, request, spell) in self.support_spells(target, true) {
+                if row.capabilities.ai_target_scope.single()
+                    && spell
+                        .recovery
+                        .iter()
+                        .any(|pulse| self.reaches_ally(request, spell, pulse, target))
+                {
+                    choices.push(request);
+                }
+            }
+            if !choices.is_empty() {
+                break;
+            }
+        }
         sample(&choices, self.random)
-    }
-
-    fn non_revival_techniques(&self) -> impl Iterator<Item = &PreparedTechnique> {
-        self.techniques().filter(|row| !row.capabilities.revives)
     }
 
     fn support_spells(
         &self,
         target: ActorId,
+        revival: bool,
     ) -> impl Iterator<Item = (&PreparedTechnique, ActionRequest, &PreparedSpell)> {
-        self.non_revival_techniques().filter_map(move |row| {
+        self.techniques().filter_map(move |row| {
+            if row.capabilities.revives != revival {
+                return None;
+            }
             let selected = match row.capabilities.target {
                 TechniqueTarget::Ally => target,
-                TechniqueTarget::SelfTarget => self.owner,
+                TechniqueTarget::SelfTarget if !revival => self.owner,
                 _ => return None,
             };
             let cast = self.battle.prepared.casting(row.action)?;
@@ -307,8 +316,9 @@ impl Selection<'_, '_> {
         if wounded
             .iter()
             .any(|&(id, actor)| id == self.owner && actor.hp < actor.hp_recovery_cap())
-            && let Some(row) = self.non_revival_techniques().copied().find(|row| {
+            && let Some(row) = self.techniques().copied().find(|row| {
                 row.capabilities.target == TechniqueTarget::SelfTarget
+                    && !row.capabilities.revives
                     && !row.capabilities.spell
                     && row.capabilities.healing
                     && self.battle.autonomous_technique(self.owner, *row).is_some()
@@ -322,7 +332,7 @@ impl Selection<'_, '_> {
         });
         let mut choices = Vec::new();
         for (target, _) in wounded {
-            for (row, request, spell) in self.support_spells(target) {
+            for (row, request, spell) in self.support_spells(target, false) {
                 if !row.capabilities.healing {
                     continue;
                 }
@@ -360,7 +370,7 @@ impl Selection<'_, '_> {
                 continue;
             }
             let choices: Vec<_> = self
-                .support_spells(target)
+                .support_spells(target, false)
                 .filter(|(row, _, _)| {
                     let scope = row.capabilities.ai_target_scope;
                     if group { scope.group() } else { scope.single() }
