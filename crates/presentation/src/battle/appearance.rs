@@ -256,6 +256,9 @@ mod tests {
                 root_translation: [0.; 3],
                 world: [[0.; 4]; 4],
                 particle_world: [[0.; 4]; 4],
+                sole_points: None,
+                sole_lift: 0.,
+                grounded_host: None,
                 bones: Default::default(),
             })
             .collect();

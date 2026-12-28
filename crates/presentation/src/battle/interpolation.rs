@@ -196,6 +196,18 @@ impl Cache {
             let out = &mut self.frame.models[pair.from];
             out.world = pair.skeleton.world.sample(t);
             pair.skeleton.sample_bones(t, &out.world, &mut out.bones);
+            if out.sole_points.is_some() {
+                if t <= 0. {
+                    out.sole_lift = a.sole_lift;
+                } else if t >= 1. {
+                    out.sole_lift = b.sole_lift;
+                } else {
+                    // When contact switches feet, blending the two lifts can float both soles.
+                    out.world[3][1] =
+                        scalar(a.world[3][1] - a.sole_lift, b.world[3][1] - b.sole_lift, t);
+                    out.ground_soles();
+                }
+            }
             out.particle_world = particle_world.sample(t);
             out.tint = color(a.tint, b.tint, t);
             out.root_translation = vector(a.root_translation, b.root_translation, t);
@@ -208,6 +220,16 @@ impl Cache {
                 out.position = vector(a.position, b.position, t);
                 out.scale = scalar(a.scale, b.scale, t);
                 out.color = color(a.color, b.color, t);
+            }
+        }
+        // Hosts precede their children. Keep the committed binding through a release.
+        for index in 0..self.frame.models.len() {
+            let (earlier, rest) = self.frame.models.split_at_mut(index);
+            let child = &mut rest[0];
+            if let Some((actor, bone)) = child.grounded_host
+                && let Some(host) = earlier.iter().find(|m| m.actor == actor)
+            {
+                child.world = resonance_battle::WeaponAttachment::Bone(bone).world(host);
             }
         }
         for pair in &self.weapons {
@@ -558,6 +580,9 @@ mod tests {
             root_translation: [0.; 3],
             world: Mat4::IDENTITY.to_cols_array_2d(),
             particle_world: Mat4::IDENTITY.to_cols_array_2d(),
+            sole_points: None,
+            sole_lift: 0.,
+            grounded_host: None,
             bones: Arc::new(resonance_content::animation::pose::Palette::independent(
                 vec![Mat4::IDENTITY.to_cols_array_2d(); 64],
             )),
@@ -658,13 +683,94 @@ mod tests {
             resource: ResourceId(2),
             clip: None,
             frame: 0.,
-            world: owner.bones[0],
+            world: resonance_battle::WeaponAttachment::Bone(0).world(owner),
             bones: Arc::new(resonance_content::animation::pose::Palette::independent(
                 vec![Mat4::IDENTITY.to_cols_array_2d()],
             )),
             links: vec![],
             texture: None,
         }
+    }
+
+    #[test]
+    fn switching_feet_recomputes_floor_contact_from_the_draw_position() {
+        let frame = |y: f32, heights: [f32; 2]| {
+            let mut owner = model();
+            owner.world[3][1] = y;
+            owner.sole_points = Some(Arc::from([(0, [0.; 3]), (1, [0.; 3])]));
+            owner.bones = Arc::new(Palette::independent(
+                heights
+                    .map(|h| Mat4::from_translation(Vec3::Y * h).to_cols_array_2d())
+                    .into(),
+            ));
+            owner.ground_soles();
+            BattleFrame {
+                weapons: vec![weapon(&owner)],
+                models: vec![owner],
+                ..Default::default()
+            }
+        };
+        // Each endpoint needs a lift of ten. Both feet meet the floor unaided midway.
+        let from = frame(2., [-12., 8.]);
+        let to = endpoint(frame(6., [4., -16.]));
+        let mut cache = Cache::default();
+        for (t, y) in [(0.5, 4.), (0., 12.), (0.25, 8.), (1., 16.), (0.75, 10.)] {
+            let (rendered, _) = cache.sample((1, 1), &from, &[], &to, t);
+            let body = &rendered.models[0];
+            assert_eq!(body.world[3][1], y);
+            assert_eq!(body.sole_lift, y - scalar(2., 6., t));
+            assert_eq!(body.particle_world, from.models[0].particle_world);
+            assert_eq!(
+                rendered.weapons[0].world,
+                resonance_battle::WeaponAttachment::Bone(0).world(body)
+            );
+        }
+    }
+
+    #[test]
+    fn interpolated_soles_lift_rendered_body_weapon_and_carried_actor() {
+        // The sole touches the floor at both ends but swings one unit below it midway.
+        let sole = Vec3::NEG_Y * 2.;
+        let frame = |angle: f32| {
+            let mut owner = model();
+            owner.world[3][1] = 1.;
+            owner.particle_world = owner.world;
+            owner.sole_points = Some(Arc::from([(0, sole.to_array())]));
+            owner.bones = Arc::new(Palette::independent(vec![
+                Mat4::from_rotation_z(angle).to_cols_array_2d(),
+            ]));
+            let child = ModelFrame {
+                actor: ActorId::from_index(1).unwrap(),
+                grounded_host: Some((owner.actor, 0)),
+                world: resonance_battle::WeaponAttachment::Bone(0).world(&owner),
+                ..model()
+            };
+            BattleFrame {
+                weapons: vec![weapon(&owner), weapon(&child)],
+                models: vec![owner, child],
+                ..Default::default()
+            }
+        };
+        let from = frame(-std::f32::consts::FRAC_PI_3);
+        let to = endpoint(frame(std::f32::consts::FRAC_PI_3));
+        let mut cache = Cache::default();
+        for alpha in [0., 0.25, 0.5, 0.75, 1., 0.5] {
+            let (rendered, _) = cache.sample((1, 1), &from, &[], &to, alpha);
+            let body = &rendered.models[0];
+            let ankle = resonance_battle::WeaponAttachment::Bone(0).world(body);
+            let height = Mat4::from_cols_array_2d(&ankle).transform_point3(sole).y;
+            assert!(height.abs() < 0.0001, "sole height {height} at {alpha}");
+            assert_eq!(rendered.weapons[0].world, ankle);
+            assert_eq!(body.particle_world, from.models[0].particle_world);
+            assert_eq!(rendered.models[1].world, ankle);
+            assert_eq!(rendered.weapons[1].world, ankle);
+            assert_eq!(
+                rendered.models[1].particle_world,
+                from.models[1].particle_world
+            );
+        }
+        assert_eq!(from.models[0].world[3][1], 1.);
+        assert_eq!(to.frame.models[0].world[3][1], 1.);
     }
 
     #[test]

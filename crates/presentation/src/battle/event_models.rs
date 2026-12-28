@@ -164,6 +164,7 @@ impl State {
                     resource,
                     skeleton: source.skeleton.clone(),
                     body_spheres: vec![],
+                    sole_points: None,
                     reception_spheres: None,
                     motions: BTreeMap::new(),
                     secondary_motion: body.secondary_motion.prepare(&body.bone_names)?,

@@ -278,6 +278,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
     let profile = Profile {
         body: ProfileBody {
             marker_radii: Default::default(),
+            sole_points: Default::default(),
             walk_speed: float(b, 0x20)?,
             run_speed: float(b, 0x24)?,
             turn_ticks: b[0x2c],

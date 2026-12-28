@@ -446,6 +446,8 @@ pub enum DefeatAppearance {
     Fade,
 }
 
+type SolePoint = (u16, [f32; 3]);
+
 #[derive(Debug, Clone)]
 pub struct ModelDefinition {
     pub tint: [u8; 4],
@@ -455,6 +457,8 @@ pub struct ModelDefinition {
     pub skeleton: Skeleton,
     /// Authored body spheres, bound to this skeleton during preparation.
     pub body_spheres: Vec<BodySphere>,
+    /// Joint-local sole positions for visual floor contact.
+    pub sole_points: Option<Arc<[SolePoint]>>,
     /// Authored reception markers. None retains the collider for unprepared bodies.
     pub reception_spheres: Option<Vec<BodySphere>>,
     pub motions: BTreeMap<u16, Arc<Motion>>,
@@ -726,6 +730,13 @@ impl ModelDefinition {
                 }),
             "invalid battle body sphere"
         );
+        for &(bone, point) in self.sole_points.as_deref().unwrap_or_default() {
+            ensure!(
+                usize::from(bone) < self.skeleton.bones.len()
+                    && point.into_iter().all(f32::is_finite),
+                "invalid sole point"
+            );
+        }
         for chain in &self.secondary_motion {
             chain.validate(self.skeleton.bones.len())?;
         }
@@ -974,6 +985,38 @@ pub struct ModelFrame {
     /// Placement sampled by following particles before the completed body is drawn.
     pub particle_world: Matrix,
     pub bones: Arc<resonance_content::animation::pose::Palette>,
+    /// Prepared points shared with the renderer for interpolated poses.
+    pub sole_points: Option<Arc<[SolePoint]>>,
+    /// Vertical correction to remove before interpolating the draw position.
+    pub sole_lift: f32,
+    /// A carried actor follows the grounded host's rendered joint until release.
+    pub grounded_host: Option<(ActorId, u16)>,
+}
+
+impl ModelFrame {
+    fn place_for_draw(&mut self, offset: [f32; 3]) {
+        for (coordinate, delta) in self.world[3].iter_mut().zip(offset) {
+            *coordinate += delta;
+        }
+        self.ground_soles();
+    }
+
+    /// Raise only the drawing before placing attached equipment. A straightening
+    /// leg can cross the floor even between two grounded animation samples.
+    pub fn ground_soles(&mut self) {
+        let Some(sole_points) = self.sole_points.as_deref() else {
+            return;
+        };
+        let mut lift = 0_f32;
+        for &(bone, point) in sole_points {
+            use resonance_content::animation::transform_point;
+            let local = transform_point(self.bones[usize::from(bone)], point);
+            let height = transform_point(self.world, local)[1];
+            lift = lift.max(-height);
+        }
+        self.sole_lift = lift;
+        self.world[3][1] += lift;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1533,6 +1576,9 @@ impl Model {
                 world: world(actor),
                 particle_world: world(actor),
                 bones: Arc::new(pose::Palette::default()),
+                sole_points: definition.sole_points.clone(),
+                sole_lift: 0.,
+                grounded_host: None,
             },
             definition,
             clip: play.clip,
@@ -1879,6 +1925,14 @@ impl Model {
             .iter()
             .flat_map(|weapon| weapon.frames().cloned())
             .collect()
+    }
+
+    fn place_equipment(&self, body: &ModelFrame, weapon: &mut WeaponFrame) {
+        if body.world[3] != self.shown.world[3]
+            && let Some(attachment) = weapon.attachment
+        {
+            weapon.world = attachment.world(body);
+        }
     }
 
     pub(crate) fn weapon_visible(&mut self, slot: Option<WeaponSlot>, visible: bool) -> Result<()> {
@@ -2606,7 +2660,13 @@ impl ModelSampler {
         model.present_body(actor, Some(advance), [0.; 3], local)?;
         model.present_weapons(advance, advance, advance, [0.; 3])?;
         model.sample_shadow(actor);
-        Ok((model.shown.clone(), model.weapon_frames()))
+        let mut body = model.shown.clone();
+        let mut weapons = model.weapon_frames();
+        body.ground_soles();
+        for weapon in &mut weapons {
+            model.place_equipment(&body, weapon);
+        }
+        Ok((body, weapons))
     }
 }
 

@@ -328,6 +328,7 @@ fn victory_definition(
         resource: resonance_battle::ResourceId(u32::from(character)),
         skeleton,
         body_spheres: vec![],
+        sole_points: None,
         reception_spheres: None,
         motions,
         secondary_motion: vec![],

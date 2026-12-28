@@ -544,6 +544,10 @@ pub struct ProfileBody {
     /// Actor-local collision radii for markers whose names encode a different size.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub marker_radii: BTreeMap<String, f32>,
+    /// Points on the soles, relative to each named joint. These keep the
+    /// drawn body above the arena floor when poses blend between strides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sole_points: BTreeMap<String, Vec<[f32; 3]>>,
     pub walk_speed: f32,
     pub run_speed: f32,
     pub turn_ticks: u8,

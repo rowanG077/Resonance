@@ -690,6 +690,107 @@ fn actor() -> Actor {
 }
 
 #[test]
+fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Result<()> {
+    let mut definition = definition();
+    Arc::make_mut(&mut definition).sole_points =
+        Some(Arc::from([(0, [0., 0., -3.]), (1, [0., 0., -8.])]));
+    let mut actor = actor();
+    actor.body.scale = 2.;
+    for (height, offset, expected) in [(0., 0., 10.), (13., -13., 10.), (25., 0., 25.)] {
+        actor.position[1] = height;
+        let model = Model::new(definition.clone(), ActorId(0), &actor)?;
+        let mut drawn = model.render_frame(&actor);
+        drawn.place_for_draw([0., offset, 0.]);
+        assert_eq!(drawn.world[3][1], expected);
+        assert_eq!(model.shown.world[3][1], height);
+        assert_eq!(drawn.bones, model.shown.bones);
+    }
+    Ok(())
+}
+
+#[test]
+fn event_sole_contacts_raise_the_drawn_body_and_weapon_even_when_held() -> Result<()> {
+    let mut body = (*definition()).clone();
+    body.sole_points = Some(Arc::from([(1, [0., 0., -8.])]));
+    body.weapons.push(Arc::new(WeaponDefinition::new(
+        WeaponSlot(0),
+        1,
+        vec![WeaponLayerDefinition {
+            resource: ResourceId(8),
+            skeleton: Skeleton::single("blade"),
+            motions: BTreeMap::new(),
+            playback: WeaponPlayback::Rigid,
+            secondary_motion: vec![],
+            texture_animation: None,
+        }],
+        vec![],
+    )?));
+    let actor = actor();
+    let mut scene = ModelSampler::new(Arc::new(body), ActorId(0), &actor)?;
+    let pose = ModelSample {
+        clip: 0,
+        frame: 2.,
+        blend_weight: 1.,
+        restart: false,
+        rate: 0.,
+        repeat: false,
+        blend_ticks: 0,
+    };
+    for advance in [true, false] {
+        let (drawn, weapons) = scene.sample(&actor, pose, advance, &|_, _, local| local)?;
+        assert_eq!(drawn.world[3][1], 5.);
+        assert_eq!(weapons[0].world, WeaponAttachment::Bone(1).world(&drawn));
+        assert_eq!(drawn.particle_world, world(&actor));
+        assert_eq!(scene.0.shown.world, world(&actor));
+    }
+    Ok(())
+}
+
+#[test]
+fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
+    let mut host = definition();
+    Arc::make_mut(&mut host).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
+    let mut child = crate::tests::model_definition(8, [(0, 10.)]);
+    child.sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
+    let link = crate::HostedParticipant {
+        actor: ActorId(1),
+        host: ActorId(0),
+        anchor: MeleeAnchor {
+            resource: host.resource,
+            bone: 1,
+            group: None,
+        },
+        release: resonance_content::battle_profile::HostedBody {
+            release_on_hurt: true,
+            release_below_half_health: false,
+            release_on_defeat: false,
+            launch_on_release: false,
+        },
+        released_hurt: [None; 2],
+    };
+    let mut actors = vec![actor(), actor()];
+    let mut models = models(&actors, [Some(host), Some(Arc::new(child))])?;
+    models.begin_draw_movement(&actors, 0);
+    actors[0].position = [10., 25., 0.];
+    models.finish_draw_movement(&actors);
+    let mut frame = prepare_actors(actors, 1).finish()?.snapshot();
+    frame.combat_active = true;
+    models.advance_with_release(&mut frame, crate::BattleClock::Held, false, None, &[link])?;
+    let host = &frame.models[0];
+    let child = &frame.models[1];
+    assert_eq!(host.world[3][1], 5.);
+    assert_eq!(child.world, WeaponAttachment::Bone(1).world(host));
+    assert_eq!(child.grounded_host, Some((link.host, 1)));
+    assert!(child.sole_points.is_none());
+    assert_eq!(models.body_placements()[1].unwrap()[3][1], 28.);
+    models.release_hosted_body(link.actor, link.released_hurt)?;
+    models.advance(&mut frame, crate::BattleClock::Held, false)?;
+    assert_eq!(frame.models[1].grounded_host, None);
+    assert_eq!(frame.models[1].world[3][1], 20.);
+    Ok(())
+}
+
+#[test]
 fn body_gap_uses_posed_spheres_at_current_placement_without_advancing() -> Result<()> {
     let mut definition = (*definition()).clone();
     definition.body_spheres = vec![

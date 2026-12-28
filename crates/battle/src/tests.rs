@@ -292,6 +292,7 @@ pub(crate) fn model_definition(
     ModelDefinition {
         tint: [64, 64, 64, 255],
         body_spheres: vec![],
+        sole_points: None,
         reception_spheres: None,
         defeat_appearance: crate::DefeatAppearance::Retain,
         resource: ResourceId(resource),

@@ -233,7 +233,16 @@ pub(super) fn body(
         .diagnostics()
         .attempt("battle blink", profile.blinks())?
         .unwrap_or_default();
+    let mut sole_points = Vec::new();
+    for (name, points) in &profile.sole_points {
+        let bone = rig
+            .skeleton
+            .bone(name)
+            .with_context(|| format!("missing sole joint {name:?}"))?;
+        sole_points.extend(points.iter().map(|&point| (bone, point)));
+    }
     let mut model = ModelDefinition {
+        sole_points: (!sole_points.is_empty()).then(|| Arc::from(sole_points)),
         pose_attractions: ModelDefinition::prepare_pose_attractions(&scene.secondary_motion),
         tint: [64, 64, 64, profile.body_alpha],
         defeat_appearance: match (profile.death_motion, profile.traits.retain_defeated_body) {

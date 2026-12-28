@@ -787,6 +787,9 @@ mod tests {
                 ..Default::default()
             }
             .matrix(),
+            sole_points: None,
+            sole_lift: 0.,
+            grounded_host: None,
             particle_world: Transform {
                 translation: [100., 200., 300.],
                 ..Default::default()
