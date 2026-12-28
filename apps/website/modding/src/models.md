@@ -211,6 +211,8 @@ determines whether its model attaches as a weapon or shield. Omit
 - You can supply an inline `material` with linear RGB `color`. Trails
   default to additive blending. For a textured trail, select a `texture`
   source (`common` or `enemy`), slot, palette and pixel `rectangle`.
+  Set `material.fixed_variant` to `true` to keep the base palette and
+  color during highlights and elemental attacks.
 - A costume's optional `weapon_prop` changes appearance for an encounter.
   In `battle/party/zelos/narcissist/party.jsonc`, `minimum_game_clears`
   is 1 and `one_in` is 16. After one clear the selected `equipment` has

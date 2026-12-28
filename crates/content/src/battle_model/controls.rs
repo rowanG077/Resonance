@@ -78,6 +78,9 @@ pub struct TrailMaterial {
     /// blade uses a soft gradient with a glint at the second endpoint.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub smooth: bool,
+    /// Keep the authored color and palette during arte highlights and enchantments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed_variant: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<TrailTexture>,
     #[serde(default, skip_serializing_if = "zero")]

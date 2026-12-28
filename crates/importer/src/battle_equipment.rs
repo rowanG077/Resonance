@@ -15,6 +15,7 @@ pub fn material(bytes: &[u8]) -> Result<TrailMaterial> {
     ensure!(bytes[0x0f] <= 1, "unsupported equipment trail blend");
     Ok(TrailMaterial {
         smooth: false,
+        fixed_variant: false,
         texture: match bytes[0x0d] as i8 {
             ..0 => None,
             2 => Some(TrailTexture::Enemy { slot: 2 }),

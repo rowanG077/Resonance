@@ -564,7 +564,7 @@ impl Trail {
 impl Ribbon {
     fn variant(&self, frame: &BattleFrame, actor: ActorId) -> usize {
         let owner = &frame.actors[actor.index()];
-        if owner.side != resonance_battle::Side::Party {
+        if self.material.fixed_variant || owner.side != resonance_battle::Side::Party {
             return 0;
         }
         // A live element overrides an arte highlight. Solid ribbons use the
@@ -1003,6 +1003,55 @@ mod tests {
     }
 
     #[test]
+    fn smooth_blade_glow_uses_live_variants_unless_fixed() -> Result<()> {
+        let mut frame = crate::test_support::prepare_battle([crate::test_support::actor(
+            Side::Party,
+            100,
+            20,
+        )])?
+        .finish()?
+        .snapshot();
+        let actor = ActorId::from_index(0)?;
+        let blue: [f32; 3] = [0.10, 0.42, 1.0];
+        for fixed in [false, true] {
+            let mut material = serde_json::json!({"smooth": true, "color": blue});
+            if fixed {
+                material["fixed_variant"] = true.into();
+            }
+            let ribbon = Ribbon {
+                bones: vec![0, 1],
+                material: serde_json::from_value(material)?,
+                textures: vec![None],
+                draws: vec![],
+            };
+            let mut trail = Trail {
+                samples: [Vec3::ZERO, Vec3::X, 2. * Vec3::X]
+                    .map(|p| vec![p, p + Vec3::Y])
+                    .into(),
+                ..Default::default()
+            };
+            for (highlight, enchantment, tint) in [
+                (false, None, blue),
+                (true, None, [1.; 3]),
+                (false, Some(resonance_battle::Element::Fire), [0.75; 3]),
+            ] {
+                if highlight {
+                    frame.highlighted_weapon_trails.insert(actor);
+                } else {
+                    frame.highlighted_weapon_trails.remove(actor);
+                }
+                frame.actors[actor.index()].elements.enchantment = enchantment;
+                trail.variant = ribbon.variant(&frame, actor);
+                let mesh = trail.vertices(&ribbon, [1; 2], None, 0., None)?;
+                // The first visible band carries the tint before the white glint.
+                let band = mesh.packed().find(|v| v.color[3] > 0.).unwrap();
+                assert_eq!(band.color[..3], if fixed { blue } else { tint });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn weapon_ribbons_follow_equipment_hold_fade_and_omit_bad_art() -> Result<()> {
         let mut frame = crate::test_support::prepare_battle([crate::test_support::actor(
             Side::Party,
@@ -1014,6 +1063,7 @@ mod tests {
         let actor = ActorId::from_index(0)?;
         let material = TrailMaterial {
             smooth: false,
+            fixed_variant: false,
             texture: None,
             palette: 0,
             additive: false,
