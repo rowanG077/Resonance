@@ -47,7 +47,7 @@ pub struct Role<V = Sound> {
     pub temporary_weapons: Option<TemporaryWeapons>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_voice: Option<V>,
-    /// Start at the first positive forward movement on the participant track.
+    /// Start at the first positive forward movement or target traversal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_feedback: Option<Feedback>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

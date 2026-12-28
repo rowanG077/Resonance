@@ -259,17 +259,16 @@ fn prepare_callbacks(
         commands.push((elapsed(*tick)?, command));
     }
     if let Some(feedback) = role.forward_feedback {
+        use resonance_content::battle_normal::Event;
         let at = commands
             .iter()
             .filter_map(|(at, command)| match command {
-                Command::Ordinary(resonance_content::battle_normal::Event::Forward(speed))
-                    if *speed > 0. =>
-                {
-                    Some(*at)
-                }
+                Command::Ordinary(Event::TraverseTarget { .. }) => Some(*at),
+                Command::Ordinary(Event::Forward(speed)) if *speed > 0. => Some(*at),
                 _ => None,
             })
             .chain(attack.events.iter().filter_map(|(at, event)| match event {
+                AttackEvent::TraverseTarget { .. } => Some(*at),
                 AttackEvent::Move {
                     forward: Some(speed),
                     ..
@@ -475,6 +474,29 @@ mod tests {
     use super::*;
     use resonance_content::{battle_action::ActionPose, battle_normal::Event};
     use serde_json::json;
+
+    #[test]
+    fn forward_feedback_starts_when_the_role_crosses_its_target() -> Result<()> {
+        let role: Role = serde_json::from_value(json!({
+            "source": {"action":"battle/artes/strike"}, "visible":true,
+            "forward_feedback":{"duration":4,"limit":1}
+        }))?;
+        let mut attack = PreparedAttack::new(30);
+        attack.events.push((
+            16,
+            AttackEvent::TraverseTarget {
+                duration: 10,
+                clearance: 12.,
+                max_distance: 100.,
+            },
+        ));
+        let commands = prepare_callbacks(&role, None, &attack, |_| unreachable!())?;
+        assert!(matches!(
+            commands.as_slice(),
+            [(16, Command::Prepared(AttackEvent::UnisonFeedback { .. }))]
+        ));
+        Ok(())
+    }
 
     #[test]
     fn repeated_launches_share_order_with_other_callbacks() -> Result<()> {

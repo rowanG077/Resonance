@@ -329,7 +329,9 @@ sound key for `opening_voice`. The role's `events` pair an update number
 with a callback. Keep same-tick callbacks in playback order, such as a
 flash at the target's position. For a temporary weapon, `duplicate` equips
 the first part in both hands and `release_bones` lists the attachment
-points for the release effect.
+points for the release effect. Use `forward_feedback` to start feedback at
+the first positive `forward` movement or `traverse_target`. For a stationary
+role, schedule a `feedback` callback at an explicit tick instead.
 
 A prepared participant track has its own poses, contacts, effects and
 shockwaves. Set `manual_trails` to true to supply your own trail events.
