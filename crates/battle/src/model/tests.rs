@@ -752,45 +752,55 @@ fn event_sole_contacts_raise_the_drawn_body_and_weapon_even_when_held() -> Resul
 
 #[test]
 fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
-    let mut host = definition();
-    Arc::make_mut(&mut host).sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
-    let mut child = crate::tests::model_definition(8, [(0, 10.)]);
-    child.sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
-    let link = crate::HostedParticipant {
-        actor: ActorId(1),
-        host: ActorId(0),
-        anchor: MeleeAnchor {
-            resource: host.resource,
-            bone: 1,
-            group: None,
-        },
-        release: resonance_content::battle_profile::HostedBody {
-            release_on_hurt: true,
-            release_below_half_health: false,
-            release_on_defeat: false,
-            launch_on_release: false,
-        },
-        released_hurt: [None; 2],
-    };
-    let mut actors = vec![actor(), actor()];
-    let mut models = models(&actors, [Some(host), Some(Arc::new(child))])?;
-    models.begin_draw_movement(&actors, 0);
-    actors[0].position = [10., 25., 0.];
-    models.finish_draw_movement(&actors);
-    let mut frame = prepare_actors(actors, 1).finish()?.snapshot();
-    frame.combat_active = true;
-    models.advance_with_release(&mut frame, crate::BattleClock::Held, false, None, &[link])?;
-    let host = &frame.models[0];
-    let child = &frame.models[1];
-    assert_eq!(host.world[3][1], 5.);
-    assert_eq!(child.world, WeaponAttachment::Bone(1).world(host));
-    assert_eq!(child.grounded_host, Some(GroundedHost::Joint(link.host, 1)));
-    assert!(child.sole_points.is_none());
-    assert_eq!(models.body_placements()[1].unwrap()[3][1], 28.);
-    models.release_hosted_body(link.actor, link.released_hurt)?;
-    models.advance(&mut frame, crate::BattleClock::Held, false)?;
-    assert_eq!(frame.models[1].grounded_host, None);
-    assert_eq!(frame.models[1].world[3][1], 20.);
+    for lift in [0., 5.] {
+        let mut host = definition();
+        if lift != 0. {
+            Arc::make_mut(&mut host).sole_points = Some(Arc::from([(0, [0., 0., -lift])]));
+        }
+        let mut child = crate::tests::model_definition(8, [(0, 10.)]);
+        child.sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
+        let link = crate::HostedParticipant {
+            actor: ActorId(1),
+            host: ActorId(0),
+            anchor: MeleeAnchor {
+                resource: host.resource,
+                bone: 1,
+                group: None,
+            },
+            release: resonance_content::battle_profile::HostedBody {
+                release_on_hurt: true,
+                release_below_half_health: false,
+                release_on_defeat: false,
+                launch_on_release: false,
+            },
+            released_hurt: [None; 2],
+        };
+        let mut actors = vec![actor(), actor()];
+        let mut models = models(&actors, [Some(host), Some(Arc::new(child))])?;
+        models.begin_draw_movement(&actors, 0);
+        actors[0].position = [10., 25., 0.];
+        models.finish_draw_movement(&actors);
+        let mut battle = prepare_actors(actors, 1)
+            .with_hosted_participants(vec![link])?
+            .finish()?;
+        battle.set_models(models);
+        let mut frame = battle.snapshot();
+        frame.combat_active = true;
+        battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+        let host = &frame.models[0];
+        let child = &frame.models[1];
+        assert_eq!(host.world[3][1], lift);
+        assert_eq!(child.world, WeaponAttachment::Bone(1).world(host));
+        assert_eq!(child.grounded_host, Some(GroundedHost::Joint(link.host, 1)));
+        assert!(child.sole_points.is_none());
+        let models = battle.models.as_mut().unwrap();
+        assert_eq!(models.body_placements()[1].unwrap()[3][1], 28.);
+        models.release_hosted_body(link.actor, link.released_hurt)?;
+        battle.prepared.hosted_participants.clear();
+        battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+        assert_eq!(frame.models[1].grounded_host, None);
+        assert_eq!(frame.models[1].world[3][1], 20.);
+    }
     Ok(())
 }
 
@@ -1846,7 +1856,25 @@ fn replacement_can_continue_from_an_interrupted_body_blend() -> Result<()> {
         model: ResourceId(7),
         clip: 1,
     };
-    let body = with_linked_body((*definition()).clone())?;
+    let mut body = with_linked_body((*definition()).clone())?;
+    // Owner-linked equipment blends on body changes but keeps an independent clock.
+    let owner = WeaponLayerDefinition {
+        resource: ResourceId(9),
+        playback: WeaponPlayback::Owner {
+            offset: 0,
+            fallback: 0,
+            initial: body.initial,
+        },
+        ..body.weapons[0].layers[0].clone()
+    };
+    Arc::make_mut(&mut body)
+        .weapons
+        .push(Arc::new(WeaponDefinition::new(
+            WeaponSlot(0),
+            0,
+            vec![owner],
+            vec![],
+        )?));
     // Include the last blended sample. The clock stops reporting a blend
     // one update before the body reaches the destination pose.
     for (elapsed, mut advance) in [(1, false), (3, true)] {
@@ -1861,12 +1889,16 @@ fn replacement_can_continue_from_an_interrupted_body_blend() -> Result<()> {
         model.play(binding, 1., 0., false, 4)?;
         model.step(&actor, false)?;
         assert_eq!(model.shown.bones[1][3][0], held);
-        assert_eq!(model.weapon_frames()[0].bones[1][3][0], held);
+        for frame in model.weapon_frames() {
+            assert_eq!(frame.bones[1][3][0], held);
+        }
         for tick in 1..=5 {
             model.step(&actor, true)?;
             let expected = held + (3. - held) * tick as f32 / 5.;
             assert!((model.shown.bones[1][3][0] - expected).abs() < 0.00001);
-            assert_eq!(model.weapon_frames()[0].bones[1], model.shown.bones[1]);
+            for frame in model.weapon_frames() {
+                assert_eq!(frame.bones[1], model.shown.bones[1]);
+            }
         }
     }
     Ok(())
@@ -2713,6 +2745,26 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
         sampled.sample(&actor, held, false, &|_, _, local| local)?.0,
         shown
     );
+    // Rate changes resume the same blend. A replacement at the same frame
+    // starts from the visible pose instead.
+    let mut body = definition();
+    Arc::make_mut(&mut body).reactions.blend_from_current_pose = true;
+    for (restart, expected) in [(false, 6.), (true, 7.)] {
+        let mut scene = ModelSampler::new(body.clone(), ActorId(0), &actor)?;
+        scene.sample(&actor, sample, true, &|_, _, local| local)?;
+        let next = ModelSample {
+            blend_weight: 0.5,
+            rate: 0.5,
+            restart,
+            ..sample
+        };
+        if !restart {
+            scene.seek(next)?;
+        }
+        let (pose, _) = scene.sample(&actor, next, true, &|_, _, local| local)?;
+        assert_eq!(pose.bones[1][3][0], expected);
+        assert_eq!(scene.0.animation.clock.rate, 0.5);
+    }
     let complete = ModelSample {
         blend_weight: 1.,
         ..held

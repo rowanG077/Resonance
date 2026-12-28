@@ -871,31 +871,41 @@ impl crate::Battle {
         for model in &mut frame.models {
             model.visible &= !self.capture_hidden(model.actor);
         }
-        // A capture can precede its captor in draw order. Keep the existing
-        // grip offset and orientation, inheriting only the captor's floor lift.
         for index in 0..frame.models.len() {
-            let host = &frame.models[index];
-            let Some(victim) = self.held_victim(host.actor) else {
-                continue;
-            };
-            let captor = host.actor;
-            let lift = host.sole_lift;
-            let grounded = host.sole_points.is_some() || host.grounded_host.is_some();
-            if let Some(body) = frame.models.iter_mut().find(|m| m.actor == victim)
-                && body.visible
-                && (grounded || body.sole_points.is_some())
-            {
-                body.grounded_host = Some(GroundedHost::Captor(captor));
-                body.sole_points = None;
-                body.inherit_sole_lift(lift);
-                for weapon in frame.weapons.iter_mut().filter(|w| w.owner == victim) {
-                    if let Some(attachment) = weapon.attachment {
-                        weapon.world = attachment.world(body);
-                    }
+            let captor = frame.models[index].actor;
+            if let Some(victim) = self.held_victim(captor) {
+                let grounded = frame.models[index].sole_points.is_some();
+                if let Some(body) = frame.models.iter_mut().find(|m| m.actor == victim)
+                    && body.visible
+                    && (grounded || body.sole_points.is_some())
+                {
+                    body.grounded_host = Some(GroundedHost::Captor(captor));
+                    body.sole_points = None;
                 }
             }
         }
+        // Capture can make a host follow a lift even without sole points of its own.
+        for child in &self.prepared.hosted_participants {
+            let grounded = frame.models.iter().any(|m| {
+                m.actor == child.host && (m.sole_points.is_some() || m.grounded_host.is_some())
+            });
+            if let Some(body) = frame.models.iter_mut().find(|m| m.actor == child.actor)
+                && (grounded || body.sole_points.is_some())
+            {
+                body.grounded_host = Some(GroundedHost::Joint(child.host, child.anchor.bone));
+                body.sole_points = None;
+            }
+        }
+        frame.place_grounded_actors();
         for weapon in &mut frame.weapons {
+            if let Some(attachment) = weapon.attachment
+                && let Some(owner) = frame
+                    .models
+                    .iter()
+                    .find(|m| m.actor == weapon.owner && m.grounded_host.is_some())
+            {
+                weapon.world = attachment.world(owner);
+            }
             if self.capture_hidden(weapon.owner)
                 || weapon.slot.is_some_and(WeaponSlot::is_primary)
                     && self.cast_hides_primary_weapons(weapon.owner)
@@ -1025,13 +1035,35 @@ pub struct ModelFrame {
     pub grounded_host: Option<GroundedHost>,
 }
 
-impl ModelFrame {
-    /// Replace the victim's own or interpolated correction with the captor's.
-    pub fn inherit_sole_lift(&mut self, lift: f32) {
-        self.world[3][1] += lift - self.sole_lift;
-        self.sole_lift = lift;
+impl crate::BattleFrame {
+    /// Apply the committed attachments to the current draw pose before placing equipment.
+    pub fn place_grounded_actors(&mut self) {
+        // A victim can precede its captor. Preserve the existing grip and orientation.
+        for index in 0..self.models.len() {
+            if let Some(GroundedHost::Captor(actor)) = self.models[index].grounded_host
+                && let Some(host) = self.models.iter().find(|m| m.actor == actor)
+            {
+                let lift = host.sole_lift;
+                let victim = &mut self.models[index];
+                victim.world[3][1] += lift - victim.sole_lift;
+                victim.sole_lift = lift;
+            }
+        }
+        // Hosts precede their children and may themselves be held by a captor.
+        for index in 0..self.models.len() {
+            let (earlier, rest) = self.models.split_at_mut(index);
+            let child = &mut rest[0];
+            if let Some(GroundedHost::Joint(actor, bone)) = child.grounded_host
+                && let Some(host) = earlier.iter().find(|m| m.actor == actor)
+            {
+                child.world = WeaponAttachment::Bone(bone).world(host);
+                child.sole_lift = host.sole_lift;
+            }
+        }
     }
+}
 
+impl ModelFrame {
     fn place_for_draw(&mut self, offset: [f32; 3]) {
         for (coordinate, delta) in self.world[3].iter_mut().zip(offset) {
             *coordinate += delta;
@@ -1721,9 +1753,11 @@ impl Model {
             // A guard or jump can be cancelled midway through its blend.
             // Keep the outgoing sample, including the final blended tick.
             // Simulated chains retain their own last authored targets.
-            for pose in std::iter::once(&mut self.animation)
-                .chain(self.weapons.iter_mut().flat_map(weapon::Weapon::body_poses))
-            {
+            for pose in std::iter::once(&mut self.animation).chain(
+                self.weapons
+                    .iter_mut()
+                    .flat_map(|weapon| weapon.mapped_poses(true)),
+            ) {
                 for (bone, from) in pose.blend_from.iter_mut().enumerate() {
                     if !pose.secondary_bones[bone] {
                         *from = pose.local[bone];
@@ -1731,6 +1765,10 @@ impl Model {
                 }
             }
         }
+        self.start_play(prepared);
+    }
+
+    fn start_play(&mut self, prepared: PreparedPlay) {
         self.clip = prepared.clip;
         self.bound_clip = prepared.bound_clip;
         self.animation.start(prepared.clock);
@@ -2638,6 +2676,23 @@ pub struct ModelSampler(Model);
 impl ModelSampler {
     pub fn new(definition: Arc<ModelDefinition>, id: ActorId, actor: &Actor) -> Result<Self> {
         Ok(Self(Model::new(definition, id, actor)?))
+    }
+
+    /// A script seek or rate change resets playback clocks without starting a new blend.
+    pub fn seek(&mut self, sample: ModelSample) -> Result<()> {
+        let model = &mut self.0;
+        let prepared = model.prepare_play(
+            MotionBinding {
+                model: model.definition.resource,
+                clip: sample.clip,
+            },
+            sample.frame,
+            sample.rate,
+            sample.repeat,
+            sample.blend_ticks,
+        )?;
+        model.start_play(prepared);
+        Ok(())
     }
 
     pub fn sample(

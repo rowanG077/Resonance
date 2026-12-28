@@ -647,8 +647,9 @@ impl Models {
             }
             let advance_pose = advance && !finish_pose;
             let mut advance_outgoing = advance_pose;
-            let carried = hosted.iter().find(|child| child.actor.index() == index);
-            let inherited_world = carried
+            let inherited_world = hosted
+                .iter()
+                .find(|child| child.actor.index() == index)
                 .map(|child| {
                     let host = self.models[child.host.index()]
                         .as_ref()
@@ -871,19 +872,7 @@ impl Models {
                     .is_none_or(|scene| !scene.hidden.contains(&ActorId(index as u8)));
             let mut body = model.render_frame(actor);
             body.visible &= visible;
-            if carried.is_some() {
-                body.sole_points = None;
-            }
             body.place_for_draw(draw_offset);
-            if let Some(child) = carried
-                && let Some(host) = frame.models.iter().find(|m| m.actor == child.host)
-                && (host.sole_points.is_some() || host.grounded_host.is_some())
-            {
-                body.grounded_host =
-                    Some(super::GroundedHost::Joint(child.host, child.anchor.bone));
-                body.world = super::WeaponAttachment::Bone(child.anchor.bone).world(host);
-                body.sole_lift = host.sole_lift;
-            }
             for equipment in &model.weapons {
                 let hidden = actor
                     .hidden_normal_weapons

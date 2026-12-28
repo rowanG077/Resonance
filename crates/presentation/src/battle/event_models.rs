@@ -13,7 +13,7 @@ use std::{
 };
 
 type MotionKey = (AnimationSource, u32, u16);
-type Selection = (u64, MotionKey, u32, u32);
+type Selection = ((u64, MotionKey, u32), u32);
 
 const BOSS_ALIAS: i32 = 17;
 const SOLDIER_ALIASES: [i32; 2] = [100, 101];
@@ -380,41 +380,43 @@ impl State {
                     animation.sample(tick, 0, duration / scale) * scale,
                     animation.blend_weight(tick),
                     Some((
-                        source.instance,
-                        key,
-                        animation.start_tick,
+                        (source.instance, key, animation.start_tick),
                         animation.phase_tick,
                     )),
                 )
             } else {
                 (actor.definition.initial.clip, 0., 1., None)
             };
-            let (mut model, mut weapons) = actor.player.sample(
-                pose,
-                ModelSample {
-                    clip,
-                    frame: sample,
-                    blend_weight: weight,
-                    restart: actor.selection != selection,
-                    rate: source.animation.as_ref().map_or(0., |animation| {
-                        animation.rate * resonance_content::animation::FRAME_HZ
-                            / resonance_content::ANIMATION_HZ
-                    }),
-                    repeat: source
-                        .animation
-                        .as_ref()
-                        .is_some_and(|animation| animation.repeat),
-                    blend_ticks: source.animation.as_ref().map_or(Ok(0), |animation| {
-                        u8::try_from(
-                            animation
-                                .blend_ticks
-                                .saturating_add(u32::from(animation.blend_ticks != 0)),
-                        )
-                    })?,
-                },
-                advance,
-                &|index, bone, local| source.adjust_bone_pose(index, bone, local, tick),
-            )?;
+            let sample = ModelSample {
+                clip,
+                frame: sample,
+                blend_weight: weight,
+                restart: actor.selection.map(|s| s.0) != selection.map(|s| s.0),
+                rate: source.animation.as_ref().map_or(0., |animation| {
+                    animation.rate * resonance_content::animation::FRAME_HZ
+                        / resonance_content::ANIMATION_HZ
+                }),
+                repeat: source
+                    .animation
+                    .as_ref()
+                    .is_some_and(|animation| animation.repeat),
+                blend_ticks: source.animation.as_ref().map_or(Ok(0), |animation| {
+                    u8::try_from(
+                        animation
+                            .blend_ticks
+                            .saturating_add(u32::from(animation.blend_ticks != 0)),
+                    )
+                })?,
+            };
+            if !sample.restart && actor.selection != selection {
+                actor.player.seek(sample)?;
+            }
+            let (mut model, mut weapons) =
+                actor
+                    .player
+                    .sample(pose, sample, advance, &|index, bone, local| {
+                        source.adjust_bone_pose(index, bone, local, tick)
+                    })?;
             actor.selection = selection;
             model.visible =
                 source.visible && tick >= source.visible_from && !source.appearance.model_hidden;

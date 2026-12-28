@@ -224,25 +224,7 @@ impl Cache {
                 out.color = color(a.color, b.color, t);
             }
         }
-        // Hosts precede their children. Keep the committed binding through a release.
-        for index in 0..self.frame.models.len() {
-            let (earlier, rest) = self.frame.models.split_at_mut(index);
-            let child = &mut rest[0];
-            if let Some(GroundedHost::Joint(actor, bone)) = child.grounded_host
-                && let Some(host) = earlier.iter().find(|m| m.actor == actor)
-            {
-                child.world = resonance_battle::WeaponAttachment::Bone(bone).world(host);
-                child.sole_lift = host.sole_lift;
-            }
-        }
-        for index in 0..self.frame.models.len() {
-            if let Some(GroundedHost::Captor(actor)) = self.frame.models[index].grounded_host
-                && let Some(host) = self.frame.models.iter().find(|m| m.actor == actor)
-            {
-                let lift = host.sole_lift;
-                self.frame.models[index].inherit_sole_lift(lift);
-            }
-        }
+        self.frame.place_grounded_actors();
         for pair in &self.weapons {
             let a = &from.weapons[pair.from];
             let b = &to.frame.weapons[pair.to];
@@ -722,9 +704,16 @@ mod tests {
                 ..model()
             };
             victim.world[3][1] = 40. + owner.sole_lift;
+            let child = ModelFrame {
+                actor: ActorId::from_index(2).unwrap(),
+                grounded_host: Some(GroundedHost::Joint(victim.actor, 0)),
+                world: victim.world,
+                sole_lift: victim.sole_lift,
+                ..model()
+            };
             BattleFrame {
-                weapons: vec![weapon(&owner), weapon(&victim)],
-                models: vec![victim, owner],
+                weapons: vec![weapon(&owner), weapon(&victim), weapon(&child)],
+                models: vec![victim, owner, child],
                 ..Default::default()
             }
         };
@@ -741,6 +730,8 @@ mod tests {
             let victim = &rendered.models[0];
             assert_eq!(victim.world[3][1], 40. + body.sole_lift);
             assert_eq!(rendered.weapons[1].world, victim.world);
+            assert_eq!(rendered.models[2].world, victim.world);
+            assert_eq!(rendered.weapons[2].world, victim.world);
             assert_eq!(
                 rendered.weapons[0].world,
                 resonance_battle::WeaponAttachment::Bone(0).world(body)

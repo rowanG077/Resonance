@@ -387,12 +387,23 @@ impl Weapon {
         self.layers.iter_mut().map(|layer| &mut layer.shown)
     }
 
-    pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
+    pub(super) fn mapped_poses(
+        &mut self,
+        include_owner: bool,
+    ) -> impl Iterator<Item = &mut AnimatedPose> {
         self.layers
             .iter_mut()
             .zip(&self.definition.layers)
-            .filter(|(_, definition)| matches!(definition.playback, WeaponPlayback::Body { .. }))
+            .filter(move |(_, definition)| match definition.playback {
+                WeaponPlayback::Body { .. } => true,
+                WeaponPlayback::Owner { .. } => include_owner,
+                _ => false,
+            })
             .filter_map(|(layer, _)| layer.animation.as_mut().map(|(_, animation)| animation))
+    }
+
+    pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
+        self.mapped_poses(false)
     }
 
     pub(super) fn body_clocks(&mut self) -> impl Iterator<Item = &mut Clock> {

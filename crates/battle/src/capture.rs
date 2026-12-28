@@ -362,16 +362,39 @@ mod tests {
             crate::tests::attack_mut(&mut action)
                 .events
                 .push((3, AttackEvent::ReleaseCaptured { hitstun: 30 }));
-            let mut prepared = crate::PreparedBattle::new(
-                vec![(target, Default::default()), (owner, Default::default())],
-                vec![action].into(),
-                1,
-            )?;
+            let mut participants = vec![(target, Default::default()), (owner, Default::default())];
+            let mut definitions = vec![Some(Arc::new(victim_model)), Some(Arc::new(model))];
+            if grounded {
+                participants.push((crate::tests::actor(Side::Party), Default::default()));
+                let mut child = crate::tests::model_definition(10, [(0, 10.)]);
+                child.reception_spheres = Some(vec![]);
+                child.weapons = definitions[0].as_ref().unwrap().weapons.clone();
+                definitions.push(Some(Arc::new(child)));
+            }
+            let mut prepared = crate::PreparedBattle::new(participants, vec![action].into(), 1)?;
+            if grounded {
+                prepared = prepared.with_hosted_participants(vec![crate::HostedParticipant {
+                    actor: ActorId(2),
+                    host: victim,
+                    anchor: MeleeAnchor {
+                        group: None,
+                        resource: ResourceId(8),
+                        bone: 1,
+                    },
+                    release: resonance_content::battle_profile::HostedBody {
+                        release_on_hurt: false,
+                        release_below_half_health: false,
+                        release_on_defeat: true,
+                        launch_on_release: false,
+                    },
+                    released_hurt: [None; 2],
+                }])?;
+            }
             crate::tests::assign_action(&mut prepared, captor.index(), ActionKey(0));
             let mut battle = prepared.finish()?;
             battle.set_models(crate::Models::new(
                 battle.actors(),
-                vec![Some(Arc::new(victim_model)), Some(Arc::new(model))],
+                definitions,
                 BTreeMap::new(),
                 resonance_content::diagnostics::Diagnostics::new(true),
             )?);
@@ -404,6 +427,9 @@ mod tests {
                             Some(crate::GroundedHost::Captor(captor))
                         );
                         assert_eq!(frame.weapons[0].world, placement);
+                        let carried = crate::WeaponAttachment::Bone(1).world(body);
+                        assert_eq!(frame.models[2].world, carried);
+                        assert_eq!(frame.weapons[1].world, carried);
                     }
                     assert_eq!(
                         body.world, placement,
