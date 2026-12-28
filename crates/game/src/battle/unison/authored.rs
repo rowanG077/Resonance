@@ -104,9 +104,10 @@ pub(super) fn prepare(
                     (attack, Some(track), form)
                 }
             };
-            let mut commands = prepare_callbacks(role, track.as_ref(), &attack, |callback| {
-                scene_events(callback, scene, bank, resources)
-            })?;
+            let mut commands =
+                prepare_callbacks(role, track.as_ref(), attack.end_at, |callback| {
+                    scene_events(callback, scene, bank, resources)
+                })?;
             if let Some(form) = form {
                 // Use the original scene clock, then replace the performance for this rig.
                 form.apply(&mut commands, attack.end_at)?;
@@ -130,6 +131,7 @@ pub(super) fn prepare(
                 bank,
                 resources,
             )?;
+            add_forward_feedback(role, &mut attack)?;
             if actor.form.is_none()
                 && let Some(voice) = &role.opening_voice
                 && let Some(sound) =
@@ -204,7 +206,7 @@ pub(super) fn prepare(
 fn prepare_callbacks(
     role: &Role,
     track: Option<&UnisonTrack>,
-    attack: &PreparedAttack,
+    end_at: u16,
     mut scene_events: impl FnMut(&Callback) -> Result<Vec<AttackEvent>>,
 ) -> Result<Vec<(u16, Command)>> {
     let mut commands: Vec<_> = track
@@ -218,7 +220,7 @@ fn prepare_callbacks(
             None => tick,
         };
         ensure!(
-            at <= attack.end_at,
+            at <= end_at,
             "authored Unison callback exceeds participant duration"
         );
         Ok(at)
@@ -258,34 +260,35 @@ fn prepare_callbacks(
         };
         commands.push((elapsed(*tick)?, command));
     }
-    if let Some(feedback) = role.forward_feedback {
-        use resonance_content::battle_normal::Event;
-        let at = commands
-            .iter()
-            .filter_map(|(at, command)| match command {
-                Command::Ordinary(Event::TraverseTarget { .. }) => Some(*at),
-                Command::Ordinary(Event::Forward(speed)) if *speed > 0. => Some(*at),
-                _ => None,
-            })
-            .chain(attack.events.iter().filter_map(|(at, event)| match event {
-                AttackEvent::TraverseTarget { .. } => Some(*at),
-                AttackEvent::Move {
-                    forward: Some(speed),
-                    ..
-                } if *speed > 0. => Some(*at),
-                _ => None,
-            }))
-            .min()
-            .context("missing combination forward movement")?;
-        commands.push((
-            at,
-            Command::Prepared(AttackEvent::UnisonFeedback {
-                duration: feedback.duration,
-                limit: feedback.limit,
-            }),
-        ));
-    }
     Ok(commands)
+}
+
+/// A form can replace the scene's dash with a crossing on a different tick.
+fn add_forward_feedback(role: &Role, attack: &mut PreparedAttack) -> Result<()> {
+    let Some(feedback) = role.forward_feedback else {
+        return Ok(());
+    };
+    let at = attack
+        .events
+        .iter()
+        .filter_map(|(at, event)| match event {
+            AttackEvent::TraverseTarget { .. } => Some(*at),
+            AttackEvent::Move {
+                forward: Some(speed),
+                ..
+            } if *speed > 0. => Some(*at),
+            _ => None,
+        })
+        .min()
+        .context("missing combination forward movement")?;
+    attack.events.push((
+        at,
+        AttackEvent::UnisonFeedback {
+            duration: feedback.duration,
+            limit: feedback.limit,
+        },
+    ));
+    Ok(())
 }
 
 fn scene_events(
@@ -476,24 +479,85 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn forward_feedback_starts_when_the_role_crosses_its_target() -> Result<()> {
+    fn forward_feedback_starts_on_the_first_positive_move() -> Result<()> {
         let role: Role = serde_json::from_value(json!({
             "source": {"action":"battle/artes/strike"}, "visible":true,
             "forward_feedback":{"duration":4,"limit":1}
         }))?;
         let mut attack = PreparedAttack::new(30);
-        attack.events.push((
-            16,
-            AttackEvent::TraverseTarget {
-                duration: 10,
-                clearance: 12.,
-                max_distance: 100.,
-            },
-        ));
-        let commands = prepare_callbacks(&role, None, &attack, |_| unreachable!())?;
+        for (at, speed) in [(2, -1.), (18, 2.), (16, 1.)] {
+            attack.events.push((
+                at,
+                AttackEvent::Move {
+                    forward: Some(speed),
+                    vertical: None,
+                },
+            ));
+        }
+        add_forward_feedback(&role, &mut attack)?;
         assert!(matches!(
-            commands.as_slice(),
-            [(16, Command::Prepared(AttackEvent::UnisonFeedback { .. }))]
+            attack.events.last(),
+            Some((16, AttackEvent::UnisonFeedback { .. }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn only_forward_feedback_follows_the_forms_replacement_dash() -> Result<()> {
+        let role: Role = serde_json::from_value(json!({
+            "source": {"phases":{"characters/first":0}}, "visible":true,
+            "forward_feedback":{"duration":4,"limit":1},
+            "events":[[5,{"feedback":{"duration":2,"limit":1}}]]
+        }))?;
+        let pose = ActionPose {
+            clip: 0,
+            start: 0.,
+            end: None,
+            rate: 1.,
+            blend: 4,
+            repeat: false,
+        };
+        let track = UnisonTrack {
+            duration: 30,
+            events: vec![(0, Event::Pose(pose)), (8, Event::Forward(5.))],
+            ..Default::default()
+        };
+        let form = FormTrack {
+            role: 0,
+            phase: 0,
+            events: vec![
+                (0, Event::Pose(ActionPose { blend: 0, ..pose })),
+                (
+                    16,
+                    Event::TraverseTarget {
+                        duration: 10,
+                        clearance: 12.,
+                        max_distance: 100.,
+                    },
+                ),
+            ],
+            release_bone: None,
+        };
+        let mut attack = PreparedAttack::new(track.duration);
+        let mut commands =
+            prepare_callbacks(&role, Some(&track), attack.end_at, |_| unreachable!())?;
+        form.apply(&mut commands, attack.end_at)?;
+        for (at, command) in commands {
+            let event = match command {
+                Command::Ordinary(Event::Pose(_)) => continue,
+                Command::Ordinary(event) => crate::battle::normal::movement_event(&event)?,
+                Command::Prepared(event) => event,
+            };
+            attack.events.push((at, event));
+        }
+        add_forward_feedback(&role, &mut attack)?;
+        assert!(matches!(
+            attack.events.as_slice(),
+            [
+                (9, AttackEvent::UnisonFeedback { duration: 2, .. }),
+                (16, AttackEvent::TraverseTarget { .. }),
+                (16, AttackEvent::UnisonFeedback { duration: 4, .. }),
+            ]
         ));
         Ok(())
     }
@@ -509,7 +573,7 @@ mod tests {
                 [5,{"ordinary":{"braking":0.25}}]
             ]
         }))?;
-        let mut commands = prepare_callbacks(&role, None, &PreparedAttack::new(8), |callback| {
+        let mut commands = prepare_callbacks(&role, None, 8, |callback| {
             let Callback::Scatter { duration, .. } = callback else {
                 unreachable!()
             };
@@ -555,9 +619,8 @@ mod tests {
             )],
             ..Default::default()
         };
-        let attack = PreparedAttack::new(track.duration);
         for (source, delay) in [(Some(&track), 4), (None, 0)] {
-            let commands = prepare_callbacks(&role, source, &attack, |_| unreachable!())?;
+            let commands = prepare_callbacks(&role, source, track.duration, |_| unreachable!())?;
             let mut visibility = Vec::new();
             for (at, command) in commands {
                 let event = match command {
@@ -581,14 +644,15 @@ mod tests {
             );
         }
         // The form replaces ordinary rig visibility, retaining both scene commands.
-        let mut commands = prepare_callbacks(&role, Some(&track), &attack, |_| unreachable!())?;
+        let mut commands =
+            prepare_callbacks(&role, Some(&track), track.duration, |_| unreachable!())?;
         let form = FormTrack {
             role: 0,
             phase: 0,
             events: track.events,
             release_bone: None,
         };
-        form.apply(&mut commands, attack.end_at)?;
+        form.apply(&mut commands, track.duration)?;
         commands.sort_by_key(|(at, _)| *at);
         assert!(matches!(
             commands.as_slice(),

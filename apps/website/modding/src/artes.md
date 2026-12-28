@@ -334,7 +334,9 @@ flash at the target's position. For a temporary weapon, `duplicate` equips
 the first part in both hands and `release_bones` lists the attachment
 points for the release effect. Use `forward_feedback` to start feedback at
 the first positive `forward` movement or `traverse_target`. For a stationary
-role, schedule a `feedback` callback at an explicit tick instead.
+role, schedule a `feedback` callback at an explicit tick instead. If a form
+replaces the dash, `forward_feedback` follows the new movement. Explicit
+callbacks keep the original scene clock.
 
 A prepared participant track has its own poses, contacts, effects and
 shockwaves. Set `manual_trails` to true to supply your own trail events.
