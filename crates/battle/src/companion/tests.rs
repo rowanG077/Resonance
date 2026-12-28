@@ -77,7 +77,7 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
                     normals,
                 })),
                 companion: Some(CompanionDefinition {
-                    character: Some(crate::Character::Lloyd),
+                    tactics: Default::default(),
                     target_strategies: crate::TargetPolicy::PARTY,
                     positioning: crate::tests::companion_positioning(),
                     normal_selection: crate::tests::companion_normal_selection(),
@@ -379,7 +379,6 @@ fn idle_charge_accumulates_once_per_visit_including_action_admission() -> Result
 
 #[test]
 fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result<()> {
-    use crate::Character::{Colette, Raine, Sheena};
     use crate::Element::{Fire, Water};
     use crate::SpellBenefit::{Buff, Haste};
     use crate::conditions::Buff::{Enchant, HolySong};
@@ -404,10 +403,9 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         (haste, 20, false, false, true),
         (haste, 20, false, true, false),
     ] {
-        let (caster, scope, targets, cost) = match benefit {
-            Buff(HolySong { .. }) => (Colette, Group, crate::RecoveryTargets::LivingAllies, 35),
-            Haste { .. } => (Raine, Single, crate::RecoveryTargets::Target, 14),
-            _ => (Sheena, Single, crate::RecoveryTargets::Target, 14),
+        let (scope, targets, cost) = match benefit {
+            Buff(HolySong { .. }) => (Group, crate::RecoveryTargets::LivingAllies, 35),
+            _ => (Single, crate::RecoveryTargets::Target, 14),
         };
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
             spell: true,
@@ -418,7 +416,6 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         let owner = ActorId(2);
         let setup = &mut prepared.resources.actor_setup[owner.index()];
         let policy = setup.companion.as_mut().unwrap();
-        policy.character = Some(caster);
         policy.initial_policy = [1, 4, 1]; // Nearest, Save, Frontlines.
         policy.limits[3].tp_reserve_percent = 75;
         policy.limits[3].buff_max_level_advantage = 0;
@@ -437,8 +434,8 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         }
         prepared.actors[owner.index()].equipment.max_tp = 100;
         prepared.actors[owner.index()].tp = 74;
-        // Only the farther enemy is weak to water. Colette starts with no enemy knowledge.
-        prepared.actors[3].weakness_known = caster == Sheena;
+        // Only the farther enemy is weak to water.
+        prepared.actors[3].weakness_known = matches!(benefit, Buff(Enchant { .. }));
         prepared.actors[3].equipment.affinities[Fire as usize + 1] = crate::Affinity::Weak;
         prepared.actors[4].weakness_known = known_water;
         prepared.actors[4].equipment.affinities[Water as usize + 1] = crate::Affinity::Weak;
@@ -455,10 +452,10 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
             .context("companion never started its opening action")?;
         assert_eq!(battle.target(owner), Some(ActorId(3)));
         if should_cast {
-            assert_eq!(action.action, spell, "{caster:?} {benefit:?}");
+            assert_eq!(action.action, spell, "{benefit:?}");
             assert_eq!(battle.actors[action.target.index()].side, Side::Party);
         } else {
-            assert!(action.normal.is_some(), "{caster:?} {benefit:?}");
+            assert!(action.normal.is_some(), "{benefit:?}");
             assert_eq!(action.target, ActorId(3));
         }
     }
@@ -586,6 +583,33 @@ fn prepared_combo_arte(weapon_reach: bool) -> Result<PreparedBattle> {
 }
 
 #[test]
+fn melee_openers_and_normal_hp_preference_follow_the_profile() -> Result<()> {
+    let owner = ActorId(2);
+    let mut prepared = prepared_combo_arte(true)?;
+    let setup = &mut prepared.resources.actor_setup[2];
+    let melee = setup.techniques[0].action;
+    let companion = setup.companion.as_mut().unwrap();
+    companion.tactics.normal_opening_min_hp_percent = Some(42);
+    companion.tactics.allow_melee_openers = true;
+    prepared.actors[2].equipment.max_hp = 100;
+    let mut battle = prepared.finish()?;
+    battle.refresh_strategy(&rows(&battle, [1, 1, 1]))?;
+    for (hp, allow_melee, expect_melee) in [(42, true, false), (41, true, true), (41, false, false)]
+    {
+        battle.actors[2].hp = hp;
+        let mut policy = battle.companion_policy(owner).unwrap();
+        policy.tactics.allow_melee_openers = allow_melee;
+        let mut random = battle.random;
+        let opening = selector(&battle, owner, &mut random, Some(policy)).opening()?;
+        let OpeningAction::Action { request, .. } = opening.action else {
+            panic!("expected a melee arte or normal attack");
+        };
+        assert_eq!(request.action == melee, expect_melee);
+    }
+    Ok(())
+}
+
+#[test]
 fn opening_melee_rejection_happens_after_sampling_and_the_reserve_roll() -> Result<()> {
     let mut prepared = prepared_combo_arte(true)?;
     let mut ranged = prepared.resources.actor_setup[2].techniques[0];
@@ -631,7 +655,6 @@ fn martial_self_healing_stops_at_the_weak_recovery_cap() -> Result<()> {
     let mut prepared = prepared_combo_arte(false)?;
     let setup = &mut prepared.resources.actor_setup[2];
     setup.battle_form = true;
-    setup.companion.as_mut().unwrap().character = None;
     setup.techniques[0].capabilities = crate::TechniqueCapabilities {
         target: crate::TechniqueTarget::SelfTarget,
         healing: true,
@@ -663,7 +686,6 @@ fn ranged_companion_with_a_melee_only_form_falls_back_to_normals() -> Result<()>
         .companion
         .as_mut()
         .unwrap();
-    companion.character = None;
     companion.defaults = [1, 6, 5];
     let mut battle = prepared.finish()?;
     let mut random = battle.random;
@@ -685,7 +707,6 @@ fn grounded_companion_uses_normals_unless_ordered_to_jump_for_an_aerial_arte() -
     let mut prepared = prepared_combo_arte(true)?;
     let setup = &mut prepared.resources.actor_setup[owner.index()];
     let companion = setup.companion.as_mut().unwrap();
-    companion.character = Some(crate::Character::Regal);
     companion.initial_policy = [1, 1, 6];
     setup.techniques[0].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
     setup.techniques[0].player_range = [0., 50.];
@@ -786,14 +807,14 @@ fn grounded_normal_opening_preserves_rising_until_an_approach_reselects_it() -> 
 }
 
 #[test]
-fn sheenas_summon_filter_applies_to_autonomous_choices_but_not_explicit_orders() -> Result<()> {
+fn overlimit_summon_filter_applies_to_autonomous_choices_but_not_explicit_orders() -> Result<()> {
     let mut prepared = prepared_combo_arte(true)?;
     prepared.actors[2].overlimit = crate::OverLimit::active(200)?;
     let companion = prepared.resources.actor_setup[2]
         .companion
         .as_mut()
         .unwrap();
-    companion.character = Some(crate::Character::Sheena);
+    companion.tactics.overlimit_summons_only = true;
     companion.initial_policy = [1, 1, 6];
     let mut battle = prepared.finish()?;
     let mut random = battle.random;
@@ -890,6 +911,27 @@ fn rejected_automatic_combo_checks_wait_for_the_authored_retry() -> Result<()> {
 }
 
 #[test]
+fn neutral_combo_preference_precedes_the_automatic_finisher_fallback() -> Result<()> {
+    use crate::{action_selection::BufferedAction, control::NormalState::Attack};
+    use NormalAttack::{Finisher, Low, Neutral, Thrust};
+    let battle = prepared()?.finish()?;
+    let owner = ActorId(2);
+    let mut policy = battle.companion_policy(owner).unwrap();
+    for (preferred, fallback, expected) in [
+        (Finisher, None, Finisher),
+        (Finisher, Some(Low), Low),
+        (Thrust, Some(Low), Thrust),
+    ] {
+        policy.tactics.neutral_followup = Some(preferred);
+        policy.tactics.neutral_finisher_fallback = fallback;
+        let mut random = battle.random;
+        let next = selector(&battle, owner, &mut random, Some(policy)).combo(Some(Attack(Neutral)));
+        assert!(matches!(next, Some(BufferedAction::Normal(role)) if role == expected));
+    }
+    Ok(())
+}
+
+#[test]
 fn automatic_normal_requests_use_the_authored_fallback_after_sampling() -> Result<()> {
     let mut prepared = prepared()?;
     let control = Arc::make_mut(prepared.resources.actor_setup[2].control.as_mut().unwrap());
@@ -925,17 +967,13 @@ fn automatic_normal_requests_use_the_authored_fallback_after_sampling() -> Resul
 #[test]
 fn unchanged_approach_does_not_query_geometry_or_consume_randomness() -> Result<()> {
     let prepared = prepared()?;
-    for character in [
-        None,
-        Some(crate::Character::Lloyd),
-        Some(crate::Character::Colette),
-    ] {
+    for throws in [None, Some(crate::tests::companion_throws())] {
         let mut policy = prepared.resources.actor_setup[2]
             .companion
             .as_ref()
             .unwrap()
             .resolve([1, 5, 2])?;
-        policy.character = character;
+        policy.tactics.throws = throws;
         let mut random = crate::Random::new(7);
         let before = random.state();
         assert_eq!(

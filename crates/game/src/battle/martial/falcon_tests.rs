@@ -48,12 +48,12 @@ fn steam_falcon_authored_action_keeps_native_projectile_clock_and_presentation()
                 }
                 Cue::Cutin {
                     action: id,
-                    catalogue,
+                    scene: resonance_battle::ArteScene::Skill(catalogue),
                     duration: 44,
                     ..
                 } if Some(*id) == started => {
                     let technique = core
-                        .prepared_technique(owner, *catalogue)
+                        .prepared_technique(owner, resonance_battle::TechniqueId(*catalogue))
                         .context("Falcon's Crest portrait has no matching arte")?;
                     assert_eq!(technique.action, action);
                     portrait = true;

@@ -15,26 +15,15 @@ impl Technique<'_> {
         timeline: Attack,
         landing: Landing,
     ) -> Result<PreparedAttack> {
-        let LandingKind::Dive {
-            sound,
-            airborne,
-            elemental,
-        } = landing.kind
-        else {
+        let LandingKind::Dive { sound, airborne } = landing.kind else {
             let hit = timeline.callback_hits.get(&1).copied();
             let mut action = self.prepare_authored_attack(resources, model, timeline)?;
             resources.finish_landing(&mut action, model, landing, hit.as_ref())?;
             return Ok(action);
         };
-        // Choose the starting pose from the live airborne state. The elemental
-        // tracks already contain their hit elements and have their own clocks.
+        // Choose the starting pose from the live airborne state.
         let pose = crate::battle::model::action_pose(model, landing.pose)
             .context("missing dive landing pose")?;
-        let [ground, air] = if self.elemental {
-            [self.alternate(elemental[0])?, self.alternate(elemental[1])?]
-        } else {
-            [timeline, self.alternate(airborne)?]
-        };
         let mut prepare = |timeline: Attack| -> Result<PreparedAttack> {
             let mut action = self.prepare_authored_attack(resources, model, timeline)?;
             let recovery_pose =
@@ -93,7 +82,7 @@ impl Technique<'_> {
             action.events.sort_by_key(|(at, _)| *at);
             Ok(action)
         };
-        let variants = [prepare(ground)?, prepare(air)?];
+        let variants = [prepare(timeline)?, prepare(self.alternate(airborne)?)?];
         let mut entry = variants[0].clone();
         entry.events = vec![(
             0,

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 #[ignore = "requires current source-cooked enemy226, martial and skill200 owners"]
-fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
+fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Result<()> {
     use crate::battle::encounter::{Assets, PrepareOptions};
     use crate::battle::results::item_tests::native_handle;
     use resonance_content::{diagnostics::Diagnostics, library::Library, session::SessionData};
@@ -13,14 +13,27 @@ fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
     let root = std::path::PathBuf::from(
         std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
     );
-    // A replacement party animation must not take away the enemy's cut-in.
+    // Regal borrows Indignation Judgment while Convict still uses the original skill.
     let layer = tempfile::tempdir()?;
-    let directory = layer.path().join("battle/artes/fanged-finality");
-    std::fs::create_dir_all(&directory)?;
-    std::fs::write(
-        directory.join("action.jsonc"),
-        br#"{"execution":{"kind":"martial","duration":12,"recovery":1,"events":[]}}"#,
-    )?;
+    let read = |path: &str| -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice(&std::fs::read(root.join(path))?)?)
+    };
+    let write = |path: &str, value: serde_json::Value| -> Result<()> {
+        let path = layer.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        Ok(std::fs::write(path, serde_json::to_vec(&value)?)?)
+    };
+    let path = "battle/artes/fanged-finality/arte.jsonc";
+    let mut entry = read(path)?;
+    let spell = read("battle/artes/indignation-judgment/arte.jsonc")?;
+    entry["action"] = spell["action"].clone();
+    entry["rules"] = spell["rules"].clone();
+    write(path, entry)?;
+    // The usual Over Limit attack trigger requires a physical finisher.
+    let path = "battle/profiles/regal/profile.jsonc";
+    let mut profile = read(path)?;
+    profile["finishers"] = serde_json::json!([]);
+    write(path, profile)?;
     let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
     let diagnostics = Diagnostics::new(true);
     let files =
@@ -28,14 +41,12 @@ fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
     let session = SessionData::load(&files)?;
     let menus = session.rules.as_deref().context("missing menu rules")?;
     let mut party = Party::new(&session, Default::default()).map_err(anyhow::Error::msg)?;
-    let lloyd = library.native_key::<resonance_content::characters::Entry>(1)?;
-    let first = library.native_key::<resonance_content::arte::document::Entry>(1)?;
-    party.formation = vec![lloyd.clone()];
-    party.field_leader = Some(lloyd.clone());
-    let slot = party.member_index(&lloyd).map_err(anyhow::Error::msg)?;
-    party.members[slot].techniques = [first.clone()].into();
-    party.members[slot].disabled_techniques.clear();
-    party.members[slot].set_active_shortcuts([Some(first), None, None, None]);
+    let regal = library.native_key::<resonance_content::characters::Entry>(8)?;
+    party
+        .acquire_member(&session, &regal)
+        .map_err(anyhow::Error::msg)?;
+    party.formation = vec![regal.clone()];
+    party.field_leader = Some(regal);
     let inputs = Assets::capture(
         &mut library.snapshot(),
         menus,
@@ -52,9 +63,18 @@ fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
         &|| false,
     )?;
     let final_fury = native_handle::<resonance_content::arte::document::Entry>(&session, 200)?;
-    anyhow::ensure!(
-        inputs.cutins().contains_key(&final_fury),
-        "enemy Final Fury did not prepare its portrait"
+    use resonance_battle::ArteScene;
+    let cutins = inputs.cutins();
+    let portrait = |scene| -> Result<&str> {
+        Ok(&cutins
+            .get(&scene)
+            .and_then(|texture| texture.images.first())
+            .with_context(|| format!("missing {scene:?} portrait"))?
+            .path)
+    };
+    assert_ne!(
+        portrait(ArteScene::Skill(final_fury))?,
+        portrait(ArteScene::Spell(final_fury))?,
     );
     let prepared = inputs.prepare(
         menus,
@@ -72,6 +92,13 @@ fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
         },
         |request| Ok(Some(request)),
     )?;
+    assert!(
+        prepared
+            .feedback
+            .casting
+            .values()
+            .any(|cast| cast.catalogue.0 == final_fury)
+    );
     let actor = prepared
         .core
         .actors()

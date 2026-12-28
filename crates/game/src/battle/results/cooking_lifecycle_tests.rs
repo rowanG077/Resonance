@@ -338,6 +338,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     assert_eq!(serde_json::to_value(&field)?, field_before);
 
     let menus = candidate.menus.clone();
+    let session = candidate.session.clone();
     candidate.accept_victory()?;
     let outcome = battle.finish_result()?.outcome.context("missing result")?;
     let completed = candidate.finish(&battle, &outcome)?;
@@ -346,7 +347,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     assert!(completed.party.cooking.full);
     assert_eq!(completed.party.members[0].cooking[&recipe()], 7);
     let member = &completed.party.members[1];
-    let loadout = super::super::party::loadout(&menus, member, Character::Colette)?;
+    let loadout = super::super::party::loadout(&menus, member, &session)?;
     let next = super::super::party::actor(&loadout, member, Control::Manual, [0.; 3], 0.)?;
     assert!(next.hp > 0 && !next.is_petrified());
     assert!(next.conditions.base().contains(Condition::AttackUp));

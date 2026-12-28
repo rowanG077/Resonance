@@ -171,8 +171,13 @@ works for any compatible skeleton. An entry in `variants` replaces that
 track for a named character. Check those overrides when editing a shared
 move. A `martial` action supplies its own named motion files.
 
-- `alternates` contains extra tracks local to this action. For example,
-  Pow Hammer selects its ice or toss track by slot.
+- `alternates` holds tracks chosen during combat. Pow Hammer can roll
+  Toss Hammer based on luck. A diving attack checks whether the actor
+  is already airborne. Keep the referenced slots when copying an action.
+- Ice Hammer and Rising Phoenix have their own tracks. For a standalone
+  move, point a new arte at either action and leave out
+  `menu.elemental_base`. Add that link only if you want elemental
+  substitution and the associated learning rules.
 - `skill` in `arte.jsonc` points to a scene with effects, weapons or
   cut-in art. Enemies can use this artwork with their own timelines.
   Replacing the party action leaves their artwork intact. To give a new
@@ -184,6 +189,12 @@ move. A `martial` action supplies its own named motion files.
   `unavailable`, choose a valid target such as `enemy` for a sword attack.
   These entries require level 256. Set achievable learning requirements
   and add the arte to the character's learning list if it's missing.
+
+A technique track can use one of `hammer`, `steal` or `landing`.
+This also applies to each variant and alternate. A `voice_choice`
+needs at least one take. Repeating a take increases its chance of
+selection. The loader reports the affected track and event index
+when a command is incompatible with its action kind.
 
 Launch ticks already include pose blends. A `contact_burst` needs a hit.
 If chaining seems late, check `chain_delay`. Sword Rain Alpha opens at
@@ -274,7 +285,9 @@ targeting rules and TP cost. The release has three forms.
 - `resident` schedules contacts and effects using shared projectiles.
   See the Fire Ball example below.
 - `scene` points to stored choreography by key. Multiple casts can
-  share a scene.
+  share a scene. The spell uses the portrait from `execution.release.scene`.
+  An enemy using the same arte for a physical finisher still gets its
+  effects and portrait from the arte's `skill` scene.
 
 Angel Feathers uses `battle/scenes/angel-feathers-0267`. The
 caster gets 60 ticks of armor and the three feathers launch at active ticks

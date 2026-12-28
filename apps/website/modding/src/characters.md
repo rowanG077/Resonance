@@ -218,6 +218,32 @@ Changing `profile.size` changes positioning, recoil and framing while
 leaving the model's scale alone. After editing a rig, check the head,
 target and Over Limit anchors against its joint names.
 
+A new character can reuse a battle profile or point to an edited copy.
+Two optional sections at the top level of `profile.jsonc` control the
+fighter's combat rules and automatic decisions. For example, these
+settings give a fighter two normal attacks before EX bonuses and let
+the AI open with a melee arte.
+
+```json
+{
+  "combat": { "normal_combo_limit": 2, "arte_chain_limit": 3 },
+  "companion_tactics": { "allow_melee_openers": true }
+}
+```
+
+- `combat` defaults to three normals, no extra arte chain limit and
+  automatic spell storage when Spell Charge is equipped. Set
+  `automatic_spell_charge` to `false` for manual storage only.
+  At `arte_chain_limit` preceding normal links, an arte requires Super Blast
+  to continue the combo. `dagger_reach` shortens normal attack range with a dagger.
+- `combat.weapon_attachment` defaults to `"by_part"`. Compare Sheena's
+  `"paired_cards"` with Genis's `{"linked_string":{"motion_offset":60}}`.
+  Check the attachment slots, skeleton and motion bank on a new model.
+- `companion_tactics` can set follow-up attacks, opening HP thresholds
+  and summon behavior in Over Limit. Colette's `throws` chooses between
+  ground and flying targets. Its role names refer to the normal attacks
+  in this same profile.
+
 For a change to the whole party, open `battle/party/rules.jsonc`. It sets
 companion positioning, target strategies, technique policies and contact
 sounds. For example, `weapon_contact_sounds` can override a character's

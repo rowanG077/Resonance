@@ -180,7 +180,11 @@ class NamedContentTests(unittest.TestCase):
                                   [4,dict(ground_projectiles=dict(definitions=[shot,shot], hit=hit, retreat=2))]])
             spit = dict(execution=dict(kind="enemy", track=dict(attack=attack)))
             write(root, f"{action}/action.jsonc", spit)
-            write(root, f"{physical}/arte.jsonc", dict(action=physical, rules={}))
+            # A physical callback names the arte. Its party action is independent of the enemy track.
+            party = "battle/artes/test/party-strike"
+            write(root, f"{party}/action.jsonc",
+                  dict(execution=dict(kind="martial", duration=20, recovery=1, events=[])))
+            write(root, f"{physical}/arte.jsonc", dict(action=party, rules={}))
             strike = dict(physical=dict(callbacks=dict(arte=physical), attack=attack))
             write(root, f"{physical}/action.jsonc", dict(execution=dict(kind="enemy", track=strike)))
             rain = dict(action=cast, rules=dict(capabilities=dict(spell=True)))

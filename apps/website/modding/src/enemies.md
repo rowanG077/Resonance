@@ -137,6 +137,10 @@ moving a track to another enemy. A `release_spell` event names the
 arte to release. To have an enemy chant a spell, give the row an arte
 reference such as `"execution": {"spell": "battle/artes/fire-ball-genis"}`.
 The enemy follows the arte's current action, including mod overrides.
+A named spell row requires `rules.capabilities.spell` on the arte and
+a `cast` or `spell` action. Direct action keys accept `enemy`, `martial`
+or `spell`. Use a named spell row for a profile-based `cast` so the
+engine can resolve its targeting, voice cues and release scene.
 An enemy's own nonzero TP cost takes precedence for payment. Set the
 row's `target_allies` and `target_policy` to match the spell. For example,
 when replacing an attack with a heal, aim it at the enemy's allies.

@@ -676,9 +676,45 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                 );
                 assert_eq!(weapon_model.is_some(), matches!(id, 35..=39 | 50 | 261));
                 match id {
-                    29 | 259 => assert!(alternates.keys().copied().eq([1, 2, 3])),
-                    40 | 257 => assert!(alternates.keys().copied().eq([1, 2])),
+                    29 => assert!(alternates.keys().copied().eq([1])),
+                    40 => assert!(alternates.keys().copied().eq([2])),
+                    259 => {
+                        assert!(alternates.keys().copied().eq([3]));
+                        assert_eq!(track.effect, Some(137));
+                        assert_eq!(alternates[&3].effect, Some(138));
+                    }
                     _ => assert!(alternates.is_empty()),
+                }
+                if id == 257 {
+                    use resonance_content::battle_normal::Event;
+                    assert!(track.hammer.is_none() && track.launches.is_empty());
+                    let pow: arte::document::Entry =
+                        json(base.path(), &bindings.target(40)?.entry_path())?;
+                    let action: Definition = json(base.path(), &pow.action.entry_path())?;
+                    let Execution::Technique { track: pow, .. } = action.execution else {
+                        anyhow::bail!("missing Pow Hammer technique");
+                    };
+                    let hammer = pow.hammer.context("missing Pow Hammer callback")?;
+                    let (definition, hit, feedback) = track
+                        .events
+                        .iter()
+                        .find_map(|(_, event)| match event {
+                            Event::EmitProjectile {
+                                definition,
+                                hit,
+                                feedback: Some(feedback),
+                            } => Some((definition, hit, feedback)),
+                            _ => None,
+                        })
+                        .context("missing Ice Hammer projectile")?;
+                    assert_eq!(
+                        definition.bindings.birth_effect.member,
+                        hammer.birth_effects[1]
+                    );
+                    assert_eq!(*hit, hammer.hits[1]);
+                    assert_eq!(feedback.effect, hammer.impact_effect);
+                    assert_eq!(feedback.sound, hammer.impact_sound);
+                    assert!(feedback.on_guard);
                 }
                 if matches!(id, 4 | 209 | 255 | 256) {
                     use resonance_content::{

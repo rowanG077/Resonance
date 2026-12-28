@@ -8,7 +8,7 @@ fn prepared_controlled(enabled: bool, mode: Control) -> PreparedBattle {
     prepared.actors[0].control = mode;
     prepared.resources.unison_available = true;
     prepared.resources.actor_setup[0].companion = Some(crate::CompanionDefinition {
-        character: Some(crate::Character::Lloyd),
+        tactics: Default::default(),
         target_strategies: crate::TargetPolicy::PARTY,
         positioning: crate::tests::companion_positioning(),
         normal_selection: crate::tests::companion_normal_selection(),

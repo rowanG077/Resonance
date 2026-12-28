@@ -23,6 +23,13 @@ pub(super) fn selected(files: &Files, id: u16) -> Result<Sound> {
     )?))
 }
 pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)> {
+    snapshot_with(paranoid, |_| Ok(()))
+}
+
+pub(super) fn snapshot_with(
+    paranoid: bool,
+    edit: impl FnOnce(&std::path::Path) -> Result<()>,
+) -> Result<(Files, battle_profile::Table)> {
     use resonance_content::{battle_rules, resources::Key};
     let (_root, library) = source::library_with(|root| {
         for id in [
@@ -63,7 +70,6 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
             },
             companion_normal_selection: battle_profile::CompanionNormalSelection {
                 airborne_target_height: 100.,
-                colette_melee_gap: 150.,
             },
             entry: Default::default(),
             death_voice_pairs: vec![],
@@ -106,6 +112,7 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
                 &key.entry_path(),
                 &battle_rules::Character {
                     profile,
+                    combat: Default::default(),
                     body_collider: battle_profile::StandingCollider {
                         radius: 30.,
                         height: 150.,
@@ -113,6 +120,7 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
                     default_strategy: serde_json::from_value(
                         serde_json::json!({"target":"nearest", "techniques":"at-once", "position":"frontlines"}),
                     )?,
+                    companion_tactics: Default::default(),
                     normal_attacks: resonance_content::battle_normal::document::Role::ALL
                         .into_iter()
                         .map(|role| {
@@ -146,7 +154,7 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
             owner["battle"] = serde_json::to_value(key)?;
             source::write(root, &path, &owner)?;
         }
-        Ok(())
+        edit(root)
     })?;
     let files = Files::from_snapshot(
         library.metadata_snapshot()?,

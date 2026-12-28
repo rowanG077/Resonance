@@ -4,8 +4,6 @@ pub const PARTY_CAPACITY: usize = 4;
 mod action_scene;
 mod finisher;
 pub use finisher::{MartialFinisher, MartialTrigger};
-mod character;
-pub use character::Character;
 mod difficulty;
 pub use difficulty::Difficulty;
 mod action_rate;

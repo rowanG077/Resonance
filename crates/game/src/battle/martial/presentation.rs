@@ -19,7 +19,7 @@ impl Resources<'_> {
             Presentation::SkillEffect { member, bone } => {
                 let bank = &self
                     .arte_scenes
-                    .get(&skill)
+                    .get(&resonance_battle::ArteScene::Skill(skill))
                     .context("authored presentation has no stored skill artwork")?
                     .bank;
                 let appearance = self.prepared.effect_member(bank, member)?;
@@ -75,7 +75,7 @@ impl Resources<'_> {
                 };
                 ensure!(
                     self.arte_scenes
-                        .get(&skill)
+                        .get(&resonance_battle::ArteScene::Skill(skill))
                         .and_then(|scene| scene.choreography.cutin.as_ref())
                         .and_then(|cutin| cutin.images.get(usize::from(image)))
                         .is_some(),
@@ -83,7 +83,7 @@ impl Resources<'_> {
                 );
                 ensure!(duration > 0, "empty authored cut-in");
                 AttackEvent::Cutin {
-                    catalogue: resonance_battle::TechniqueId(skill),
+                    scene: resonance_battle::ArteScene::Skill(skill),
                     image,
                     hold_ticks,
                     duration,

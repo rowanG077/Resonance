@@ -5,9 +5,8 @@ use anyhow::{Context, Result, ensure};
 mod selection;
 use selection::{OpeningAction, OpeningDecision};
 
-const NORMAL_OPENING_MIN_HP_PERCENT: i16 = 30;
-
 pub use resonance_content::battle_profile::CompanionLimits as PolicyLimits;
+use resonance_content::battle_profile::CompanionTactics;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StrategyRefresh {
@@ -17,8 +16,7 @@ pub struct StrategyRefresh {
 
 #[derive(Debug, Clone)]
 pub struct CompanionDefinition {
-    /// Native admission has character-specific opening and combo rules.
-    pub character: Option<crate::Character>,
+    pub tactics: CompanionTactics,
     pub initial_policy: [u8; 3],
     pub defaults: [u8; 3],
     pub target_strategies: [crate::TargetPolicy; 8],
@@ -33,7 +31,7 @@ use resonance_content::strategy::{ResolvedChoices, TechniqueStrategy};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResolvedPolicy {
     raw: [u8; 3],
-    character: Option<crate::Character>,
+    tactics: CompanionTactics,
     normal_selection: resonance_content::battle_profile::CompanionNormalSelection,
     pub(crate) positioning: resonance_content::battle_profile::CompanionPositioning,
     pub(crate) target: crate::TargetPolicy,
@@ -49,6 +47,7 @@ impl CompanionDefinition {
     pub(crate) fn resolve(&self, choices: [u8; 3]) -> Result<ResolvedPolicy> {
         self.positioning.validate()?;
         self.normal_selection.validate()?;
+        self.tactics.validate()?;
         ensure!(
             self.target_strategies
                 .iter()
@@ -62,7 +61,7 @@ impl CompanionDefinition {
         let choices = ResolvedChoices::resolve(choices, self.defaults)?;
         Ok(ResolvedPolicy {
             raw,
-            character: self.character,
+            tactics: self.tactics,
             normal_selection: self.normal_selection,
             positioning: self.positioning,
             target: self.target_strategies[usize::from(choices.target - 1)],

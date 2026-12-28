@@ -1466,6 +1466,14 @@ pub(crate) fn companion_normal_selection()
 -> resonance_content::battle_profile::CompanionNormalSelection {
     resonance_content::battle_profile::CompanionNormalSelection {
         airborne_target_height: 100.,
-        colette_melee_gap: 150.,
+    }
+}
+
+pub(crate) fn companion_throws() -> resonance_content::battle_profile::CompanionThrows {
+    resonance_content::battle_profile::CompanionThrows {
+        ground: crate::NormalAttack::Thrust,
+        flying: crate::NormalAttack::Low,
+        melee_gap: 150.,
+        melee_min_hp_percent: 75,
     }
 }

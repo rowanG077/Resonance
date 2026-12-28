@@ -22,6 +22,7 @@ impl FormTrack {
                 Event::Pose(_)
                     | Event::Voice(_)
                     | Event::WeightedVoice(_)
+                    | Event::VoiceChoice { .. }
                     | Event::AnimationRate(_)
                     | Event::Trail { .. }
                     | Event::WeaponVisibility { .. }
@@ -47,7 +48,7 @@ impl FormTrack {
                     _ => ContactAttachments::BodyCenter {},
                 };
             }
-            !performance(event) && !matches!(event, Event::VoiceChoice { .. })
+            !performance(event)
         });
         anyhow::ensure!(
             self.events
@@ -172,10 +173,7 @@ fn prepare_track(
                     let bank = bank.context("Unison hit effect requires a scene effects bank")?;
                     resources.prepared.effect_member(bank, member)
                 })?;
-                let volume = crate::battle::hit::volume(contact, |attachments| {
-                    model.contact_anchors(attachments)
-                })?;
-                crate::battle::hit::contact(contact.duration, volume, hit)
+                crate::battle::normal::contact_event(contact, Some(model), hit)?
             }
             Event::EmitProjectile {
                 definition,

@@ -325,7 +325,7 @@ fn changing_control_mode_preserves_active_jump_movement() -> Result<()> {
         let mut prepared = prepared();
         let actors = &mut prepared.resources.actor_setup;
         actors[0].companion = Some(crate::CompanionDefinition {
-            character: Some(crate::Character::Lloyd),
+            tactics: Default::default(),
             target_strategies: crate::TargetPolicy::PARTY,
             positioning: crate::tests::companion_positioning(),
             normal_selection: crate::tests::companion_normal_selection(),

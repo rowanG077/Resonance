@@ -38,8 +38,12 @@ pub struct AffinityVoice {
 #[serde(deny_unknown_fields)]
 pub struct Character {
     pub profile: profile::Profile<sound::Key>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub combat: profile::Combat,
     pub body_collider: profile::StandingCollider,
     pub default_strategy: Strategy,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub companion_tactics: profile::CompanionTactics,
     pub normal_attacks: BTreeMap<crate::battle_normal::document::Role, Normal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub special_guard: Option<SpecialGuard>,
@@ -134,7 +138,9 @@ impl Resource for Character {
     const ROOT: &'static str = "battle/profiles";
     const ENTRY: &'static str = "profile.jsonc";
     fn validate(&self) -> Result<()> {
+        self.combat.validate()?;
         self.body_collider.validate()?;
+        self.companion_tactics.validate()?;
         ensure!(
             crate::battle_normal::document::Role::ALL
                 .iter()

@@ -1,13 +1,16 @@
 //! Editable actions. Model-slot tracks and local-motion timelines share one namespace.
 use crate::{
-    battle_action::ActionPose,
+    battle_action::{ActionPose, EnemyEvent, EnemyExecution},
     battle_martial::PoseStep,
     resources::{Key as ResourceKey, Resource},
     sound,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(test)]
+mod tests;
 
 pub type Key = ResourceKey<Definition>;
 pub type EffectKey = ResourceKey<Effect>;
@@ -187,17 +190,76 @@ pub struct ProjectileBindings {
     #[serde(default)]
     pub rebound: Option<ProjectileKey>,
 }
-fn validate_track(duration: u16, events: &[(u16, crate::battle_normal::Event)]) -> Result<()> {
-    ensure!(
-        duration > 0 && events.windows(2).all(|p| p[0].0 <= p[1].0),
-        "invalid action timeline"
-    );
-    for (_, event) in events {
-        if let crate::battle_normal::Event::WeightedVoice(choice) = event {
-            choice.validate()?;
+
+impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
+    fn validate_for(&self, execution: &Execution) -> Result<()> {
+        match (execution, self) {
+            (Execution::Normal { .. } | Execution::Opener { .. }, Self::Projectile { .. }) => {
+                bail!("normal and opener tracks do not support projectile")
+            }
+            (Execution::Technique { .. }, Self::Projectile { hit: None, .. }) => {
+                bail!("technique projectile requires a hit")
+            }
+            (Execution::Normal { .. } | Execution::Martial(_), Self::EmitProjectile { .. }) => {
+                bail!("normal and martial actions do not support emit_projectile")
+            }
+            (Execution::Technique { .. } | Execution::Opener { .. }, Self::Throw { .. }) => {
+                bail!("technique and opener tracks do not support throw")
+            }
+            (
+                Execution::Enemy { .. },
+                Self::Pose(_)
+                | Self::Contact(_)
+                | Self::Projectile { .. }
+                | Self::Throw { .. }
+                | Self::Sound { .. }
+                | Self::WeightedVoice(_)
+                | Self::VoiceChoice { .. }
+                | Self::Effect(_),
+            ) => {
+                bail!(
+                    "enemy authored_callback supports only voice, emit_projectile and movement commands"
+                )
+            }
+            (_, Self::WeightedVoice(choice)) => choice.validate()?,
+            (_, Self::VoiceChoice { options, .. }) => {
+                ensure!(
+                    !options.is_empty(),
+                    "voice_choice requires at least one option"
+                );
+            }
+            _ => {}
         }
+        Ok(())
+    }
+}
+
+fn validate_track<E>(
+    path: &str,
+    duration: u16,
+    events: &[(u16, E)],
+    validate: impl Fn(&E) -> Result<()>,
+) -> Result<()> {
+    ensure!(duration > 0, "{path} requires a positive duration");
+    let mut previous = 0;
+    for (index, (at, event)) in events.iter().enumerate() {
+        ensure!(
+            *at >= previous,
+            "{path}[{index}] precedes the previous event"
+        );
+        validate(event).with_context(|| format!("{path}[{index}]"))?;
+        previous = *at;
     }
     Ok(())
+}
+
+fn enemy_events_path(track: &EnemyExecution) -> &'static str {
+    match track {
+        EnemyExecution::Physical { .. } => {
+            r#"$["execution"]["track"]["physical"]["attack"]["events"]"#
+        }
+        _ => r#"$["execution"]["track"]["attack"]["events"]"#,
+    }
 }
 
 impl Resource for Definition {
@@ -239,6 +301,7 @@ impl Resource for Definition {
             );
             Ok(())
         };
+        let model_event = |event: &crate::battle_normal::Event| event.validate_for(&self.execution);
         match &self.execution {
             Execution::Cast { release } => match release.as_ref() {
                 Release::Scene { .. } => {}
@@ -260,8 +323,18 @@ impl Resource for Definition {
                 }
             },
             Execution::Unavailable => {}
-            Execution::Normal { track } => validate_track(track.duration, &track.events)?,
-            Execution::Opener { track } => validate_track(track.duration, &track.events)?,
+            Execution::Normal { track } => validate_track(
+                "execution.track.events",
+                track.duration,
+                &track.events,
+                model_event,
+            )?,
+            Execution::Opener { track } => validate_track(
+                "execution.track.events",
+                track.duration,
+                &track.events,
+                model_event,
+            )?,
             Execution::Technique {
                 track,
                 variants,
@@ -269,54 +342,89 @@ impl Resource for Definition {
                 ..
             } => {
                 use crate::battle_martial::{HammerPattern, LandingKind};
-                for row in std::iter::once(track.as_ref())
-                    .chain(variants.values())
-                    .chain(alternates.values())
+                for (path, row) in std::iter::once(("execution.track".to_owned(), track.as_ref()))
+                    .chain(
+                        variants
+                            .iter()
+                            .map(|(key, row)| (format!("execution.variants[{key}]"), row)),
+                    )
+                    .chain(
+                        alternates
+                            .iter()
+                            .map(|(key, row)| (format!("execution.alternates[{key}]"), row)),
+                    )
                 {
-                    validate_track(row.duration, &row.events)?;
+                    ensure!(
+                        [
+                            row.hammer.is_some(),
+                            row.steal.is_some(),
+                            row.landing.is_some()
+                        ]
+                        .into_iter()
+                        .filter(|enabled| *enabled)
+                        .count()
+                            <= 1,
+                        "{path}: hammer, steal and landing are mutually exclusive"
+                    );
+                    validate_track(
+                        &format!("{path}.events"),
+                        row.duration,
+                        &row.events,
+                        model_event,
+                    )?;
+                    if let Some(steal) = &row.steal {
+                        validate_track(
+                            &format!("{path}.steal.success_events"),
+                            steal.success_duration,
+                            &steal.success_events,
+                            model_event,
+                        )?;
+                    }
                     if let Some(HammerPattern::Single {
-                        ice,
                         toss,
                         toss_luck_divisor,
                     }) = row.hammer.as_ref().map(|hammer| &hammer.pattern)
                     {
                         ensure!(
-                            *toss_luck_divisor > 0
-                                && alternates.contains_key(ice)
-                                && alternates.contains_key(toss),
-                            "invalid hammer alternates"
+                            *toss_luck_divisor > 0,
+                            "{path}.hammer.pattern.toss_luck_divisor must be positive"
+                        );
+                        ensure!(
+                            alternates.contains_key(toss),
+                            "{path} is missing toss hammer alternate {toss}"
                         );
                     }
-                    if let Some(LandingKind::Dive {
-                        airborne,
-                        elemental,
-                        ..
-                    }) = row.landing.map(|landing| landing.kind)
+                    if let Some(LandingKind::Dive { airborne, .. }) =
+                        row.landing.map(|landing| landing.kind)
                     {
                         ensure!(
-                            alternates.contains_key(&airborne)
-                                && elemental.iter().all(|index| alternates.contains_key(index)),
-                            "missing dive alternates"
+                            alternates.contains_key(&airborne),
+                            "{path} is missing airborne dive alternate {airborne}"
                         );
                     }
                 }
             }
-            Execution::Enemy { track } => track.validate()?,
-            Execution::Martial(action) => {
-                ensure!(
-                    action.duration > 0 && action.events.windows(2).all(|p| p[0].0 <= p[1].0),
-                    "invalid martial timeline"
-                );
-                for (_, event) in &action.events {
-                    match event {
-                        Event::Pose(value) => pose(value)?,
-                        Event::WeightedVoice(choice) => choice.validate()?,
-                        Event::EmitProjectile { .. } => anyhow::bail!(
-                            "martial actions require named projectiles instead of native projectile callbacks"
-                        ),
-                        _ => {}
+            Execution::Enemy { track } => {
+                track.validate()?;
+                for (index, (_, event)) in track.events().iter().enumerate() {
+                    if let EnemyEvent::AuthoredCallback { event, .. } = event {
+                        model_event(event)
+                            .with_context(|| format!("{}[{index}]", enemy_events_path(track)))?;
                     }
                 }
+            }
+            Execution::Martial(action) => {
+                validate_track(
+                    "execution.events",
+                    action.duration,
+                    &action.events,
+                    |event| {
+                        if let Event::Pose(value) = event {
+                            pose(value)?;
+                        }
+                        event.validate_for(&self.execution)
+                    },
+                )?;
                 for step in &action.pose_sequence {
                     pose(&step.pose)?;
                 }
@@ -347,6 +455,19 @@ impl Resource for Definition {
         Ok(())
     }
     fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+        if let Execution::Enemy { track } = &self.execution {
+            for (index, (_, event)) in track.events().iter().enumerate() {
+                if let EnemyEvent::ReleaseSpell { technique, .. } = event {
+                    crate::resources::property(
+                        format!(
+                            r#"{}[{index}][1]["release_spell"]["technique"]"#,
+                            enemy_events_path(track)
+                        ),
+                        crate::arte::document::require_casting_action(library, technique),
+                    )?;
+                }
+            }
+        }
         for (path, key) in self.effect_sounds() {
             crate::resources::property(
                 path,

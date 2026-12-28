@@ -48,7 +48,7 @@ fn prepared_fixture(control: Control) -> Result<PreparedBattle> {
         normals,
     }));
     actors[0].companion = Some(CompanionDefinition {
-        character: Some(crate::Character::Lloyd),
+        tactics: Default::default(),
         target_strategies: crate::TargetPolicy::PARTY,
         positioning: crate::tests::companion_positioning(),
         normal_selection: crate::tests::companion_normal_selection(),

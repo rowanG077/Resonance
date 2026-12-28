@@ -152,8 +152,8 @@ pub(crate) fn read(image: &Image) -> Result<Vec<Variant>> {
                     .next()
                     .with_context(|| format!("unknown elemental title {text}"))?
                     .1;
-                // Grave Blade, Ice Hammer and Rising Phoenix change the base
-                // action in place. Tiger Blade and Sonic Thrust specify a track ID.
+                // Grave Blade, Ice Hammer and Rising Phoenix have specialized
+                // callbacks. The martial importer resolves their tracks separately.
                 let track = match next {
                     [0xf6, 0x87, ..] if next.get(10) == Some(&0xb1) => next.get(11).copied(),
                     [0x8a, 0x8f, ..] | [0x57, 0x8a, 0xcb, ..] => Some(title),

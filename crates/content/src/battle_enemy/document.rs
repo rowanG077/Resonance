@@ -1,7 +1,7 @@
 //! Named enemies reference the same action documents as party members.
 use super::*;
 use crate::{diagnostics::Diagnostics, library::Snapshot};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 pub const MAPPINGS: &str = "bindings/enemies.jsonc";
 pub type Key = crate::resources::Key<Entry>;
@@ -23,6 +23,50 @@ impl crate::resources::Resource for Entry {
     const ENTRY: &'static str = "enemy.jsonc";
     fn validate(&self) -> Result<()> {
         self.rules.body_collider.validate()
+    }
+    fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+        use crate::{
+            action::{self, Execution},
+            arte::document::require_casting_action,
+            resources::property,
+        };
+        let actions = library.catalogue::<action::Definition>()?;
+        for (index, row) in self.rules.actions.rows.iter().enumerate() {
+            let path = format!(r#"$["rules"]["actions"]["rows"][{index}]["execution"]"#);
+            match &row.execution {
+                Some(rules::Execution::Action(key)) => {
+                    let valid = matches!(
+                        actions.get(key)?.execution,
+                        Execution::Enemy { .. } | Execution::Martial(_) | Execution::Spell(_)
+                    );
+                    property(path, valid.then_some(()).with_context(|| format!(
+                        "direct enemy action {key} must be enemy, martial or spell. Use a spell arte for cast actions"
+                    )))?;
+                }
+                Some(rules::Execution::Spell { spell }) => {
+                    property(
+                        format!(r#"{path}["spell"]"#),
+                        require_casting_action(library, spell).and_then(|arte| {
+                            ensure!(
+                                arte.rules.capabilities.spell,
+                                "enemy spell {spell} requires rules.capabilities.spell"
+                            );
+                            Ok(())
+                        }),
+                    )?;
+                }
+                None => {}
+            }
+        }
+        if let Some(periodic) = &self.rules.periodic_spell {
+            for (index, spell) in periodic.choices.iter().enumerate() {
+                property(
+                    format!(r#"$["rules"]["periodic_spell"]["choices"][{index}]"#),
+                    require_casting_action(library, spell),
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]

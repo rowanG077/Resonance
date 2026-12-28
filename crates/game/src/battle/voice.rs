@@ -151,19 +151,6 @@ impl<'a> Resolver<'a> {
         }
         line.map(&mut resolve).transpose().map(Option::flatten)
     }
-    pub fn choice(
-        &self,
-        actor: ModelSource,
-        mut choice: battle_voice::Choice,
-        mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
-    ) -> Result<battle_voice::Choice> {
-        choice.validate()?;
-        for sound in &mut choice.sounds {
-            *sound = self.absolute(actor.clone(), *sound, &mut resolve)?;
-        }
-        Ok(choice)
-    }
-
     pub fn absolute_keyed(
         &self,
         actor: ModelSource,

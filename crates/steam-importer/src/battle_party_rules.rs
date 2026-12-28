@@ -83,6 +83,33 @@ fn guard_voice(image: &pe::Image, index: usize) -> Result<Option<Sound>> {
     battle_voices::sound(u32::from(selector))
 }
 
+fn companion_tactics(
+    image: &pe::Image,
+    owner: PartyCharacterId,
+) -> Result<profile::CompanionTactics> {
+    use resonance_content::battle_normal::document::Role;
+    let mut tactics = profile::CompanionTactics::default();
+    match owner {
+        PartyCharacterId::Lloyd => tactics.neutral_finisher_fallback = Some(Role::Low),
+        PartyCharacterId::Colette => {
+            tactics.neutral_followup = Some(Role::Finisher);
+            tactics.throws = Some(profile::CompanionThrows {
+                ground: Role::Thrust,
+                flying: Role::Low,
+                melee_gap: image.float(0x72f400)?,
+                melee_min_hp_percent: 75,
+            });
+        }
+        PartyCharacterId::Kratos | PartyCharacterId::Zelos => {
+            tactics.normal_opening_min_hp_percent = Some(30);
+            tactics.allow_melee_openers = true;
+        }
+        PartyCharacterId::Sheena => tactics.overlimit_summons_only = true,
+        _ => {}
+    }
+    Ok(tactics)
+}
+
 /// The hidden commands are selected by the executable, outside the learning table.
 fn finishers(image: &pe::Image, owner: PartyCharacterId) -> Result<Vec<battle_rules::Finisher>> {
     use crate::techniques::source_key as arte;
@@ -319,6 +346,52 @@ fn rescue_names(library: &Path) -> Result<[String; 5]> {
     ])
 }
 
+fn combat(owner: PartyCharacterId) -> profile::Combat {
+    use PartyCharacterId::{Colette, Genis, Kratos, Lloyd, Presea, Raine, Regal, Sheena, Zelos};
+    use profile::WeaponAttachment;
+    profile::Combat {
+        normal_combo_limit: match owner {
+            Colette | Genis | Raine | Presea | Regal => 2,
+            Lloyd | Sheena | Zelos | Kratos => 3,
+        },
+        arte_chain_limit: matches!(owner, Zelos | Kratos).then_some(3),
+        dagger_reach: matches!(owner, Zelos | Kratos),
+        automatic_spell_charge: owner != Genis,
+        weapon_attachment: match owner {
+            Sheena => WeaponAttachment::PairedCards,
+            Genis => WeaponAttachment::LinkedString { motion_offset: 60 },
+            _ => WeaponAttachment::ByPart,
+        },
+    }
+}
+
+#[test]
+fn steam_combat_rules_preserve_party_limits_and_weapon_rigs() {
+    use PartyCharacterId::{Genis, Kratos, Sheena, Zelos};
+    use profile::WeaponAttachment;
+    assert_eq!(
+        PartyCharacterId::ALL.map(|id| combat(id).normal_combo_limit),
+        [3, 2, 2, 2, 3, 3, 2, 2, 3]
+    );
+    for owner in PartyCharacterId::ALL {
+        let settings = combat(owner);
+        assert_eq!(settings.automatic_spell_charge, owner != Genis);
+        assert_eq!(settings.dagger_reach, matches!(owner, Zelos | Kratos));
+        assert_eq!(
+            settings.arte_chain_limit,
+            settings.dagger_reach.then_some(3)
+        );
+    }
+    assert_eq!(
+        combat(Genis).weapon_attachment,
+        WeaponAttachment::LinkedString { motion_offset: 60 }
+    );
+    assert_eq!(
+        combat(Sheena).weapon_attachment,
+        WeaponAttachment::PairedCards
+    );
+}
+
 fn read(
     image: &pe::Image,
     library: &Path,
@@ -445,10 +518,12 @@ fn read(
             battle_rules::Character {
                 finishers: finishers(image, original)?,
                 profile: profile.try_map(&audio)?,
+                combat: combat(original),
                 body_collider: shared::body_collider(original),
                 default_strategy: battle_rules::Strategy::from_ids(std::array::from_fn(|kind| {
                     columns[kind * 10 + index]
                 }))?,
+                companion_tactics: companion_tactics(image, original)?,
                 normal_attacks: normals
                     .remove(&original)
                     .with_context(|| format!("missing normal attacks for {original:?}"))?,
@@ -487,7 +562,6 @@ fn read(
             },
             companion_normal_selection: profile::CompanionNormalSelection {
                 airborne_target_height: image.double_as_float(0x882968)?,
-                colette_melee_gap: image.float(0x72f400)?,
             },
             entry: profile::Entry {
                 // Playback doubles the entry clips' 60 Hz rate.

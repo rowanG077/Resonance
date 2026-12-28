@@ -335,9 +335,11 @@ impl Assets {
                             &diagnostics,
                             cancelled,
                         )?;
+                        let original = rules.party.member(owner)?;
                         event_body = Some(Box::new((
                             native.source,
-                            rules.party.member(owner)?.profile.body.clone(),
+                            original.profile.body.clone(),
+                            original.combat.weapon_attachment,
                         )));
                     }
                     equipment.clear();
@@ -363,7 +365,13 @@ impl Assets {
                     for (key, cutin) in &form.cutins {
                         let handle = u16::try_from(rules.techniques.entries().resolve(key)?)?;
                         cutin.capture(snapshot)?;
-                        authored_cutins.insert(handle, cutin.portrait.clone());
+                        authored_cutins.insert(
+                            ArteScene::Form {
+                                arte: handle,
+                                owner: index.try_into()?,
+                            },
+                            cutin.portrait.clone(),
+                        );
                     }
                     battle_model::document::capture_party(
                         snapshot,
@@ -417,6 +425,7 @@ impl Assets {
                 position,
                 source,
                 equipment,
+                weapon_attachment: rules.party.member(owner)?.combat.weapon_attachment,
                 form_weapon,
                 costume_weapon,
                 form_unison,

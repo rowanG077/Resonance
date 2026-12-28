@@ -71,7 +71,9 @@ pub(super) fn release(
         .is_some()
     {
         ensure!(
-            inputs.arte_scenes.contains_key(&handle),
+            inputs
+                .arte_scenes
+                .contains_key(&resonance_battle::ArteScene::Skill(handle)),
             "skill artwork {catalogue} was not captured"
         );
     }

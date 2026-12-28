@@ -1234,7 +1234,7 @@ impl Volley {
                 battle.request_timed_hold(hold_ticks, None);
                 cues.push(Cue::Cutin {
                     action: id,
-                    catalogue,
+                    scene: crate::ArteScene::Spell(catalogue.0),
                     image: enemy_image.unwrap_or_default(),
                     duration,
                 });

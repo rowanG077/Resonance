@@ -4,6 +4,7 @@ mod named;
 use super::{Enemies, PrepareOptions, Prepared, placement::party_positions};
 use crate::battle::model;
 use anyhow::{Context, Result, ensure};
+use resonance_battle::ArteScene;
 use resonance_content::{
     action, arte,
     battle_audio::Selection,
@@ -31,7 +32,7 @@ pub(super) enum EquipmentKind {
 /// Verified CPU/art inputs can also enumerate required audio during cooking.
 /// A live encounter resolves available audio before binding simulation requests.
 pub struct Assets {
-    pub authored_cutins: BTreeMap<u16, resonance_content::font::UiTexture>,
+    pub authored_cutins: BTreeMap<ArteScene, resonance_content::font::UiTexture>,
     pub setup: Setup,
     pub(super) events: Option<crate::battle::event::Plan>,
     event_audio: Selection,
@@ -73,7 +74,7 @@ pub struct Assets {
     pub enemy_effects: BTreeMap<u8, Arc<SourceBank>>,
     pub(super) presentation_effects:
         BTreeMap<resonance_content::battle_enemy::document::EffectsKey, Arc<SourceBank>>,
-    pub arte_scenes: BTreeMap<u16, EncounterScene<Arc<SourceBank>>>,
+    pub arte_scenes: BTreeMap<ArteScene, EncounterScene<Arc<SourceBank>>>,
 }
 
 /// Choreography is immutable as the captured effect bank becomes a runtime resource.
@@ -116,13 +117,20 @@ impl EncounterScene<Option<Arc<SourceBank>>> {
 }
 
 pub(super) struct PartyInput {
+    pub(super) weapon_attachment: battle_profile::WeaponAttachment,
     pub(super) form_unison: Option<crate::battle::unison::FormTracks>,
     pub(super) form_weapon: Option<battle_model::Weapon>,
     pub(super) costume_weapon: Option<battle_model::Weapon>,
-    pub(super) event_body: Option<Box<(battle_model::Party, battle_profile::ProfileBody)>>,
+    pub(super) event_body: Option<
+        Box<(
+            battle_model::Party,
+            battle_profile::ProfileBody,
+            battle_profile::WeaponAttachment,
+        )>,
+    >,
     pub character: resonance_content::characters::Key,
     pub(super) actions: BTreeSet<resonance_content::action::Key>,
-    pub(super) scene_owners: BTreeSet<u16>,
+    pub(super) scene_owners: BTreeSet<ArteScene>,
     pub(super) weapon_models: BTreeSet<(Option<u16>, u8)>,
     pub position: [f32; 3],
     pub(super) source: battle_model::Party,
@@ -132,8 +140,8 @@ pub(super) struct PartyInput {
 }
 
 impl Assets {
-    /// The same resolved arte handle identifies a cue and its artwork.
-    pub fn cutins(&self) -> BTreeMap<u16, &resonance_content::battle_scene::Texture> {
+    /// An arte can provide different cut-ins for its spell, skill, and battle form.
+    pub fn cutins(&self) -> BTreeMap<ArteScene, &resonance_content::battle_scene::Texture> {
         self.arte_scenes
             .iter()
             .filter_map(|(&id, scene)| Some((id, scene.choreography.cutin.as_ref()?)))
@@ -168,7 +176,7 @@ impl Assets {
 #[derive(Default)]
 pub(super) struct SelectedArtes {
     pub actions: BTreeSet<action::Key>,
-    pub scenes: BTreeMap<u16, resonance_content::battle_scene::document::Key>,
+    pub scenes: BTreeMap<ArteScene, resonance_content::battle_scene::document::Key>,
     pub weapon_models: BTreeSet<(Option<u16>, u8)>,
 }
 
@@ -185,22 +193,22 @@ impl SelectedArtes {
         self.actions.insert(action.clone());
         let definition = library.catalogue::<action::Definition>()?.get(action)?;
         let index = u16::try_from(catalogue.entries().resolve(key)?)?;
-        let scene = match &definition.execution {
+        match &definition.execution {
             Execution::Technique { weapon_model, .. } => {
                 if let Some(slot) = weapon_model {
                     self.weapon_models
                         .insert((arte.skill.as_ref().map(|_| index), *slot));
                 }
-                arte.skill.as_ref()
+                if let Some(scene) = &arte.skill {
+                    self.scenes.insert(ArteScene::Skill(index), scene.clone());
+                }
             }
-            Execution::Cast { release } => match release.as_ref() {
-                Release::Scene { scene } => Some(scene),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(scene) = scene {
-            self.scenes.insert(index, scene.clone());
+            Execution::Cast { release } => {
+                if let Release::Scene { scene } = release.as_ref() {
+                    self.scenes.insert(ArteScene::Spell(index), scene.clone());
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -224,7 +232,7 @@ impl SelectedArtes {
                             .skill
                             .as_ref()
                             .with_context(|| format!("missing skill artwork for {skill}"))?;
-                        self.scenes.insert(index, scene.clone());
+                        self.scenes.insert(ArteScene::Skill(index), scene.clone());
                     }
                     EnemyEvent::ReleaseSpell { technique, .. } => {
                         self.select(library, catalogue, technique)?

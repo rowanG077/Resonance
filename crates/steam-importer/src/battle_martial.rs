@@ -3,6 +3,7 @@ use crate::{audio_effects, characters, package::Package, pe, source::Source, tec
 use anyhow::{Context, Result};
 use resonance_content::{
     action::Execution,
+    arte::elemental,
     battle_action::ActionHit,
     battle_martial::{Attack, HammerPattern, LandingKind},
     battle_normal::Event,
@@ -15,6 +16,10 @@ mod landing;
 // Each added Steam member has a single track. Some replace existing technique
 // rows, so their row numbers cannot identify behavior.
 const STEAM_ACTIONS: std::ops::RangeInclusive<u16> = 146..=152;
+
+// These callbacks use dedicated tracks whose hit rows already carry the element.
+const ICE_HAMMER_TRACK: u8 = 1;
+const RISING_PHOENIX_TRACK: u8 = 2;
 
 /// Temporary Steam selectors shared by the party and enemy converters.
 pub(crate) struct Catalogue {
@@ -82,22 +87,13 @@ pub(crate) fn execution(catalogue: &Catalogue, id: u16) -> Result<Execution> {
         alternates.insert(variant, attack.clone());
         Ok(())
     };
-    if let Some(HammerPattern::Single { ice, toss, .. }) =
+    if let Some(HammerPattern::Single { toss, .. }) =
         track.hammer.as_ref().map(|hammer| &hammer.pattern)
     {
-        alternate(*ice)?;
         alternate(*toss)?;
     }
-    if let Some(LandingKind::Dive {
-        airborne,
-        elemental,
-        ..
-    }) = track.landing.map(|landing| landing.kind)
-    {
+    if let Some(LandingKind::Dive { airborne, .. }) = track.landing.map(|landing| landing.kind) {
         alternate(airborne)?;
-        for variant in elemental {
-            alternate(variant)?;
-        }
     }
     let weapon_model = match id {
         // Ray Thrust, Ray Satellite and Grand Chariot launch projectiles
@@ -222,7 +218,11 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
             for alternate in variants.iter().filter(|v| v.base == id && v.allows(owner)) {
                 let binding = Binding {
                     member,
-                    variant: alternate.track.unwrap_or(variant),
+                    variant: match alternate.id {
+                        elemental::ICE_HAMMER => ICE_HAMMER_TRACK,
+                        elemental::RISING_PHOENIX => RISING_PHOENIX_TRACK,
+                        _ => alternate.track.unwrap_or(variant),
+                    },
                     elemental: member == MartialActionId::FierceDemonFang.raw(),
                 };
                 bindings

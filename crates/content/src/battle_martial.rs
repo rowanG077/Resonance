@@ -322,16 +322,12 @@ pub struct Landing {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum LandingKind {
     /// Finish all strikes before waiting for the ground.
     AfterStrikes,
-    /// Select the dive track at takeoff. Elemental tracks are ground, air.
-    Dive {
-        sound: u16,
-        airborne: u8,
-        elemental: [u8; 2],
-    },
+    /// Use the airborne track instead of the main track when already in the air.
+    Dive { sound: u16, airborne: u8 },
     /// The landing opens the chain window and can release a projectile.
     Chain {
         effect: u16,
@@ -407,11 +403,10 @@ pub struct HammerOdds {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HammerPattern {
     Single {
         toss_luck_divisor: u16,
-        ice: u8,
         toss: u8,
     },
     Volley {
@@ -462,6 +457,49 @@ mod tests {
     use super::gameplay_tick;
 
     #[test]
+    fn static_elemental_selectors_are_rejected() {
+        use serde_json::{from_value, json};
+        assert!(
+            from_value::<super::LandingKind>(json!({
+                "dive":{"sound":7,"airborne":1,"elemental":[2,3]}
+            }))
+            .is_err()
+        );
+        assert!(
+            from_value::<super::HammerPattern>(json!({
+                "kind":"single","toss_luck_divisor":8,"toss":2,"ice":1
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn dive_requires_only_its_airborne_track() -> anyhow::Result<()> {
+        use crate::{
+            action::{Definition, Execution},
+            resources::Resource,
+        };
+        let mut action: Definition = serde_json::from_value(serde_json::json!({"execution":{
+            "kind":"technique",
+            "track":{"duration":12, "recovery":3, "events":[],
+                "landing":{"pose":{"clip":"landing"}, "settle":3,
+                    "kind":{"dive":{"sound":7,"airborne":5}}}},
+            "alternates":{"5":{"duration":8,"recovery":3,"events":[]}}
+        }}))?;
+        action.validate()?;
+        let Execution::Technique { alternates, .. } = &mut action.execution else {
+            unreachable!()
+        };
+        alternates.clear();
+        let error = action.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("missing airborne dive alternate 5"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn audio_discovery_includes_contacts_and_alternate_action_branches() -> anyhow::Result<()> {
         use super::*;
         use crate::battle_voice::Sound;
@@ -474,7 +512,7 @@ mod tests {
                 [1,{"projectile":{"member":0,"hit":hit(2),"feedback":{"effect":0,"sound":3,"on_guard":false}}}]],
             "callback_hits":{"0":hit(4),"1":hit(5)},
             "hammer":{"member":7,"birth_effects":[15,16,17],"pattern":{"kind":"single","toss_luck_divisor":8,
-                "ice":1,"toss":2},
+                "toss":2},
                 "hits":[hit(6),hit(7),hit(8)],"impact_effect":0,"impact_sound":9},
             "steal":{"attempt_at":0,"bonus_at":1,"success_duration":10,
                 "success_voice":{"stream":18},"failure_voice":{"stream":19},
@@ -593,7 +631,7 @@ mod authored_tests {
                 serde_json::json!({
                     "member": 7, "birth_effects": [15, 16, 17],
                     "pattern": {"kind": "single", "toss_luck_divisor": 8,
-                        "ice": 1, "toss": 2},
+                        "toss": 2},
                     "hits": [hit.clone(), hit.clone(), hit.clone()],
                     "impact_effect": 0, "impact_sound": 60
                 }),

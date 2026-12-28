@@ -646,7 +646,7 @@ fn delayed_volley_preserves_shot_spacing() {
                     Cue::InitializedEffect(effect) if effect.appearance == trail && effect.origin == first.frame.position)));
             }
             if frame.cues.iter().any(|cue| {
-                matches!(cue, Cue::Cutin { action, catalogue: crate::TechniqueId(251), image, .. }
+                matches!(cue, Cue::Cutin { action, scene: crate::ArteScene::Spell(251), image, .. }
                     if *action == resident && *image == enemy_image.unwrap_or_default())
             }) {
                 portraits.push(elapsed);

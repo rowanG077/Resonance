@@ -158,7 +158,11 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
             files.diagnostics().clone(),
             &(|| false),
         )?;
-        assert!(inputs.arte_scenes.contains_key(&technique(75)?.0));
+        assert!(
+            inputs
+                .arte_scenes
+                .contains_key(&resonance_battle::ArteScene::Spell(technique(75)?.0))
+        );
         use resonance_battle::learning::{
             LearningAttempt, LearningCatalogue, LearningEntry, LearningMode,
         };

@@ -1,13 +1,13 @@
 //! A skill portrait uses the ordinary HUD surface and its owning action's lifetime.
 use super::*;
-use resonance_battle::{ActionId, Cue, TechniqueId};
+use resonance_battle::{ActionId, ArteScene, Cue};
 
 const PORTRAIT_TOP: f32 = 40.;
 const VIEWPORT_WIDTH: f32 = 640.;
 const FADE_TICKS: u16 = 16;
 const SLIDE_DISTANCE: f32 = 87.5;
 
-type Portrait = (TechniqueId, u8);
+type Portrait = (ArteScene, u8);
 
 #[derive(Default)]
 pub(super) struct State {
@@ -51,20 +51,14 @@ impl Artwork {
 
     pub(crate) fn load_cutins<'a>(
         &mut self,
-        cutins: impl IntoIterator<Item = (u16, &'a resonance_content::battle_scene::Texture)>,
+        cutins: impl IntoIterator<Item = (ArteScene, &'a resonance_content::battle_scene::Texture)>,
         materials: &mut Assets<Surface>,
         server: &AssetServer,
     ) -> Result<()> {
-        for (catalogue, cutin) in cutins {
+        for (scene, cutin) in cutins {
             ensure!(!cutin.images.is_empty(), "empty skill cut-in");
             for (image, texture) in cutin.images.iter().enumerate() {
-                self.add_cutin(
-                    (TechniqueId(catalogue), image.try_into()?),
-                    texture,
-                    materials,
-                    server,
-                    true,
-                );
+                self.add_cutin((scene, image.try_into()?), texture, materials, server, true);
             }
         }
         Ok(())
@@ -92,15 +86,16 @@ impl State {
         for cue in &frame.cues {
             if let Cue::Cutin {
                 action,
-                catalogue,
+                scene,
                 image,
                 duration,
             } = cue
             {
-                let portrait = (*catalogue, *image);
-                let layer = self.layers.get(&portrait).with_context(|| {
-                    format!("unprepared skill cut-in {catalogue} image {image}")
-                })?;
+                let portrait = (*scene, *image);
+                let layer = self
+                    .layers
+                    .get(&portrait)
+                    .with_context(|| format!("unprepared cut-in {scene:?} image {image}"))?;
                 let Some(&(_, actor, _)) = frame.actions.iter().find(|&&(id, _, _)| id == *action)
                 else {
                     continue;

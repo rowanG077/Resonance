@@ -3,6 +3,36 @@ use crate::prepare_party_fixture;
 use resonance_battle::{Activity, ControlInput, Cue, NormalAttack, Playback};
 
 #[test]
+fn companion_tactics_follow_a_custom_owner_profile() -> Result<()> {
+    let (files, mut profiles) = voice::snapshot(true)?;
+    let session = SessionData::load(&files)?;
+    let mut party = resonance_events::party::Party::new(&session, Default::default())?;
+    let member = &mut party.members[0];
+    let mut profile = profiles.members.remove(&member.character).unwrap();
+    member.character = resonance_content::characters::Key::new("characters/custom-fighter")?;
+    profile.companion_tactics = serde_json::from_value(serde_json::json!({
+        "normal_opening_min_hp_percent": 42,
+        "overlimit_summons_only": true,
+        "neutral_followup": "thrust"
+    }))?;
+    let expected = profile.companion_tactics;
+    profiles.members.insert(member.character.clone(), profile);
+    profiles.validate()?;
+    assert_eq!(
+        battle::companion::prepare(&profiles, member)?.tactics,
+        expected
+    );
+    let tactics = &mut profiles
+        .members
+        .get_mut(&member.character)
+        .unwrap()
+        .companion_tactics;
+    tactics.normal_opening_min_hp_percent = Some(101);
+    assert!(profiles.validate().is_err());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires current party and weapon publications; no devices"]
 fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
     let (files, session, menu) = super::installed_session()?;

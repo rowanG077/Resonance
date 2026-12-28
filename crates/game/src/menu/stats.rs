@@ -84,9 +84,8 @@ impl<'a> Projection<'a> {
         formation: &[resonance_content::characters::Key],
     ) -> anyhow::Result<crate::battle::party::Loadout> {
         let catalogue = session.catalogue::<resonance_content::characters::Entry>()?;
-        let role = catalogue.get(&member.character)?.native_role;
         let roles = crate::battle::party::native_formation(catalogue, formation)?;
-        let mut loadout = crate::battle::party::loadout(data, member, role)?;
+        let mut loadout = crate::battle::party::loadout(data, member, session)?;
         loadout.attributes.stats = loadout.battle_stats(
             &roles,
             self.kills.is_some(),

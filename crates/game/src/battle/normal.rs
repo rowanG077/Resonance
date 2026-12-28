@@ -1,8 +1,12 @@
 //! Bind authored normal attacks to the actor's model and encounter resources.
 use super::{ActionDefinition, voice::Sound};
 use anyhow::{Context, Result};
-use resonance_battle::{AttackEvent, NormalAttack, WeaponSlot, WeaponTrailDuration};
-use resonance_content::battle_normal::{Attack, Event, WeaponFlight};
+use resonance_battle::{AttackEvent, NormalAttack, VoicePriority, WeaponSlot, WeaponTrailDuration};
+use resonance_content::{
+    battle_action::MeleeContact,
+    battle_normal::{Attack, Event, WeaponFlight},
+    battle_voice::Choice,
+};
 use std::sync::Arc;
 
 /// Prepared actor inputs shared by encounter and focused action preparation.
@@ -76,15 +80,9 @@ pub fn prepare(
                     events.push((*at, trail));
                 }
                 let hit = prepare_hit(actor, &contact.hit, resources, sound)?;
-                let volume = super::hit::volume(contact, |attachments| {
-                    actor
-                        .model
-                        .context("missing normal melee model")?
-                        .contact_anchors(attachments)
-                })?;
-                super::hit::contact(contact.duration, volume, hit)
+                contact_event(contact, actor.model, hit)?
             }
-            Event::Projectile { .. } => {
+            Event::Projectile { .. } | Event::EmitProjectile { .. } => {
                 anyhow::bail!("normal projectile recipe is not prepared")
             }
             Event::Throw {
@@ -101,27 +99,6 @@ pub fn prepare(
                 sound: sound(Sound::Cue(*cue))?,
                 priority: *priority,
             },
-            Event::Voice(Some(voice)) if actor.voices_enabled => {
-                let Some(line) = sound(*voice)? else {
-                    continue;
-                };
-                AttackEvent::Voice {
-                    sound: line,
-                    priority: resonance_battle::VoicePriority::Action,
-                }
-            }
-            Event::WeightedVoice(choice) if actor.voices_enabled => {
-                let mut choice = *choice;
-                choice.validate()?;
-                for take in &mut choice.sounds {
-                    *take = take.map(&mut *sound).transpose()?.flatten();
-                }
-                AttackEvent::WeightedVoice {
-                    choice,
-                    priority: resonance_battle::VoicePriority::Action,
-                }
-            }
-            Event::Voice(_) | Event::WeightedVoice(_) => continue,
             Event::Effect(member) => {
                 let appearance = resources.effect_member(actor.common, *member)?;
                 AttackEvent::Effect {
@@ -135,7 +112,13 @@ pub fn prepare(
                     }),
                 }
             }
-            other => crate::battle::normal::movement_event(other)?,
+            other => {
+                let voice = actor.voices_enabled.then_some(|line: &Sound| sound(*line));
+                let Some(event) = voice_or_movement(other, voice)? else {
+                    continue;
+                };
+                event
+            }
         };
         events.push((*at, event));
     }
@@ -143,17 +126,14 @@ pub fn prepare(
     Ok(ActionDefinition {
         normal: Some(normal),
         execution: super::ActionExecution::Attack(resonance_battle::PreparedAttack {
-            contact_recovery: None,
-            opening: None,
             events,
             chain_at: attack.chain_at,
-            chain_retry_at: None,
             combo_input_until: attack.combo_input_until,
             recovery_pose: attack
                 .recovery_pose
                 .and_then(|pose| super::model::action_pose(actor.model, pose)),
-            end_at: attack.duration,
             recovery: attack.recovery,
+            ..resonance_battle::PreparedAttack::new(attack.duration)
         }),
         tp_cost: 0,
     })
@@ -175,11 +155,22 @@ fn prepare_hit(
     Ok(hit)
 }
 
+pub(super) fn contact_event<H>(
+    contact: &MeleeContact<H>,
+    model: Option<&resonance_battle::ModelDefinition>,
+    hit: resonance_battle::HitRule,
+) -> Result<AttackEvent> {
+    let volume = super::hit::volume(contact, |attachments| {
+        model
+            .context("attached contact requires its owner model")?
+            .contact_anchors(attachments)
+    })?;
+    Ok(super::hit::contact(contact.duration, volume, hit))
+}
+
 /// Activate the first carried slot's ribbon for four updates per authored
 /// contact tick (the cooked duration includes its last tick).
-pub(super) fn contact_trail(
-    contact: &resonance_content::battle_action::MeleeContact,
-) -> Result<Option<AttackEvent>> {
+pub(super) fn contact_trail(contact: &MeleeContact) -> Result<Option<AttackEvent>> {
     let resonance_content::battle_action::ContactAttachments::Groups(groups) = &contact.attachments
     else {
         return Ok(None);
@@ -214,6 +205,68 @@ pub(super) fn flight(
         hit,
         radius,
     }
+}
+
+/// Bind each take now, leaving the choice and its timing to the battle.
+pub(super) fn voice_or_movement<H, E, S, V, P, F>(
+    event: &Event<H, E, S, V, P, F>,
+    voice: Option<impl FnMut(&V) -> Result<Option<Sound>>>,
+) -> Result<Option<AttackEvent>> {
+    Ok(Some(match (event, voice) {
+        (Event::Voice(Some(line)), Some(mut resolve)) => {
+            let Some(sound) = resolve(line)? else {
+                return Ok(None);
+            };
+            AttackEvent::Voice {
+                sound,
+                priority: VoicePriority::Action,
+            }
+        }
+        (Event::WeightedVoice(choice), Some(mut resolve)) => {
+            choice.validate()?;
+            let mut sounds = [None; 2];
+            for (take, line) in sounds.iter_mut().zip(&choice.sounds) {
+                *take = line.as_ref().map(&mut resolve).transpose()?.flatten();
+            }
+            AttackEvent::WeightedVoice {
+                choice: Choice {
+                    sounds,
+                    first_chance: choice.first_chance,
+                },
+                priority: VoicePriority::Action,
+            }
+        }
+        (
+            Event::VoiceChoice {
+                options,
+                elemental_change,
+                short_if_delayed,
+            },
+            Some(mut resolve),
+        ) => {
+            anyhow::ensure!(!options.is_empty(), "attack voice has no options");
+            let options = options
+                .iter()
+                .filter_map(|line| resolve(line).transpose())
+                .collect::<Result<Vec<_>>>()?;
+            if options.is_empty() {
+                return Ok(None);
+            }
+            AttackEvent::VoiceChoice {
+                options: options.into(),
+                elemental_change: *elemental_change,
+                short_if_delayed: short_if_delayed
+                    .as_ref()
+                    .map(resolve)
+                    .transpose()?
+                    .flatten(),
+            }
+        }
+        (Event::Voice(_) | Event::WeightedVoice(_) | Event::VoiceChoice { .. }, _) => {
+            return Ok(None);
+        }
+        (other, _) => movement_event(other)?,
+    }))
 }
 
 /// Movement and visibility commands have the same meaning for normal attacks,
@@ -308,6 +361,52 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
 mod tests {
     use super::*;
     use crate::battle::{ActionExecution, ActionResources, EffectResource, recoil};
+
+    #[test]
+    fn voice_choices_keep_repeated_takes_and_the_delayed_line() -> Result<()> {
+        let event: Event = Event::VoiceChoice {
+            options: vec![Sound::Cue(1), Sound::Cue(2), Sound::Cue(1)],
+            elemental_change: Some(false),
+            short_if_delayed: Some(Sound::Cue(3)),
+        };
+        let resolve = |line: &Sound| {
+            let Sound::Cue(id) = line else { panic!() };
+            Ok(Some(Sound::Named(u32::from(*id))))
+        };
+        let Some(AttackEvent::VoiceChoice {
+            options,
+            elemental_change,
+            short_if_delayed,
+        }) = voice_or_movement(&event, Some(resolve))?
+        else {
+            panic!("expected a prepared voice choice")
+        };
+        assert_eq!(
+            &*options,
+            &[Sound::Named(1), Sound::Named(2), Sound::Named(1)]
+        );
+        assert_eq!(elemental_change, Some(false));
+        assert_eq!(short_if_delayed, Some(Sound::Named(3)));
+        assert!(voice_or_movement(&event, Some(|_: &Sound| Ok(None)))?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_suppressed_weighted_voice_still_schedules_the_draw() -> Result<()> {
+        let event: Event = Event::WeightedVoice(Choice {
+            sounds: [None, Some(Sound::Cue(1))],
+            first_chance: 30,
+        });
+        let muted = |_: &Sound| Ok(None);
+        let Some(AttackEvent::WeightedVoice { choice, .. }) =
+            voice_or_movement(&event, Some(muted))?
+        else {
+            panic!("expected a weighted voice event")
+        };
+        assert_eq!(choice.sounds, [None; 2]);
+        assert_eq!(choice.first_chance, 30);
+        Ok(())
+    }
 
     #[test]
     fn normal_track_binds_centered_contacts_and_feedback_without_a_character_role() -> Result<()> {

@@ -433,7 +433,7 @@ fn tech_page_uses_live_cost_and_rejects_unaffordable_confirmation() -> Result<()
     const FAIRY_RING: u16 = 407;
     equipped.equipment[3] = Some(native_key(&f.candidate.session, u32::from(FAIRY_RING))?);
     let (mut attributes, conditions) =
-        crate::battle::party::loadout(&f.candidate.menus, &equipped, Character::Genis)?
+        crate::battle::party::loadout(&f.candidate.menus, &equipped, &f.candidate.session)?
             .equipment_attributes(&equipped, &original_conditions, false)?;
     attributes.max_tp = 3;
     f.battle

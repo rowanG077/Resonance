@@ -4715,7 +4715,6 @@ dependencies = [
  "resonance-content",
  "serde",
  "serde_json",
- "symphonia-constants",
 ]
 
 [[package]]

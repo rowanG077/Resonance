@@ -278,14 +278,7 @@ fn prepare_party_fixture(
             let character = party
                 .member_index(&party.formation[slot])
                 .map_err(anyhow::Error::msg)?;
-            let loadout = battle::party::loadout(
-                menus,
-                &party.members[character],
-                files
-                    .catalogue::<resonance_content::characters::Entry>()?
-                    .get(&party.formation[slot])?
-                    .native_role,
-            )?;
+            let loadout = battle::party::loadout(menus, &party.members[character], &session)?;
             let member = inputs.prepare_party_member(
                 menus,
                 slot,

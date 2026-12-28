@@ -404,12 +404,8 @@ pub(crate) fn native_fixture(
             let member = field
                 .member(character)
                 .context("fixture member is missing")?;
-            let role = session
-                .catalogue::<CharacterEntry>()?
-                .get(character)?
-                .native_role;
             party::actor(
-                &party::loadout(&menus, member, role)?,
+                &party::loadout(&menus, member, &session)?,
                 member,
                 Control::Manual,
                 [0.; 3],

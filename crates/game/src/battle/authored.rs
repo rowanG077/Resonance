@@ -259,12 +259,7 @@ impl Context<'_> {
             let event = match event {
                 Event::Pose(pose) => engine::AttackEvent::Pose(self.pose(*pose)?),
                 Event::Contact(contact) => {
-                    let volume = super::hit::volume(contact, |attachments| {
-                        self.model
-                            .context("attached contact requires its owner model")?
-                            .contact_anchors(attachments)
-                    })?;
-                    super::hit::contact(contact.duration, volume, self.hit(&contact.hit)?)
+                    super::normal::contact_event(contact, self.model, self.hit(&contact.hit)?)?
                 }
                 Event::Projectile {
                     member,
@@ -294,37 +289,6 @@ impl Context<'_> {
                     sound: Some((self.sound)(cue, sound::Role::Effect)?),
                     priority: *priority,
                 },
-                Event::Voice(Some(key)) if self.voices => engine::AttackEvent::Voice {
-                    sound: (self.sound)(key, sound::Role::ActionVoice)?,
-                    priority: engine::VoicePriority::Action,
-                },
-                Event::WeightedVoice(choice) if self.voices => {
-                    choice.validate()?;
-                    engine::AttackEvent::WeightedVoice {
-                        choice: choice
-                            .clone()
-                            .try_map(|key| (self.sound)(&key, sound::Role::ActionVoice))?,
-                        priority: engine::VoicePriority::Action,
-                    }
-                }
-                Event::VoiceChoice {
-                    options,
-                    elemental_change,
-                    short_if_delayed,
-                } if self.voices => {
-                    anyhow::ensure!(!options.is_empty(), "attack voice has no options");
-                    let mut voice = |key: &sound::Key| (self.sound)(key, sound::Role::ActionVoice);
-                    engine::AttackEvent::VoiceChoice {
-                        options: options
-                            .iter()
-                            .map(&mut voice)
-                            .collect::<Result<Vec<_>>>()?
-                            .into(),
-                        elemental_change: *elemental_change,
-                        short_if_delayed: short_if_delayed.as_ref().map(voice).transpose()?,
-                    }
-                }
-                Event::Voice(_) | Event::VoiceChoice { .. } | Event::WeightedVoice(_) => continue,
                 Event::Throw {
                     slot,
                     flight,
@@ -336,7 +300,15 @@ impl Context<'_> {
                     *radius,
                     self.hit(hit)?,
                 ))),
-                other => super::normal::movement_event(other)?,
+                other => {
+                    let voice = self.voices.then_some(|key: &sound::Key| {
+                        (self.sound)(key, sound::Role::ActionVoice).map(Some)
+                    });
+                    let Some(event) = super::normal::voice_or_movement(other, voice)? else {
+                        continue;
+                    };
+                    event
+                }
             };
             events.push((*at, event));
         }
@@ -416,7 +388,7 @@ impl Context<'_> {
             ..engine::PreparedSpell::new(origin, spell.duration)
         }))
     }
-    fn casting(&mut self, spell: &source::Spell) -> Result<engine::CastingDefinition> {
+    pub(super) fn casting(&mut self, spell: &source::Spell) -> Result<engine::CastingDefinition> {
         let release = self.release(spell)?;
         let release_pose = engine::CastReleasePose::Authored(
             spell

@@ -150,6 +150,29 @@ pub(super) fn prepare(
     {
         action.hammer = Some(hammer(id, source, tracks)?);
     }
+    if id == Some(PowHammer) && variant == usize::from(super::ICE_HAMMER_TRACK) {
+        // Ice Hammer is a fixed launch. Its own track supplies the elapsed age,
+        // while the same callback as Pow Hammer supplies the hit and effects.
+        let hammer = hammer(PowHammer, source, tracks)?;
+        let row = source.projectile(usize::from(hammer.member))?;
+        let mut definition =
+            resonance_importer::battle_projectiles::scene_record(row, source.reset_scale)?;
+        definition.bindings.birth_effect.member = hammer.birth_effects[variant];
+        let launch = action.launches.pop().context("missing Ice Hammer launch")?;
+        action.events.push((
+            launch.at,
+            Event::EmitProjectile {
+                definition: Box::new(definition),
+                hit: hammer.hits[variant],
+                feedback: Some(ProjectileFeedback {
+                    effect: hammer.impact_effect,
+                    sound: hammer.impact_sound,
+                    on_guard: true,
+                }),
+            },
+        ));
+        action.events.sort_by_key(|(at, _)| *at);
+    }
     if let Some(id @ (ItemThief | ItemRover)) = id {
         action.steal = Some(steal(id, source, tracks, &action)?);
     }
@@ -1044,11 +1067,9 @@ fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<
     };
     let pattern = match id {
         PowHammer => {
-            // The high nibble selects the track. Ice uses variant one,
-            // and a successful luck check selects Toss directly.
+            // The high nibble selects the track for a successful luck check.
             HammerPattern::Single {
                 toss_luck_divisor: divisor(0x408417)?,
-                ice: 1,
                 toss: image.byte(0x40842a)? >> 4,
             }
         }

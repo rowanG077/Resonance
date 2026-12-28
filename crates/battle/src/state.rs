@@ -419,6 +419,23 @@ pub enum ElementalVoice {
     WeaknessExploited,
 }
 
+/// A spell release and a physical finisher can refer to the same arte
+/// without sharing their choreography or portrait. A form can override its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ArteScene {
+    Skill(u16),
+    Spell(u16),
+    Form { arte: u16, owner: u16 },
+}
+
+impl ArteScene {
+    pub fn arte(self) -> u16 {
+        match self {
+            Self::Skill(id) | Self::Spell(id) | Self::Form { arte: id, .. } => id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cue {
     TechnicalSmash {
@@ -473,7 +490,7 @@ pub enum Cue {
     },
     Cutin {
         action: ActionId,
-        catalogue: crate::TechniqueId,
+        scene: ArteScene,
         image: u8,
         duration: u16,
     },

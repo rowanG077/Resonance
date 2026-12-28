@@ -1,7 +1,6 @@
 //! Autonomous selection. This module cannot mutate a Battle: its only mutable
 //! input is the explicitly supplied gameplay random stream.
-use super::{NORMAL_OPENING_MIN_HP_PERCENT, PositionStrategy, ResolvedPolicy};
-use crate::Character::{Colette, Kratos, Lloyd, Sheena, Zelos};
+use super::{PositionStrategy, ResolvedPolicy};
 use crate::NormalAttack::{Finisher, Low, Neutral, Rising, Thrust};
 use crate::action_selection::BufferedAction;
 use crate::conditions::{Buff, Cure};
@@ -50,6 +49,11 @@ impl Selection<'_, '_> {
             .map(|(index, actor)| (ActorId(index as u8), actor))
     }
 
+    fn summons_only(&self) -> bool {
+        self.policy.tactics.overlimit_summons_only
+            && self.battle.actors[self.owner.index()].overlimit.is_active()
+    }
+
     pub(super) fn techniques(&self) -> impl Iterator<Item = &PreparedTechnique> {
         self.battle.prepared.actor_setup[self.owner.index()]
             .techniques
@@ -59,9 +63,7 @@ impl Selection<'_, '_> {
                 self.battle.prepared.special_guard(self.owner) != Some(row.action)
                     && self.battle.technique_ready(self.owner, row.action)
                     && self.battle.technique_enabled(self.owner, row.action)
-                    && (self.policy.character != Some(Sheena)
-                        || !self.battle.actors[self.owner.index()].overlimit.is_active()
-                        || row.capabilities.summon)
+                    && (!self.summons_only() || row.capabilities.summon)
             })
     }
 
@@ -189,15 +191,18 @@ impl Selection<'_, '_> {
                 break choice;
             }
         };
-        if self.policy.character == Some(Colette) && selected != Rising && neutral {
-            selected = Finisher;
+        if neutral && selected != Rising {
+            selected = self.policy.tactics.neutral_followup.unwrap_or(selected);
         }
         let next = if continuation.directions & (1 << selected as u8) != 0 {
             selected
         } else {
             let fallback = continuation.fallback?;
-            if self.policy.character == Some(Lloyd) && neutral && fallback == Finisher {
-                Low
+            if neutral && fallback == Finisher {
+                self.policy
+                    .tactics
+                    .neutral_finisher_fallback
+                    .unwrap_or(fallback)
             } else {
                 fallback
             }
@@ -414,9 +419,8 @@ impl Selection<'_, '_> {
         let choice = sample(&choices, self.random)?;
         // Moderation, healing and support policies reduce offensive use below
         // their reserve instead of refusing every affordable technique.
-        let sheena_overlimit = self.policy.character == Some(Sheena)
-            && battle.actors[owner.index()].overlimit.is_active();
-        if reserve_reached && !sheena_overlimit && self.random.next_u16() % 100 >= 25 {
+        let summons_only = self.summons_only();
+        if reserve_reached && !summons_only && self.random.next_u16() % 100 >= 25 {
             return None;
         }
         let capabilities = choice.capabilities;
@@ -425,8 +429,8 @@ impl Selection<'_, '_> {
         let allowed = !capabilities.uses_weapon_reach
             || capabilities.spell
             || strategy.position == PositionStrategy::SkillsAndMagic
-            || matches!(strategy.character, Some(Kratos | Zelos))
-            || sheena_overlimit;
+            || strategy.tactics.allow_melee_openers
+            || summons_only;
         allowed.then(|| self.request(choice.action, target))
     }
 
@@ -469,12 +473,12 @@ impl Selection<'_, '_> {
         if !unrestricted && !strategy.reduced_offense && low_tp {
             return false;
         }
-        let overlimit = strategy.character == Some(Sheena) && actor.overlimit.is_active();
-        if unrestricted || overlimit {
+        if unrestricted || self.summons_only() {
             return true;
         }
-        let throwing =
-            strategy.character == Some(Colette) && matches!(normal, Some(Attack(Thrust | Low)));
+        let throwing = strategy.tactics.throws.is_some_and(|throws| {
+            matches!(normal, Some(Attack(role)) if role == throws.ground || role == throws.flying)
+        });
         // Preserve the two throw visits around the ordinary gate: each draw
         // happens only if all earlier paths have rejected the continuation.
         if throwing && (!low_tp || self.random.next_u16() % 100 < 50) {
@@ -546,27 +550,25 @@ impl Selection<'_, '_> {
             .unwrap();
         let roll = usize::from(self.random.next_u16()) % 4;
         let selection = [Neutral, Rising, Thrust, Low][roll];
-        let selection = if self.policy.character == Some(Colette) {
-            colette_normal(
-                &battle.actors[self.owner.index()],
-                &battle.actors[target.index()],
-                self.policy,
-                selection,
-                || battle.body_gap(self.owner, target),
-            )
-        } else {
-            selection
-        };
+        let selection = select_normal(
+            &battle.actors[self.owner.index()],
+            &battle.actors[target.index()],
+            self.policy,
+            selection,
+            || battle.body_gap(self.owner, target),
+        );
         self.request(definition.normals[selection as usize].action, target)
     }
 
     pub(super) fn prefers_normal_opening(&self) -> bool {
         let owner = self.owner;
         let strategy = self.policy;
-        matches!(self.policy.character, Some(Kratos | Zelos))
-            && !strategy.position.is_ranged()
+        !strategy.position.is_ranged()
             && strategy.position != PositionStrategy::SkillsAndMagic
-            && self.battle.actors[owner.index()].hp_percent() >= NORMAL_OPENING_MIN_HP_PERCENT
+            && strategy
+                .tactics
+                .normal_opening_min_hp_percent
+                .is_some_and(|hp| self.battle.actors[owner.index()].hp_percent() >= i16::from(hp))
     }
 }
 
@@ -600,8 +602,8 @@ fn condition_benefit_needed(
         }
 }
 
-/// Approach ticks inspect height first; geometry is evaluated only by Colette's
-/// close-range rule after a grounded Rising normal needs reselection.
+/// Approach ticks inspect height first. Only the close-range throw rule needs
+/// geometry after a grounded Rising normal needs reselection.
 pub(super) fn approach(
     owner: &Actor,
     target: &Actor,
@@ -623,37 +625,35 @@ pub(super) fn approach(
             break next;
         }
     };
-    Some(if policy.character == Some(Colette) {
-        colette_normal(owner, target, policy, next, body_gap)
-    } else {
-        next
-    })
+    Some(select_normal(owner, target, policy, next, body_gap))
 }
 
-fn colette_normal(
+fn select_normal(
     owner: &Actor,
     target: &Actor,
     policy: ResolvedPolicy,
     requested: NormalAttack,
     body_gap: impl FnOnce() -> f32,
 ) -> NormalAttack {
-    use NormalAttack::*;
+    let Some(throws) = policy.tactics.throws else {
+        return requested;
+    };
     let selected = match policy.position {
         PositionStrategy::Frontlines => Neutral,
         PositionStrategy::DontPursue
         | PositionStrategy::LongRangeSkills
         | PositionStrategy::LongRangeMagic => {
             if target.movement.flying {
-                Low
+                throws.flying
             } else {
-                Thrust
+                throws.ground
             }
         }
         _ => requested,
     };
     if target.position[1] < policy.normal_selection.airborne_target_height
-        && owner.hp_percent() >= 75
-        && body_gap() < policy.normal_selection.colette_melee_gap
+        && owner.hp_percent() >= i16::from(throws.melee_min_hp_percent)
+        && body_gap() < throws.melee_gap
     {
         Neutral
     } else {

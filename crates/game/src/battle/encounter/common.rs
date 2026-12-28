@@ -966,7 +966,7 @@ mod tests {
                 serde_json::to_value(&cached.stage)?
             );
             for (&id, bank) in &cached.arte_scenes {
-                let (key, _) = cached.catalogue.entries().entry(usize::from(id))?;
+                let (key, _) = cached.catalogue.entries().entry(usize::from(id.arte()))?;
                 let mut selected = assets::SelectedArtes::default();
                 selected.select(&library, &cached.catalogue, key)?;
                 if let Some(warmed) = common.scenes.get(&selected.scenes[&id])

@@ -1,12 +1,11 @@
 //! Prepared attacks run resolved events on the actor's gameplay clock.
-#[cfg(test)]
-use crate::ResourceId;
-use crate::TechniqueId;
 use crate::WeaponSlot;
 use crate::{
     ActionExecution, ActionId, Battle, Cue, MeleeDefinition, MotionBinding, Sound, VoicePriority,
     WeaponFlightDefinition,
 };
+#[cfg(test)]
+use crate::{ResourceId, TechniqueId};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
@@ -110,7 +109,7 @@ pub enum AttackEvent {
         focus_offset: Option<[f32; 3]>,
     },
     Cutin {
-        catalogue: TechniqueId,
+        scene: crate::ArteScene,
         image: u8,
         duration: u16,
         hold_ticks: u16,
@@ -1236,7 +1235,7 @@ pub(crate) fn step(
                 }
             }
             AttackEvent::Cutin {
-                catalogue,
+                scene,
                 image,
                 duration,
                 hold_ticks,
@@ -1244,7 +1243,7 @@ pub(crate) fn step(
                 battle.request_timed_hold(*hold_ticks, None);
                 cues.push(Cue::Cutin {
                     action: id,
-                    catalogue: *catalogue,
+                    scene: *scene,
                     image: *image,
                     duration: *duration,
                 });

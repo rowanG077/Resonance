@@ -35,14 +35,12 @@ mod steal;
 mod test_support;
 pub(crate) use projectile::projectile_with_local;
 
-/// The selected arte supplies the skill bank, even when it shares its attack
-/// track with a non-elemental version.
+/// The selected arte supplies the skill bank. The action owns all its tracks.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Technique<'a> {
     pub(super) alternates:
         &'a std::collections::BTreeMap<u8, resonance_content::battle_martial::Attack>,
     pub(super) catalogue: u16,
-    pub(super) elemental: bool,
 }
 
 impl Technique<'_> {

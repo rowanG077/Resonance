@@ -1,4 +1,4 @@
-//! Pow, Ice and Toss Hammer each use their own motion and launch track.
+//! Choose Toss Hammer or roll a separate projectile for each repeated hammer.
 use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
@@ -67,11 +67,9 @@ impl Technique<'_> {
                 )
             }
             HammerPattern::Single {
-                ice,
                 toss,
                 toss_luck_divisor,
             } => {
-                let alternate = self.alternate(if self.elemental { *ice } else { *toss })?;
                 let mut prepare = |timeline: Attack, index: usize| -> Result<PreparedAttack> {
                     let release = timeline
                         .launches
@@ -94,11 +92,8 @@ impl Technique<'_> {
                     definition.events.sort_by_key(|(at, _)| *at);
                     Ok(definition)
                 };
-                if self.elemental {
-                    return prepare(alternate, 1);
-                }
                 let plain = prepare(source, 0)?;
-                let mut toss = prepare(alternate, 2)?;
+                let mut toss = prepare(self.alternate(*toss)?, 2)?;
                 toss.events
                     .retain(|(_, event)| !matches!(event, AttackEvent::Notice { .. }));
                 let mut definition = plain.clone();

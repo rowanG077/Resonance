@@ -115,7 +115,8 @@ using full resource keys.
 | Setting | What to provide |
 | --- | --- |
 | `model`, `profile` | A battle party model and a matching [combat profile](characters.md#adjust-a-battle-profile). Optional `weapon` selects the displayed equipment model. |
-| `normal_combo_limit` | A positive number of normal attacks. |
+| `normal_combo_limit` | A positive number of normal attacks. This overrides the profile’s baseline. |
+| `cutins` | Optional portraits by arte key. Each form keeps its own portrait and timing even when two forms share an attack. |
 | `artes`, `guard`, `shortcuts` | List each arte once. Include the guard and each starting shortcut as base artes. Provide four shortcut slots with `null` for empty slots. |
 | `ex_skills` | Set a display `name`, a `board` and four `initial` skill keys, one from each gem level in ascending order. |
 | `unison_artes` | List eligible [Unison](artes.md#put-ghost-wolf-in-unison) choices in menu order. The first is the default and must be a base arte. Use `unison` for this form's events by scene and `battle/unison.patch.sym` for new combinations. |

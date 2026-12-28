@@ -237,57 +237,10 @@ impl super::encounter::resources::Resources<'_> {
                     }
                     self.enemy_track(input, index, track, weapon_groups, bindings)?
                 }
-                Execution::Cast { release } => {
-                    let arte = execution
-                        .spell()
-                        .context("cast actions require a spell arte key")?;
-                    self.enemy_cast(input, arte, release, cost, bindings)?
+                Execution::Cast { .. } | Execution::Spell(_) => {
+                    self.enemy_cast(input, key, &selected.execution, cost, bindings)?
                 }
-                _ => {
-                    let mut action = self.authored(key, selected, model, cost)?;
-                    let mut feedback = None;
-                    if let resonance_battle::ActionExecution::Casting(cast) = &mut action.execution
-                    {
-                        let cast = std::sync::Arc::make_mut(cast);
-                        cast.armor = metadata.cast_armor;
-                        if let Some(arte) = execution.spell() {
-                            let rule = self.catalogue.definition(arte)?;
-                            cast.threat = Some(resonance_battle::CastingThreat {
-                                offensive: rule.capabilities.offensive,
-                                element: rule.element,
-                            });
-                            feedback = Some(self.casting_feedback(
-                                super::model::ModelSource::Enemy(enemy),
-                                arte,
-                                cast,
-                            )?);
-                        } else if !metadata.target_allies {
-                            cast.threat = projectile_threat(&cast.release);
-                        }
-                        if let Some(ticks) = metadata.cast_ticks {
-                            cast.duration_override = Some(u32::from(ticks));
-                            cast.profile_ticks = i16::try_from(ticks)?;
-                        }
-                        if let Some(key) = &metadata.voices.release {
-                            let sound = self
-                                .voices
-                                .sound(key, resonance_content::sound::Role::ActionVoice)?;
-                            let sound = (self.sound)(sound)?
-                                .context("required enemy release voice was suppressed")?;
-                            cast.release_voice = source.profile.voices.is_some().then_some(sound);
-                        }
-                        if cast.release_voice.is_some()
-                            && let Some(data) = &mut feedback
-                        {
-                            data.release_voice = None;
-                        }
-                    }
-                    let action = bindings.insert(action);
-                    if let Some(data) = feedback {
-                        self.feedback.casting.insert(action, data);
-                    }
-                    action
-                }
+                _ => bindings.insert(self.authored(key, selected, model, cost)?),
             };
             // Selection checks the enemy row and the shared arte independently.
             // The action's TP cost still determines payment at execution.
@@ -337,39 +290,19 @@ impl super::encounter::resources::Resources<'_> {
             source,
             metadata,
         }: EnemyAction<'_>,
-        catalogue: &resonance_content::arte::document::Key,
-        release: &resonance_content::action::Release,
+        key: &resonance_content::action::Key,
+        execution: &resonance_content::action::Execution,
         tp_cost: u16,
         bindings: &mut resonance_battle::ActionDefinitions,
     ) -> Result<resonance_battle::ActionKey> {
         use std::sync::Arc;
-        let body_motion = !source.profile.traits.body_motion_disabled;
-        let (mut cast, mut feedback) = self.casting(
-            super::model::ModelSource::Enemy(enemy),
-            catalogue,
-            release,
-            metadata.cast_ticks.map(u32::from),
-        )?;
-        Arc::make_mut(&mut cast).armor = metadata.cast_armor;
-        if cast.release.transition_ticks > 0 && cast.release.summon.is_none() {
-            if body_motion {
-                Arc::make_mut(&mut cast).release_pose =
-                    super::encounter::resources::stored_cast_pose(
-                        model.context("stored spell requires its caster model")?,
-                        source.profile.casting,
-                        &source.null_motions,
-                        cast.release.transition_ticks,
-                    )?;
-            }
-        } else {
-            Arc::make_mut(&mut cast).release_pose =
-                super::encounter::resources::anticipated_cast_pose(
-                    model,
-                    source.profile.casting,
-                    body_motion,
-                )?;
+        let mut cast = self.casting(key, execution, model, &source.null_motions)?;
+        cast.armor = metadata.cast_armor;
+        if let Some(ticks) = metadata.cast_ticks {
+            cast.duration_override = Some(u32::from(ticks));
         }
-        feedback.release_voice = metadata
+        let profile_cast = matches!(execution, resonance_content::action::Execution::Cast { .. });
+        let voice = metadata
             .voices
             .release
             .as_ref()
@@ -378,14 +311,37 @@ impl super::encounter::resources::Resources<'_> {
                     .sound(key, resonance_content::sound::Role::ActionVoice)
                     .and_then(&mut self.sound)
             })
-            .transpose()?
-            .flatten();
+            .transpose()?;
+        if !profile_cast {
+            if let Some(ticks) = metadata.cast_ticks {
+                cast.profile_ticks = i16::try_from(ticks)?;
+            }
+            if let Some(sound) = voice {
+                let sound = sound.context("required enemy release voice was suppressed")?;
+                cast.release_voice = source.profile.voices.is_some().then_some(sound);
+            }
+        }
+        let feedback = if let Some(arte) = self.current_arte.clone() {
+            let mut feedback =
+                self.casting_feedback(super::model::ModelSource::Enemy(enemy), &arte, &mut cast)?;
+            if profile_cast {
+                feedback.release_voice = voice.flatten();
+            }
+            Some(feedback)
+        } else {
+            if !metadata.target_allies {
+                cast.threat = projectile_threat(&cast.release);
+            }
+            None
+        };
         let key = bindings.insert(ActionDefinition {
             normal: None,
             tp_cost,
-            execution: super::ActionExecution::Casting(cast),
+            execution: super::ActionExecution::Casting(Arc::new(cast)),
         });
-        self.feedback.casting.insert(key, feedback);
+        if let Some(feedback) = feedback {
+            self.feedback.casting.insert(key, feedback);
+        }
         Ok(key)
     }
     fn enemy_track(
@@ -437,7 +393,9 @@ impl super::encounter::resources::Resources<'_> {
                     .context("enemy physical action has no stored skill binding")?;
                 callback_bank = Some(
                     self.arte_scenes
-                        .get(&self.arte_handle(skill)?)
+                        .get(&resonance_battle::ArteScene::Skill(
+                            self.arte_handle(skill)?,
+                        ))
                         .context("enemy action has no stored skill artwork")?
                         .bank
                         .clone(),
@@ -560,7 +518,9 @@ impl super::encounter::resources::Resources<'_> {
                     } => {
                         let local = self
                             .arte_scenes
-                            .get(&self.arte_handle(skill)?)
+                            .get(&resonance_battle::ArteScene::Skill(
+                                self.arte_handle(skill)?,
+                            ))
                             .context("enemy callback has no stored skill artwork")?
                             .bank
                             .clone();

@@ -1,7 +1,10 @@
 //! Actual named arte rules; runtime handles belong only to encounter preparation.
 use super::{Catalogue, Definition};
-use crate::menu_data::{MenuTechniques, NamedText, Technique, TechniqueUse};
-use anyhow::{Context, Result};
+use crate::{
+    action::{self, Execution},
+    menu_data::{MenuTechniques, NamedText, Technique, TechniqueUse},
+};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +14,49 @@ impl crate::resources::Resource for Entry {
     const FAMILY: &'static str = "arte";
     const ROOT: &'static str = "battle/artes";
     const ENTRY: &'static str = "arte.jsonc";
+    fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+        let action = library
+            .catalogue::<action::Definition>()?
+            .get(&self.action)?;
+        let valid = matches!(
+            action.execution,
+            Execution::Technique { .. }
+                | Execution::Cast { .. }
+                | Execution::Martial(_)
+                | Execution::Spell(_)
+                | Execution::Unavailable
+        );
+        crate::resources::property(
+            r#"$["action"]"#,
+            valid.then_some(()).with_context(|| {
+                format!(
+                    "arte action {} must be technique, cast, martial, spell or unavailable",
+                    self.action
+                )
+            }),
+        )
+    }
 }
+
+pub(crate) fn require_casting_action<'a>(
+    library: &'a crate::library::Library,
+    key: &Key,
+) -> Result<&'a Entry> {
+    let arte = library.catalogue::<Entry>()?.get(key)?;
+    let action = library
+        .catalogue::<action::Definition>()?
+        .get(&arte.action)?;
+    ensure!(
+        matches!(
+            action.execution,
+            Execution::Cast { .. } | Execution::Spell(_)
+        ),
+        "spell arte {key} requires a cast or spell action, got {}",
+        arte.action
+    );
+    Ok(arte)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {

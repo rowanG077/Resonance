@@ -49,11 +49,7 @@ impl Candidate {
                 let member = party
                     .member(character)
                     .context("cooking owner is missing")?;
-                let loadout = super::super::party::loadout(
-                    &self.menus,
-                    member,
-                    self.native_role(character)?,
-                )?;
+                let loadout = super::super::party::loadout(&self.menus, member, &self.session)?;
                 let max_hp = loadout.attributes.max_hp;
                 let max_tp = loadout.attributes.max_tp;
                 let [base_hp, base_tp] = member.maximum_vitals();

@@ -155,7 +155,9 @@ mod tests {
             .iter()
             .map(|owner| {
                 let member = party.member(owner).unwrap();
-                let loadout = crate::battle::party::loadout(&menus, member, None).unwrap();
+                let loadout =
+                    crate::battle::party::profile_loadout(&menus, member, Default::default())
+                        .unwrap();
                 crate::battle::party::actor(
                     &loadout,
                     member,

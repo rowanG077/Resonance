@@ -1,6 +1,6 @@
 //! Bind the party action table to the encounter's model, sound, and effect banks.
 use super::{Sound, Technique};
-use crate::battle::encounter::resources::Resources;
+use crate::battle::{encounter::resources::Resources, normal};
 use anyhow::{Context, Result, bail, ensure};
 use resonance_battle::{AttackEvent, AttackPose, PreparedAttack};
 use resonance_content::{
@@ -159,36 +159,25 @@ impl Resources<'_> {
         &mut self,
         event: &Event,
         bank: Option<&crate::battle::EffectResource>,
-        voice_owner: impl FnOnce(&Self) -> Result<crate::battle::model::ModelSource>,
+        voice_owner: impl Fn(&Self) -> Result<crate::battle::model::ModelSource>,
     ) -> Result<Option<AttackEvent>> {
         Ok(Some(match event {
             Event::Sound { cue, priority } => AttackEvent::Sound {
                 sound: (self.sound)(Sound::Cue(*cue))?,
                 priority: *priority,
             },
-            Event::Voice(voice) => {
-                let Some(sound) =
-                    self.voices
-                        .absolute(voice_owner(self)?, *voice, &mut self.sound)?
-                else {
-                    return Ok(None);
-                };
-                AttackEvent::Voice {
-                    sound,
-                    priority: resonance_battle::VoicePriority::Action,
-                }
-            }
-            Event::WeightedVoice(choice) => AttackEvent::WeightedVoice {
-                choice: self
-                    .voices
-                    .choice(voice_owner(self)?, *choice, &mut self.sound)?,
-                priority: resonance_battle::VoicePriority::Action,
-            },
             Event::Effect(member) => self.martial_effect(
                 bank.context("action effect requires an effects bank")?,
                 *member,
             )?,
-            other => crate::battle::normal::movement_event(other)?,
+            other => {
+                // A muted native weighted call still consumes its random draw.
+                let voice = |line: &Sound| {
+                    self.voices
+                        .absolute(voice_owner(self)?, Some(*line), &mut self.sound)
+                };
+                return normal::voice_or_movement(other, Some(voice));
+            }
         }))
     }
 }
@@ -209,7 +198,7 @@ impl Technique<'_> {
         })?;
         let local = resources
             .arte_scenes
-            .get(&self.catalogue)
+            .get(&resonance_battle::ArteScene::Skill(self.catalogue))
             .map(|scene| scene.bank.clone());
         let effect_bank = if attack.skill_effects {
             local
@@ -259,14 +248,11 @@ impl Technique<'_> {
                     })?;
                     // Explicit timelines supply their own weapon ribbon commands.
                     if !attack.manual_trails
-                        && let Some(trail) = crate::battle::normal::contact_trail(contact)?
+                        && let Some(trail) = normal::contact_trail(contact)?
                     {
                         events.push((*at, trail));
                     }
-                    let volume = crate::battle::hit::volume(contact, |attachments| {
-                        model.contact_anchors(attachments)
-                    })?;
-                    crate::battle::hit::contact(contact.duration, volume, hit)
+                    normal::contact_event(contact, Some(model), hit)?
                 }
                 Event::Projectile {
                     member,
@@ -399,15 +385,10 @@ impl Technique<'_> {
         super::default_notice(&mut events);
         events.sort_by_key(|(at, _)| *at);
         Ok(PreparedAttack {
-            contact_recovery: None,
-            opening: None,
             events,
             chain_at: attack.chain_at,
-            chain_retry_at: None,
-            combo_input_until: None,
-            recovery_pose: None,
-            end_at: attack.duration,
             recovery: attack.recovery,
+            ..PreparedAttack::new(attack.duration)
         })
     }
 }

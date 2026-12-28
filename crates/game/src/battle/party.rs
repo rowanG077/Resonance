@@ -6,12 +6,13 @@ pub(super) mod projection_tests;
 use super::model::ModelSetup;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{Actor, Affinity, CombatStats, Control, Side};
+use resonance_content::battle_profile::Combat;
 use resonance_content::menu_data::{MenuData, ex_effect as ex};
 use resonance_events::party::{Member, Party};
 #[cfg(test)]
 use std::sync::Arc;
 
-pub use resonance_battle::Character;
+pub use symphonia_constants::PartyCharacterId as Character;
 
 #[derive(Debug, Clone)]
 pub struct Setup {
@@ -135,7 +136,8 @@ pub struct Loadout {
     pub(super) gear: super::conditions::GearEffects,
     conditions: resonance_battle::conditions::Traits,
     guard_reduction_bonus: u8,
-    pub spell_charge: bool,
+    pub arte_chain_limit: Option<u8>,
+    pub spell_charge: Option<resonance_battle::SpellChargeDefinition>,
     pub aerial_spells: bool,
     pub quick_item: bool,
     pub extended_overlimit: bool,
@@ -161,9 +163,32 @@ pub(super) fn happiness(member: &Member) -> bool {
 pub fn loadout(
     menus: &MenuData,
     member: &Member,
-    character: impl Into<Option<Character>>,
+    session: &resonance_content::session::SessionData,
 ) -> Result<Loadout> {
-    let character = character.into().filter(|_| member.battle_form().is_none());
+    let owner = session
+        .catalogue::<resonance_content::characters::Entry>()?
+        .get(&member.character)?;
+    let profile = member
+        .battle_form()
+        .map(|form| &form.profile)
+        .or(owner.battle.as_ref());
+    let combat = match profile {
+        Some(key) => {
+            session
+                .catalogue::<resonance_content::battle_rules::Character>()?
+                .get(key)?
+                .combat
+        }
+        None => Combat::default(),
+    };
+    profile_loadout(menus, member, combat)
+}
+
+pub(super) fn profile_loadout(
+    menus: &MenuData,
+    member: &Member,
+    combat: Combat,
+) -> Result<Loadout> {
     validate_member(menus, member)?;
     let compound = |effect| member.has_ex_effect(effect);
     let traits = member.equipment_traits(menus);
@@ -203,7 +228,7 @@ pub fn loadout(
             },
             base_element: traits.attack_element,
             affinities,
-            dagger_reach: matches!(character, Some(Character::Zelos | Character::Kratos))
+            dagger_reach: combat.dagger_reach
                 && weapon.is_some_and(|item| item.category == ItemCategory::Dagger),
             casting: resonance_battle::CastingTraits {
                 speed_cast: member.has_ex_effect(ex::SPEED_CAST),
@@ -345,7 +370,7 @@ pub fn loadout(
             taunt_enabled: member.has_ex_effect(ex::TAUNT),
             speed_multiplier: 1.0
                 + (gear.movement_bonus + i32::from(member.has_ex_effect(ex::DASH))) as f32 * 0.1,
-            normal_combo_limit: normal_combo_limit(member, character),
+            normal_combo_limit: normal_combo_limit(member, combat.normal_combo_limit),
             stun_ex_bonus: member.has_ex_effect(ex::STUN_BONUS),
             free_arte_chance: member
                 .equipment
@@ -368,7 +393,13 @@ pub fn loadout(
             0
         },
 
-        spell_charge: member.has_ex_effect(ex::SPELL_CHARGE),
+        arte_chain_limit: combat.arte_chain_limit,
+        spell_charge: member.has_ex_effect(ex::SPELL_CHARGE).then_some(
+            resonance_battle::SpellChargeDefinition {
+                automatic: combat.automatic_spell_charge,
+                enabled: true,
+            },
+        ),
         aerial_spells: compound(ex::AERIAL_SPELL),
         quick_item: member.has_ex_effect(ex::QUICK_ITEM),
         extended_overlimit: compound(ex::EXTENDED_OVERLIMIT),
@@ -483,27 +514,16 @@ fn affinity(value: i16) -> Affinity {
 }
 
 /// Normal combo capacity starts with the character baseline, then applies equipped skills.
-pub(super) fn normal_combo_limit(member: &Member, character: Option<Character>) -> u8 {
+fn normal_combo_limit(member: &Member, baseline: u8) -> u8 {
     let base = if let Some(form) = member.battle_form() {
         form.normal_combo_limit
     } else if member.has_ex_effect(ex::SIX_HIT_COMBO) {
         6
-    } else if matches!(
-        character,
-        Some(
-            Character::Colette
-                | Character::Genis
-                | Character::Raine
-                | Character::Presea
-                | Character::Regal
-        )
-    ) {
-        2
     } else {
-        3
+        baseline
     };
-    base + u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO))
-        + u8::from(member.has_ex_effect(ex::ADD_COMBO_2))
+    base.saturating_add(u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO)))
+        .saturating_add(u8::from(member.has_ex_effect(ex::ADD_COMBO_2)))
 }
 
 #[cfg(test)]
@@ -610,7 +630,7 @@ mod tests {
         let member = inputs.prepare_party_member(
             &menus,
             0,
-            loadout(&menus, &party.members[index], Character::Lloyd)?,
+            loadout(&menus, &party.members[index], &data)?,
             Setup {
                 position: [0.; 3],
                 heading: 0.,
@@ -657,7 +677,7 @@ mod tests {
                 .is_some_and(|remaining| remaining < initial_duration)
         );
         party.members[index].equipment[5] = None;
-        let (attributes, conditions) = loadout(&menus, &party.members[index], Character::Lloyd)?
+        let (attributes, conditions) = loadout(&menus, &party.members[index], &data)?
             .equipment_attributes(&party.members[index], &before, false)?;
         battle.replace_equipment_batch(vec![EquipmentReplacement {
             actor: ActorId::from_index(0)?,
