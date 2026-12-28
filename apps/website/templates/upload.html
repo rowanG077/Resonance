@@ -26,11 +26,11 @@
     <textarea id="description" name="description" required minlength="20" maxlength="12000" rows="7" placeholder="Describe the changes, installation steps, and known conflicts. Plain text.">{{ data.mod.description|default('') }}</textarea>
     <h2 class="form-section-title">Release details</h2>
     <div class="field-row">
-      <div><label for="version">Mod version</label><input id="version" name="version" required maxlength="40" placeholder="1.0.0"></div>
-      <div><label for="resonance_version">Tested Resonance version</label><input id="resonance_version" name="resonance_version" required maxlength="40" placeholder="0.4.0"></div>
+      <div><label for="version">Mod version</label><input id="version" name="version" required maxlength="40" placeholder="1.0.0" aria-describedby="version-help"></div>
+      <div><label for="resonance_version">Tested Resonance version</label><input id="resonance_version" name="resonance_version" required maxlength="40" placeholder="0.7.0" aria-describedby="version-help"></div>
       <div><label for="content_version">Content format</label><input id="content_version" name="content_version" type="number" min="1" max="99999999" required aria-describedby="version-help"></div>
     </div>
-    <small id="version-help">Versions use major.minor.patch. Find the content format in your imported library’s content.jsonc.</small>
+    <small id="version-help">Use major.minor.patch for both versions. Copy the mod version from <code>mod.jsonc</code> and enter the Resonance version you tested within its <code>resonance</code> range. Find the content format in your imported library’s <code>content.jsonc</code>.</small>
     <p class="notice" id="archive-rights">Do not upload auto-generated game layers such as <code>000001-gamecube-augmentation</code> or other proprietary material. Reference installed game assets by path.</p>
     <label for="archive">ZIP archive</label>
     <div class="file-field">
@@ -47,14 +47,15 @@
   </form>
   <aside class="window upload-guide">
     <h2>Preparing a ZIP</h2>
-    <p>Put the mod files at the root of your ZIP and include installation instructions. Players extract the archive to a folder before loading it.</p>
+    <p>Put <code>mod.jsonc</code> (up to 64 KiB) and <code>README.md</code> at the root of your ZIP. Include installation instructions in the README and the catalogue description.</p>
     <pre>my-mod.zip
 ├── battle/
 │   └── …
 ├── audio/
 │   └── …
+├── mod.jsonc
 └── README.md</pre>
-    <p>The website checks ZIP integrity and upload limits. An administrator reviews the contents before publication.</p>
+    <p>Use regular files and directories. The website checks the manifest, ZIP integrity and upload limits. An administrator reviews the contents before publication.</p>
     <h3>Updating a mod</h3>
     <p>Published archives cannot be replaced. To update a mod, add a release with a higher version number.</p>
     <a class="inline-link" href="/modding/sharing.html">How to test and share your mod</a>

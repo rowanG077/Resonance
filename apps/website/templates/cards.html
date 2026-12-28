@@ -4,6 +4,7 @@
   <article class="window mod-card">
     <div class="card-meta"><span class="tag">{{ mod.category }}</span><span>v{{ mod.releases[0].version }}</span></div>
     <h3><a href="/mods/{{ mod.id }}">{{ mod.title }}</a></h3>
+    {% if mod.name %}<code>{{ mod.name }}</code>{% endif %}
     <p>{{ mod.summary }}</p>
     <div class="card-bottom"><span>by {{ mod.author }}</span><span>{{ (mod.releases[0].size / 1048576)|round(1) }} MiB</span></div>
   </article>

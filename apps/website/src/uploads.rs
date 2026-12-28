@@ -102,6 +102,31 @@ fn check_version(conn: &Connection, owner: i64, draft: &ModDraft) -> Result<()> 
     }
     Ok(())
 }
+fn claim_name(tx: &rusqlite::Transaction<'_>, mod_id: &str, name: &str) -> Result<()> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT name FROM mod_names WHERE mod_id=?1",
+            [mod_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(existing) = existing {
+        if existing != name {
+            return Err(bad(format!(
+                "Keep the name {existing:?} in mod.jsonc for every release of this mod."
+            )));
+        }
+    } else if tx.execute(
+        "INSERT INTO mod_names (mod_id,name) VALUES (?1,?2) ON CONFLICT(name) DO NOTHING",
+        params![mod_id, name],
+    )? == 0
+    {
+        return Err(bad(format!(
+            "Another mod already uses the name {name:?} from mod.jsonc. Choose a unique name or update the existing mod."
+        )));
+    }
+    Ok(())
+}
 fn header_csrf(headers: &HeaderMap) -> Result<()> {
     csrf(
         headers,
@@ -435,7 +460,23 @@ fn submit_release(app: &App, upload: &Upload) -> Result<()> {
     if file.metadata()?.len() != upload.size {
         return Err(bad("Stored upload has the wrong size."));
     }
-    let usage = validate_archive(std::io::BufReader::new(&mut file), limits)?;
+    let archive = validate_archive(std::io::BufReader::new(&mut file), limits)?;
+    let d = &upload.metadata;
+    let manifest = &archive.manifest;
+    if manifest.version.to_string() != d.version {
+        return Err(bad(format!(
+            "The mod version {} must match version {} in mod.jsonc.",
+            d.version, manifest.version
+        )));
+    }
+    let tested = semver::Version::parse(&d.resonance_version)
+        .map_err(|_| bad("Invalid tested Resonance version."))?;
+    if !manifest.resonance.matches(&tested) {
+        return Err(bad(format!(
+            "The tested Resonance version {tested} must satisfy the requirement {} in mod.jsonc.",
+            manifest.resonance
+        )));
+    }
     file.rewind()?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -455,14 +496,13 @@ fn submit_release(app: &App, upload: &Upload) -> Result<()> {
     }
     let limits = policy.limits;
     limits.check_size(upload.size)?;
-    if usage.expanded > limits.expanded_bytes() || usage.entries > limits.entries() {
+    if archive.expanded > limits.expanded_bytes() || archive.entries > limits.entries() {
         return Err(Error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "The archive exceeds your current upload limits.".into(),
         ));
     }
-    check_version(&tx, upload.owner_id, &upload.metadata)?;
-    let d = &upload.metadata;
+    check_version(&tx, upload.owner_id, d)?;
     tx.execute(
         "INSERT INTO mods (id,owner_id,title,summary,description,category)
                  VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO NOTHING",
@@ -475,6 +515,7 @@ fn submit_release(app: &App, upload: &Upload) -> Result<()> {
             d.category
         ],
     )?;
+    claim_name(&tx, &upload.mod_id, &manifest.name)?;
     tx.execute(
         "INSERT INTO releases (id,mod_id,version,resonance_version,content_version,
                  filename,sha256,size) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -488,6 +529,10 @@ fn submit_release(app: &App, upload: &Upload) -> Result<()> {
             sha256,
             upload.size as i64
         ],
+    )?;
+    tx.execute(
+        "INSERT INTO release_requirements (release_id,resonance) VALUES (?1,?2)",
+        params![upload.id, manifest.resonance.to_string()],
     )?;
     tx.execute(
         "INSERT INTO release_reviews (release_id,metadata) VALUES (?1,?2)",

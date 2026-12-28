@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::MIB;
+use crate::tests::manifest as package;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use serde_json::json;
@@ -236,7 +237,18 @@ fn setup() -> (tempfile::TempDir, Config, Router) {
     (data, config, app)
 }
 fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+    release_archive(&package("moonlit-battle", "1.0.0", "0.4"), files)
+}
+fn write_mod_files(writer: &mut zip::ZipWriter<impl Write + Seek>, metadata: &[u8]) {
+    let options = zip::write::SimpleFileOptions::default();
+    writer.start_file("mod.jsonc", options).unwrap();
+    writer.write_all(metadata).unwrap();
+    writer.start_file("README.md", options).unwrap();
+    writer.write_all(b"![Preview](readme-only.png)").unwrap();
+}
+fn release_archive(metadata: &[u8], files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    write_mod_files(&mut writer, metadata);
     for (name, bytes) in files {
         writer
             .start_file(
@@ -270,7 +282,7 @@ fn cancelled_completion_still_submits_the_release() {
         let mut owner = Browser::new(app);
         owner.register("owner").await;
         approve_uploader(&config, "owner");
-        let bytes = archive(&[("ui/settings.json", b"{}")]);
+        let bytes = archive(&[("ui/settings.jsonc", b"{}")]);
         let started = owner
             .start_upload(
                 "",
@@ -426,9 +438,8 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
     );
     let larger_asset = vec![b' '; 20 * 1024];
     let zip = archive(&[
-        ("ui/custom.json", br#"{"original":true}"#),
+        ("ui/custom.jsonc", br#"{"original":true}"#),
         ("scripts/additional.sym", &larger_asset),
-        ("README.md", b"My original mod"),
     ]);
     let (status, _, body) = alice.upload("", "1.0.0", &zip).await;
     assert_eq!(status, StatusCode::OK, "{}", text(&body));
@@ -443,6 +454,10 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
     let (_, _, html) = public.get(&page).await;
     assert!(text(&html).contains("&lt;script&gt;"));
     assert!(!text(&html).contains("<script>"));
+    assert!(!text(&html).contains("readme-only.png"));
+    assert!(text(&html).contains("<code>moonlit-battle</code>"));
+    let search = text(&public.get("/mods?q=Moonlit-Battle").await.2);
+    assert!(search.contains("Moonlit battle") && search.contains("<code>moonlit-battle</code>"));
     assert!(
         text(&public.get("/mods?q=moonlit&category=Visuals").await.2).contains("Moonlit battle")
     );
@@ -450,7 +465,10 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
     let catalogue = json(&public.get("/api/v1/mods").await.2);
     assert_eq!(catalogue["schema_version"], 1);
     assert_eq!(catalogue["mods"].as_array().unwrap().len(), 1);
+    assert_eq!(catalogue["mods"][0]["name"], "moonlit-battle");
     let release = &catalogue["mods"][0]["releases"][0];
+    assert_eq!(release["resonance"], "^0.4");
+    assert_eq!(release["resonance_version"], "0.4.0");
     assert_eq!(release["sha256"], hash(&zip));
     assert_eq!(release["size"], zip.len());
     assert_eq!(release["content_version"], 102);
@@ -479,12 +497,33 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
         alice.upload(id, "1.0.0+repacked", &zip).await.0,
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(alice.upload(id, "1.1.0", &zip).await.0, StatusCode::OK);
+    let renamed = release_archive(&package("another-name", "1.1.0", "0.4"), &[]);
+    let failed = alice.upload(id, "1.1.0", &renamed).await;
+    assert_eq!(failed.0, StatusCode::BAD_REQUEST);
+    assert!(
+        json(&failed.2)["error"]
+            .as_str()
+            .unwrap()
+            .contains("moonlit-battle")
+    );
+    let update = release_archive(&package("moonlit-battle", "1.1.0", ">=0.3, <0.5"), &[]);
+    assert_eq!(alice.upload(id, "1.1.0", &update).await.0, StatusCode::OK);
     approve_releases(&config);
+    let history = text(&public.get(&page).await.2);
+    assert!(history.contains("Requires Resonance &gt;=0.3, &lt;0.5"));
+    assert!(history.contains("Requires Resonance ^0.4"));
     let mut bob = Browser::new(app.clone());
     bob.register("Bob").await;
     approve_uploader(&config, "Bob");
     assert_eq!(bob.upload(id, "2.0.0", &zip).await.0, StatusCode::FORBIDDEN);
+    let duplicate = bob.upload("", "1.0.0", &zip).await;
+    assert_eq!(duplicate.0, StatusCode::BAD_REQUEST);
+    assert!(
+        json(&duplicate.2)["error"]
+            .as_str()
+            .unwrap()
+            .contains("already uses")
+    );
     assert_eq!(
         bob.post(&format!("/mods/{id}/visibility"), &[("published", "false")])
             .await
@@ -523,6 +562,11 @@ async fn complete_mod_lifecycle_with_persistence_and_owner_isolation() {
     assert_eq!(alice.get("/dashboard").await.0, StatusCode::OK);
     let catalogue = json(&alice.get("/api/v1/mods").await.2);
     assert_eq!(catalogue["mods"][0]["releases"][0]["version"], "1.1.0");
+    assert_eq!(
+        catalogue["mods"][0]["releases"][0]["resonance"],
+        ">=0.3, <0.5"
+    );
+    assert_eq!(catalogue["mods"][0]["releases"][1]["resonance"], "^0.4");
     assert_eq!(
         catalogue["mods"][0]["releases"].as_array().unwrap().len(),
         2
@@ -1073,6 +1117,7 @@ async fn archives_over_64_mib_stream_only_after_approval_and_cleanup_on_failure(
     let mut archive = tempfile::NamedTempFile::new().unwrap();
     {
         let mut writer = zip::ZipWriter::new(archive.as_file_mut());
+        write_mod_files(&mut writer, &package("moonlit-battle", "1.0.0", "0.4"));
         writer
             .start_file(
                 "ui/hd-textures.ktx2",
@@ -1167,6 +1212,7 @@ fn approved_limits_cover_expanded_size_and_file_counts() {
     let mut archive = tempfile::NamedTempFile::new().unwrap();
     {
         let mut writer = zip::ZipWriter::new(archive.as_file_mut());
+        write_mod_files(&mut writer, &package("moonlit-battle", "1.0.0", "0.4"));
         writer
             .start_file(
                 "ui/large-texture.ktx2",
@@ -1199,6 +1245,7 @@ fn approved_limits_cover_expanded_size_and_file_counts() {
         .is_ok()
     );
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    write_mod_files(&mut writer, &package("moonlit-battle", "1.0.0", "0.4"));
     for i in 0..4097 {
         writer
             .start_file(
@@ -1395,7 +1442,7 @@ async fn uploads_reclaim_uncommitted_bytes_before_checking_disk_space() {
     let mut owner = Browser::new(app);
     owner.register("owner").await;
     approve_uploader(&config, "owner");
-    let zip = archive(&[("ui/layout.json", b"{}")]);
+    let zip = archive(&[("ui/layout.jsonc", b"{}")]);
     let response = owner
         .start_upload("", "1.0.0", zip.len() as u64, hash(&zip).repeat(2))
         .await;
@@ -1434,10 +1481,31 @@ async fn failed_cancelled_and_expired_uploads_leave_no_public_files() {
     let mut owner = Browser::new(app);
     owner.register("uploader").await;
     approve_uploader(&config, "uploader");
-    let invalid = b"not a zip";
-    let failed = owner.upload("", "1.0.0", invalid).await;
-    assert_eq!(failed.0, StatusCode::BAD_REQUEST);
-    assert_eq!(json(&failed.2)["status"], "failed");
+    for (invalid, detail) in [
+        (b"not a zip".to_vec(), "valid ZIP"),
+        (release_archive(b"{}", &[]), "missing field"),
+        (
+            archive(&[("package/content.json", b"{}")]),
+            "package/content.json",
+        ),
+        (
+            release_archive(&package("moonlit-battle", "1.0.0+build", "0.4"), &[]),
+            "1.0.0+build",
+        ),
+        (
+            release_archive(&package("moonlit-battle", "1.0.0", ">=0.5"), &[]),
+            ">=0.5",
+        ),
+    ] {
+        let failed = owner.upload("", "1.0.0", &invalid).await;
+        assert_eq!(failed.0, StatusCode::BAD_REQUEST);
+        assert_eq!(json(&failed.2)["status"], "failed");
+        assert!(
+            json(&failed.2)["error"].as_str().unwrap().contains(detail),
+            "{}",
+            text(&failed.2)
+        );
+    }
     assert_eq!(
         std::fs::read_dir(config.data.join("uploads"))
             .unwrap()
@@ -1664,7 +1732,7 @@ async fn moderation_controls_accounts_reviews_downloads_suspension_and_deletion(
     author.register("author").await;
     other.register("other").await;
     set_admin(&config, "admin", true).unwrap();
-    let zip = archive(&[("ui/layout.json", br#"{"colour":"blue"}"#)]);
+    let zip = archive(&[("ui/layout.jsonc", br#"{"colour":"blue"}"#)]);
     assert_eq!(
         author.upload("", "1.0.0", &zip).await.0,
         StatusCode::FORBIDDEN
@@ -1769,7 +1837,8 @@ async fn moderation_controls_accounts_reviews_downloads_suspension_and_deletion(
             .0,
         StatusCode::CONFLICT
     );
-    let next = author.upload(mod_id, "1.1.0", &zip).await;
+    let update = release_archive(&package("moonlit-battle", "1.1.0", "0.4"), &[]);
+    let next = author.upload(mod_id, "1.1.0", &update).await;
     assert_eq!(next.0, StatusCode::OK);
     let next = json(&next.2);
     let next_id = next["id"].as_str().unwrap();
@@ -2204,17 +2273,23 @@ async fn pending_metadata_and_concurrent_uploads_cannot_bypass_review_or_quota()
             &[],
         )
         .await;
-    let zip = archive(&[("game/settings.json", b"{}")]);
+    let zip = archive(&[("game/settings.jsonc", b"{}")]);
     let first = owner.upload("", "1.0.0", &zip).await;
     assert_eq!(first.0, StatusCode::OK);
     let first = json(&first.2);
     let id = first["id"].as_str().unwrap();
     let mod_id = first["mod_id"].as_str().unwrap();
     review_release(&mut admin, id, "approve").await;
+    // Upgrade a catalogue that predates manifest validation.
+    let conn = open_db(&config).unwrap();
+    conn.execute_batch("DROP TABLE release_requirements; DROP TABLE mod_names;")
+        .unwrap();
+    owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();
     let mut metadata = first["metadata"].clone();
     metadata["mod_id"] = json!(mod_id);
     metadata["title"] = json!("Unreviewed replacement");
     metadata["version"] = json!("1.1.0");
+    let zip = release_archive(&package("moonlit-battle", "1.1.0", "0.4"), &[]);
     let next=owner.request("POST","/api/v1/uploads","application/json",serde_json::to_vec(&json!({"metadata":metadata,"size":zip.len(),"fingerprint":format!("{}{}",hash(&zip),hash(&zip))})).unwrap()).await;
     assert_eq!(next.0, StatusCode::OK);
     let next = json(&next.2);
@@ -2234,20 +2309,20 @@ async fn pending_metadata_and_concurrent_uploads_cannot_bypass_review_or_quota()
     assert_eq!(owner.finish(next_id).await.0, StatusCode::OK);
     let before = json(&public.get("/manifest.json").await.2);
     assert_eq!(before["mods"][0]["title"], "Moonlit battle");
+    assert!(before["mods"][0]["name"].is_null());
     assert_eq!(before["mods"][0]["releases"][0]["version"], "1.0.0");
+    assert!(before["mods"][0]["releases"][0]["resonance"].is_null());
     assert_eq!(before["mods"][0]["releases"][0]["review_note"], "");
+    assert!(text(&public.get("/mods?q=moonlit-battle").await.2).contains("No mods found"));
     review_release(&mut admin, next_id, "approve").await;
-    assert_eq!(
-        json(&public.get("/manifest.json").await.2)["mods"][0]["title"],
-        "Unreviewed replacement"
-    );
+    let approved = json(&public.get("/manifest.json").await.2);
+    assert_eq!(approved["mods"][0]["title"], "Unreviewed replacement");
+    assert_eq!(approved["mods"][0]["name"], "moonlit-battle");
     review_release(&mut admin, next_id, "reject").await;
-    assert_eq!(
-        json(&public.get("/manifest.json").await.2)["mods"][0]["title"],
-        "Moonlit battle"
-    );
-    // Removing the review table models a database created before moderation existed.
-    let conn = Connection::open(config.data.join("website.sqlite3")).unwrap();
+    let rejected = json(&public.get("/manifest.json").await.2);
+    assert_eq!(rejected["mods"][0]["title"], "Moonlit battle");
+    assert!(rejected["mods"][0]["name"].is_null());
+    // A missing review models a database created before moderation existed.
     conn.execute("DELETE FROM release_reviews WHERE release_id=?1", [id])
         .unwrap();
     owner.app = router_with_releases(config.clone(), releases::ReleaseCache::offline()).unwrap();

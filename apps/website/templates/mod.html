@@ -25,7 +25,11 @@
     <div class="release-history">
       {% for r in mod.releases %}
       <div>
-        <div><strong>v{{ r.version }}</strong><span>Resonance {{ r.resonance_version }} · content format {{ r.content_version }}</span></div>
+        <div>
+          <strong>v{{ r.version }}</strong>
+          {% if r.resonance %}<span>Requires Resonance {{ r.resonance }}</span>{% endif %}
+          <span>Tested with Resonance {{ r.resonance_version }} · content format {{ r.content_version }}</span>
+        </div>
         {% if mod.published and r.review_status == 'approved' %}<a href="{{ r.download_url }}">Download</a>{% else %}<span>{{ r.review_status|title }}</span>{% endif %}
         {% if data.can_edit and r.review_note %}<p>{{ r.review_note }}</p>{% endif %}
       </div>
@@ -40,6 +44,8 @@
       {% if mod.published and release.review_status == 'approved' %}<a class="button full-width" href="{{ release.download_url }}">Download mod</a>{% else %}<p>{{ release.review_status|title }}</p>{% endif %}
       <dl>
         <div><dt>Author</dt><dd>{{ mod.author }}</dd></div>
+        {% if mod.name %}<div><dt>Manifest name</dt><dd><code>{{ mod.name }}</code></dd></div>{% endif %}
+        {% if release.resonance %}<div><dt>Requires</dt><dd>Resonance {{ release.resonance }}</dd></div>{% endif %}
         <div><dt>Tested with</dt><dd>Resonance {{ release.resonance_version }}</dd></div>
         <div><dt>Content format</dt><dd>{{ release.content_version }}</dd></div>
         <div><dt>Released</dt><dd>{{ release.created_at[:10] }}</dd></div>

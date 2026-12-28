@@ -646,6 +646,7 @@ fn client_address(config: &Config, request: &Parts) -> Result<String> {
 struct Release {
     id: String,
     version: String,
+    resonance: Option<String>,
     resonance_version: String,
     content_version: u32,
     sha256: String,
@@ -658,6 +659,7 @@ struct Release {
 #[derive(Serialize)]
 struct Mod {
     id: String,
+    name: Option<String>,
     title: String,
     summary: String,
     description: String,
@@ -670,8 +672,9 @@ struct Mod {
 }
 fn mods(conn: &Connection, app: &App, owner: Option<i64>, id: Option<&str>) -> Result<Vec<Mod>> {
     let mut stmt = conn.prepare(
-        "SELECT m.id,m.title,m.summary,m.description,m.category,u.username,m.published,m.created_at
+        "SELECT m.id,m.title,m.summary,m.description,m.category,u.username,m.published,m.created_at,n.name
          FROM mods m JOIN users u ON u.id=m.owner_id
+         LEFT JOIN mod_names n ON n.mod_id=m.id
          WHERE ((?1 IS NULL AND EXISTS(SELECT 1 FROM public_releases WHERE mod_id=m.id))
                 OR m.owner_id=?1)
            AND (?2 IS NULL OR m.id=?2)
@@ -688,6 +691,7 @@ fn mods(conn: &Connection, app: &App, owner: Option<i64>, id: Option<&str>) -> R
                 author: r.get(5)?,
                 published: r.get(6)?,
                 created_at: r.get(7)?,
+                name: r.get(8)?,
                 page_url: String::new(),
                 releases: vec![],
             })
@@ -697,8 +701,9 @@ fn mods(conn: &Connection, app: &App, owner: Option<i64>, id: Option<&str>) -> R
         item.page_url = format!("{}/mods/{}", app.config.public_url, item.id);
         let mut stmt = conn.prepare(
             "SELECT r.id,r.version,r.resonance_version,r.content_version,r.sha256,r.size,
-                    r.created_at,v.status,v.note
+                    r.created_at,v.status,v.note,c.resonance
              FROM releases r JOIN release_reviews v ON v.release_id=r.id
+             LEFT JOIN release_requirements c ON c.release_id=r.id
              WHERE r.mod_id=?1
                AND (?2 IS NOT NULL OR r.id IN (SELECT id FROM public_releases WHERE mod_id=?1))
              ORDER BY r.rowid DESC",
@@ -713,6 +718,7 @@ fn mods(conn: &Connection, app: &App, owner: Option<i64>, id: Option<&str>) -> R
                     ),
                     id,
                     version: r.get(1)?,
+                    resonance: r.get(9)?,
                     resonance_version: r.get(2)?,
                     content_version: r.get(3)?,
                     sha256: r.get(4)?,
@@ -727,6 +733,10 @@ fn mods(conn: &Connection, app: &App, owner: Option<i64>, id: Option<&str>) -> R
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        // A legacy mod's first manifest may still be awaiting review.
+        if item.releases.iter().all(|r| r.resonance.is_none()) {
+            item.name = None;
+        }
     }
     if owner.is_none() {
         items.retain(|m| !m.releases.is_empty());
@@ -784,6 +794,7 @@ async fn browse(
 ) -> Result<Response> {
     blocking(move || {
         let q = filters.q.unwrap_or_default();
+        let query = q.to_lowercase();
         let category = filters.category.unwrap_or_default();
         let conn = db(&app)?;
         let current_user = user(&conn, &headers)?;
@@ -791,9 +802,15 @@ async fn browse(
             .into_iter()
             .filter(|m| {
                 (category.is_empty() || category == m.category)
-                    && format!("{} {} {}", m.title, m.summary, m.author)
-                        .to_lowercase()
-                        .contains(&q.to_lowercase())
+                    && (query.is_empty()
+                        || [
+                            m.title.as_str(),
+                            &m.summary,
+                            &m.author,
+                            m.name.as_deref().unwrap_or_default(),
+                        ]
+                        .iter()
+                        .any(|field| field.to_lowercase().contains(&query)))
             })
             .collect();
         render(
