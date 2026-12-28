@@ -223,15 +223,6 @@ impl Context<'_> {
         pose.clone().try_map(|name| self.local_motion(&name))
     }
     fn pose(&self, pose: ActionPose) -> Result<engine::AttackPose> {
-        let duration = self
-            .model
-            .and_then(|model| model.motions.get(&pose.clip))
-            .context("action motion is not prepared")?
-            .duration_frames;
-        ensure!(
-            pose.start <= duration && pose.end.is_none_or(|end| end <= duration),
-            "action pose exceeds its decoded motion"
-        );
         super::model::action_pose(self.model, pose).context("action motion is not prepared")
     }
     fn hit(&mut self, source: &source::Hit) -> Result<engine::HitRule> {

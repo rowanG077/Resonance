@@ -539,6 +539,41 @@ impl ModelDefinition {
         Ok(())
     }
 
+    /// Validate the initial sample against the decoded motion before applying
+    /// the authored end, which can span several cycles of the clip.
+    pub fn action_pose(
+        &self,
+        pose: resonance_content::battle_action::ActionPose,
+    ) -> Result<crate::AttackPose> {
+        let duration = self.motion(pose.clip)?.duration_frames;
+        let play = Playback {
+            clip: pose.clip,
+            frame: pose.start,
+            rate: pose.rate,
+            repeat: pose.repeat,
+        };
+        Clock::new(play, duration, pose.blend).with_context(|| {
+            format!(
+                "clip {} starts at {} of {duration} frames",
+                pose.clip, pose.start
+            )
+        })?;
+        if let Some(end) = pose.end {
+            Clock::new(play, end, pose.blend)?;
+        }
+        Ok(crate::AttackPose {
+            motion: MotionBinding {
+                model: self.resource,
+                clip: pose.clip,
+            },
+            start: pose.start,
+            end: pose.end,
+            repeat: pose.repeat,
+            rate: pose.rate,
+            blend: pose.blend,
+        })
+    }
+
     fn motion(&self, clip: u16) -> Result<&Motion> {
         self.motions
             .get(&clip)

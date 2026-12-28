@@ -51,6 +51,12 @@ pub fn prepare(
     sound: &mut impl FnMut(Sound) -> Result<Option<resonance_battle::Sound>>,
 ) -> Result<ActionDefinition> {
     let mut events = Vec::new();
+    let bind_pose = |pose: resonance_content::battle_action::ActionPose| {
+        actor
+            .model
+            .filter(|m| m.motions.contains_key(&pose.clip))
+            .map(|model| model.action_pose(pose))
+    };
     if attack
         .events
         .iter()
@@ -71,7 +77,7 @@ pub fn prepare(
     for (at, event) in &attack.events {
         let event = match event {
             Event::Pose(source) => {
-                let Some(pose) = super::model::action_pose(actor.model, *source) else {
+                let Some(pose) = bind_pose(*source).transpose()? else {
                     continue;
                 };
                 AttackEvent::Pose(pose)
@@ -93,8 +99,7 @@ pub fn prepare(
                 radius,
                 hit,
             } => {
-                let mut hit = resources.native_hit(hit, actor.recoil, sound, Some(actor.common))?;
-                hit.overlimit_pause = false;
+                let hit = resources.native_hit(hit, actor.recoil, sound, Some(actor.common))?;
                 AttackEvent::Throw(Arc::new(flight(*slot, *profile, *radius, hit)))
             }
             Event::Sound { cue, priority } => AttackEvent::Sound {
@@ -131,9 +136,7 @@ pub fn prepare(
             events,
             chain_at: attack.chain_at,
             combo_input_until: attack.combo_input_until,
-            recovery_pose: attack
-                .recovery_pose
-                .and_then(|pose| super::model::action_pose(actor.model, pose)),
+            recovery_pose: attack.recovery_pose.and_then(bind_pose).transpose()?,
             recovery: attack.recovery,
             ..resonance_battle::PreparedAttack::new(attack.duration)
         }),
@@ -185,8 +188,10 @@ pub(super) fn flight(
     slot: WeaponSlot,
     profile: WeaponFlight,
     radius: f32,
-    hit: resonance_battle::HitRule,
+    mut hit: resonance_battle::HitRule,
 ) -> resonance_battle::WeaponFlightDefinition {
+    // A thrown weapon doesn't pause its owner on contact with an Over Limit target.
+    hit.overlimit_pause = false;
     resonance_battle::WeaponFlightDefinition {
         slot,
         origin: [0., 70., 25.],
@@ -458,6 +463,19 @@ mod tests {
         };
         assert_eq!(definition.hit.sound, Some(Sound::Named(3)));
         assert_eq!(definition.hit.effect.unwrap().member, 7);
+        assert!(definition.hit.overlimit_pause);
+        let thrown = flight(
+            WeaponSlot(0),
+            WeaponFlight {
+                outbound_ticks: 2,
+                speed: 10.,
+                return_speed: 12.,
+                direction_y: 0.,
+            },
+            15.,
+            definition.hit,
+        );
+        assert!(!thrown.hit.overlimit_pause);
         assert_eq!(resources.effects[&actor.common.resource].members, [7]);
         Ok(())
     }

@@ -87,15 +87,10 @@ pub fn motion(
 pub(super) fn action_pose(
     model: Option<&ModelDefinition>,
     pose: resonance_content::battle_action::ActionPose,
-) -> Option<resonance_battle::AttackPose> {
-    Some(resonance_battle::AttackPose {
-        motion: motion(model, pose.clip)?,
-        start: pose.start,
-        end: pose.end,
-        repeat: pose.repeat,
-        rate: pose.rate,
-        blend: pose.blend,
-    })
+) -> Result<resonance_battle::AttackPose> {
+    model
+        .context("action pose has no owner model")?
+        .action_pose(pose)
 }
 
 /// Admit clips independently; the initial pose is required when the model is constructed.

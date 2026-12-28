@@ -308,6 +308,25 @@ fn body_spacing_uses_scaled_body_markers_without_hurt_only_bones() -> Result<()>
 }
 
 #[test]
+fn pose_start_must_fit_the_bound_clip_even_with_an_extended_end() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &rules(&files)?, 0, setup(7))?;
+    let duration = model.motions[&0].duration_frames;
+    let mut pose = resonance_content::battle_action::ActionPose {
+        clip: 0,
+        start: duration,
+        end: Some(duration * 2.),
+        rate: 0.5,
+        blend: 0,
+        repeat: false,
+    };
+    assert_eq!(model.action_pose(pose)?.end, pose.end);
+    pose.start += 1.;
+    assert!(model.action_pose(pose).is_err());
+    Ok(())
+}
+
+#[test]
 fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Result<()> {
     let (files, monster, enemy) = snapshot()?;
     let mut source = rules(&files)?;
