@@ -1587,11 +1587,13 @@ fn shared_finisher_spends_overlimit_only_for_the_selected_rule() -> Result<()> {
 fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> anyhow::Result<()> {
     const INDIGNATION: u16 = 80;
     const REPLACEMENT: u16 = 248;
-    for (uses, tp, active, replaces) in [
-        (50, 100, true, true),
-        (49, 100, true, false),
-        (50, 99, true, false),
-        (50, 100, false, false),
+    for (uses, tp, active, gated_input, replaces) in [
+        (50, 100, true, false, true),
+        (50, 100, true, true, true),
+        (49, 100, true, true, false),
+        (49, 100, true, false, false),
+        (50, 99, true, false, false),
+        (50, 100, false, false, false),
     ] {
         let mut prepared = delay::controlled_prepared(Control::Auto, 1, tp);
         Arc::make_mut(&mut prepared.resources.actions.entries[ALTERNATE.0]).tp_cost = 100;
@@ -1600,6 +1602,7 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> any
             casting_technique(CAST, INDIGNATION),
             casting_technique(ALTERNATE, REPLACEMENT),
         ];
+        setup.techniques[0].capabilities.requires_overlimit = gated_input;
         setup.techniques[1].capabilities.family = Some(crate::ArteFamily::Finisher);
         // A higher training threshold must leave later rules for this input eligible.
         for minimum in [100, 50] {
@@ -1623,6 +1626,10 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> any
         assert!(battle.queue_technique_target(ActorId(0), CAST, ActorId(1))?);
         let mut frame = battle.step(request())?;
         assert_eq!(battle.runtime[0].combo.history.finisher, replaces);
+        assert_eq!(
+            battle.actors[0].overlimit.is_active(),
+            active && (replaces || !gated_input)
+        );
         // An interruption here must leave the learned command available to retry.
         assert_eq!(battle.pending_technique(ActorId(0)), Some(CAST));
         let mut selected = Vec::new();
@@ -1640,6 +1647,10 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> any
         assert_eq!(selected, [if replaces { ALTERNATE } else { CAST }]);
         assert_eq!(battle.pending_technique(ActorId(0)), None);
         assert_eq!(battle.actors()[0].tp, tp - if replaces { 100 } else { 7 });
+        assert_eq!(
+            battle.actors[0].overlimit.is_active(),
+            active && !replaces && !gated_input
+        );
     }
     Ok(())
 }

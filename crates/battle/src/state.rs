@@ -3625,7 +3625,11 @@ impl Battle {
                     .admit_technique(row.catalogue, self.actors[index].control);
             }
             let technique = technique.map(|row| row.capabilities);
-            if technique.is_some_and(|row| row.requires_overlimit) {
+            if matches!(
+                sequence.definition.execution,
+                crate::ActionExecution::Attack(_)
+            ) && technique.is_some_and(|row| row.requires_overlimit)
+            {
                 self.end_overlimit(request.actor)?;
             }
             self.initialize_normal(&mut sequence);

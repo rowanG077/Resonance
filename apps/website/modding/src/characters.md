@@ -266,8 +266,10 @@ Other triggers can replace a cast or attack in Over Limit or check for
 Attack, Technique and Guard held together with Delay Spell released.
 If the output arte sets `rules.capabilities.requires_overlimit` or
 `hp_below_percent`, those requirements also apply when selecting it.
-Only a replacement triggered by spending Over Limit consumes it on cast
-release. A chance replacement with the same output leaves it intact.
+The game checks replacements before paying the input spell's Over Limit
+cost. A spending replacement pays once on release. Otherwise an input
+that requires Over Limit pays at the start of the chant. A chance
+replacement has no additional Over Limit cost.
 Watch the HP boundary. `maximum_hp_percent` includes equality and
 `hp_below_percent` requires strictly lower HP. A martial finisher can
 trigger once per battle. To grant a separate arte afterward, use

@@ -208,13 +208,8 @@ impl Battle {
         if !started {
             return Ok(false);
         }
-        if slot == SpellSlot::Secondary
-            && self
-                .prepared
-                .technique(actor, action)
-                .is_some_and(|row| row.capabilities.requires_overlimit)
-        {
-            self.end_overlimit(actor)?;
+        if slot == SpellSlot::Secondary {
+            self.spend_cast_overlimit(actor, action)?;
         }
         cues.push(Cue::Casting {
             source: parent,

@@ -74,6 +74,11 @@ pub(crate) fn step(
         CastingRun::Starting => {
             let cast = CastRun::new(battle, sequence);
             let actor = sequence.actor;
+            // Choose the replacement before consuming the input spell's Over Limit.
+            // A spending replacement pays once, when it actually releases.
+            if !sequence.unison && !cast.spend_overlimit {
+                battle.spend_cast_overlimit(actor, cast.command)?;
+            }
             // Block Magic retains this history even after an interrupted cast.
             battle.runtime[actor.index()].has_cast_spell = true;
             if let Some(threshold) = cast.definition.armor {
@@ -214,6 +219,21 @@ pub enum CastReleasePose {
 }
 
 impl Battle {
+    pub(crate) fn spend_cast_overlimit(
+        &mut self,
+        actor: ActorId,
+        action: crate::ActionKey,
+    ) -> Result<()> {
+        if self
+            .prepared
+            .technique(actor, action)
+            .is_some_and(|row| row.capabilities.requires_overlimit)
+        {
+            self.end_overlimit(actor)?;
+        }
+        Ok(())
+    }
+
     fn replace_cast(
         &mut self,
         sequence: &mut crate::action::Sequence,
@@ -725,14 +745,8 @@ impl CastRun {
                 };
                 self.definition = Arc::clone(cast);
                 self.spend_overlimit = false;
-                // Learning skips admission, where the spell normally spends Over Limit.
-                if battle
-                    .prepared
-                    .technique(actor, action)
-                    .is_some_and(|row| row.capabilities.requires_overlimit)
-                {
-                    battle.end_overlimit(actor)?;
-                }
+                // Learning skips the spell's normal startup.
+                battle.spend_cast_overlimit(actor, action)?;
                 sequence.action = action;
                 sequence.definition = definition;
                 battle.snapshot_technique_proficiency(actor, action);
