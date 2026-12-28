@@ -876,7 +876,6 @@ impl crate::Battle {
             if let Some(victim) = self.held_victim(captor) {
                 let grounded = frame.models[index].sole_points.is_some();
                 if let Some(body) = frame.models.iter_mut().find(|m| m.actor == victim)
-                    && body.visible
                     && (grounded || body.sole_points.is_some())
                 {
                     body.grounded_host = Some(GroundedHost::Captor(captor));

@@ -416,7 +416,7 @@ mod tests {
                     .find(|model| model.actor == victim)
                     .unwrap();
                 assert_eq!(body.visible, expected);
-                if battle.is_captured(victim) && (expected || !grounded) {
+                if battle.is_captured(victim) {
                     let mut placement =
                         battle.models().unwrap().body_placements()[victim.index()].unwrap();
                     if grounded {
