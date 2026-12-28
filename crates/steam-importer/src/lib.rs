@@ -105,6 +105,7 @@ const ALL_PASSES: usize = TABLE_PASSES + 51;
 fn cook_tables(
     source: &source::Source,
     output: &Path,
+    audio: &battle_audio::Audio<'_>,
     heading: &mut impl FnMut(&'static str),
 ) -> Result<(menu_art::Atlas, battle_martial::Catalogue)> {
     heading("descriptor");
@@ -116,7 +117,7 @@ fn cook_tables(
     script::treasure(source, output).context("Steam treasure notices")?;
     heading("field directory and foraging");
     field_directory::cook(source, output).context("Steam field directory")?;
-    let tables = cook_table_text(source, output, heading)?;
+    let tables = cook_table_text(source, output, audio, heading)?;
     heading("battle formations");
     formations::cook(source, output).context("Steam battle formations")?;
     heading("recoil");
@@ -127,6 +128,7 @@ fn cook_tables(
 fn cook_table_text(
     source: &source::Source,
     output: &Path,
+    audio: &battle_audio::Audio<'_>,
     heading: &mut impl FnMut(&'static str),
 ) -> Result<(menu_art::Atlas, battle_martial::Catalogue)> {
     heading("items");
@@ -135,7 +137,8 @@ fn cook_table_text(
     heading("recipes and ingredient groups");
     cooking::cook(source, output, &atlas).context("Steam cooking rules")?;
     heading("techniques and battle actions");
-    let (learning, martial) = techniques::cook(source, output).context("Steam techniques")?;
+    let (learning, martial) =
+        techniques::cook(source, output, audio).context("Steam techniques")?;
     heading("EX skills");
     let menu = source.menu().context("Steam EX skills")?;
     let ex = ex_skills::cook(output, &menu).context("Steam EX skills")?;
@@ -191,7 +194,10 @@ fn cook_audio(
 fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     let start = Instant::now();
     let mut heading = crate::pass_logger(ALL_PASSES);
-    let (atlas, martial) = cook_tables(source, output, &mut heading)?;
+    // Technique timelines bind sounds while publishing the gameplay tables.
+    cook_audio(source, output, &mut heading)?;
+    let audio = resonance_importer::battle_audio::sound_keys(output)?;
+    let (atlas, martial) = cook_tables(source, output, &audio, &mut heading)?;
     heading("manual, name editor and options");
     menu_settings::cook(source, output).context("Steam menu settings")?;
     heading("dialogue font and artwork");
@@ -223,7 +229,6 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     field_actors::cook(source, output, &mut models, &fields).context("Steam field actors")?;
     heading("figurine previews");
     figurines::models(source, output, &models.resources).context("Steam figurine previews")?;
-    cook_audio(source, output, &mut heading)?;
     heading("boot logos and title artwork");
     startup::cook(source, output).context("Steam startup artwork")?;
     heading("skit catalogue and scenarios");
@@ -279,7 +284,7 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("world terrain, travel and cinematics");
     world::cook(source, output).context("Steam world owners")?;
     heading("localized text and artwork");
-    localization::cook(source, output, &font)?;
+    localization::cook(source, output, &font, &audio)?;
     heading("model and effect corrections");
     corrections::finish(source, output)?;
     drop(heading);

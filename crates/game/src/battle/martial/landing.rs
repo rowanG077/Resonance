@@ -4,8 +4,9 @@ use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{AttackEvent, AttackPose, EntryCondition, ModelDefinition};
 use resonance_content::{
+    action::TechniqueTrack as Attack,
     battle_action::ActionHit,
-    battle_martial::{Attack, Landing, LandingKind},
+    battle_martial::{Landing, LandingKind},
 };
 use std::collections::BTreeMap;
 

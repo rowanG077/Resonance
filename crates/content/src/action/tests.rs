@@ -548,3 +548,85 @@ fn enemy_skill_overrides_are_local_to_their_event() -> Result<()> {
     assert_eq!(track.event_skill(&events[3].1)?, None);
     Ok(())
 }
+
+#[test]
+fn technique_audio_is_captured_and_cues_require_effects_on_every_branch() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.publish(
+        "base",
+        "characters/thief/character.jsonc",
+        json!({"name":"Thief"}),
+    );
+    let cues = [
+        ("start", r#"["track"]["events"]"#),
+        ("swap", r#"["variants"]["characters/thief"]["events"]"#),
+        ("lucky", r#"["alternates"]["2"]["events"]"#),
+        (
+            "loot",
+            r#"["variants"]["characters/thief"]["steal"]["success_events"]"#,
+        ),
+    ];
+    let voices = ["call", "take", "short", "chance", "success", "failure"];
+    let voice =
+        json!({"kind":"voice","source":{"silence":{"frames":16,"sample_rate":22050,"channels":1}}});
+    for (name, _) in cues {
+        fixture.publish(
+            "base",
+            &format!("audio/sounds/{name}/sound.jsonc"),
+            json!({"kind":"effect","file":"cue.flac"}),
+        );
+    }
+    for name in voices.into_iter().chain(["unused"]) {
+        fixture.publish(
+            "base",
+            &format!("audio/sounds/{name}/sound.jsonc"),
+            voice.clone(),
+        );
+    }
+    fixture.publish(
+        "base",
+        ACTION,
+        json!({"execution":{
+            "kind":"technique",
+            "track":{"duration":10,"recovery":2,"events":[
+                [0,{"sound":{"cue":"audio/sounds/start","priority":1}}],
+                [1,{"voice":"audio/sounds/call"}],[2,{"voice":null}]
+            ]},
+            "variants":{"characters/thief":{"duration":10,"recovery":2,"events":[
+                [0,{"sound":{"cue":"audio/sounds/swap","priority":2}}],
+                [1,{"voice_choice":{"options":["audio/sounds/take","audio/sounds/start"],
+                    "short_if_delayed":"audio/sounds/short"}}]
+            ],"steal":{"attempt_at":2,"luck_divisor":4,"success_duration":10,
+                "success_voice":"audio/sounds/success","failure_voice":"audio/sounds/failure",
+                "success_events":[[3,{"sound":{"cue":"audio/sounds/loot","priority":1}}]]}}},
+            "alternates":{"2":{"duration":10,"recovery":2,"events":[
+                [0,{"sound":{"cue":"audio/sounds/lucky","priority":1}}],
+                [1,{"weighted_voice":{"sounds":[null,"audio/sounds/chance"],"first_chance":25}}]
+            ]}}
+        }}),
+    );
+    let mut snapshot = fixture.open(&[])?.snapshot();
+    let key = super::Key::new("battle/artes/test")?;
+    let captured = super::capture(&mut snapshot, &key, &|| false)?;
+    assert_eq!(captured.sounds.len(), cues.len() + voices.len());
+    for name in cues.into_iter().map(|(name, _)| name).chain(voices) {
+        let sound = crate::sound::Key::new(format!("audio/sounds/{name}"))?;
+        assert!(captured.sounds.contains(&sound), "{sound}");
+        assert!(snapshot.contains_key(&sound.entry_path()), "{sound}");
+    }
+
+    for (name, path) in cues {
+        fixture.publish(
+            name,
+            &format!("audio/sounds/{name}/sound.jsonc"),
+            voice.clone(),
+        );
+        let error = format!("{:#}", fixture.open(&[name]).unwrap_err());
+        let cue = format!(r#"$["execution"]{path}[0][1]["sound"]["cue"]"#);
+        assert!(
+            error.contains(ACTION) && error.contains(&cue) && error.contains("Effect"),
+            "{error}"
+        );
+    }
+    Ok(())
+}

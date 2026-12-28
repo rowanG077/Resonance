@@ -2,11 +2,12 @@
 use crate::{audio_effects, characters, package::Package, pe, source::Source, techniques};
 use anyhow::{Context, Result};
 use resonance_content::{
-    action::{Execution, WeaponModel},
+    action::{Execution, TechniqueTrack, WeaponModel},
     arte::elemental,
     battle_action::ActionHit,
     battle_martial::{Attack, HammerPattern, LandingKind, Presentation},
     battle_normal::Event,
+    battle_voice::Sound,
 };
 use std::{borrow::Cow, collections::BTreeMap};
 use symphonia_constants::{FIRST_SPELL_ACTION, MartialActionId, PartyCharacterId, TechniqueId};
@@ -65,6 +66,7 @@ pub(crate) fn execution(
     catalogue: &Catalogue,
     id: u16,
     menu: &crate::text::Menu<'_>,
+    audio: &crate::battle_audio::Audio<'_>,
 ) -> Result<Execution> {
     let Some(owners) = catalogue.bindings.get(&id) else {
         return Ok(Execution::Unavailable);
@@ -72,21 +74,24 @@ pub(crate) fn execution(
     // The first owner supplies the default. The two knights sometimes use
     // different choreography, while all owners of Guardian share one track.
     let &binding = owners.values().next().context("missing technique owner")?;
-    let track = catalogue.variant(binding)?;
+    let publish = |binding| -> Result<TechniqueTrack> {
+        catalogue.variant(binding)?.clone().try_map(
+            |event| event.try_map(Ok, Ok, |cue| audio(Sound::Cue(cue)), audio, Ok, Ok, Ok),
+            audio,
+        )
+    };
+    let track = publish(binding)?;
     let mut variants = BTreeMap::new();
     for (&owner, &other) in owners {
         if other != binding {
-            variants.insert(
-                characters::source_key(owner.into())?,
-                catalogue.variant(other)?.clone(),
-            );
+            variants.insert(characters::source_key(owner.into())?, publish(other)?);
         }
     }
 
     // Only callback-selected siblings belong to this action. Other tracks
     // in the same source member can belong to entirely different artes.
     let mut alternates = BTreeMap::new();
-    let alternate = |variant| catalogue.variant(Binding { variant, ..binding }).cloned();
+    let alternate = |variant| publish(Binding { variant, ..binding });
     if let Some(choice) = track.lucky_alternate {
         let mut attack = alternate(choice.alternate)?;
         let title = menu.word(0x86bdcc + (menu.slot - 1) * 12)?;
@@ -108,7 +113,7 @@ pub(crate) fn execution(
         _ => None,
     };
     Ok(Execution::Technique {
-        track: Box::new(track.clone()),
+        track: Box::new(track),
         variants,
         alternates,
         weapon_model,

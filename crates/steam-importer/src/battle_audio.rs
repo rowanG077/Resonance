@@ -4,6 +4,9 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::battle_audio::{document, spatial_controls};
 use std::path::Path;
 
+pub(crate) type Audio<'a> =
+    dyn Fn(resonance_content::battle_voice::Sound) -> Result<resonance_content::sound::Key> + 'a;
+
 /// Add the common battle aliases while the effect bindings are still in memory.
 pub(crate) fn bind_cues(image: &pe::Image, mappings: &mut SoundBindings) -> Result<()> {
     use symphonia_constants::BattleCue::*;

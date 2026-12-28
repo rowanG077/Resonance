@@ -154,9 +154,7 @@ impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
     ) -> Result<Event<H, E, S, V, P, F, N>, Error> {
         self.try_map(Ok, Ok, Ok, Ok, Ok, Ok, bind)
     }
-}
 
-impl<H> Event<H> {
     pub(crate) fn hit(&self) -> Option<&H> {
         match self {
             Self::Contact(contact) => Some(&contact.hit),
@@ -168,14 +166,8 @@ impl<H> Event<H> {
     }
 }
 
-impl Event {
-    /// Timeline audio and explicit contact/projectile feedback share one owner.
-    pub fn sounds(&self) -> impl Iterator<Item = Sound> {
-        let direct = match self {
-            Self::Sound { cue: id, .. } => Some(Sound::Cue(*id)),
-            Self::Voice(sound) => *sound,
-            _ => None,
-        };
+impl<S, V> Event<ActionHit, u16, S, V> {
+    pub(crate) fn feedback_sounds(&self) -> impl Iterator<Item = Sound> {
         let contact = self.hit().and_then(|hit| hit.sound).map(Sound::Cue);
         let projectile = match self {
             Self::Projectile {
@@ -186,6 +178,18 @@ impl Event {
                 feedback: Some(feedback),
                 ..
             } if feedback.sound != 0 => Some(Sound::Cue(feedback.sound)),
+            _ => None,
+        };
+        contact.into_iter().chain(projectile)
+    }
+}
+
+impl Event {
+    /// Timeline audio and explicit contact/projectile feedback share one owner.
+    pub fn sounds(&self) -> impl Iterator<Item = Sound> {
+        let direct = match self {
+            Self::Sound { cue: id, .. } => Some(Sound::Cue(*id)),
+            Self::Voice(sound) => *sound,
             _ => None,
         };
         let (choices, short): (&[Sound], _) = match self {
@@ -200,10 +204,10 @@ impl Event {
             Self::WeightedVoice(choice) => choice.sounds,
             _ => [None; 2],
         };
-        [direct, contact, projectile]
+        direct
             .into_iter()
-            .chain(weighted)
-            .flatten()
+            .chain(self.feedback_sounds())
+            .chain(weighted.into_iter().flatten())
             .chain(choices.iter().copied())
             .chain(short)
     }

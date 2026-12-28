@@ -1,7 +1,7 @@
 //! Speculative player audio uses the same source owners and codecs as selected battles.
 use super::*;
 use resonance_content::{
-    battle_audio::Selection, battle_effect::EffectOperation, battle_martial::Attack,
+    action::TechniqueTrack, battle_audio::Selection, battle_effect::EffectOperation,
     battle_voice::Sound, sound::Role,
 };
 
@@ -86,7 +86,7 @@ impl Common {
                         std::iter::once(track.as_ref())
                             .chain(variants.values())
                             .chain(alternates.values())
-                            .flat_map(Attack::sounds),
+                            .flat_map(TechniqueTrack::sounds),
                     );
                 }
                 Execution::Cast { release } => {

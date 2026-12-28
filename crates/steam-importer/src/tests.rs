@@ -633,18 +633,34 @@ fn enemy_portrait_is_cooked_without_a_particle_reference() -> Result<()> {
     Ok(())
 }
 
+// Table-only cooks skip the recording banks. Give each selector a distinct key so
+// the tests can check which takes survive publication, including shared aliases.
+fn technique_sound(
+    sound: resonance_content::battle_voice::Sound,
+) -> Result<resonance_content::sound::Key> {
+    use resonance_content::battle_voice::Sound;
+    let (bank, id) = match sound {
+        Sound::Cue(id) => ("effects", id),
+        Sound::Stream(id) => ("speech", id),
+        Sound::Named(_) => anyhow::bail!("prepared sound in native technique"),
+    };
+    resonance_content::sound::Key::new(format!("audio/sounds/{bank}/test-{id}"))
+}
+
 #[test]
 #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
 fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     use resonance_content::{
-        action::{Definition, Execution, Release, WeaponModel},
+        action::{Definition, Execution, Release, TechniqueEvent as Event, WeaponModel},
         arte,
         battle_martial::Presentation,
+        battle_voice::{Choice, Sound},
     };
     use resonance_importer::output;
+    use symphonia_constants::{BattleStream, PartyCharacterId};
     let english = english_source()?;
     let base = tempfile::tempdir()?;
-    techniques::cook(english, base.path())?;
+    techniques::cook(english, base.path(), &technique_sound)?;
     let resident = tempfile::tempdir()?;
     let focused = techniques::casts(english, resident.path(), None)?;
     let bindings: NativeBindings<arte::document::Entry> =
@@ -688,6 +704,10 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                         assert!(alternates.keys().copied().eq([2]));
                         assert!(matches!(alternates[&2].presentation.as_deref(),
                             Some([(0, Presentation::Notice { text, duration: 90 })]) if text == "Toss Hammer"));
+                        assert!(alternates[&2].events.contains(&(
+                            7,
+                            Event::Voice(Some(technique_sound(Sound::Stream(177))?))
+                        )));
                     }
                     259 => {
                         assert!(alternates.keys().copied().eq([3]));
@@ -696,11 +716,32 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     }
                     _ => assert!(alternates.is_empty()),
                 }
+                if id == 45 {
+                    // Ring Whirlwind's second take overlaps a shared selector.
+                    let second = battle_voices::stream_id(179)?;
+                    assert!(track.events.contains(&(
+                        0,
+                        Event::WeightedVoice(Choice {
+                            first_chance: 75,
+                            sounds: [
+                                Some(technique_sound(Sound::Stream(144))?),
+                                Some(technique_sound(Sound::Stream(second))?),
+                            ],
+                        })
+                    )));
+                }
                 if matches!(id, 223 | 224) {
-                    use resonance_content::battle_normal::Event;
                     let steal = track.steal.as_ref().context("missing steal attempt")?;
                     assert_eq!(steal.gald, id == 224);
                     assert_eq!(steal.luck_divisor.get(), 10);
+                    assert_eq!(
+                        steal.success_voice,
+                        Some(technique_sound(BattleStream::ColetteStealSuccess.into())?)
+                    );
+                    assert_eq!(
+                        steal.failure_voice,
+                        Some(technique_sound(BattleStream::ColetteStealFailure.into())?)
+                    );
                     assert!(
                         steal
                             .success_events
@@ -714,9 +755,7 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     assert_eq!(bonus.odds.max_count.get(), 3);
                 }
                 if id == 257 {
-                    use resonance_content::{
-                        battle_action::HitElement, battle_normal::Event, menu_data::Element,
-                    };
+                    use resonance_content::{battle_action::HitElement, menu_data::Element};
                     let pow: arte::document::Entry =
                         json(base.path(), &bindings.target(40)?.entry_path())?;
                     let action: Definition = json(base.path(), &pow.action.entry_path())?;
@@ -787,9 +826,7 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     assert_eq!(ice.projectile.birth_effect, birth.wrapping_add(1));
                 }
                 if matches!(id, 4 | 209 | 255 | 256) {
-                    use resonance_content::{
-                        battle_action::HitElement, battle_normal::Event, menu_data::Element,
-                    };
+                    use resonance_content::{battle_action::HitElement, menu_data::Element};
                     for row in std::iter::once(track.as_ref()).chain(variants.values()) {
                         assert!(row.launches.is_empty());
                         if matches!(id, 4 | 209) {
@@ -827,6 +864,17 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                             .map(|key| key.as_str())
                             .eq(["characters/kratos"])
                     );
+                    let kratos = characters::source_key(PartyCharacterId::Kratos.into())?;
+                    for (row, line) in [(track.as_ref(), 505), (&variants[&kratos], 749)] {
+                        assert!(row.events.contains(&(
+                            0,
+                            Event::Voice(Some(technique_sound(Sound::Stream(line))?))
+                        )));
+                        assert!(
+                            row.events
+                                .contains(&(8, Event::sound(technique_sound(Sound::Cue(826))?)))
+                        );
+                    }
                 }
                 if id == 228 {
                     assert!(
@@ -877,7 +925,12 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
         [31, 32, 33, 47, 49, 53, 54, 55, 61, 87, 158, 166, 174]
     );
     translations::stage(Language::French, base.path(), |stage| {
-        techniques::cook(&english.localized(Language::French), stage).map(drop)
+        techniques::cook(
+            &english.localized(Language::French),
+            stage,
+            &technique_sound,
+        )
+        .map(drop)
     })?;
     let notices: BTreeMap<String, String> = json(
         base.path(),
@@ -913,10 +966,13 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
         let source = &english.localized(language);
         let stage;
         let (output, (atlas, _)) = if language == Language::English {
-            (&base, cook_tables(english, base.path(), &mut |_| {})?)
+            (
+                &base,
+                cook_tables(english, base.path(), &technique_sound, &mut |_| {})?,
+            )
         } else {
             stage = tempfile::tempdir()?;
-            let tables = localization::tables(source, base.path(), stage.path())?;
+            let tables = localization::tables(source, base.path(), stage.path(), &technique_sound)?;
             (&stage, tables)
         };
         // These are the only regional cells in the shared icon sheet.

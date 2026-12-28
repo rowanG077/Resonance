@@ -2,8 +2,11 @@
 use anyhow::{Context as _, Result, bail, ensure};
 use resonance_battle as engine;
 use resonance_content::{
-    action as source, battle_action::ActionPose, battle_martial::Attack, battle_normal::Event,
-    prepared::Files, sound,
+    action::{self as source, TechniqueTrack as Attack},
+    battle_action::ActionPose,
+    battle_normal::Event,
+    prepared::Files,
+    sound,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -218,6 +221,59 @@ impl MotionBindings {
     }
 }
 
+/// Direct cues and voice takes use the same named resources on both martial timelines.
+pub(super) fn audio_or_movement<H, E, P, F>(
+    event: &Event<H, E, sound::Key, sound::Key, P, F>,
+    voices: bool,
+    mut bind: impl FnMut(&sound::Key, sound::Role) -> Result<Option<engine::Sound>>,
+) -> Result<Option<engine::AttackEvent>> {
+    if let Event::Sound { cue, priority } = event {
+        return Ok(Some(engine::AttackEvent::Sound {
+            sound: bind(cue, sound::Role::Effect)?,
+            priority: *priority,
+        }));
+    }
+    let voice = voices.then_some(|key: &sound::Key| bind(key, sound::Role::ActionVoice));
+    super::normal::voice_or_movement(event, voice)
+}
+
+#[test]
+fn technique_audio_keeps_effect_priority_and_silent_voice_draws() -> Result<()> {
+    use engine::{AttackEvent, Sound};
+    use resonance_content::battle_voice::Choice;
+    let key = sound::Key::new("audio/sounds/fixture")?;
+    let cue = source::TechniqueEvent::Sound {
+        cue: key.clone(),
+        priority: 3,
+    };
+    let weighted = source::TechniqueEvent::WeightedVoice(Choice {
+        sounds: [None, Some(key.clone())],
+        first_chance: 30,
+    });
+    let bind = |line: &sound::Key, role| {
+        assert_eq!(line, &key);
+        Ok(match role {
+            sound::Role::Effect => Some(Sound::Named(7)),
+            sound::Role::ActionVoice => None,
+            sound::Role::RecordedVoice => panic!("unexpected recorded voice restriction"),
+        })
+    };
+    assert!(matches!(
+        audio_or_movement(&cue, true, bind)?,
+        Some(AttackEvent::Sound {
+            sound: Some(Sound::Named(7)),
+            priority: 3,
+        })
+    ));
+    let Some(AttackEvent::WeightedVoice { choice, .. }) = audio_or_movement(&weighted, true, bind)?
+    else {
+        panic!("missing weighted voice draw")
+    };
+    assert_eq!(choice.sounds, [None; 2]);
+    assert_eq!(choice.first_chance, 30);
+    Ok(())
+}
+
 pub struct Context<'a> {
     pub files: &'a Files,
     pub owner: &'a source::Key,
@@ -382,10 +438,6 @@ impl Context<'_> {
                     appearance: (self.effect)(key)?,
                     origin: engine::AttackOrigin::ActorRoot,
                 },
-                Event::Sound { cue, priority } => engine::AttackEvent::Sound {
-                    sound: Some((self.sound)(cue, sound::Role::Effect)?),
-                    priority: *priority,
-                },
                 Event::Throw {
                     slot,
                     flight,
@@ -398,10 +450,10 @@ impl Context<'_> {
                     self.hit(hit)?,
                 ))),
                 other => {
-                    let voice = self.voices.then_some(|key: &sound::Key| {
-                        (self.sound)(key, sound::Role::ActionVoice).map(Some)
-                    });
-                    let Some(event) = super::normal::voice_or_movement(other, voice)? else {
+                    let Some(event) = audio_or_movement(other, self.voices, |key, role| {
+                        (self.sound)(key, role).map(Some)
+                    })?
+                    else {
                         continue;
                     };
                     event

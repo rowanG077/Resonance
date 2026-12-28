@@ -1,12 +1,16 @@
 //! Bind the party action table to the encounter's model, sound, and effect banks.
 use super::{Sound, Technique};
-use crate::battle::{encounter::resources::Resources, normal};
+use crate::battle::{
+    authored::audio_or_movement, encounter::resources::Resources, model::ModelSource, normal,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{AttackEvent, AttackPose, Playback, PreparedAttack};
 use resonance_content::{
+    action::{TechniqueEvent, TechniqueTrack as Attack},
     battle_action::ActionPose,
-    battle_martial::{Attack, PoseStart, PoseStep, elapse_events, gameplay_tick},
+    battle_martial::{PoseStart, PoseStep, TrackEvent, elapse_events, gameplay_tick},
     battle_normal::Event,
+    sound::Role,
 };
 
 type TimedEvent<H, E, S, V, P, F> = (u16, Event<H, E, S, V, P, F>);
@@ -162,13 +166,39 @@ impl Resources<'_> {
         })
     }
 
-    /// A technique can use shared effects while its projectiles use local skill artwork.
+    /// Scene participants still use native cues and voice selectors.
     pub(in crate::battle) fn martial_event(
         &mut self,
         event: &Event,
         bank: Option<&crate::battle::EffectResource>,
         local: Option<&crate::battle::EffectResource>,
         owner: &resonance_content::characters::Key,
+    ) -> Result<Option<AttackEvent>> {
+        self.with_martial_effects(event, bank, local, |resources| {
+            if let Event::Sound { cue, priority } = event {
+                return Ok(Some(AttackEvent::Sound {
+                    sound: (resources.sound)(Sound::Cue(*cue))?,
+                    priority: *priority,
+                }));
+            }
+            let voice = |line: &Sound| {
+                resources.voices.absolute(
+                    ModelSource::Party(owner.clone()),
+                    Some(*line),
+                    &mut resources.sound,
+                )
+            };
+            normal::voice_or_movement(event, Some(voice))
+        })
+    }
+
+    /// A technique can use shared effects while its projectiles use local skill artwork.
+    fn with_martial_effects<S, V>(
+        &mut self,
+        event: &TrackEvent<S, V>,
+        bank: Option<&crate::battle::EffectResource>,
+        local: Option<&crate::battle::EffectResource>,
+        other: impl FnOnce(&mut Self) -> Result<Option<AttackEvent>>,
     ) -> Result<Option<AttackEvent>> {
         Ok(Some(match event {
             Event::EmitProjectile {
@@ -183,30 +213,39 @@ impl Resources<'_> {
                 self.recoil,
                 local,
             )?),
-            Event::Sound { cue, priority } => AttackEvent::Sound {
-                sound: (self.sound)(Sound::Cue(*cue))?,
-                priority: *priority,
-            },
             Event::Effect(member) => self.martial_effect(
                 bank.context("action effect requires an effects bank")?,
                 *member,
             )?,
-            other => {
-                // A muted native weighted call still consumes its random draw.
-                let voice = |line: &Sound| {
-                    self.voices.absolute(
-                        crate::battle::model::ModelSource::Party(owner.clone()),
-                        Some(*line),
-                        &mut self.sound,
-                    )
-                };
-                return normal::voice_or_movement(other, Some(voice));
-            }
+            _ => return other(self),
         }))
     }
 }
 
 impl Technique<'_> {
+    fn timeline_event(
+        self,
+        resources: &mut Resources<'_>,
+        event: &TechniqueEvent,
+        bank: &crate::battle::EffectResource,
+        local: Option<&crate::battle::EffectResource>,
+    ) -> Result<Option<AttackEvent>> {
+        resources.with_martial_effects(event, Some(bank), local, |resources| {
+            // A muted technique still schedules the weighted voice draw.
+            audio_or_movement(event, true, |key, role| {
+                if role == Role::ActionVoice {
+                    resources.voices.absolute_keyed(
+                        ModelSource::Party(self.owner.clone()),
+                        Some(key),
+                        &mut resources.sound,
+                    )
+                } else {
+                    (resources.sound)(resources.voices.sound(key, role)?)
+                }
+            })
+        })
+    }
+
     pub(super) fn prepare_authored_attack(
         self,
         resources: &mut Resources<'_>,
@@ -324,12 +363,8 @@ impl Technique<'_> {
                     )))
                 }
                 other => {
-                    let Some(event) = resources.martial_event(
-                        other,
-                        Some(&effect_bank),
-                        local.as_ref(),
-                        self.owner,
-                    )?
+                    let Some(event) =
+                        self.timeline_event(resources, other, &effect_bank, local.as_ref())?
                     else {
                         continue;
                     };

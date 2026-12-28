@@ -1,7 +1,7 @@
 //! Stored Steam spell, skill and combination packages into shared scene owners.
 use crate::{
-    battle_effects, battle_projectiles::scene_hit, effect_atlas, pe, preview_model, source::Source,
-    ui_images,
+    battle_audio::Audio, battle_effects, battle_projectiles::scene_hit, effect_atlas, pe,
+    preview_model, source::Source, ui_images,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
@@ -176,8 +176,6 @@ fn crimson_equipped_axe(image: &pe::Image, bank: &[u8]) -> Result<()> {
     Ok(())
 }
 
-type Audio<'a> =
-    dyn Fn(resonance_content::battle_voice::Sound) -> Result<resonance_content::sound::Key> + 'a;
 type Voice<'a> = dyn Fn(u32) -> Result<resonance_content::sound::Key> + 'a;
 
 // Several independent scenes ship identical portraits under different names.

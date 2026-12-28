@@ -4,7 +4,7 @@ use super::{ActionDefinition, PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
 use resonance_battle::{AttackEntry, EntryCondition, ModelDefinition};
-use resonance_content::battle_martial::Attack;
+use resonance_content::action::TechniqueTrack as Attack;
 use std::sync::Arc;
 
 /// The ordinary track remains playable when the entry condition fails.

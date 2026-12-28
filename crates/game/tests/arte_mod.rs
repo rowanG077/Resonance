@@ -355,9 +355,24 @@ fn copied_artes_run_their_own_recovery_and_projectile_schedules() -> Result<()> 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS from the current importer; CPU only"]
 fn ordinary_artes_execute_edited_elemental_actions_without_menu_links() -> Result<()> {
-    use resonance_content::battle_normal::Event;
+    use resonance_content::{battle_normal::Event, sound};
     let edits = tempfile::tempdir()?;
     let mut base = common::library().snapshot();
+    // Give the copied attack audio keys that have no native cue or stream numbers.
+    let profile: battle_rules::Character = common::cooked("battle/profiles/lloyd/profile.jsonc");
+    let guard = profile.special_guard.context("missing guard")?;
+    let effect = sound::Key::new("audio/sounds/instant-ice/impact")?;
+    let voice = sound::Key::new("audio/sounds/instant-ice/call")?;
+    for (key, original) in [
+        (&effect, guard.sound),
+        (&voice, guard.voice.context("missing call")?),
+    ] {
+        common::write_mod(
+            edits.path(),
+            &key.entry_path(),
+            &base.capture_resource(&original)?,
+        )?;
+    }
     let mut formation = Vec::new();
     let mut copies = Vec::new();
     // Keep ordinary Rising Falcon / Pow Hammer rules and menu entries, but give
@@ -380,6 +395,8 @@ fn ordinary_artes_execute_edited_elemental_actions_without_menu_links() -> Resul
                     .find(|(_, event)| matches!(event, Event::EmitProjectile { .. }))
                     .context("missing Ice Hammer launch")?;
                 *at = 0;
+                track.events.push((0, Event::sound(effect.clone())));
+                track.events.push((0, Event::Voice(Some(voice.clone()))));
                 track.events.sort_by_key(|(at, _)| *at);
             } else {
                 // Play the aerial artwork on the ground track.
@@ -392,6 +409,9 @@ fn ordinary_artes_execute_edited_elemental_actions_without_menu_links() -> Resul
     }
 
     let library = common::mod_library("independent elemental actions", edits.path())?;
+    let sounds = library.catalogue::<sound::Definition>()?;
+    let effect = sounds.bind_sound(&effect, sound::Role::Effect)?;
+    let voice = sounds.bind_sound(&voice, sound::Role::ActionVoice)?;
     let prepared = encounter(&library, formation)?;
     let catalogue = library.catalogue::<arte::Entry>()?;
     for (index, (key, elemental)) in copies.iter().enumerate() {
@@ -416,6 +436,20 @@ fn ordinary_artes_execute_edited_elemental_actions_without_menu_links() -> Resul
             .find(|(id, owner, _)| *owner == actor && battle.action_definition(*id) == Some(action))
             .with_context(|| format!("{key} did not start"))?
             .0;
+        if *elemental == 257 {
+            assert!(
+                frame
+                    .cues
+                    .iter()
+                    .any(|cue| matches!(cue, Cue::Sound {sound, ..} if *sound == effect))
+            );
+            assert!(
+                frame
+                    .cues
+                    .iter()
+                    .any(|cue| matches!(cue, Cue::Voice {sound, ..} if *sound == voice))
+            );
+        }
         assert!(
             frame.cues.iter().any(|cue| match cue {
                 Cue::ProjectileStarted { action, .. } if *elemental == 257 => *action == handle,

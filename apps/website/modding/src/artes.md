@@ -184,6 +184,21 @@ slot. Other poses still use the character's model. Use the same
 `joints` and `reference` options as Ghost Wolf. A standalone `martial`
 action can use arbitrary local clip names and named effects and sounds.
 
+For a voice or sound on a technique timeline, use a sound resource key.
+These two events play a call on entry and an effect six updates later.
+
+```json
+[
+  [0, {"voice": "audio/sounds/speech/english/btlstr/line-0070"}],
+  [6, {"sound": {"cue": "audio/sounds/effects/btl/effect-006", "priority": 1}}]
+]
+```
+
+Replace either key with one from your mod. The same references work on
+alternate tracks, in `voice_choice` and `weighted_voice`, and for the
+success and failure lines of a steal. The cue must point to an effect.
+Impact sounds inside a hit rule still use effect cue numbers.
+
 Keep gameplay times in elapsed updates. Adding a `pose_sequence` only
 schedules poses. A few imported tracks use `blend_timing: true` because
 their callbacks depend on the length of the equipped model's clips.

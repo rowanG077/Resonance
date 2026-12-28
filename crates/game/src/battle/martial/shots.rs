@@ -2,8 +2,9 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackOrigin, HitShape, ProjectileScatter, ProjectileShot};
-use resonance_content::battle_martial::{
-    Attack, BurstProjectile, ContactBurst, Launch, Shockwave, Shots,
+use resonance_content::{
+    action::TechniqueTrack as Attack,
+    battle_martial::{BurstProjectile, ContactBurst, Launch, Shockwave, Shots},
 };
 use std::sync::Arc;
 

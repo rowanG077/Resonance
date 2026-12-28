@@ -15,6 +15,9 @@ mod tests;
 pub type Key = ResourceKey<Definition>;
 pub type EffectKey = ResourceKey<Effect>;
 pub type ProjectileKey = ResourceKey<Projectile>;
+/// Technique timelines name their audio directly while retaining model slots and native hit feedback.
+pub type TechniqueEvent = crate::battle_martial::TrackEvent<sound::Key, sound::Key>;
+pub type TechniqueTrack = crate::battle_martial::Attack<TechniqueEvent, sound::Key>;
 pub type Hit = crate::battle_action::ActionHit<EffectRef, sound::Key>;
 pub type Event = crate::battle_normal::Event<
     Hit,
@@ -59,16 +62,16 @@ pub enum Execution {
     },
     /// A complete model-slot track, with an optional replacement per character.
     Technique {
-        track: Box<crate::battle_martial::Attack>,
+        track: Box<TechniqueTrack>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        variants: BTreeMap<crate::characters::Key, crate::battle_martial::Attack>,
-        #[asset_schema(as = "BTreeMap<u8, crate::battle_martial::Attack>")]
+        variants: BTreeMap<crate::characters::Key, TechniqueTrack>,
+        #[asset_schema(as = "BTreeMap<u8, TechniqueTrack>")]
         #[serde(
             default,
             skip_serializing_if = "BTreeMap::is_empty",
             deserialize_with = "crate::battle_martial::read_slots"
         )]
-        alternates: BTreeMap<u8, crate::battle_martial::Attack>,
+        alternates: BTreeMap<u8, TechniqueTrack>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         weapon_model: Option<WeaponModel>,
     },
@@ -387,6 +390,7 @@ impl Resource for Definition {
                 ..
             } => {
                 use crate::battle_martial::{LandingKind, validate_launches};
+                let technique_event = |event: &TechniqueEvent| event.validate_for(&self.execution);
                 let main = std::iter::once(("execution.track".to_owned(), track.as_ref(), false));
                 let variants = variants
                     .iter()
@@ -423,14 +427,14 @@ impl Resource for Definition {
                         &format!("{path}.events"),
                         row.duration,
                         &row.events,
-                        model_event,
+                        technique_event,
                     )?;
                     if let Some(steal) = &row.steal {
                         validate_track(
                             &format!("{path}.steal.success_events"),
                             steal.success_duration,
                             &steal.success_events,
-                            model_event,
+                            technique_event,
                         )?;
                     }
                     if let Some(choice) = row.lucky_alternate {
@@ -620,7 +624,38 @@ impl Definition {
 
     fn effect_sounds(&self) -> Vec<(String, &sound::Key)> {
         let mut result = Vec::new();
-        if let Execution::Martial(action) = &self.execution {
+        if let Execution::Technique {
+            track,
+            variants,
+            alternates,
+            ..
+        } = &self.execution
+        {
+            let main = std::iter::once((r#"$["execution"]["track"]"#.to_owned(), track.as_ref()));
+            let variants = variants
+                .iter()
+                .map(|(key, row)| (format!(r#"$["execution"]["variants"]["{key}"]"#), row));
+            let alternates = alternates
+                .iter()
+                .map(|(slot, row)| (format!(r#"$["execution"]["alternates"]["{slot}"]"#), row));
+            for (path, row) in main.chain(variants).chain(alternates) {
+                let events = std::iter::once((r#"["events"]"#, &row.events));
+                let success = row
+                    .steal
+                    .iter()
+                    .map(|steal| (r#"["steal"]["success_events"]"#, &steal.success_events));
+                for (field, timeline) in events.chain(success) {
+                    for (index, (_, event)) in timeline.iter().enumerate() {
+                        if let TechniqueEvent::Sound { cue, .. } = event {
+                            result.push((
+                                format!(r#"{path}{field}[{index}][1]["sound"]["cue"]"#),
+                                cue,
+                            ));
+                        }
+                    }
+                }
+            }
+        } else if let Execution::Martial(action) = &self.execution {
             for (index, (_, event)) in action.events.iter().enumerate() {
                 if let Event::Sound { cue: key, .. } = event {
                     result.push((

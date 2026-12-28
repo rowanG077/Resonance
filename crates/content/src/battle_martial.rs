@@ -2,6 +2,7 @@
 use crate::{
     battle_action::{ActionHit, ActionPose},
     battle_normal::Event,
+    battle_voice::Sound,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -48,9 +49,15 @@ pub fn gameplay_tick(
         .context("martial gameplay timeline exceeds limit")
 }
 
+/// Imported and editable techniques differ in how they name cues and voices.
+pub type TrackEvent<S, V> = Event<ActionHit, u16, S, V>;
+
 /// Import converts fixed tracks immediately. For clip-relative tracks this
 /// same conversion runs once when the acting model's clips are available.
-pub fn elapse_events(events: &mut [(u16, Event)], holds: &[(u16, u8)]) -> Result<()> {
+pub fn elapse_events<S, V>(
+    events: &mut [(u16, TrackEvent<S, V>)],
+    holds: &[(u16, u8)],
+) -> Result<()> {
     let mut preceding_contacts = 0;
     for (at, event) in events {
         *at = match event {
@@ -76,9 +83,14 @@ pub fn elapse_events(events: &mut [(u16, Event)], holds: &[(u16, u8)]) -> Result
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(bound(deserialize = "E: Deserialize<'de>"), deny_unknown_fields)]
-pub struct Attack<E = Event> {
+#[derive(
+    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
+)]
+#[serde(
+    bound(deserialize = "E: Deserialize<'de>, V: Deserialize<'de>"),
+    deny_unknown_fields
+)]
+pub struct Attack<E = Event, V = Sound> {
     pub duration: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
@@ -127,7 +139,7 @@ pub struct Attack<E = Event> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hammer: Option<Hammer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steal: Option<Steal<E>>,
+    pub steal: Option<Steal<E, V>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shockwaves: Vec<Shockwave>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,8 +249,24 @@ pub enum Presentation {
 }
 
 impl Attack {
-    pub fn sounds(&self) -> impl Iterator<Item = crate::battle_voice::Sound> + '_ {
-        use crate::battle_voice::Sound;
+    pub fn sounds(&self) -> impl Iterator<Item = Sound> + '_ {
+        self.sounds_with(Event::sounds, |voice| Some(*voice))
+    }
+}
+
+impl crate::action::TechniqueTrack {
+    /// Named timeline cues and voices are already indexed by the resource graph.
+    pub fn sounds(&self) -> impl Iterator<Item = Sound> + '_ {
+        self.sounds_with(Event::feedback_sounds, |_| None)
+    }
+}
+
+impl<E, V> Attack<E, V> {
+    fn sounds_with<'a, I: Iterator<Item = Sound> + 'a>(
+        &'a self,
+        event_sounds: impl Fn(&'a E) -> I + 'a,
+        voice: impl Fn(&V) -> Option<Sound>,
+    ) -> impl Iterator<Item = Sound> + 'a {
         let mut extra = Vec::new();
         let hits = self
             .callback_hits
@@ -264,13 +292,13 @@ impl Attack {
             }
         }
         if let Some(steal) = &self.steal {
-            extra.extend(steal.success_voice);
-            extra.extend(steal.failure_voice);
+            extra.extend(steal.success_voice.as_ref().and_then(&voice));
+            extra.extend(steal.failure_voice.as_ref().and_then(voice));
             extra.extend(
                 steal
                     .success_events
                     .iter()
-                    .flat_map(|(_, event)| event.sounds()),
+                    .flat_map(|(_, event)| event_sounds(event)),
             );
             if let Some(bonus) = &steal.bonus {
                 extra.extend(bonus.hit.sound.map(Sound::Cue));
@@ -278,7 +306,7 @@ impl Attack {
         }
         self.events
             .iter()
-            .flat_map(|(_, event)| event.sounds())
+            .flat_map(move |(_, event)| event_sounds(event))
             .chain(extra)
     }
 }
@@ -574,12 +602,15 @@ pub enum HammerPattern {
 }
 
 /// Item Thief changes only its remaining track after a successful transaction.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct Steal<E = Event> {
+#[derive(
+    Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema, symphonia_script::TryMap,
+)]
+#[serde(bound(deserialize = "E: Deserialize<'de>, V: Deserialize<'de>"))]
+pub struct Steal<E = Event, V = Sound> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub success_voice: Option<crate::battle_voice::Sound>,
+    pub success_voice: Option<V>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure_voice: Option<crate::battle_voice::Sound>,
+    pub failure_voice: Option<V>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gald: bool,
     pub attempt_at: u16,
@@ -687,7 +718,6 @@ mod tests {
     #[test]
     fn audio_discovery_includes_contacts_and_alternate_action_branches() -> anyhow::Result<()> {
         use super::*;
-        use crate::battle_voice::Sound;
         use serde_json::json;
         let hit = |sound| json!({"kind":"slash","power":"normal","sound":sound});
         let mut attack: Attack = serde_json::from_value(json!({
@@ -707,7 +737,8 @@ mod tests {
                 "impact_effect":0,"impact_sound":9},
             "steal":{"attempt_at":0,"luck_divisor":10,"success_duration":10,
                 "success_voice":{"stream":18},"failure_voice":{"stream":19},
-                "success_events":[[0,{"sound":{"cue":10,"priority":2}}],[0,{"voice":{"stream":15}}]],
+                "success_events":[[0,{"sound":{"cue":10,"priority":2}}],[0,{"voice":{"stream":15}}],
+                    [1,{"projectile":{"member":0,"hit":hit(20),"feedback":{"effect":0,"sound":0,"on_guard":false}}}]],
                 "bonus":{"at":1,"member":7,"effect":14,"hit":hit(11),
                     "odds":{"minimum_uses":200,"base_percent":10,"luck_divisor":10,"max_count":3},
                     "offset":[0,0,0],"forward_speed":0,"velocity_jitter":[0,0,0]}},
@@ -720,9 +751,22 @@ mod tests {
         let observed: std::collections::BTreeSet<_> = attack.sounds().collect();
         let expected = (1..=14)
             .map(Sound::Cue)
+            .chain([Sound::Cue(20)])
             .chain([15, 17, 18, 19].map(Sound::Stream))
             .collect();
         assert_eq!(observed, expected);
+
+        fn named<T>(_: T) -> Result<crate::sound::Key> {
+            crate::sound::Key::new("audio/sounds/example")
+        }
+        let technique: crate::action::TechniqueTrack = attack.clone().try_map(
+            |event| event.try_map(Ok, Ok, named, named, Ok, Ok, Ok),
+            named,
+        )?;
+        let feedback: std::collections::BTreeSet<_> = technique.sounds().collect();
+        let expected = (2..=9).chain(11..=14).chain([20]).map(Sound::Cue).collect();
+        assert_eq!(feedback, expected);
+
         attack.steal.as_mut().unwrap().bonus = None;
         assert!(!attack.sounds().any(|sound| sound == Sound::Cue(11)));
         attack.hammer.as_mut().unwrap().pattern = HammerPattern::Ring {
@@ -741,6 +785,26 @@ mod tests {
         let observed: std::collections::BTreeSet<_> = attack.sounds().collect();
         assert!(observed.contains(&Sound::Cue(16)));
         Ok(())
+    }
+
+    #[test]
+    fn authored_techniques_reject_native_timeline_audio() {
+        use crate::action::{TechniqueEvent, TechniqueTrack};
+        use serde_json::json;
+
+        for event in [
+            json!({"sound":{"cue":7,"priority":1}}),
+            json!({"voice":{"stream":5}}),
+            json!({"weighted_voice":{"sounds":[null,{"cue":3}],"first_chance":25}}),
+            json!({"voice_choice":{"options":[{"stream":4}]}}),
+        ] {
+            assert!(serde_json::from_value::<TechniqueEvent>(event).is_err());
+        }
+        let theft = json!({"duration":10,"recovery":0,"events":[],"steal":{
+            "attempt_at":0,"luck_divisor":10,"success_duration":10,
+            "success_events":[],"failure_voice":{"stream":2}
+        }});
+        assert!(serde_json::from_value::<TechniqueTrack>(theft).is_err());
     }
 
     #[test]

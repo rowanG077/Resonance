@@ -3,7 +3,11 @@ use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
 use resonance_battle::{AttackEvent, StealDefinition};
-use resonance_content::battle_martial::{Attack, Steal};
+use resonance_content::{
+    action::{TechniqueEvent, TechniqueTrack as Attack},
+    battle_martial::Steal,
+    sound,
+};
 use std::sync::Arc;
 
 impl Technique<'_> {
@@ -13,7 +17,7 @@ impl Technique<'_> {
         model: Option<&resonance_battle::ModelDefinition>,
         tp_cost: u16,
         mut timeline: Attack,
-        recipe: Steal,
+        recipe: Steal<TechniqueEvent, sound::Key>,
     ) -> Result<PreparedAttack> {
         let mut success = timeline.clone();
         success.duration = recipe.success_duration;
@@ -47,15 +51,16 @@ impl Technique<'_> {
         );
         super::default_notice(&mut definition.events);
         let source = crate::battle::model::ModelSource::Party(self.owner.clone());
-        let success_voice = resources.voices.absolute(
+        let success_voice = resources.voices.absolute_keyed(
             source.clone(),
-            recipe.success_voice,
+            recipe.success_voice.as_ref(),
             &mut resources.sound,
         )?;
-        let failure_voice =
-            resources
-                .voices
-                .absolute(source, recipe.failure_voice, &mut resources.sound)?;
+        let failure_voice = resources.voices.absolute_keyed(
+            source,
+            recipe.failure_voice.as_ref(),
+            &mut resources.sound,
+        )?;
         definition.events.push((
             recipe.attempt_at,
             AttackEvent::Steal(Arc::new(StealDefinition {

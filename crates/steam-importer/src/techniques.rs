@@ -541,6 +541,7 @@ fn progression(
 pub(crate) fn cook(
     source: &Source,
     library: &Path,
+    audio: &crate::battle_audio::Audio<'_>,
 ) -> Result<(Learning, battle_martial::Catalogue)> {
     let menu = source.menu()?;
     let rows = menu
@@ -628,7 +629,7 @@ pub(crate) fn cook(
         }
         let action = action::Definition {
             motions: BTreeMap::new(),
-            execution: battle_martial::execution(&martial, id.try_into()?, &menu)
+            execution: battle_martial::execution(&martial, id.try_into()?, &menu, audio)
                 .with_context(|| format!("technique action {key}"))?,
         };
         output::resource(library, &entry.action, &action)?;

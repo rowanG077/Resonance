@@ -3,6 +3,8 @@
 use super::party::Character;
 use super::{ActionDefinition, projectile::stationary_contact, voice::Sound};
 use resonance_battle::{AttackEvent, PreparedAttack};
+use resonance_content::action::TechniqueTrack;
+
 /// An explicit notice schedule replaces the ordinary arte name at startup.
 pub(super) fn default_notice(events: &mut Vec<(u16, AttackEvent)>) {
     if !events.iter().any(|(_, event)| {
@@ -40,13 +42,13 @@ pub(crate) use projectile::projectile_with_local;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Technique<'a> {
     pub(super) owner: &'a resonance_content::characters::Key,
-    pub(super) alternate: Option<&'a resonance_content::battle_martial::Attack>,
+    pub(super) alternate: Option<&'a TechniqueTrack>,
     pub(super) catalogue: u16,
     pub(super) motions: &'a std::collections::BTreeMap<u16, u16>,
 }
 
 impl Technique<'_> {
-    fn alternate(self) -> anyhow::Result<resonance_content::battle_martial::Attack> {
+    fn alternate(self) -> anyhow::Result<TechniqueTrack> {
         self.alternate
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing alternate track"))
