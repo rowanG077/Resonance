@@ -15,7 +15,7 @@ struct Summary {
     victim: ActorId,
     hits: i32,
     damage: i32,
-    origin: [f32; 2],
+    origin: Option<[f32; 2]>,
     pop_age: u32,
     finish_age: Option<u32>,
 }
@@ -51,9 +51,13 @@ impl Combos {
                         *displayed = None;
                     }
                 } else if frame.actors[summary.victim.index()].reaction.combo_hits == 0 {
+                    // A camera cut can reveal the victim just as the combo ends.
+                    if summary.origin.is_none() {
+                        summary.origin = victim_position(frame, summary.victim);
+                    }
                     summary.finish_age = Some(0);
                 } else if let Some(origin) = victim_position(frame, summary.victim) {
-                    summary.origin = origin;
+                    summary.origin = Some(origin);
                 }
             }
         }
@@ -72,11 +76,15 @@ impl Combos {
                     .context("unknown combo victim")?;
                 // Damage to the party occupies the left corner; damage to enemies the right.
                 let side = usize::from(victim.side == Side::Enemy);
+                let prior_origin = self.displayed[side]
+                    .as_ref()
+                    .filter(|s| s.victim == actor && s.finish_age.is_none())
+                    .and_then(|s| s.origin);
                 self.displayed[side] = Some(Summary {
                     victim: actor,
                     hits,
                     damage,
-                    origin: victim_position(frame, actor).unwrap_or([320., 240.]),
+                    origin: victim_position(frame, actor).or(prior_origin),
                     pop_age: 0,
                     finish_age: None,
                 });
@@ -144,9 +152,10 @@ impl Combos {
             }
             if let Some(age) = finish_age {
                 let travel = (age / TRAVEL as f32).min(1.);
+                let [start_x, start_y] = summary.origin.unwrap_or([320., 240.]);
                 let point = [
-                    summary.origin[0] + (x - summary.origin[0]) * travel,
-                    summary.origin[1] + (TOP - summary.origin[1]) * travel + DAMAGE_ROW,
+                    start_x + (x - start_x) * travel,
+                    start_y + (TOP - start_y) * travel + DAMAGE_ROW,
                 ];
                 let damage = summary.damage.to_string();
                 let left = point[0] - 8. - damage.len() as f32 * 16.;
@@ -223,6 +232,38 @@ mod tests {
     use super::*;
     use crate::field_ui::battle_ui::fixtures;
     use resonance_battle::Cue;
+
+    #[test]
+    fn finished_combo_keeps_a_visible_origin_across_camera_cuts() -> Result<()> {
+        let actor = ActorId::from_index(0)?;
+        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        frame.actors[0].position = [50., 0., 0.];
+        frame.camera_fov_degrees = Some(90.);
+        frame.camera.as_mut().unwrap().eye = [0., 0., 500.];
+        let visible = frame.camera.unwrap();
+        let mut hidden = visible;
+        hidden.focus[2] = 1000.;
+        for (start, end) in [(hidden, visible), (visible, hidden)] {
+            let mut combos = Combos::default();
+            for (hits, camera) in [(2, start), (3, hidden)] {
+                frame.camera = Some(camera);
+                frame.actors[0].reaction.combo_hits = hits;
+                frame.cues = vec![Cue::Combo {
+                    actor,
+                    hits,
+                    damage: 25,
+                }];
+                combos.advance(&frame, 1)?;
+            }
+            frame.cues.clear();
+            frame.camera = Some(end);
+            frame.actors[0].reaction.combo_hits = 0;
+            combos.advance(&frame, 1)?;
+            let summary = combos.displayed[0].as_ref().unwrap();
+            assert_eq!(summary.origin, Some([344., 240.]));
+        }
+        Ok(())
+    }
 
     #[test]
     fn completed_damage_travels_holds_and_fades_without_advancing_while_paused() -> Result<()> {
