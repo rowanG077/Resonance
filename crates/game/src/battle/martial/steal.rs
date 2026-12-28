@@ -19,20 +19,22 @@ impl Technique<'_> {
         mut timeline: Attack,
         recipe: Steal<TechniqueEvent, sound::Key>,
     ) -> Result<PreparedAttack> {
-        let mut success = timeline.clone();
+        let mut tail = timeline.clone();
         let mut definition = self.prepare_track(resources, model, &mut timeline, None)?;
-        let branch = Continuation::at_steal(recipe.attempt_at, &success, &timeline);
-        success.duration = recipe.success_duration;
-        success.chain_at = None;
-        success.events = recipe.success_events;
-        let mut success = self.prepare_track(resources, model, &mut success, Some(branch))?;
+        let branch = Continuation::at_steal(recipe.attempt_at, &tail, &timeline);
+        tail.duration = recipe.success_duration;
+        tail.chain_at = None;
+        tail.events = recipe.success_events;
+        let mut success = self.prepare_track(resources, model, &mut tail, Some(branch))?;
         let end = definition.end_at.min(success.end_at);
         ensure!(
             recipe.attempt_at <= end,
             "steal attempt starts after the final tick {end}"
         );
-        let shared_start = definition.events.len();
+        // A success rate change can move presentation cues relative to the main track.
         self.append_callbacks(resources, model, &mut timeline, &mut definition.events)?;
+        let mut pending = Vec::new();
+        self.append_callbacks(resources, model, &mut tail, &mut pending)?;
         if let Some(bonus) = recipe.bonus {
             ensure!(
                 bonus.at <= end,
@@ -45,19 +47,17 @@ impl Technique<'_> {
             row.velocity[2] = bonus.forward_speed;
             row.motion.velocity_jitter = bonus.velocity_jitter;
             let projectile = super::projectile::prepare(resources, &row, &bonus.hit, None, recoil)?;
-            definition.events.push((
+            let event = (
                 bonus.at,
                 AttackEvent::StealBonus {
                     odds: bonus.odds,
                     projectile,
                 },
-            ));
+            );
+            definition.events.push(event.clone());
+            pending.push(event);
         }
-        append_remaining(
-            &mut success,
-            &definition.events[shared_start..],
-            recipe.attempt_at,
-        );
+        append_remaining(&mut success, pending, recipe.attempt_at);
         super::default_notice(&mut definition.events);
         let source = crate::battle::model::ModelSource::Party(self.owner.clone());
         let success_voice = resources.voices.absolute_keyed(
@@ -87,10 +87,14 @@ impl Technique<'_> {
 
 /// The attempt follows every main-track command on its tick. A successful
 /// steal resumes immediately, so only later shared callbacks are pending.
-fn append_remaining(success: &mut PreparedAttack, callbacks: &[(u16, AttackEvent)], attempt: u16) {
+fn append_remaining(
+    success: &mut PreparedAttack,
+    callbacks: Vec<(u16, AttackEvent)>,
+    attempt: u16,
+) {
     success
         .events
-        .extend(callbacks.iter().filter(|(at, _)| *at > attempt).cloned());
+        .extend(callbacks.into_iter().filter(|(at, _)| *at > attempt));
     success.events.sort_by_key(|(at, _)| *at);
 }
 
@@ -117,7 +121,7 @@ mod tests {
         ];
         append_remaining(
             &mut success,
-            &[
+            vec![
                 (64, shockwave.clone()),
                 (72, shockwave),
                 (44, bonus.clone()),

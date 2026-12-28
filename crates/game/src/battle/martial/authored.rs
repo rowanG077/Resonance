@@ -613,6 +613,27 @@ mod tests {
     }
 
     #[test]
+    fn steal_presentation_uses_the_blends_reached_on_each_path() -> Result<()> {
+        let mut main: Attack = serde_json::from_value(serde_json::json!({
+            "duration":40, "recovery":3, "blend_timing":true, "events":[],
+            "presentation":[[12,{"notice":{"text":"Follow-up","duration":8}}]],
+            "pose_sequence":[
+                {"start":{"at":0}, "pose":{"clip":"slot-34","rate":1.0,"blend":0}},
+                {"start":"after_previous", "pose":{"clip":"slot-35","blend":10}}
+            ]
+        }))?;
+        let mut success = main.clone();
+        resolve_timing(&mut main, None, |_| Some(8.))?;
+        success.duration = 15;
+        success.events = vec![(3, Event::AnimationRate(0.25))];
+        resolve_timing(&mut success, after(3), |_| Some(8.))?;
+        assert_eq!(main.presentation.unwrap()[0].0, 21);
+        assert_eq!(success.presentation.unwrap()[0].0, 12);
+        assert_eq!(success.duration, 14);
+        Ok(())
+    }
+
+    #[test]
     fn success_events_replace_same_tick_sequence_poses() -> Result<()> {
         let mut track: Attack = serde_json::from_value(serde_json::json!({
             "duration":136, "recovery":8,
