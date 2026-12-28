@@ -33,6 +33,12 @@ fn hit(power: u16, finisher_grade: bool) -> Arc<MeleeDefinition> {
     })
 }
 
+fn offensive(action: ActionKey, catalogue: u16) -> crate::PreparedTechnique {
+    let mut row = crate::tests::technique(action, catalogue);
+    row.capabilities.offensive = true;
+    row
+}
+
 fn fixture(combination: bool) -> Battle {
     party_fixture(combination, [0, 1])
 }
@@ -90,7 +96,7 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
                     })
                 }),
                 techniques: if side == Side::Party {
-                    vec![crate::tests::technique(ActionKey(0), 1)]
+                    vec![offensive(ActionKey(0), 1)]
                 } else {
                     vec![]
                 },
@@ -313,6 +319,22 @@ fn unison_uses_party_slots_across_a_nonparticipant() -> Result<()> {
     battle.step(Default::default())?;
     assert!(battle.actors[2].position[2] < 0.);
     Ok(())
+}
+
+#[test]
+fn unison_cannot_bypass_activation_requirements() {
+    let mut battle = fixture(false);
+    let definition = Arc::unwrap_or_clone(battle.unison.definition.take().unwrap());
+    assert!(battle.can_assign_unison_arte(ActorId(0), TechniqueId(1)));
+    battle.prepared.actor_setup[0].techniques[0]
+        .capabilities
+        .requires_overlimit = true;
+    assert!(!battle.can_assign_unison_arte(ActorId(0), TechniqueId(1)));
+    let error = battle.configure_unison(definition).unwrap_err();
+    assert!(
+        error.to_string().contains("unprepared Unison arte"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -557,8 +579,8 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
             execution: ActionExecution::Attack(crate::tests::attack(120)),
         });
         battle.prepared.actor_setup[0].techniques = vec![
-            crate::tests::technique(ActionKey(0), variant.base),
-            crate::tests::technique(action, variant.id),
+            offensive(ActionKey(0), variant.base),
+            offensive(action, variant.id),
         ];
         battle.learning_members[0] = crate::tests::counted_techniques(
             ActorId(0),
@@ -635,8 +657,8 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
                 },
             )];
         battle.prepared.actor_setup[0].techniques = vec![
-            crate::tests::technique(ActionKey(0), 40),
-            crate::tests::technique(ice, elemental::ICE_HAMMER),
+            offensive(ActionKey(0), 40),
+            offensive(ice, elemental::ICE_HAMMER),
         ];
         battle.learning_members[0] = crate::tests::counted_techniques(
             ActorId(0),

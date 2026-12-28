@@ -18,6 +18,7 @@ pub(in crate::battle) enum Guard {
 impl Guard {
     pub(in crate::battle) fn profile(
         resources: &mut Resources<'_>,
+        source: &crate::battle::model::ModelSource,
         model: Option<&ModelDefinition>,
         guard: &SpecialGuard,
     ) -> Result<Self> {
@@ -36,7 +37,7 @@ impl Guard {
             Event::sound((resources.sound)(sound)?),
         ];
         if let Some(sound) = resources.voices.absolute_keyed(
-            resources.source()?,
+            source.clone(),
             guard.voice.as_ref(),
             &mut resources.sound,
         )? {

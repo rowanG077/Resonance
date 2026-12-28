@@ -17,11 +17,35 @@ impl crate::resources::Resource for Entry {
     const ROOT: &'static str = "battle/artes";
     const ENTRY: &'static str = "arte.jsonc";
     fn validate_links(&self, _: &Key, library: &Library) -> Result<()> {
-        crate::resources::property(r#"$["action"]"#, self.validate_action(library))
+        crate::resources::property(r#"$["action"]"#, self.validate_action(library))?;
+        if let Some(base) = &self.menu.elemental_base {
+            crate::resources::property(
+                r#"$["menu"]["elemental_base"]"#,
+                library
+                    .catalogue::<Entry>()?
+                    .get(base)
+                    .and_then(|base| self.validate_elemental_base(base)),
+            )?;
+        }
+        Ok(())
     }
 }
 
 impl Entry {
+    fn validate_elemental_base(&self, base: &Entry) -> Result<()> {
+        ensure!(
+            base.menu.elemental_base.is_none(),
+            "an elemental variant cannot itself be a base"
+        );
+        ensure!(
+            self.rules.element.is_some(),
+            "elemental variant needs rules.element"
+        );
+        self.rules
+            .capabilities
+            .validate_elemental_variant(base.rules.capabilities)
+    }
+
     fn validate_action(&self, library: &Library) -> Result<()> {
         let action = library
             .catalogue::<action::Definition>()?
@@ -111,8 +135,7 @@ pub struct Menu {
     pub forget_with: Vec<Key>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field_use: Option<TechniqueUse>,
-    #[serde(default)]
-    pub elemental: bool,
+    /// The base link enables elemental substitution and optional permanent learning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elemental_base: Option<Key>,
     /// Number of uses of the base arte needed to trigger this alternative.
@@ -146,15 +169,18 @@ pub fn load_namespace(library: &crate::library::Library) -> Result<Prepared> {
     let unison = library
         .document::<crate::battle_unison::Catalogue>(crate::battle_unison::PATH)
         .ok();
+    let actions = library.catalogue::<action::Definition>()?;
     let mut menu = MenuTechniques::new();
     for (key, entry) in catalogue.entries.iter() {
         let rule = &entry.rules;
+        let execution = &actions.get(&entry.action)?.execution;
         menu.insert(
             key.clone(),
             Technique {
                 target: rule.capabilities.target,
                 tp: rule.tp_cost,
-                unison_usable: unison.is_some_and(|u| u.eligible_ingredient(key, entry).is_some()),
+                unison_usable: unison
+                    .is_some_and(|u| u.eligible_ingredient(key, entry, execution).is_some()),
                 rank: entry.menu.rank,
                 element: rule.element_index(),
                 level: rule.required_level,
@@ -170,7 +196,7 @@ pub fn load_namespace(library: &crate::library::Library) -> Result<Prepared> {
                 prerequisite: rule.learning.parent.clone(),
                 alternatives: entry.menu.forget_with.clone(),
                 field_use: entry.menu.field_use,
-                elemental: entry.menu.elemental,
+                elemental: entry.menu.elemental_base.is_some(),
             },
         );
     }
@@ -203,5 +229,57 @@ impl Catalogue {
         let mut catalogue = Self::new(entries, learning)?;
         catalogue.native_priority = library.native_priorities::<Entry>(BINDINGS)?;
         Ok(catalogue)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::tests::Fixture;
+    use serde_json::json;
+
+    #[test]
+    fn elemental_base_drives_menu_membership_and_checks_the_final_pair() -> Result<()> {
+        let fixture = Fixture::new();
+        let base = Key::new("battle/artes/thrust")?;
+        let variant = Key::new("battle/artes/ice-thrust")?;
+        fixture.publish(
+            "base",
+            "battle/artes/thrust/action.jsonc",
+            json!({"execution":{"kind":"martial","duration":30,"recovery":10,"events":[]}}),
+        );
+        fixture.publish(
+            "base",
+            &base.entry_path(),
+            json!({"action":base,"rules":{"tp_cost":4,"capabilities":{"family":"basic"}}}),
+        );
+        let linked = json!({
+            "action":base, "rules":{"tp_cost":7,"element":"ice","capabilities":{"family":"arcane"}},
+            "menu":{"elemental_base":base}
+        });
+        fixture.publish("base", &variant.entry_path(), linked.clone());
+        let prepared = load_namespace(&fixture.open(&[])?)?;
+        assert!(!prepared.menu[&base].elemental);
+        assert!(prepared.menu[&variant].elemental);
+        for capabilities in [
+            json!({"requires_overlimit":true}),
+            json!({"hp_below_percent":30}),
+            json!({"summon":true}),
+            json!({"target":"ally"}),
+            json!({"revives":true}),
+            json!({"offensive":true}),
+            json!({"aerial":true}),
+        ] {
+            let mut edited = linked.clone();
+            edited["rules"]["capabilities"] = capabilities;
+            fixture.publish("mod", &variant.entry_path(), edited);
+            let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
+            assert!(
+                error.contains(&variant.entry_path())
+                    && error.contains(r#"$["menu"]["elemental_base"]"#),
+                "{error}"
+            );
+        }
+        Ok(())
     }
 }

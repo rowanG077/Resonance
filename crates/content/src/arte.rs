@@ -235,6 +235,44 @@ pub struct TechniqueCapabilities {
     pub hp_below_percent: Option<u8>,
 }
 
+impl TechniqueCapabilities {
+    /// Unison ends Over Limit and bypasses ordinary activation checks.
+    pub fn unison_eligible(self) -> bool {
+        self.target == TechniqueTarget::Enemy
+            && self.offensive
+            && !self.summon
+            && !self.has_activation_gate()
+    }
+
+    fn has_activation_gate(self) -> bool {
+        self.requires_overlimit || self.hp_below_percent.is_some()
+    }
+
+    /// Admission uses the base's target and posture. A variant may change the
+    /// combo family on execution. Only martial actions count both uses.
+    pub fn validate_elemental_variant(self, base: Self) -> Result<()> {
+        ensure!(
+            !self.spell && !base.spell && !self.summon && !base.summon,
+            "elemental substitution requires two martial artes without summons"
+        );
+        ensure!(
+            !self.has_activation_gate() && !base.has_activation_gate(),
+            "elemental substitution cannot require Over Limit or low HP"
+        );
+        ensure!(
+            self.target == base.target
+                && self.revives == base.revives
+                && self.offensive == base.offensive,
+            "elemental substitution requires matching targets, revival and offensive flags"
+        );
+        ensure!(
+            self.regal_family == base.regal_family && self.aerial == base.aerial,
+            "elemental substitution requires matching Regal and aerial availability"
+        );
+        Ok(())
+    }
+}
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
 )]

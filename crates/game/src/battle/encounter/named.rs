@@ -589,9 +589,10 @@ impl Assets {
             selected.actions.insert(key.clone());
             selected.enemy(snapshot.library(), &catalogue, &action.definition)?;
         }
-        let unison_keys = crate::battle::unison::select(
+        let unison_plan = crate::battle::unison::select(
             &rules.unison,
             &catalogue,
+            snapshot.library(),
             party_actors.iter_mut().filter_map(|input| {
                 Some((
                     party.member(&input.character)?,
@@ -600,6 +601,7 @@ impl Assets {
                 ))
             }),
         )?;
+        let unison_keys = &unison_plan.scenes;
         let mut action_keys = selected.actions;
         for input in &mut party_actors {
             let profile = rules.party.member(&input.character)?;
@@ -750,6 +752,7 @@ impl Assets {
             ui,
             catalogue,
             unison: Arc::new(rules.unison),
+            unison_plan,
             projectiles: rules.projectiles,
             recoil: crate::battle::recoil::Parameters::from_table(rules.recoil),
             victory,

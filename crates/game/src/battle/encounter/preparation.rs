@@ -1586,32 +1586,9 @@ impl Assets {
             });
         }
         let mut unison_weapons = BTreeMap::new();
-        // A scene can be shared by several recipes. Prepare each requested rig once.
-        let mut requests = BTreeMap::new();
-        for row in &self.unison.combinations {
-            if !self.scenes.contains_key(&row.scene) {
-                continue;
-            }
-            for (index, role) in row.execution.roles.iter().enumerate() {
-                let Some(weapon) = &role.temporary_weapons else {
-                    continue;
-                };
-                for (slot, input) in self.party_actors.iter().enumerate() {
-                    if let Some((_, track)) = battle::unison::phase(
-                        role,
-                        index,
-                        &input.character,
-                        &row.scene,
-                        input.form_unison.as_ref(),
-                    ) {
-                        requests
-                            .entry(&row.scene)
-                            .or_insert_with(BTreeSet::new)
-                            .insert((slot, track.is_none() && weapon.duplicate));
-                    }
-                }
-            }
-        }
+        let requests = self
+            .unison_plan
+            .weapon_requests(&self.unison.combinations, |slot| rows[slot].model.is_some());
         for (scene_key, slots) in requests {
             let single = self.scenes[scene_key]
                 .choreography
@@ -2143,8 +2120,6 @@ impl Assets {
             authored_effects,
             actions: &self.actions,
             authored_motions: &authored_motions,
-            current_source: None,
-            current_arte: None,
             unison_scenes,
             enemy_effects: enemy_banks,
             arte_scenes,
@@ -2266,7 +2241,7 @@ impl Assets {
                             choices: spell
                                 .choices
                                 .iter()
-                                .map(|arte| resources.enemy_spell(arte))
+                                .map(|arte| resources.enemy_spell(enemy, arte))
                                 .collect::<Result<_>>()?,
                         });
                     }
@@ -2417,31 +2392,30 @@ impl Assets {
             }
         }
         let empty_weapons = BTreeMap::new();
-        let mut unison_members = Vec::new();
-        for (slot, row) in rows.iter().enumerate() {
-            let model::ModelSource::Party(character) = &row.source else {
-                continue;
-            };
-            if !self.unison.members.contains_key(character) {
-                continue;
-            }
+        let mut unison_members = BTreeMap::new();
+        for slot in self.unison_plan.slots() {
+            let input = &self.party_actors[slot];
+            let row = &rows[slot];
             let Some(model) = row.model.as_deref() else {
                 continue;
             };
-            unison_members.push(battle::unison::HostMember {
-                form: self.party_actors[slot].form_unison.as_ref(),
-                actor: ids[slot],
-                character,
-                model,
-                null_motions: &self.party_actors[slot].source.null_motions,
-                techniques: &row
-                    .actions
-                    .as_ref()
-                    .context("missing prepared party actions")?
-                    .techniques,
-                temporary_weapons: unison_weapons.get(&slot).unwrap_or(&empty_weapons),
-                short_weapon: row.actor.equipment.dagger_reach,
-            });
+            unison_members.insert(
+                slot,
+                battle::unison::HostMember {
+                    form: input.form_unison.as_ref(),
+                    actor: ids[slot],
+                    character: &input.character,
+                    model,
+                    null_motions: &input.source.null_motions,
+                    techniques: &row
+                        .actions
+                        .as_ref()
+                        .context("missing prepared party actions")?
+                        .techniques,
+                    temporary_weapons: unison_weapons.get(&slot).unwrap_or(&empty_weapons),
+                    short_weapon: row.actor.equipment.dagger_reach,
+                },
+            );
         }
         let immune_targets = rows
             .iter()
@@ -2458,10 +2432,10 @@ impl Assets {
         } else {
             Some(battle::unison::prepare_host(
                 &self.unison,
+                &self.unison_plan,
                 &unison_members,
                 immune_targets,
-                ex_sources.contains_key(&ex_effect::RETAIN_UNISON_GAUGE),
-                ex_sources.contains_key(&ex_effect::UNISON_DAMAGE),
+                &ex_sources,
                 &mut resources,
                 &mut bindings,
             )?)

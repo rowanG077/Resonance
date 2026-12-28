@@ -2,9 +2,7 @@
 use super::*;
 use action::Command;
 use anyhow::ensure;
-use resonance_battle::{
-    AttackOrigin, PreparedAttack, UnisonArteId, UnisonMember, UnisonPlacement, UnisonRole,
-};
+use resonance_battle::{AttackOrigin, PreparedAttack, UnisonPlacement, UnisonRole};
 use resonance_content::battle_scene::UnisonTrack;
 use resonance_content::battle_unison::{Callback, Origin};
 use std::collections::BTreeMap;
@@ -52,19 +50,16 @@ fn origin(value: Origin) -> Result<AttackOrigin> {
 
 pub(super) fn prepare(
     combination: &battle_unison::Combination,
-    ingredients: &[[UnisonArteId; 2]],
-    party: &[HostMember<'_>],
-    members: &[UnisonMember],
+    pairs: &[Pair],
+    party: &BTreeMap<usize, HostMember<'_>>,
     resources: &mut Resources<'_>,
     actions: &mut ActionDefinitions,
 ) -> Result<Option<UnisonCombination>> {
     let execution = &combination.execution;
-    let performers = pairs(
-        combination,
-        ingredients,
-        party.iter().map(|actor| (actor.character, actor.form)),
-        |slot, id| members[slot].artes.iter().any(|arte| arte.native_id == *id),
-    );
+    let performers: Vec<_> = pairs
+        .iter()
+        .filter(|pair| pair.iter().all(|actor| party.contains_key(&actor.slot)))
+        .collect();
     if performers.is_empty() {
         return Ok(None);
     }
@@ -77,29 +72,30 @@ pub(super) fn prepare(
     let scene = &scene.choreography;
     let mut roles: [Vec<UnisonRole>; 2] = Default::default();
     for (index, role) in execution.roles.iter().enumerate() {
-        let actors: BTreeMap<_, _> = performers.iter().map(|pair| pair[index]).collect();
-        for (slot, source) in actors {
-            let actor = &party[slot];
-            resources.current_source = Some(crate::battle::model::ModelSource::Party(
-                actor.character.clone(),
-            ));
-            resources.current_arte = None;
-            let (mut attack, track, form) = match source {
+        let actors: BTreeMap<_, _> = performers
+            .iter()
+            .map(|pair| (pair[index].slot, &pair[index]))
+            .collect();
+        for (slot, performer) in actors {
+            let actor = &party[&slot];
+            let source = crate::battle::model::ModelSource::Party(actor.character.clone());
+            let (mut attack, track, form) = match &performer.source {
                 Source::Action(key) => {
                     let selected = resources
                         .actions
                         .get(key)
                         .with_context(|| format!("uncaptured action {key}"))?;
                     let ActionExecution::Attack(attack) = resources
-                        .authored(key, selected, Some(actor.model), 0)?
+                        .authored(&source, key, selected, Some(actor.model), 0)?
                         .execution
                     else {
                         anyhow::bail!("Unison role requires a martial action");
                     };
                     (attack, None, None)
                 }
-                Source::Phase(variant, form) => {
-                    let mut track = scene.unison_phase(variant)?.clone();
+                Source::Phase(variant) => {
+                    let form = actor.form.map(|tracks| &tracks[&combination.scene]);
+                    let mut track = scene.unison_phase(*variant)?.clone();
                     if form.is_none() {
                         action::remove_empty_blends(&mut track, actor.null_motions)?;
                     }
@@ -115,8 +111,7 @@ pub(super) fn prepare(
                 // Use the original scene clock, then replace the performance for this rig.
                 form.apply(&mut commands, attack.end_at)?;
             }
-            let temporary_weapons = if let Some(weapon) = &role.temporary_weapons {
-                let duplicate = form.is_none() && weapon.duplicate;
+            let temporary_weapons = if let Some(duplicate) = performer.weapon {
                 actor
                     .temporary_weapons
                     .get(&(combination.scene.clone(), duplicate))
@@ -137,11 +132,10 @@ pub(super) fn prepare(
             )?;
             if actor.form.is_none()
                 && let Some(voice) = &role.opening_voice
-                && let Some(sound) = resources.voices.absolute_keyed(
-                    crate::battle::model::ModelSource::Party(actor.character.clone()),
-                    Some(voice),
-                    &mut resources.sound,
-                )?
+                && let Some(sound) =
+                    resources
+                        .voices
+                        .absolute_keyed(source, Some(voice), &mut resources.sound)?
             {
                 attack.events.insert(
                     0,
@@ -177,7 +171,7 @@ pub(super) fn prepare(
     }
     let mut voices = Vec::new();
     for pair in performers {
-        let [first, second] = pair.map(|(slot, _)| &party[slot]);
+        let [first, second] = pair.each_ref().map(|actor| &party[&actor.slot]);
         let pair = [first.actor, second.actor];
         if let Some(voice) = execution.voices.iter().find(|voice| {
             // Character-specific lines belong to the original cast.

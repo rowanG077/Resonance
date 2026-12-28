@@ -212,15 +212,8 @@ impl BattleForm {
             "a hidden finisher cannot be a victory reward"
         );
         let entries = artes.catalogue.entries();
-        let unrestricted = |rules: &crate::arte::Definition| {
-            !rules.capabilities.requires_overlimit && rules.capabilities.hp_below_percent.is_none()
-        };
         for id in &self.artes {
             let variant = entries.get(id)?;
-            ensure!(
-                variant.menu.elemental == variant.menu.elemental_base.is_some(),
-                "inconsistent elemental metadata for {id}"
-            );
             let Some(base_id) = &variant.menu.elemental_base else {
                 continue;
             };
@@ -230,12 +223,7 @@ impl BattleForm {
             );
             let base = entries.get(base_id)?;
             ensure!(
-                known.contains(base_id)
-                    && !base.menu.elemental
-                    && variant.rules.element.is_some()
-                    && base.rules.tp_cost == variant.rules.tp_cost
-                    && base.rules.capabilities.target == variant.rules.capabilities.target
-                    && unrestricted(&variant.rules),
+                known.contains(base_id) && base.rules.tp_cost == variant.rules.tp_cost,
                 "invalid substitution {base_id} -> {id}"
             );
         }
@@ -249,10 +237,7 @@ impl BattleForm {
         }
         for id in &self.unison_artes {
             ensure!(
-                known.contains(id)
-                    && !self.hidden.contains(id)
-                    && artes.menu[id].unison_usable
-                    && unrestricted(&entries.get(id)?.rules),
+                known.contains(id) && !self.hidden.contains(id) && artes.menu[id].unison_usable,
                 "invalid Unison arte {id}"
             );
         }

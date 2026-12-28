@@ -4,7 +4,12 @@ use resonance_battle::{
     ActionKey, CameraPose, Pose, UnisonArte, UnisonArteId, UnisonDefinition, UnisonMember,
     UnisonPrelude, UnisonRecipe, UnisonRecipeId,
 };
-use resonance_content::{action::Execution, arte, battle_unison, sound::Role};
+use resonance_content::{
+    action::Execution,
+    arte, battle_unison,
+    menu_data::{ExEffect, ex_effect},
+    sound::Role,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use symphonia_constants::BattleCue;
 use symphonia_constants::CommonEffect;
@@ -25,10 +30,10 @@ pub(crate) struct HostMember<'a> {
 
 pub(crate) fn prepare_host(
     catalogue: &battle_unison::Catalogue,
-    party: &[HostMember<'_>],
+    plan: &Plan,
+    party: &BTreeMap<usize, HostMember<'_>>,
     immune_targets: BTreeSet<ActorId>,
-    retain_gauge: bool,
-    damage_bonus: bool,
+    ex_sources: &BTreeMap<ExEffect, &resonance_content::ex_skills::Key>,
     resources: &mut Resources<'_>,
     actions: &mut ActionDefinitions,
 ) -> Result<UnisonDefinition> {
@@ -49,7 +54,7 @@ pub(crate) fn prepare_host(
         .context("missing Unison start sound")?;
     let mut members = Vec::with_capacity(party.len());
     let mut prelude_voices = Vec::new();
-    for actor in party {
+    for (&slot, actor) in party {
         let owner = resources
             .party
             .member(actor.character)
@@ -59,8 +64,6 @@ pub(crate) fn prepare_host(
             .members
             .get(actor.character)
             .context("missing Unison member")?;
-        resources.current_source = Some(source.clone());
-        resources.current_arte = None;
         let selected = resources
             .actions
             .get(&settings.opener)
@@ -72,6 +75,7 @@ pub(crate) fn prepare_host(
             Execution::Normal { track } => {
                 resources
                     .prepare_normal(
+                        &source,
                         track,
                         resonance_battle::NormalAttack::Neutral,
                         Some(actor.model),
@@ -80,7 +84,7 @@ pub(crate) fn prepare_host(
             }
             Execution::Martial(_) => {
                 resources
-                    .authored(&settings.opener, selected, Some(actor.model), 0)?
+                    .authored(&source, &settings.opener, selected, Some(actor.model), 0)?
                     .execution
             }
             _ => anyhow::bail!("Unison requires an opener, normal or martial action"),
@@ -89,17 +93,14 @@ pub(crate) fn prepare_host(
             anyhow::bail!("Unison opener must prepare an attack");
         };
         let mut artes = Vec::new();
-        let guard = owner.special_guard();
-        for (&handle, &action) in actor.techniques {
-            let key = arte_catalogue.key(usize::from(handle))?;
-            if guard == Some(key) {
-                continue;
-            }
-            let entry = arte_catalogue.get(key)?;
-            let Some((ingredient, placement)) = catalogue.eligible_ingredient(key, entry) else {
-                continue;
-            };
-            let duration = if entry.menu.elemental_base.is_some()
+        let repertoire = &plan.members[&slot];
+        for (&handle, ingredient) in repertoire {
+            let &action = actor
+                .techniques
+                .get(&handle)
+                .context("missing prepared Unison arte")?;
+            let placement = &ingredient.placement;
+            let duration = if ingredient.elemental
                 && let resonance_battle::ActionExecution::Attack(attack) =
                     &actions[action].execution
             {
@@ -109,7 +110,7 @@ pub(crate) fn prepare_host(
             };
             artes.push(UnisonArte {
                 action,
-                native_id: arte_id(ingredient)?,
+                native_id: arte_id(&ingredient.key)?,
                 duration,
                 distance: f32::from(placement.distance),
                 altitude: placement.altitude as f32,
@@ -144,7 +145,8 @@ pub(crate) fn prepare_host(
             selected: owner
                 .active_unison_arte()
                 .map(|key| -> Result<_> { Ok(resonance_battle::TechniqueId(arte_id(key)?.0)) })
-                .transpose()?,
+                .transpose()?
+                .filter(|id| repertoire.contains_key(&id.0)),
             short_weapon: actor.short_weapon,
         });
     }
@@ -157,9 +159,8 @@ pub(crate) fn prepare_host(
             .collect::<Result<Vec<_>>>()?;
         let execution = authored::prepare(
             combination,
-            &ingredients,
+            &plan.combinations[index],
             party,
-            &members,
             resources,
             actions,
         )?;
@@ -195,7 +196,7 @@ pub(crate) fn prepare_host(
         short_weapon_penalty: host.short_weapon_penalty,
         restore_height: host.restore_height,
         immune_targets,
-        retain_gauge,
+        retain_gauge: ex_sources.contains_key(&ex_effect::RETAIN_UNISON_GAUGE),
         windup_effect: effect,
         windup_sound: sound,
         windup_color: Some(host.windup_color),
@@ -215,6 +216,6 @@ pub(crate) fn prepare_host(
             sound,
             voices: prelude_voices,
         }),
-        damage_bonus,
+        damage_bonus: ex_sources.contains_key(&ex_effect::UNISON_DAMAGE),
     })
 }

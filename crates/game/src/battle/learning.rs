@@ -19,13 +19,6 @@ pub fn read_inputs(
     angel_progress: u32,
 ) -> Result<Vec<TechniqueLearningMember>> {
     let policy = LearningCatalogue::new(catalogue)?
-        .with_elemental_artes(
-            menus
-                .techniques
-                .iter()
-                .filter(|(_, entry)| entry.elemental)
-                .map(|(key, _)| key.clone()),
-        )?
         .with_elemental_learning(party.settings.preferences.learn_elemental_artes)
         .with_both_arte_paths(party.settings.preferences.learn_both_arte_paths);
     ensure!(

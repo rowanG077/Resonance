@@ -1392,16 +1392,23 @@ pub(crate) fn learning_owner() -> resonance_content::characters::Key {
 pub(crate) struct LearningFixture {
     pub rules: Vec<resonance_content::arte::Definition>,
     pub allowed: Vec<resonance_content::arte::document::Key>,
+    menus: std::collections::BTreeMap<u16, resonance_content::arte::document::Menu>,
 }
 impl LearningFixture {
-    pub fn build(self) -> resonance_content::arte::Catalogue {
+    pub fn link_elemental(&mut self, base: u16, variant: u16, element: crate::Element) {
+        self.rules[usize::from(variant)].element = Some(element);
+        self.menus.entry(variant).or_default().elemental_base = Some(arte_key(base));
+    }
+
+    pub fn build(mut self) -> resonance_content::arte::Catalogue {
         let entries = self.rules.into_iter().enumerate().map(|(id, rules)| {
-            let key = arte_key(id.try_into().unwrap());
+            let id = id.try_into().unwrap();
+            let key = arte_key(id);
             let entry = resonance_content::arte::document::Entry {
                 skill: None,
                 action: resonance_content::action::Key::new(key.as_str()).unwrap(),
                 rules,
-                menu: Default::default(),
+                menu: self.menus.remove(&id).unwrap_or_default(),
                 text: Default::default(),
             };
             (key, entry)
@@ -1417,6 +1424,7 @@ pub(crate) fn learning_catalogue(count: usize, allowed: &[u16]) -> LearningFixtu
     LearningFixture {
         rules: vec![Default::default(); count],
         allowed: allowed.iter().copied().map(arte_key).collect(),
+        menus: Default::default(),
     }
 }
 

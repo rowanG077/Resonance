@@ -160,7 +160,7 @@ impl Resources<'_> {
         event: &Event,
         bank: Option<&crate::battle::EffectResource>,
         local: Option<&crate::battle::EffectResource>,
-        voice_owner: impl Fn(&Self) -> Result<crate::battle::model::ModelSource>,
+        owner: &resonance_content::characters::Key,
     ) -> Result<Option<AttackEvent>> {
         Ok(Some(match event {
             Event::EmitProjectile {
@@ -186,8 +186,11 @@ impl Resources<'_> {
             other => {
                 // A muted native weighted call still consumes its random draw.
                 let voice = |line: &Sound| {
-                    self.voices
-                        .absolute(voice_owner(self)?, Some(*line), &mut self.sound)
+                    self.voices.absolute(
+                        crate::battle::model::ModelSource::Party(owner.clone()),
+                        Some(*line),
+                        &mut self.sound,
+                    )
                 };
                 return normal::voice_or_movement(other, Some(voice));
             }
@@ -247,7 +250,7 @@ impl Technique<'_> {
                     if !model.motions.contains_key(&source.clip)
                         && resources
                             .party_null_motions
-                            .get(resources.party_owner()?)
+                            .get(self.owner)
                             .is_some_and(|slots| slots.contains(&source.clip))
                     {
                         // An authored empty slot keeps the current pose.
@@ -283,7 +286,7 @@ impl Technique<'_> {
                         other,
                         Some(&effect_bank),
                         local.as_ref(),
-                        Resources::source,
+                        self.owner,
                     )?
                     else {
                         continue;
@@ -369,7 +372,12 @@ impl Technique<'_> {
             );
             events.push((
                 at,
-                resources.skill_presentation(self.catalogue, Some(model), event)?,
+                resources.skill_presentation(
+                    Some(self.owner),
+                    self.catalogue,
+                    Some(model),
+                    event,
+                )?,
             ));
         }
         resources.shockwaves(&attack.shockwaves, &mut events)?;

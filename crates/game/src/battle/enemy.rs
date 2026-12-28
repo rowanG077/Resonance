@@ -1,6 +1,6 @@
 //! Prepare native enemy actions and hit volumes.
 
-use super::ActionDefinition;
+use super::{ActionDefinition, model::ModelSource};
 use anyhow::{Context, Result};
 use resonance_battle::Difficulty;
 use resonance_content::{battle_enemy, monster::MonsterStats};
@@ -188,7 +188,7 @@ impl super::encounter::resources::Resources<'_> {
         bindings: &mut resonance_battle::ActionDefinitions,
     ) -> Result<Vec<(resonance_battle::ActionKey, u16)>> {
         use resonance_content::action::Execution;
-        self.current_source = Some(super::model::ModelSource::Enemy(enemy));
+        let owner = ModelSource::Enemy(enemy);
         let mut actions = Vec::new();
         for (index, metadata) in source.actions.rows.iter().enumerate() {
             if let Some(reason) = &metadata.unsupported_reason {
@@ -203,8 +203,8 @@ impl super::encounter::resources::Resources<'_> {
                 .actions
                 .get(key)
                 .with_context(|| format!("uncaptured enemy action {key}"))?;
-            self.current_arte = execution.spell().cloned();
-            let cost = u16::from(match execution.spell() {
+            let mut arte = execution.spell();
+            let cost = u16::from(match arte {
                 Some(arte) if metadata.tp == 0 => self.catalogue.definition(arte)?.tp_cost,
                 _ => metadata.tp,
             });
@@ -221,18 +221,18 @@ impl super::encounter::resources::Resources<'_> {
                         ..
                     } = track.as_ref()
                     {
-                        self.current_arte = Some(physical.arte.clone());
+                        arte = Some(&physical.arte);
                     }
                     self.enemy_track(input, index, track, weapon_groups, bindings)?
                 }
                 Execution::Cast { .. } | Execution::Spell(_) => {
-                    self.enemy_cast(input, key, &selected.execution, cost, bindings)?
+                    self.enemy_cast(input, arte, key, &selected.execution, cost, bindings)?
                 }
-                _ => bindings.insert(self.authored(key, selected, model, cost)?),
+                _ => bindings.insert(self.authored(&owner, key, selected, model, cost)?),
             };
             // Selection checks the enemy row and the shared arte independently.
             // The action's TP cost still determines payment at execution.
-            let minimum_tp = match &self.current_arte {
+            let minimum_tp = match arte {
                 Some(arte) => metadata.tp.max(self.catalogue.definition(arte)?.tp_cost),
                 None => metadata.tp,
             };
@@ -250,6 +250,7 @@ impl super::encounter::resources::Resources<'_> {
     }
     pub(super) fn enemy_spell(
         &mut self,
+        enemy: u8,
         key: &resonance_content::arte::document::Key,
     ) -> Result<std::sync::Arc<resonance_battle::PreparedSpell>> {
         let action = &self.catalogue.entries().get(key)?.action;
@@ -259,13 +260,12 @@ impl super::encounter::resources::Resources<'_> {
             .context("uncaptured enemy spell action")?;
         match &selected.execution {
             resonance_content::action::Execution::Cast { release } => {
-                let previous = self.current_arte.replace(key.clone());
-                let result = self.spell(self.arte_handle(key)?, release);
-                self.current_arte = previous;
-                result
+                self.spell(self.arte_handle(key)?, release)
             }
             resonance_content::action::Execution::Spell(spell) => {
-                self.with_authored(action, None, |context| context.release(spell))
+                self.with_authored(&ModelSource::Enemy(enemy), action, None, |context| {
+                    context.release(spell)
+                })
             }
             _ => anyhow::bail!("referenced enemy action is not a spell"),
         }
@@ -278,13 +278,15 @@ impl super::encounter::resources::Resources<'_> {
             source,
             metadata,
         }: EnemyAction<'_>,
+        arte: Option<&resonance_content::arte::document::Key>,
         key: &resonance_content::action::Key,
         execution: &resonance_content::action::Execution,
         tp_cost: u16,
         bindings: &mut resonance_battle::ActionDefinitions,
     ) -> Result<resonance_battle::ActionKey> {
         use std::sync::Arc;
-        let mut cast = self.casting(key, execution, model, &source.null_motions)?;
+        let owner = ModelSource::Enemy(enemy);
+        let mut cast = self.casting(&owner, arte, key, execution, model, &source.null_motions)?;
         cast.armor = metadata.cast_armor;
         if let Some(ticks) = metadata.cast_ticks {
             cast.duration_override = Some(u32::from(ticks));
@@ -309,9 +311,8 @@ impl super::encounter::resources::Resources<'_> {
                 cast.release_voice = source.profile.voices.is_some().then_some(sound);
             }
         }
-        let feedback = if let Some(arte) = self.current_arte.clone() {
-            let mut feedback =
-                self.casting_feedback(super::model::ModelSource::Enemy(enemy), &arte, &mut cast)?;
+        let feedback = if let Some(arte) = arte {
+            let mut feedback = self.casting_feedback(owner, arte, &mut cast)?;
             if profile_cast {
                 feedback.release_voice = voice.flatten();
             }
@@ -483,9 +484,12 @@ impl super::encounter::resources::Resources<'_> {
                     .context("missing enemy event skill")
             };
             let event = match event {
-                EnemyEvent::SkillPresentation { event, .. } => {
-                    self.skill_presentation(self.arte_handle(skill()?)?, model, event.clone())?
-                }
+                EnemyEvent::SkillPresentation { event, .. } => self.skill_presentation(
+                    None,
+                    self.arte_handle(skill()?)?,
+                    model,
+                    event.clone(),
+                )?,
                 EnemyEvent::AuthoredCallback { event, .. } => match event.as_ref() {
                     resonance_content::battle_normal::Event::EmitProjectile {
                         definition,
@@ -504,7 +508,7 @@ impl super::encounter::resources::Resources<'_> {
                     }
                     resonance_content::battle_normal::Event::Voice(sound) => {
                         let Some(sound) = self.voices.absolute(
-                            super::model::ModelSource::Enemy(enemy),
+                            ModelSource::Enemy(enemy),
                             *sound,
                             &mut self.sound,
                         )?
@@ -548,7 +552,7 @@ impl super::encounter::resources::Resources<'_> {
                     origin: resonance_battle::AttackOrigin::ActorAim,
                 },
                 EnemyEvent::ReleaseSpell { technique, slot } => {
-                    let definition = self.enemy_spell(technique)?;
+                    let definition = self.enemy_spell(enemy, technique)?;
                     let rule = self.catalogue.definition(technique)?;
                     let tint = self
                         .tints

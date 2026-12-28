@@ -146,10 +146,10 @@ fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()
     use resonance_content::arte::elemental::{LEARNING_USES, LIGHTNING_TIGER};
     let mut data = learning_catalogue(usize::from(LIGHTNING_TIGER) + 1, &[6, LIGHTNING_TIGER]);
     data.rules[6].required_level = 1;
+    data.link_elemental(6, LIGHTNING_TIGER, crate::Element::Lightning);
     let data = Arc::new(data.build());
     for enabled in [false, true] {
         let mut learner = LearningCatalogue::new(data.clone())?
-            .with_elemental_artes([key(LIGHTNING_TIGER)])?
             .with_elemental_learning(enabled)
             .prepare_member(LearningEntry {
                 character: owner(),

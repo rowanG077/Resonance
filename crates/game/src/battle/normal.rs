@@ -22,13 +22,14 @@ impl super::encounter::resources::Resources<'_> {
     /// A battle form can also use its neutral attack to open Unison.
     pub(super) fn prepare_normal(
         &mut self,
+        source: &super::model::ModelSource,
         track: &Attack,
         role: NormalAttack,
         model: Option<&resonance_battle::ModelDefinition>,
     ) -> Result<ActionDefinition> {
         prepare(
             &Resources {
-                voices_enabled: self.voices.available_voices(&self.source()?)?.is_some(),
+                voices_enabled: self.voices.available_voices(source)?.is_some(),
                 model,
                 recoil: self.recoil,
                 common: &self.common,

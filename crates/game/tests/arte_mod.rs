@@ -551,6 +551,23 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
             }),
         )?;
     }
+    // Both dolls can use Rising Falcon normally. Neither lists it as a
+    // Unison arte, so the encounter must not capture this pair's action.
+    let duet = "battle/artes/duelist-duet";
+    let action_path = format!("{duet}/action.jsonc");
+    common::write_mod(
+        layer.path(),
+        &action_path,
+        &json!({"execution":{"kind":"martial","duration":30,"recovery":10,"events":[]}}),
+    )?;
+    let path = resonance_content::battle_unison::PATH;
+    let mut unison: Value = common::cooked(path);
+    let role = json!({"source":{"action":duet},"visible":true});
+    unison["combinations"].as_array_mut().unwrap().push(json!({
+        "name":"Duelist Duet", "scene":"battle/scenes/cross-thrust-0302",
+        "duration":60, "recipes":[[dive,attack]], "execution":{"roles":[role,role]}
+    }));
+    common::write_mod(layer.path(), path, &unison)?;
     let library = common::mod_library("duelists", layer.path())?;
     let diagnostics = Diagnostics::new(true);
     let resources = common::menu_resources(preparation::capture(
@@ -595,6 +612,7 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
         diagnostics,
         &|| false,
     )?;
+    assert!(!assets.files.contains_key(&action_path));
     assert_eq!(assets.authored_cutins.len(), 8);
     for (scene, portrait) in &assets.authored_cutins {
         let ArteScene::Form { owner, .. } = scene else {
@@ -618,11 +636,12 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
                 .context("missing doll technique")?
                 .action;
             let mut target = battle.target(actor).context("missing battle target")?;
+            assert_eq!(
+                battle.can_assign_unison_arte(actor, TechniqueId(arte)),
+                key == attack && index == 1,
+                "unexpected Unison eligibility for {key} on doll {index}"
+            );
             if key == attack {
-                assert_eq!(
-                    battle.can_assign_unison_arte(actor, TechniqueId(arte)),
-                    index == 1
-                );
                 assert_eq!(
                     battle.technique_target_eligible(actor, action, actor),
                     index == 0

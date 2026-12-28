@@ -175,11 +175,7 @@ pub(super) fn prepare(
                 anyhow::bail!("unsupported combination participant emission")
             }
             other => {
-                let Some(event) = resources.martial_event(other, bank, bank, |_| {
-                    Ok(crate::battle::model::ModelSource::Party(
-                        actor.character.clone(),
-                    ))
-                })?
+                let Some(event) = resources.martial_event(other, bank, bank, actor.character)?
                 else {
                     continue;
                 };

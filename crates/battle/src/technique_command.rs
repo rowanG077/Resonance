@@ -100,16 +100,39 @@ impl PreparedBattle {
     }
     pub(crate) fn validate_actor_techniques(&self) -> Result<()> {
         for (&(base, element), &(variant, _)) in &self.resources.elemental_variants {
+            ensure!(
+                self.resources.elemental_base(base).is_none(),
+                "an elemental variant cannot itself be a base"
+            );
             let mut admitted = false;
             for setup in &self.resources.actor_setup {
-                if let Some(row) = setup.techniques.iter().find(|row| row.catalogue == variant) {
-                    ensure!(
-                        row.element == Some(element)
-                            && setup.techniques.iter().any(|row| row.catalogue == base),
-                        "elemental variant has no prepared base or matching element"
-                    );
-                    admitted = true;
+                let technique = |id| setup.techniques.iter().find(|row| row.catalogue == id);
+                let Some(row) = technique(variant) else {
+                    continue;
+                };
+                let source = technique(base).context("elemental variant has no prepared base")?;
+                ensure!(
+                    row.element == Some(element),
+                    "elemental variant has no matching element"
+                );
+                admitted = true;
+                // A reassigned guard is self-targeted and never substituted for this actor.
+                if setup.special_guard == Some(source.action)
+                    || setup.special_guard == Some(row.action)
+                {
+                    continue;
                 }
+                row.capabilities
+                    .validate_elemental_variant(source.capabilities)?;
+                let attack = |key| {
+                    self.resources.actions.get(key).is_some_and(|action| {
+                        matches!(action.execution, crate::ActionExecution::Attack(_))
+                    })
+                };
+                ensure!(
+                    attack(source.action) && attack(row.action),
+                    "elemental substitution needs two prepared attacks"
+                );
             }
             ensure!(admitted, "elemental variant is not prepared");
         }
@@ -548,31 +571,76 @@ mod elemental_tests {
     use resonance_content::arte::elemental;
     use std::sync::Arc;
 
+    fn prepared_pair(battle_form: bool, guard: Option<ActionKey>) -> Result<PreparedBattle> {
+        let mut base = crate::tests::technique(ActionKey(0), 0);
+        let mut variant = crate::tests::technique(ActionKey(1), 1);
+        variant.element = Some(crate::Element::Ice);
+        for row in [&mut base, &mut variant] {
+            if guard == Some(row.action) {
+                row.capabilities.target = TechniqueTarget::SelfTarget;
+            }
+        }
+        let mut owner = crate::tests::actor(Side::Party);
+        owner.equipment.base_element = variant.element;
+        let setup = crate::ActorSetup {
+            techniques: vec![base, variant],
+            battle_form,
+            special_guard: guard,
+            ..Default::default()
+        };
+        PreparedBattle::new(
+            vec![
+                (owner, setup),
+                (crate::tests::actor(Side::Enemy), Default::default()),
+            ],
+            vec![crate::tests::action(1), crate::tests::action(1)].into(),
+            1,
+        )?
+        .with_elemental_variants([(
+            base.catalogue,
+            crate::Element::Ice,
+            variant.catalogue,
+            1,
+        )])
+    }
+
+    #[test]
+    fn elemental_links_are_checked_before_party_or_unison_admission() -> Result<()> {
+        for battle_form in [false, true] {
+            prepared_pair(battle_form, None)?.finish()?;
+            for capabilities in [
+                TechniqueCapabilities {
+                    requires_overlimit: true,
+                    ..Default::default()
+                },
+                TechniqueCapabilities {
+                    hp_below_percent: Some(50),
+                    ..Default::default()
+                },
+                TechniqueCapabilities {
+                    target: TechniqueTarget::Ally,
+                    ..Default::default()
+                },
+            ] {
+                let mut prepared = prepared_pair(battle_form, None)?;
+                prepared.resources.actor_setup[0].techniques[1].capabilities = capabilities;
+                assert!(prepared.finish().is_err());
+            }
+            // Even a cast missing its spell and summon flags cannot replace an attack.
+            let mut prepared = prepared_pair(battle_form, None)?;
+            prepared.resources.actions.entries[1] = Arc::new(crate::tests::cast(1, 0));
+            assert!(prepared.finish().is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn elemental_substitution_cannot_replace_or_select_a_guard() -> Result<()> {
         let actor = ActorId(0);
-        let base = crate::tests::technique(ActionKey(0), 0);
-        let mut variant = crate::tests::technique(ActionKey(1), 1);
-        variant.element = Some(crate::Element::Ice);
-        for guard in [None, Some(base.action), Some(variant.action)] {
-            let mut owner = crate::tests::actor(Side::Party);
-            owner.equipment.base_element = variant.element;
-            let setup = crate::ActorSetup {
-                techniques: vec![base, variant],
-                battle_form: true,
-                special_guard: guard,
-                ..Default::default()
-            };
-            let mut battle = PreparedBattle::new(
-                vec![
-                    (owner, setup),
-                    (crate::tests::actor(Side::Enemy), Default::default()),
-                ],
-                vec![crate::tests::action(1), crate::tests::action(1)].into(),
-                1,
-            )?
-            .with_elemental_variants([(base.catalogue, crate::Element::Ice, variant.catalogue, 1)])?
-            .finish()?;
+        for guard in [None, Some(ActionKey(0)), Some(ActionKey(1))] {
+            let mut battle = prepared_pair(true, guard)?.finish()?;
+            let base = battle.prepared_techniques(actor)[0];
+            let variant = battle.prepared_techniques(actor)[1];
             let expected = if guard.is_some() { base } else { variant };
             assert_eq!(battle.selection_technique(actor, base), expected);
             assert_eq!(
@@ -599,9 +667,9 @@ mod elemental_tests {
                     execution: crate::ActionExecution::Attack(crate::tests::attack(1)),
                 };
                 // Runtime catalogue positions deliberately differ from every native selector.
-                let catalogue = crate::tests::learning_catalogue(2, &[0, 1]);
+                let mut catalogue = crate::tests::learning_catalogue(2, &[0, 1]);
+                catalogue.link_elemental(0, 1, variant.element);
                 let member = crate::learning::LearningCatalogue::new(Arc::new(catalogue.build()))?
-                    .with_elemental_artes([crate::tests::arte_key(1)])?
                     .with_elemental_learning(enabled)
                     .prepare_member(crate::learning::LearningEntry {
                         character: crate::tests::learning_owner(),

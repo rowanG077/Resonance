@@ -588,7 +588,6 @@ pub(crate) fn cook(
         entry.rules.learning = LearningRules::default();
         entry.menu.event_only = true;
         entry.menu.forget_with = vec![key.clone()];
-        entry.menu.elemental = true;
         entry.menu.elemental_uses = variant.uses;
         entry.menu.elemental_base = Some(base.clone());
         entry.action = action::Key::new(key.as_str())?;

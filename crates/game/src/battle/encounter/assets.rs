@@ -44,6 +44,7 @@ pub struct Assets {
     pub ui: Art,
     pub catalogue: Arc<arte::Catalogue>,
     pub unison: Arc<resonance_content::battle_unison::Catalogue>,
+    pub(super) unison_plan: crate::battle::unison::Plan,
     pub(super) projectiles: resonance_content::battle_projectile::Table,
     pub(super) recoil: crate::battle::recoil::Parameters,
     pub(crate) victory: resonance_content::battle_victory::Performances,

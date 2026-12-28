@@ -94,20 +94,47 @@ fn admit(root: &Path, document: &Unison) -> Result<crate::library::Library> {
 }
 #[test]
 fn elemental_placement_can_override_the_base_ingredient_and_timing() -> Result<()> {
-    let (mut document, _root) = fixture()?;
+    let (mut document, root) = fixture()?;
+    let library = admit(root.path(), &document)?;
     let base = arte::document::Key::new("battle/artes/thrust")?;
     let variant = arte::document::Key::new("battle/artes/lightning")?;
     let mut entry: arte::document::Entry = serde_json::from_value(json!({
         "action": "battle/artes/strike", "rules": {}
     }))?;
+    let execution = &library
+        .catalogue::<action::Definition>()?
+        .get(&entry.action)?
+        .execution;
     entry.menu.elemental_base = Some(base.clone());
     entry.rules.capabilities.offensive = true;
     entry.rules.capabilities.target = arte::TechniqueTarget::Enemy;
-    let (key, placement) = document.eligible_ingredient(&variant, &entry).unwrap();
+    let (key, placement) = document
+        .eligible_ingredient(&variant, &entry, execution)
+        .unwrap();
     assert_eq!((key, placement.distance), (&variant, 400));
     document.placements.remove(&variant);
-    let (key, placement) = document.eligible_ingredient(&variant, &entry).unwrap();
+    let (key, placement) = document
+        .eligible_ingredient(&variant, &entry, execution)
+        .unwrap();
     assert_eq!((key, placement.distance), (&base, 350));
+    assert!(
+        document
+            .eligible_ingredient(&variant, &entry, &action::Execution::Unavailable)
+            .is_none()
+    );
+    entry.rules.capabilities.requires_overlimit = true;
+    assert!(
+        document
+            .eligible_ingredient(&variant, &entry, execution)
+            .is_none()
+    );
+    entry.rules.capabilities.requires_overlimit = false;
+    entry.rules.capabilities.hp_below_percent = Some(25);
+    assert!(
+        document
+            .eligible_ingredient(&variant, &entry, execution)
+            .is_none()
+    );
     Ok(())
 }
 

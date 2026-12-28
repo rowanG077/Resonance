@@ -39,6 +39,7 @@ pub(crate) use projectile::projectile_with_local;
 /// The selected arte supplies the skill bank. The action owns all its tracks.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Technique<'a> {
+    pub(super) owner: &'a resonance_content::characters::Key,
     pub(super) alternates:
         &'a std::collections::BTreeMap<u8, resonance_content::battle_martial::Attack>,
     pub(super) catalogue: u16,

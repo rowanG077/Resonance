@@ -59,11 +59,10 @@ impl Unison {
         &self,
         key: &arte::document::Key,
         entry: &arte::document::Entry,
+        execution: &action::Execution,
     ) -> Option<(&arte::document::Key, &Placement)> {
-        let capabilities = &entry.rules.capabilities;
-        if capabilities.summon
-            || !capabilities.offensive
-            || capabilities.target != arte::TechniqueTarget::Enemy
+        if matches!(execution, action::Execution::Unavailable)
+            || !entry.rules.capabilities.unison_eligible()
         {
             return None;
         }

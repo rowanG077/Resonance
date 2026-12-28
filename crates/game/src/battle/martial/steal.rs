@@ -38,7 +38,7 @@ impl Technique<'_> {
                 },
             ));
         }
-        let source = resources.source()?;
+        let source = crate::battle::model::ModelSource::Party(self.owner.clone());
         let success_voice = resources.voices.absolute(
             source.clone(),
             recipe.success_voice,

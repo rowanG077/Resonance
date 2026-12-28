@@ -1,5 +1,5 @@
 //! Resolve action resources for this encounter.
-use crate::battle::{self, ActionResources, EffectResource};
+use crate::battle::{self, ActionResources, EffectResource, model::ModelSource};
 use anyhow::{Context, Result};
 use resonance_battle::{ArteScene, ModelDefinition, Sound};
 use resonance_content::{action, arte::AdmissionFlash, battle_effect, prepared::Files};
@@ -28,8 +28,6 @@ pub(crate) struct Resources<'a> {
     pub authored_effects: BTreeMap<resonance_content::action::EffectKey, EffectResource>,
     pub(in crate::battle) actions: &'a SelectedActions,
     pub authored_motions: &'a battle::authored::MotionBindings,
-    pub current_source: Option<battle::model::ModelSource>,
-    pub current_arte: Option<resonance_content::arte::document::Key>,
     pub unison_scenes: BTreeMap<
         resonance_content::battle_scene::document::Key,
         super::EncounterScene<Option<EffectResource>>,
@@ -55,43 +53,29 @@ impl Resources<'_> {
         Ok(())
     }
 
-    pub fn source(&self) -> Result<battle::model::ModelSource> {
-        self.current_source
-            .clone()
-            .context("action has no selected owner")
-    }
-    pub fn party_owner(&self) -> Result<&resonance_content::characters::Key> {
-        match &self.current_source {
-            Some(battle::model::ModelSource::Party(owner)) => Ok(owner),
-            _ => anyhow::bail!("party action requires a selected party owner"),
-        }
-    }
-    pub fn rule(&self) -> Result<&resonance_content::arte::Definition> {
-        self.catalogue.definition(
-            self.current_arte
-                .as_ref()
-                .context("arte has no selected metadata")?,
-        )
-    }
     pub fn arte_handle(&self, key: &resonance_content::arte::document::Key) -> Result<u16> {
         Ok(u16::try_from(self.catalogue.entries().resolve(key)?)?)
     }
     pub fn authored(
         &mut self,
+        source: &ModelSource,
         key: &action::Key,
         definition: &action::Definition,
         model: Option<&ModelDefinition>,
         tp_cost: u16,
     ) -> Result<battle::ActionDefinition> {
-        self.with_authored(key, model, |context| context.prepare(definition, tp_cost))
+        self.with_authored(source, key, model, |context| {
+            context.prepare(definition, tp_cost)
+        })
     }
     pub(in crate::battle) fn with_authored<T>(
         &mut self,
+        source: &ModelSource,
         key: &action::Key,
         model: Option<&ModelDefinition>,
         prepare: impl FnOnce(&mut battle::authored::Context<'_>) -> Result<T>,
     ) -> Result<T> {
-        let voices_enabled = self.voices.available_voices(&self.source()?)?.is_some();
+        let voices_enabled = self.voices.available_voices(source)?.is_some();
         let voices = self.voices;
         let sound = &mut self.sound;
         let mut bind_sound = |key: &resonance_content::sound::Key, role| {
@@ -131,12 +115,9 @@ impl Resources<'_> {
         use resonance_content::{action::Execution, battle_normal::document::Role};
         let character = &owner.character;
         let form = owner.battle_form();
-        let guard = owner.special_guard();
-        let source = battle::model::ModelSource::Party(character.clone());
-        self.current_source = Some(source.clone());
+        let source = ModelSource::Party(character.clone());
         let member = self.voices.party_table().member(character)?;
         let mut normals = Vec::new();
-        self.current_arte = None;
         for role in Role::ALL {
             let normal = &member.normal_attacks[&role];
             let selected = self
@@ -144,8 +125,10 @@ impl Resources<'_> {
                 .get(&normal.action)
                 .context("uncaptured normal action")?;
             let mut action = match &selected.execution {
-                Execution::Normal { track } => self.prepare_normal(track, role, model)?,
-                Execution::Martial(_) => self.authored(&normal.action, selected, model, 0)?,
+                Execution::Normal { track } => self.prepare_normal(&source, track, role, model)?,
+                Execution::Martial(_) => {
+                    self.authored(&source, &normal.action, selected, model, 0)?
+                }
                 _ => anyhow::bail!("directional normal requires a martial action"),
             };
             action.normal = Some(role);
@@ -185,14 +168,11 @@ impl Resources<'_> {
     ) -> Result<BTreeMap<u16, battle::ActionKey>> {
         use resonance_content::action::Execution;
         let source = battle::model::ModelSource::Party(character.clone());
-        self.current_source = Some(source.clone());
-        let original = self.voices.original_role(&source)?;
         let member = self.voices.party_table().member(character)?;
-        let profile_guard = member.special_guard.clone().filter(|_| form.is_none());
+        let guard = form.map(|form| &form.guard).or_else(|| member.special_guard.as_ref().map(|g| &g.arte));
         let mut techniques = BTreeMap::new();
         let entries = self.catalogue.entries();
         for key in keys {
-            self.current_arte = Some(key.clone());
             let entry = entries.get(key)?;
             let selected = self
                 .actions
@@ -228,8 +208,14 @@ impl Resources<'_> {
             let mut action = match &selected.execution {
                 Execution::Unavailable => continue,
                 Execution::Cast { .. } | Execution::Spell(_) => {
-                    let mut cast =
-                        self.casting(&entry.action, &selected.execution, model, null_motions)?;
+                    let mut cast = self.casting(
+                        &source,
+                        Some(key),
+                        &entry.action,
+                        &selected.execution,
+                        model,
+                        null_motions,
+                    )?;
                     if let Some((scene, cutin)) = cutin {
                         anyhow::ensure!(
                             cutin.duration > 0 && cutin.at < cast.release.duration,
@@ -260,13 +246,16 @@ impl Resources<'_> {
                     ..
                 } => {
                     let technique = battle::martial::Technique {
+                        owner: character,
                         catalogue: core,
                         alternates,
                     };
                     let track = variants.get(character).unwrap_or(track);
                     technique.prepare(self, model, track.clone(), cost)?
                 }
-                Execution::Martial(_) => self.authored(&entry.action, selected, model, cost)?,
+                Execution::Martial(_) => {
+                    self.authored(&source, &entry.action, selected, model, cost)?
+                }
                 _ => anyhow::bail!("arte action is not an ordinary martial or spell recipe"),
             };
             if let battle::ActionExecution::Attack(attack) = &mut action.execution {
@@ -275,7 +264,7 @@ impl Resources<'_> {
                     use battle::martial::Guard;
                     let guard = match (special_guard, &member.special_guard) {
                         (true, Some(profile)) if !local && form.is_none() => {
-                            Some(Guard::profile(self, model, profile)?)
+                            Some(Guard::profile(self, &source, model, profile)?)
                         }
                         (true, _) => Some(Guard::Plain),
                         (false, _) => None,
@@ -310,7 +299,6 @@ impl Resources<'_> {
             }
             techniques.insert(core, action);
         }
-        self.current_arte = None;
         Ok(techniques)
     }
 
@@ -333,14 +321,17 @@ impl Resources<'_> {
                 &mut self.prepared,
                 &mut self.sound,
             )?,
-            action::Release::Support { spell } => battle::support_spells::prepare(
-                spell,
-                self.rule()?.element,
-                self.tints,
-                &self.techniques,
-                &self.common,
-                &mut self.prepared,
-            )?,
+            action::Release::Support { spell } => {
+                let (_, arte) = self.catalogue.entries().entry(usize::from(technique))?;
+                battle::support_spells::prepare(
+                    spell,
+                    arte.rules.element,
+                    self.tints,
+                    &self.techniques,
+                    &self.common,
+                    &mut self.prepared,
+                )?
+            }
             action::Release::Scene { scene } => {
                 let scene = self
                     .arte_scenes
@@ -471,7 +462,7 @@ impl Resources<'_> {
         technique: u16,
         release: &action::Release,
     ) -> Result<Arc<resonance_battle::PreparedSpell>> {
-        use battle::{model::ModelSource, stored_spells};
+        use battle::stored_spells;
         use resonance_content::battle_scene::{EnemyPortrait, SpellRecipe};
         let mut spell = self.spell(technique, release)?;
         let recipe = self
@@ -529,29 +520,26 @@ impl Resources<'_> {
 
     pub(crate) fn casting(
         &mut self,
+        source: &ModelSource,
+        arte: Option<&resonance_content::arte::document::Key>,
         action: &action::Key,
         execution: &action::Execution,
         model: Option<&ModelDefinition>,
         null_motions: &BTreeSet<u16>,
     ) -> Result<resonance_battle::CastingDefinition> {
-        use battle::model::ModelSource;
         use resonance_content::battle_scene::SpellRecipe;
 
         let release = match execution {
             action::Execution::Spell(spell) => {
-                return self.with_authored(action, model, |context| context.casting(spell));
+                return self.with_authored(source, action, model, |context| context.casting(spell));
             }
             action::Execution::Cast { release } => release,
             _ => anyhow::bail!("expected a casting action for {action}"),
         };
-        let source = self.source()?;
-        let key = self
-            .current_arte
-            .as_ref()
-            .context("cast actions require a spell arte key")?;
+        let key = arte.context("cast actions require a spell arte key")?;
         let core = self.arte_handle(key)?;
-        let spell = self.cast_spell(&source, core, release)?;
-        let rule = self.rule()?;
+        let spell = self.cast_spell(source, core, release)?;
+        let rule = self.catalogue.definition(key)?;
         let profile = self.voices.profile(source.clone())?;
         let body_motion = !profile.traits.body_motion_disabled;
         let mut cast = resonance_battle::CastingDefinition {
@@ -572,7 +560,7 @@ impl Resources<'_> {
             threat: None,
         };
 
-        if let ModelSource::Party(owner) = &source {
+        if let ModelSource::Party(owner) = source {
             let recipe = self
                 .arte_scenes
                 .get(&ArteScene::Spell(core))

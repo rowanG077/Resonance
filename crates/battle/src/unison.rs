@@ -528,7 +528,7 @@ impl Battle {
         let Some(row) = self.prepared_technique(actor, technique) else {
             return false;
         };
-        row.capabilities.target == crate::TechniqueTarget::Enemy
+        row.capabilities.unison_eligible()
             && self.learned_technique(actor, row.action).is_some()
             // Solo encounters can save a loadout for the next full party.
             && self.unison.definition.as_ref().is_none_or(|definition| {
@@ -649,9 +649,7 @@ impl Battle {
                         && self
                             .prepared
                             .technique(member.actor, arte.action)
-                            .is_some_and(
-                                |row| row.capabilities.target == crate::TechniqueTarget::Enemy
-                            ),
+                            .is_some_and(|row| row.capabilities.unison_eligible()),
                     "unprepared Unison arte"
                 );
             }

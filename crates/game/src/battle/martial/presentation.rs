@@ -7,6 +7,7 @@ use resonance_content::battle_martial::Presentation;
 impl Resources<'_> {
     pub(in crate::battle) fn skill_presentation(
         &mut self,
+        owner: Option<&resonance_content::characters::Key>,
         skill: u16,
         model: Option<&ModelDefinition>,
         event: Presentation,
@@ -64,8 +65,8 @@ impl Resources<'_> {
                 duration,
                 hold_ticks,
             } => {
-                let image = match &self.current_source {
-                    Some(crate::battle::model::ModelSource::Party(owner)) => self
+                let image = match owner {
+                    Some(owner) => self
                         .costumes
                         .get(owner)
                         .and_then(|costume| costume_images.get(*costume))
@@ -91,7 +92,12 @@ impl Resources<'_> {
             }
             Presentation::EquipSkillWeapon => AttackEvent::TemporaryWeapons(
                 self.skill_weapons
-                    .get(&(self.party_owner()?.clone(), skill))
+                    .get(&(
+                        owner
+                            .context("skill weapon requires a party owner")?
+                            .clone(),
+                        skill,
+                    ))
                     .context("authored presentation has no stored skill weapon")?
                     .clone(),
             ),
