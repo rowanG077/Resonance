@@ -224,6 +224,106 @@ fn revival_prefers_the_player_controlled_fallen_ally_then_the_formation_leader()
     Ok(())
 }
 
+fn support_opening(prepared: PreparedBattle) -> Result<crate::ActionRequest> {
+    let mut battle = prepared.finish()?;
+    battle.refresh_strategy(&rows(&battle, [1, 8, 2]))?;
+    let mut random = battle.random;
+    let opening = selector(&battle, ActorId(2), &mut random, None).opening()?;
+    let OpeningAction::Action { request, .. } = opening.action else {
+        panic!("expected support or a normal attack");
+    };
+    Ok(request)
+}
+
+#[test]
+fn companion_healing_checks_who_receives_the_hp_pulse() -> Result<()> {
+    use crate::RecoveryTargets::{
+        Caster, LivingAllies, OpponentTarget, OtherAllies, SceneTarget, Target,
+    };
+    use crate::TechniqueTarget::{Ally, Enemy, SelfTarget};
+    use resonance_content::arte::AiTargetScope::{Group, Single};
+
+    let ally = ActorId(0);
+    let owner = ActorId(2);
+    for (target, targets, wounded, expected) in [
+        (Ally, Caster, ally, None),
+        (Ally, Caster, owner, Some(owner)),
+        (SelfTarget, Target, ally, None),
+        (SelfTarget, SceneTarget, owner, Some(owner)),
+        (SelfTarget, LivingAllies, ally, Some(owner)),
+        (Ally, LivingAllies, ally, Some(ally)),
+        (SelfTarget, OtherAllies, ally, Some(owner)),
+        (Ally, OtherAllies, owner, None),
+        (Ally, OpponentTarget, ally, None),
+        (Enemy, Target, ally, None),
+    ] {
+        let group = targets == LivingAllies;
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            target,
+            ai_target_scope: if group { Group } else { Single },
+            ..spell_capabilities(true)
+        })?;
+        let spell = prepared.resources.actor_setup[owner.index()].techniques[0].action;
+        prepared.resources.actions.entries[spell.0] =
+            Arc::new(recovery_cast(crate::SpellBenefit::Hp(30), targets, 0));
+        prepared.actors[owner.index()].hp = 100;
+        prepared.actors[wounded.index()].hp = 1;
+        if group {
+            prepared.actors[1].hp = 2;
+        }
+        let request = support_opening(prepared)?;
+        assert_eq!(
+            (request.action == spell).then_some(request.target),
+            expected,
+            "{target:?} {targets:?} wounded={wounded:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn companions_skip_resurrection_heals_and_buffs_for_living_allies() -> Result<()> {
+    use crate::SpellBenefit::{Hp, Resurrect, Revive, Stat};
+
+    let caster = ActorId(2);
+    let boost = Stat {
+        condition: crate::conditions::Condition::AttackUp,
+        percent: 10,
+        duration: Some(600),
+    };
+    for (revives, benefits, should_cast) in [
+        (true, vec![Resurrect(30), boost], false),
+        (false, vec![Resurrect(30), boost], false),
+        (false, vec![Resurrect(30), Hp(20)], false),
+        (true, vec![boost], false),
+        (true, vec![Hp(20)], false),
+        (false, vec![boost], true),
+        (false, vec![Hp(20)], true),
+        (false, vec![Revive { fallen_hp: 75 }], true),
+    ] {
+        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
+            revives,
+            healing: benefits.iter().any(|benefit| matches!(benefit, Hp(_))),
+            ..spell_capabilities(true)
+        })?;
+        let spell = prepared.resources.actor_setup[caster.index()].techniques[0].action;
+        let action = Arc::make_mut(&mut prepared.resources.actions.entries[spell.0]);
+        let crate::ActionExecution::Casting(cast) = &mut action.execution else {
+            unreachable!()
+        };
+        let release = Arc::make_mut(&mut Arc::make_mut(cast).release);
+        release.recovery[0].benefits = benefits.clone();
+        prepared.actors[0].hp = 1;
+        let request = support_opening(prepared)?;
+        assert_eq!(
+            request.action == spell,
+            should_cast,
+            "revives={revives} {benefits:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn strategy_changes_only_policy_and_applies_atomically() -> Result<()> {
     let mut prepared = prepared()?;
