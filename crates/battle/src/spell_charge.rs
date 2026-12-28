@@ -9,11 +9,23 @@ pub struct SpellChargeDefinition {
 
 impl Battle {
     pub(crate) fn spell_target(&self, actor: ActorId, action: crate::ActionKey) -> ActorId {
-        let runtime = &self.runtime[actor.index()];
-        match self.spell_aim(actor, action) {
-            TechniqueTarget::Ally => runtime.support_target,
+        self.aimed_target(
+            actor,
+            self.spell_aim(actor, action),
+            self.runtime[actor.index()].target,
+        )
+    }
+
+    pub(crate) fn aimed_target(
+        &self,
+        actor: ActorId,
+        aim: TechniqueTarget,
+        opponent: ActorId,
+    ) -> ActorId {
+        match aim {
+            TechniqueTarget::Ally => self.runtime[actor.index()].support_target,
             TechniqueTarget::SelfTarget => actor,
-            TechniqueTarget::Enemy | TechniqueTarget::Unavailable => runtime.target,
+            TechniqueTarget::Enemy | TechniqueTarget::Unavailable => opponent,
         }
     }
 
@@ -22,18 +34,9 @@ impl Battle {
         if let Some(arte) = self.prepared.technique(actor, action) {
             return arte.capabilities.target;
         }
-        // Direct casts such as enemy heals have no party technique binding.
-        if self.prepared.casting(action).is_some_and(|cast| {
-            cast.release.targeted_recovery(true).is_some()
-                || matches!(
-                    cast.release.policy,
-                    crate::SpellPolicy::TransferRecovery { .. }
-                )
-        }) {
-            TechniqueTarget::Ally
-        } else {
-            TechniqueTarget::Enemy
-        }
+        self.prepared
+            .casting(action)
+            .map_or(TechniqueTarget::Enemy, |cast| cast.aim)
     }
 
     pub(crate) fn store_cast_requested(

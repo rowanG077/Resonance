@@ -43,7 +43,6 @@ pub(super) struct Technique<'a> {
     pub(super) alternates:
         &'a std::collections::BTreeMap<u8, resonance_content::battle_martial::Attack>,
     pub(super) catalogue: u16,
-    pub(super) recovery_clip: u16,
     pub(super) motions: &'a std::collections::BTreeMap<u16, u16>,
 }
 

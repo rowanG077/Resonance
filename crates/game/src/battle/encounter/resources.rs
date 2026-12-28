@@ -181,10 +181,6 @@ impl Resources<'_> {
             let cost = u16::from(entry.rules.tp_cost);
             let core = u16::try_from(entries.resolve(key)?)?;
             let special_guard = guard == Some(key);
-            let guard_profile = member
-                .special_guard
-                .as_ref()
-                .filter(|profile| special_guard && &profile.arte == key);
             anyhow::ensure!(
                 !special_guard
                     || matches!(
@@ -214,7 +210,7 @@ impl Resources<'_> {
                 Execution::Cast { .. } | Execution::Spell(_) => {
                     let mut cast = self.casting(
                         &source,
-                        Some(key),
+                        key,
                         &entry.action,
                         &selected.execution,
                         model,
@@ -257,9 +253,6 @@ impl Resources<'_> {
                     let technique = battle::martial::Technique {
                         owner: character,
                         motions: &motions,
-                        recovery_clip: guard_profile
-                            .and_then(|_| model?.idle_motions[0])
-                            .unwrap_or(0),
                         catalogue: core,
                         alternates,
                     };
@@ -275,8 +268,10 @@ impl Resources<'_> {
                 let local = matches!(selected.execution, Execution::Martial(_));
                 if special_guard || cutin.is_some() {
                     use battle::martial::Guard;
-                    let guard = match (special_guard, guard_profile) {
-                        (true, Some(profile)) => Some(Guard::profile(self, &source, profile)?),
+                    let guard = match (special_guard, &member.special_guard) {
+                        (true, Some(profile)) if &profile.arte == key => {
+                            Some(Guard::profile(self, &source, profile)?)
+                        }
                         (true, _) => Some(Guard::Plain),
                         (false, _) => None,
                     };
@@ -328,7 +323,7 @@ impl Resources<'_> {
                 self.recoil,
                 self.projectiles,
                 spell,
-                &self.techniques,
+                [&self.common, &self.techniques],
                 &mut self.prepared,
                 &mut self.sound,
             )?,
@@ -532,7 +527,7 @@ impl Resources<'_> {
     pub(crate) fn casting(
         &mut self,
         source: &ModelSource,
-        arte: Option<&resonance_content::arte::document::Key>,
+        key: &resonance_content::arte::document::Key,
         action: &action::Key,
         execution: &action::Execution,
         model: Option<&ModelDefinition>,
@@ -542,23 +537,20 @@ impl Resources<'_> {
 
         let release = match execution {
             action::Execution::Spell(spell) => {
-                let aim = arte
-                    .map(|key| self.catalogue.definition(key))
-                    .transpose()?
-                    .map(|rule| rule.capabilities.target);
+                let aim = self.catalogue.definition(key)?.capabilities.target;
                 return self
                     .with_authored(source, action, model, |context| context.casting(spell, aim));
             }
             action::Execution::Cast { release } => release,
             _ => anyhow::bail!("expected a casting action for {action}"),
         };
-        let key = arte.context("cast actions require a spell arte key")?;
         let core = self.arte_handle(key)?;
         let spell = self.cast_spell(source, core, release)?;
         let rule = self.catalogue.definition(key)?;
         let profile = self.voices.profile(source.clone())?;
         let body_motion = !profile.traits.body_motion_disabled;
         let mut cast = resonance_battle::CastingDefinition {
+            aim: rule.capabilities.target,
             release_voice: None,
             armor: None,
             incantation_lead: None,

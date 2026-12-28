@@ -82,16 +82,22 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
     use resonance_battle::{Power, Sound, SpellLaunch, SpellOrigin, SpellStartup};
     use resonance_content::battle_projectile::ResidentSpell;
     let files = files();
-    let table = resonance_content::battle_rules::projectiles(&files)?;
+    let mut table = resonance_content::battle_rules::projectiles(&files)?;
+    table.records[0].bindings.ground_effect.member = 11;
+    table.records[0].contact.clashes = true;
     let recoil = battle::recoil::Parameters::load(&files)?;
-    let bank = fixture_effect(&files, Vec::new())?;
+    let techniques = fixture_effect(&files, Vec::new())?;
+    let common = EffectResource {
+        resource: ResourceId(9),
+        ..techniques.clone()
+    };
     let prepare = |rule: &ResidentSpell| {
         battle::resident_spells::prepare(
             &files,
             &recoil,
             &table,
             rule,
-            &bank,
+            [&common, &techniques],
             &mut ActionResources::default(),
             &mut |sound| match sound {
                 Sound::Cue(42) => Ok(Some(Sound::Cue(43))),
@@ -133,7 +139,11 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
             height_offset: 4.
         }
     ));
-    assert_eq!(first.definition.velocity, [2., 5., 6.]);
+    let projectile = &first.definition;
+    assert_eq!(projectile.velocity, [2., 5., 6.]);
+    assert_eq!(projectile.birth.unwrap().resource, techniques.resource);
+    assert_eq!(projectile.effects.ground.unwrap().resource, common.resource);
+    assert_eq!(projectile.effects.clash.unwrap().resource, common.resource);
     assert_eq!(last.definition.velocity, [0.; 3]);
     for shot in [first, last] {
         let contact = shot.definition.contact.as_ref().unwrap();

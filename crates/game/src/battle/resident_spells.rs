@@ -9,7 +9,7 @@ pub fn prepare(
     recoil: &recoil::Parameters,
     table: &battle_projectile::Table,
     rule: &battle_projectile::ResidentSpell,
-    bank: &EffectResource,
+    [common, techniques]: [&EffectResource; 2],
     resources: &mut ActionResources,
     sound: &mut dyn FnMut(resonance_battle::Sound) -> Result<Option<resonance_battle::Sound>>,
 ) -> Result<PreparedSpell> {
@@ -19,7 +19,7 @@ pub fn prepare(
         spell.sound = sound(cue)?;
     }
     if let Some(startup) = rule.startup {
-        let appearance = resources.effect_member(bank, startup.member)?;
+        let appearance = resources.effect_member(techniques, startup.member)?;
         spell.startup.push((
             startup.tick,
             if startup.deferred {
@@ -51,7 +51,7 @@ pub fn prepare(
             row.lifetime = rule.lifetime.or(row.lifetime);
             row.motion.turn = rule.turn.or(row.motion.turn);
             let hit = &rule.hits[variant.unwrap_or(0)];
-            bindings.projectile(&row, hit, bank, &[(1, bank)])
+            bindings.projectile(&row, hit, techniques, &[(0, common), (1, techniques)])
         },
     )?;
     pattern_spells::place(
@@ -60,7 +60,7 @@ pub fn prepare(
         rule.heading_offset,
         &rule.contacts,
         &rule.effects,
-        bank,
+        techniques,
         resources,
     )?;
     Ok(spell)

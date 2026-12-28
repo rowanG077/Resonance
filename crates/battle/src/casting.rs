@@ -158,6 +158,8 @@ pub struct CastingThreat {
 
 #[derive(Debug, Clone)]
 pub struct CastingDefinition {
+    /// Primary aim for casts without a party technique binding.
+    pub aim: crate::TechniqueTarget,
     pub release_voice: Option<crate::Sound>,
     /// Replace the actor's idle hit armor when this cast begins.
     pub armor: Option<u8>,

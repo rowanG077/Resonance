@@ -346,6 +346,7 @@ pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
         normal: None,
         tp_cost: cost,
         execution: ActionExecution::Casting(Arc::new(CastingDefinition {
+            aim: crate::TechniqueTarget::Enemy,
             release_voice: None,
             armor: None,
             incantation_lead: None,

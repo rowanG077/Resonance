@@ -30,6 +30,7 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
     let cast = &mut prepared.resources.actions.entries[8];
     let cast = Arc::make_mut(cast);
     cast.execution = crate::ActionExecution::Casting(Arc::new(crate::CastingDefinition {
+        aim: crate::TechniqueTarget::Enemy,
         release_voice: Some(crate::Sound::Cue(0)),
         armor: None,
         incantation_lead: None,

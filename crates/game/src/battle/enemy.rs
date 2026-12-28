@@ -265,7 +265,7 @@ impl super::encounter::resources::Resources<'_> {
             resonance_content::action::Execution::Spell(spell) => {
                 let aim = self.catalogue.definition(key)?.capabilities.target;
                 self.with_authored(&ModelSource::Enemy(enemy), action, None, |context| {
-                    context.release(spell, Some(aim))
+                    context.release(spell, aim)
                 })
             }
             _ => anyhow::bail!("referenced enemy action is not a spell"),
@@ -287,7 +287,24 @@ impl super::encounter::resources::Resources<'_> {
     ) -> Result<resonance_battle::ActionKey> {
         use std::sync::Arc;
         let owner = ModelSource::Enemy(enemy);
-        let mut cast = self.casting(&owner, arte, key, execution, model, &source.null_motions)?;
+        let mut cast = if let Some(arte) = arte {
+            self.casting(&owner, arte, key, execution, model, &source.null_motions)?
+        } else {
+            use resonance_content::{arte::TechniqueTarget, battle_action::TargetPolicy};
+            let resonance_content::action::Execution::Spell(spell) = execution else {
+                anyhow::bail!("enemy cast {key} requires a spell arte")
+            };
+            let aim = if metadata.target_policy.or(source.target_strategy)
+                == Some(TargetPolicy::SelfTarget)
+            {
+                TechniqueTarget::SelfTarget
+            } else if metadata.target_allies {
+                TechniqueTarget::Ally
+            } else {
+                TechniqueTarget::Enemy
+            };
+            self.with_authored(&owner, key, model, |context| context.casting(spell, aim))?
+        };
         cast.armor = metadata.cast_armor;
         if let Some(ticks) = metadata.cast_ticks {
             cast.duration_override = Some(u32::from(ticks));
@@ -574,6 +591,7 @@ impl super::encounter::resources::Resources<'_> {
                     ))?;
                     Event::ReleaseSpell {
                         definition,
+                        aim: rule.capabilities.target,
                         slot: *slot,
                         effect,
                         tint,

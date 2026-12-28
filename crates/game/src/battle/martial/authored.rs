@@ -328,7 +328,7 @@ impl Technique<'_> {
             events.push((
                 attack.duration,
                 AttackEvent::Pose(pose(ActionPose {
-                    clip: self.recovery_clip,
+                    clip: crate::battle::model::MotionRole::Idle.id(),
                     start: 0.,
                     end: None,
                     rate: 0.5,

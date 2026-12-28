@@ -980,42 +980,29 @@ mod tests {
             row.target_allies = target_allies;
             row.target_policy = Some(policy);
             let mut prepared = prepared(vec![row], 2)?;
-            let mut release = crate::tests::volley();
-            if let Some(benefit) = benefit {
+            let mut action = crate::tests::cast(1, 0);
+            let crate::ActionExecution::Casting(cast) = &mut action.execution else {
+                unreachable!()
+            };
+            let cast = std::sync::Arc::make_mut(cast);
+            cast.recovery = 1;
+            let release = std::sync::Arc::make_mut(&mut cast.release);
+            if benefit.is_some() {
+                cast.aim = crate::TechniqueTarget::Ally;
                 release.projectiles.clear();
-                release.recovery = vec![crate::SpellRecovery {
-                    duration: 1,
-                    effect_placement: Default::default(),
-                    flash: None,
-                    at: 1,
-                    benefits: vec![benefit],
-                    targets: crate::RecoveryTargets::Target,
-                    effect: None,
-                }];
             }
-            prepared.resources.actions.entries[0] = std::sync::Arc::new(ActionDefinition {
-                normal: None,
-                tp_cost: 0,
-                execution: crate::ActionExecution::Casting(std::sync::Arc::new(
-                    crate::CastingDefinition {
-                        release_voice: None,
-                        armor: None,
-                        incantation_lead: None,
-                        self_incantation_lead: None,
-                        fallback_incantation_lead: None,
-                        chant: vec![],
-                        release_pose: Default::default(),
-                        hide_primary_weapons: false,
-                        duration_override: None,
-                        profile_ticks: 1,
-                        spell_ticks: 0,
-                        fixed_timing: false,
-                        recovery: 1,
-                        release: std::sync::Arc::new(release),
-                        threat: None,
-                    },
-                )),
+            // An offensive spell can also heal an ally. Its primary aim stays
+            // on the opponent even though the row selected a support recipient.
+            release.recovery.push(crate::SpellRecovery {
+                duration: 1,
+                effect_placement: Default::default(),
+                flash: None,
+                at: 1,
+                benefits: vec![benefit.unwrap_or(crate::SpellBenefit::Hp(20))],
+                targets: crate::RecoveryTargets::Target,
+                effect: None,
             });
+            prepared.resources.actions.entries[0] = std::sync::Arc::new(action);
             prepared.resources.actor_setup[2].enemy_decision = None;
             let mut battle = prepared.finish()?;
             let owner = ActorId(1);

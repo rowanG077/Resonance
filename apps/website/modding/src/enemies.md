@@ -150,6 +150,10 @@ events all check the linked release scene.
 An enemy's own nonzero TP cost takes precedence for payment. Set the
 row's `target_allies` and `target_policy` to match the spell. For example,
 when replacing an attack with a heal, aim it at the enemy's allies.
+For a direct `spell` action, the row supplies the aim for the whole
+release, including all timed benefits. A self-targeting policy selects
+the caster. Otherwise `target_allies` selects allies when true and
+opponents when false. Named spells use the linked arte's target.
 
 You can also give the row an authored [martial or spell action](artes.md).
 Check for shared projectile keys under `battle/projectiles/` before editing

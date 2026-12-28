@@ -6,6 +6,21 @@ use resonance_content::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Empty model slots are intentional no-ops on every other action.
+fn next_motion_slot(last: Option<u16>, empty: &std::collections::BTreeSet<u16>) -> Result<u16> {
+    last.map_or(Some(0), |slot| slot.checked_add(1))
+        .and_then(|start| (start..=u16::MAX).find(|slot| !empty.contains(slot)))
+        .context("scene motion slots exhausted")
+}
+
+#[test]
+fn local_motion_slots_preserve_empty_model_slots() -> Result<()> {
+    let empty = [110, 111, u16::MAX].into();
+    assert_eq!(next_motion_slot(Some(109), &empty)?, 112);
+    assert!(next_motion_slot(Some(u16::MAX - 1), &empty).is_err());
+    Ok(())
+}
+
 /// A shared action can carry clips for several incompatible skeletons.
 /// Return only the slots the selected owner can actually play.
 fn technique_slots(
@@ -86,6 +101,7 @@ impl MotionBindings {
         owner: &source::Key,
         action: &source::Definition,
         actor: &super::model::ModelSource,
+        null_motions: &std::collections::BTreeSet<u16>,
         model: &mut Arc<engine::ModelDefinition>,
     ) -> Result<()> {
         if action.motions.is_empty() {
@@ -124,7 +140,7 @@ impl MotionBindings {
                 model.motions.insert(*slot, motion.clone());
                 continue;
             }
-            let slot = model
+            let last = model
                 .motions
                 .keys()
                 .copied()
@@ -134,9 +150,8 @@ impl MotionBindings {
                         .filter(|(key, _)| key.0 == model.resource)
                         .map(|(_, (slot, _))| *slot),
                 )
-                .max()
-                .map_or(Some(0), |slot| slot.checked_add(1))
-                .context("scene motion slots exhausted")?;
+                .max();
+            let slot = next_motion_slot(last, null_motions)?;
             let decoded = decode(&motion.file)
                 .with_context(|| format!("action {owner} motion {name} file {}", motion.file))?;
             let mut prepared = decoded.bind_shared(&bones, &motion.joints)?;
@@ -401,7 +416,7 @@ impl Context<'_> {
     pub(super) fn release(
         &mut self,
         spell: &source::Spell,
-        aim: Option<resonance_content::arte::TechniqueTarget>,
+        aim: resonance_content::arte::TechniqueTarget,
     ) -> Result<Arc<engine::PreparedSpell>> {
         let projectiles = spell
             .projectiles
@@ -434,13 +449,7 @@ impl Context<'_> {
             .map(|(at, benefit)| engine::SpellRecovery {
                 at: *at,
                 duration: 1,
-                // A direct enemy spell has no arte to supply its aim.
-                targets: super::stored_recovery::recipient(aim.unwrap_or(match benefit {
-                    resonance_content::battle_scene::RecoveryBenefit::DefenseDown { .. } => {
-                        resonance_content::arte::TechniqueTarget::Enemy
-                    }
-                    _ => resonance_content::arte::TechniqueTarget::Ally,
-                })),
+                targets: super::stored_recovery::recipient(aim),
                 benefits: vec![super::stored_recovery::benefit(*benefit)],
                 effect: None,
                 effect_placement: Default::default(),
@@ -470,7 +479,7 @@ impl Context<'_> {
     pub(super) fn casting(
         &mut self,
         spell: &source::Spell,
-        aim: Option<resonance_content::arte::TechniqueTarget>,
+        aim: resonance_content::arte::TechniqueTarget,
     ) -> Result<engine::CastingDefinition> {
         let release = self.release(spell, aim)?;
         let release_pose = engine::CastReleasePose::Authored(
@@ -481,6 +490,7 @@ impl Context<'_> {
                 .transpose()?,
         );
         Ok(engine::CastingDefinition {
+            aim,
             release_voice: spell
                 .voice
                 .as_ref()

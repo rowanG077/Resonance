@@ -2060,17 +2060,21 @@ impl Assets {
         let mut authored_motions = battle::authored::MotionBindings::default();
         for (slot, row) in rows.iter_mut().enumerate() {
             let enemy_keys;
-            let keys = match &row.source {
-                model::ModelSource::Party(_) => &self.party_actors[slot].actions,
+            let (keys, null_motions) = match &row.source {
+                model::ModelSource::Party(_) => {
+                    let actor = &self.party_actors[slot];
+                    (&actor.actions, &actor.source.null_motions)
+                }
                 model::ModelSource::Enemy(enemy) => {
-                    enemy_keys = self.enemy_definitions[enemy]
+                    let actor = &self.enemy_definitions[enemy];
+                    enemy_keys = actor
                         .actions
                         .rows
                         .iter()
                         .filter_map(|row| row.execution.as_ref())
                         .map(|execution| execution.resolve(&self.catalogue).cloned())
                         .collect::<Result<_>>()?;
-                    &enemy_keys
+                    (&enemy_keys, &actor.null_motions)
                 }
                 _ => unreachable!(),
             };
@@ -2080,9 +2084,14 @@ impl Assets {
                     .get(key)
                     .context("selected action was not captured")?;
                 match &mut row.model {
-                    Some(model) => {
-                        authored_motions.bind(&self.files, key, selected, &row.source, model)?
-                    }
+                    Some(model) => authored_motions.bind(
+                        &self.files,
+                        key,
+                        selected,
+                        &row.source,
+                        null_motions,
+                        model,
+                    )?,
                     None => ensure!(selected.motions.is_empty(), "action {key} requires a model"),
                 }
             }

@@ -179,6 +179,7 @@ pub enum AttackEvent {
     /// Release independently of this attack; an occupied slot consumes the event silently.
     ReleaseSpell {
         definition: Arc<crate::PreparedSpell>,
+        aim: crate::TechniqueTarget,
         slot: crate::SpellSlot,
         effect: Option<crate::EffectAppearance>,
         tint: crate::effect::EffectTint,
@@ -1571,15 +1572,17 @@ pub(crate) fn step(
             }
             AttackEvent::ReleaseSpell {
                 definition,
+                aim,
                 slot,
                 effect,
                 tint,
                 sound,
             } => {
+                let target = battle.aimed_target(actor, *aim, sequence.target);
                 if let Some(resident) = battle.release_volley(
                     Arc::clone(definition),
                     actor,
-                    sequence.target,
+                    target,
                     *slot,
                     Some(id),
                     cues,
@@ -1598,7 +1601,7 @@ pub(crate) fn step(
                     if let Some(appearance) = effect {
                         let request = crate::EffectRequest {
                             owner: actor,
-                            target: sequence.target,
+                            target,
                             appearance: *appearance,
                             origin: owner.effect_origin(),
                             heading: owner.heading,
@@ -2954,11 +2957,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn direct_spell_slots_release_once_without_chanting_or_repaying_and_outlive_the_attack()
-    -> Result<()> {
-        let release = |slot| AttackEvent::ReleaseSpell {
+    fn direct_release(slot: crate::SpellSlot, aim: crate::TechniqueTarget) -> AttackEvent {
+        AttackEvent::ReleaseSpell {
             definition: Arc::new(crate::tests::volley()),
+            aim,
             slot,
             effect: Some(crate::EffectAppearance {
                 resource: ResourceId(1),
@@ -2966,7 +2968,53 @@ mod tests {
             }),
             tint: Default::default(),
             sound: Some(Sound::Cue(123)),
-        };
+        }
+    }
+
+    #[test]
+    fn embedded_spell_and_effect_follow_the_arte_aim() -> Result<()> {
+        use crate::TechniqueTarget::{Ally, Enemy, SelfTarget};
+        let caster = ActorId(0);
+        let opponent = ActorId(1);
+        let ally = ActorId(2);
+        for (aim, expected) in [(Ally, ally), (SelfTarget, caster), (Enemy, opponent)] {
+            let mut action = crate::tests::action(2);
+            crate::tests::attack_mut(&mut action).events =
+                vec![(0, direct_release(crate::SpellSlot::Primary, aim))];
+            let mut battle = crate::PreparedBattle::new(
+                vec![
+                    (crate::tests::actor(Side::Enemy), ActorSetup::default()),
+                    (crate::tests::actor(Side::Party), ActorSetup::default()),
+                    (crate::tests::actor(Side::Enemy), ActorSetup::default()),
+                ],
+                vec![action].into(),
+                1,
+            )?
+            .finish()?;
+            battle.runtime[caster.index()].support_target = ally;
+            battle.start_admitted_action(
+                crate::ActionRequest {
+                    actor: caster,
+                    action: crate::ActionKey(0),
+                    target: opponent,
+                },
+                &mut Vec::new(),
+            )?;
+            let frame = battle.step(BattleInput::default())?;
+            let spell = battle.volleys.values().next().expect("embedded spell");
+            assert_eq!(spell.release_target, expected);
+            assert!(frame.cues.iter().any(|cue| matches!(
+                cue,
+                Cue::Effect(effect) if effect.appearance.member == 7 && effect.target == expected
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_spell_slots_release_once_without_chanting_or_repaying_and_outlive_the_attack()
+    -> Result<()> {
+        let release = |slot| direct_release(slot, crate::TechniqueTarget::Enemy);
         let mut action = crate::tests::action(2);
         action.tp_cost = 7;
         crate::tests::attack_mut(&mut action).events = vec![
