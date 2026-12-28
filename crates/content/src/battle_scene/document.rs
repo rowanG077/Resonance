@@ -82,6 +82,19 @@ impl crate::resources::Resource for Definition {
         if let Some(path) = &self.effects {
             crate::library::validate_path(path)?;
         }
+        if matches!(self.spell_recipe, Some(SpellRecipe::Summon(_))) {
+            for (field, present) in [
+                ("recovery", self.recovery.is_some()),
+                ("effect_paths", !self.effect_paths.is_empty()),
+            ] {
+                if present {
+                    return crate::resources::property(
+                        format!(r#"$["{field}"]"#),
+                        Err(anyhow::anyhow!("summon scenes cannot use {field}")),
+                    );
+                }
+            }
+        }
         if let Some(recovery) = &self.recovery {
             ensure!(
                 !recovery.benefits.is_empty(),

@@ -335,7 +335,12 @@ fn physical_callbacks(artes: &Artes, technique: u16) -> Result<Physical> {
         effect: common.effect,
         skill_effects: common.skill_effects,
         callback_hits: common.callback_hits.clone(),
-        launches: common.launches.clone(),
+        // Enemy callbacks only consume release times for seals and contact bursts.
+        launches: if common.seal.is_some() || common.contact_burst.is_some() {
+            common.launches.clone()
+        } else {
+            Vec::new()
+        },
         landing: common.landing,
         shockwaves: common.shockwaves.clone(),
         contact_burst: common.contact_burst.clone(),

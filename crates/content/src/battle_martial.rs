@@ -1,6 +1,6 @@
 //! Party melee techniques with resolved gameplay timelines.
 use crate::{battle_action::ActionPose, battle_normal::Event};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -341,14 +341,80 @@ pub enum LandingKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Launch {
     pub at: u16,
+    /// Local placement for volleys and secondary rain shots.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub offset: [f32; 3],
+    /// Heading adjustment for volleys and secondary rain shots.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub heading: f32,
+    /// Select a timed volley burst or a scattered rain shot.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub secondary: bool,
+}
+
+pub(crate) fn validate_launches(
+    path: &str,
+    launches: &[Launch],
+    shots: Option<Shots>,
+    hammer: Option<&HammerPattern>,
+    seal: Option<Seal>,
+    contact_burst: bool,
+) -> Result<()> {
+    // Seals and contact bursts share the first release. Only volleys,
+    // sweeps and rain consume a variable number of release times.
+    let fixed = match seal {
+        Some(
+            Seal::Stat {
+                pinion: Some(_), ..
+            }
+            | Seal::Cyclone { .. },
+        ) => 2,
+        Some(_) => 1,
+        None => usize::from(contact_burst),
+    };
+    ensure!(
+        hammer.is_none() || (shots.is_none() && fixed == 0),
+        "{path}: hammer cannot share launches with shots, seal or contact_burst"
+    );
+    if shots.is_some() || matches!(hammer, Some(HammerPattern::Volley { .. })) {
+        ensure!(
+            launches.len() >= fixed.max(1),
+            "{path}.launches needs at least {} release times",
+            fixed.max(1)
+        );
+    } else {
+        let count = if hammer.is_some() { 2 } else { fixed };
+        ensure!(
+            launches.len() == count,
+            "{path}.launches expected {count} release times, got {}",
+            launches.len()
+        );
+    }
+    let secondary = match shots {
+        Some(Shots::Volley { burst, .. }) => burst.is_some_and(|burst| !burst.rebound),
+        Some(Shots::Rain { .. }) => true,
+        Some(Shots::Sweep { .. }) | None => false,
+    };
+    for (index, launch) in launches.iter().enumerate() {
+        ensure!(
+            !launch.secondary || secondary,
+            "{path}.launches[{index}].secondary requires rain or a non-rebound volley burst"
+        );
+        if !launch.secondary && !matches!(shots, Some(Shots::Volley { .. })) {
+            ensure!(
+                launch.offset == [0.; 3],
+                "{path}.launches[{index}].offset requires a volley or a secondary rain shot"
+            );
+            ensure!(
+                launch.heading == 0.,
+                "{path}.launches[{index}].heading requires a volley or a secondary rain shot"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Resident projectiles for a timed launch track. Hit zero belongs to the

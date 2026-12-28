@@ -118,7 +118,7 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
         "effects":[],"contacts":[],"blessing":"speed","blessing_ticks":[1,2],
         "blessing_radius":30,"blessing_flash":[64,64,64]
     });
-    fixture.publish("spirit", path, scene);
+    fixture.publish("spirit", path, scene.clone());
     fixture.open(&["spirit"])?;
     let mut ordinary = arte;
     ordinary["rules"]["capabilities"]["summon"] = false.into();
@@ -155,6 +155,23 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
         let error = format!("{:#}", fixture.open(&[layer, "spirit"]).unwrap_err());
         assert!(
             error.contains(property) && error.contains("party-only spirit summon"),
+            "{error}"
+        );
+    }
+    for (field, value) in [
+        (
+            "recovery",
+            json!({"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
+            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}),
+        ),
+        ("effect_paths", json!([{"member":1,"positions":[[0,0,0]]}])),
+    ] {
+        let mut edited = scene.clone();
+        edited[field] = value;
+        fixture.publish("mod", path, edited);
+        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
+        assert!(
+            error.contains(&format!(r#"$["{field}"]"#)) && error.contains("summon scenes"),
             "{error}"
         );
     }

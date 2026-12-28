@@ -355,27 +355,40 @@ impl Resource for Definition {
                 alternates,
                 ..
             } => {
-                use crate::battle_martial::LandingKind;
-                for (path, row) in std::iter::once(("execution.track".to_owned(), track.as_ref()))
-                    .chain(
-                        variants
-                            .iter()
-                            .map(|(key, row)| (format!("execution.variants[{key}]"), row)),
-                    )
-                {
+                use crate::battle_martial::{LandingKind, validate_launches};
+                let main = std::iter::once(("execution.track".to_owned(), track.as_ref(), false));
+                let variants = variants
+                    .iter()
+                    .map(|(key, row)| (format!("execution.variants[{key}]"), row, false));
+                let branches = alternates
+                    .iter()
+                    .map(|(key, row)| (format!("execution.alternates[{key}]"), row, true));
+                for (path, row, alternate) in main.chain(variants).chain(branches) {
+                    let choices = [
+                        row.lucky_alternate.is_some(),
+                        row.hammer.is_some(),
+                        row.steal.is_some(),
+                        row.landing.is_some(),
+                    ]
+                    .into_iter()
+                    .filter(|enabled| *enabled)
+                    .count();
                     ensure!(
-                        [
-                            row.lucky_alternate.is_some(),
-                            row.hammer.is_some(),
-                            row.steal.is_some(),
-                            row.landing.is_some()
-                        ]
-                        .into_iter()
-                        .filter(|enabled| *enabled)
-                        .count()
-                            <= 1,
+                        !alternate || choices == 0,
+                        "{path}: alternate tracks cannot use lucky_alternate, hammer, steal or landing"
+                    );
+                    ensure!(
+                        choices <= 1,
                         "{path}: lucky_alternate, hammer, steal and landing are mutually exclusive"
                     );
+                    validate_launches(
+                        &path,
+                        &row.launches,
+                        row.shots,
+                        row.hammer.as_ref().map(|hammer| &hammer.pattern),
+                        row.seal,
+                        row.contact_burst.is_some(),
+                    )?;
                     validate_track(
                         &format!("{path}.events"),
                         row.duration,
@@ -405,23 +418,6 @@ impl Resource for Definition {
                             "{path} is missing airborne dive alternate {airborne}"
                         );
                     }
-                }
-                // Alternates are played directly after the entry track makes its choice.
-                for (key, row) in alternates {
-                    let path = format!("execution.alternates[{key}]");
-                    ensure!(
-                        row.lucky_alternate.is_none()
-                            && row.hammer.is_none()
-                            && row.steal.is_none()
-                            && row.landing.is_none(),
-                        "{path}: alternate tracks cannot use lucky_alternate, hammer, steal or landing"
-                    );
-                    validate_track(
-                        &format!("{path}.events"),
-                        row.duration,
-                        &row.events,
-                        model_event,
-                    )?;
                 }
             }
             Execution::Enemy { track } => {

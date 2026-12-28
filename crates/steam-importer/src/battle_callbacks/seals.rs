@@ -23,7 +23,7 @@ pub(super) fn attach(
     let mut release = |age| {
         attack.launches.push(Launch {
             at: age,
-            secondary: !attack.launches.is_empty(),
+            secondary: false,
             heading: 0.,
             offset: [0.; 3],
         });

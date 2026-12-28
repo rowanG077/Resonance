@@ -124,10 +124,13 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
     let mut nested = original.clone();
     nested["execution"]["alternates"]["2"]["lucky_alternate"] =
         original["execution"]["track"]["lucky_alternate"].clone();
+    let mut burst = original.clone();
+    burst["execution"]["track"]["launches"][0]["offset"] = json!([0, 2, 0]);
     for (document, expected) in [
         (edited, "missing lucky alternate 2"),
         (nested, "alternate tracks cannot use lucky_alternate"),
         (conflict, "mutually exclusive"),
+        (burst, "execution.track.launches[0].offset"),
         (
             theft,
             "execution.variants[characters/thief].steal.success_events[0]",
@@ -142,6 +145,141 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
     let error = format!("{:#}", missing_hit.validate().unwrap_err());
     assert!(
         error.contains("execution.track.events[1]") && error.contains("requires a hit"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn launch_fields_follow_the_selected_projectile_pattern() -> Result<()> {
+    let hit = json!({"kind":"slash","power":"normal"});
+    let original = json!({"execution":{
+        "kind":"technique",
+        "track":{"duration":12,"recovery":3,"events":[],"launches":[{"at":1},{"at":3}],
+            "hammer":{"member":7,"birth_effects":[15,16,17],
+                "pattern":{"kind":"volley","offset":[0,1,2],"forward":1,"jitter":1,
+                    "odds":{"minimum_uses":200,"toss_luck_divisor":8,"ice_element":"ice","ice_one_in":4}},
+                "hits":[hit,hit,hit],"impact_effect":0,"impact_sound":9}},
+        "variants":{"characters/thief":{"duration":12,"recovery":3,"events":[],
+            "callback_hits":{"0":hit},
+            "shots":{"kind":"sweep","member":1,"forward":2,"ground":true},
+            "launches":[{"at":2}]}},
+        "alternates":{"2":{"duration":12,"recovery":3,"events":[],
+            "callback_hits":{"0":hit,"1":hit},
+            "shots":{"kind":"rain","opening":1,"opening_lifetime":3,"member":2,
+                "position_range":5,"position_step":1},
+            "launches":[{"at":2},{"at":4,"secondary":true,"offset":[0,3,4],"heading":0.2}]}}
+    }});
+    let validate =
+        |document| serde_json::from_value::<crate::action::Definition>(document)?.validate();
+    validate(original.clone())?;
+    let mut mixed = original.clone();
+    mixed["execution"]["track"]["shots"] = json!({"kind":"volley","member":1});
+    let error = validate(mixed).unwrap_err().to_string();
+    assert!(error.contains("hammer cannot share launches"), "{error}");
+    for (field, value) in [
+        ("heading", json!(1)),
+        ("offset", json!([0, 2, 0])),
+        ("secondary", json!(true)),
+    ] {
+        let mut hammer = original.clone();
+        hammer["execution"]["track"]["launches"][1][field] = value.clone();
+        let error = validate(hammer).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("execution.track.launches[1].{field}")),
+            "{error}"
+        );
+
+        let mut sweep = original.clone();
+        sweep["execution"]["variants"]["characters/thief"]["launches"][0][field] = value.clone();
+        let error = validate(sweep).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "execution.variants[characters/thief].launches[0].{field}"
+            )),
+            "{error}"
+        );
+
+        if field != "secondary" {
+            let mut rain = original.clone();
+            rain["execution"]["alternates"]["2"]["launches"][0][field] = value;
+            let error = validate(rain).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("execution.alternates[2].launches[0].{field}")),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_timed_volley_bursts_can_be_selected_per_launch() -> Result<()> {
+    let launches: Vec<Launch> = serde_json::from_value(json!([
+        {"at":1,"offset":[0,1,2],"heading":-0.1},
+        {"at":2,"offset":[0,2,4],"heading":0.1,"secondary":true}
+    ]))?;
+    let volley = |burst| Some(Shots::Volley { member: 1, burst });
+    let burst = |rebound| {
+        Some(ShotBurst {
+            member: 2,
+            effect: 3,
+            rebound,
+        })
+    };
+    let validate =
+        |launches: &[Launch], shots| validate_launches("track", launches, shots, None, None, false);
+    assert!(validate(&launches, None).is_err());
+    validate(&launches, volley(burst(false)))?;
+    for shots in [volley(None), volley(burst(true))] {
+        validate(&launches[..1], shots)?;
+        let error = validate(&launches, shots).unwrap_err().to_string();
+        assert!(error.contains("track.launches[1].secondary"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_callbacks_require_exactly_the_launches_they_consume() -> Result<()> {
+    let releases: Vec<Launch> = serde_json::from_value(json!([{"at":1},{"at":2}]))?;
+    let pinion = serde_json::from_value(json!({
+        "kind":"stat","condition":"attack_up","percent":10,"duration":{"ticks":60,"prolonged":90},"effect":1,
+        "pinion":{"member":1,"hit":0}
+    }))?;
+    let ring = serde_json::from_value(json!({
+        "kind":"ring","count":3,"jitter_range":1,"offset":[0,0,0],"step":1,
+        "radians":1,"speed":1,"speed_jitter":1,"lift":1,"lift_jitter":1,
+        "opening_member":1,"opening_hit":{"kind":"slash","power":"normal"},
+        "odds":{"minimum_uses":200,"toss_luck_divisor":8,"ice_element":"ice","ice_one_in":4}
+    }))?;
+    for (hammer, seal, burst, expected) in [
+        (Some(&ring), None, false, 2),
+        (None, Some(pinion), false, 2),
+        (None, None, true, 1),
+    ] {
+        for count in 0..=2 {
+            let result = validate_launches("track", &releases[..count], None, hammer, seal, burst);
+            assert_eq!(result.is_ok(), count == expected, "{result:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn enemy_seals_accept_only_launch_times() -> Result<()> {
+    let mut document = json!({"execution":{"kind":"enemy","track":{"physical":{
+        "callbacks":{"arte":"battle/artes/main","launches":[{"at":1}],
+            "seal":{"kind":"drain","vital":"hp","percent":10,"ex_bonus":1}},
+        "attack":{"duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},"events":[]}
+    }}}});
+    let validate =
+        |document| serde_json::from_value::<crate::action::Definition>(document)?.validate();
+    validate(document.clone())?;
+    document["execution"]["track"]["physical"]["callbacks"]["launches"][0]["secondary"] =
+        json!(true);
+    let error = validate(document).unwrap_err().to_string();
+    assert!(
+        error.contains("physical.callbacks.launches[0].secondary"),
         "{error}"
     );
     Ok(())

@@ -679,11 +679,14 @@ impl EnemyExecution {
                     )),
                     "enemy landing must open a chain window"
                 );
-                ensure!(
-                    (physical.contact_burst.is_none() && physical.seal.is_none())
-                        || !physical.launches.is_empty(),
-                    "missing enemy physical arte release"
-                );
+                crate::battle_martial::validate_launches(
+                    "execution.track.physical.callbacks",
+                    &physical.launches,
+                    None,
+                    None,
+                    physical.seal,
+                    physical.contact_burst.is_some(),
+                )?;
                 attack
             }
         };
