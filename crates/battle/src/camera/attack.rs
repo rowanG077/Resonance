@@ -52,6 +52,7 @@ impl AttackShot {
     fn sample(
         &self,
         actor: &Actor,
+        draw_offset: [f32; 3],
         age: u32,
         camera: &CameraDefinition,
     ) -> Option<(CameraPose, f32)> {
@@ -67,7 +68,7 @@ impl AttackShot {
         let yaw = 90. - actor.heading + self.side * (90. - lerp(a.yaw, b.yaw));
         let mut pose = CameraPose {
             eye: [0.; 3],
-            focus: actor.local_point(offset),
+            focus: super::add(actor.local_point(offset), draw_offset),
             yaw: camera.constrained_yaw(yaw),
             pitch: lerp(a.pitch, b.pitch),
             radius: lerp(a.distance, b.distance),
@@ -114,11 +115,12 @@ impl Battle {
             {
                 return None;
             }
-            shot.sample(
-                &self.actors[action.actor.index()],
-                action.age,
-                &camera.definition,
-            )
+            let actor = &self.actors[action.actor.index()];
+            let draw_offset = self
+                .models()
+                .and_then(|models| models.draw_root_offset(action.actor, actor.position))
+                .unwrap_or_default();
+            shot.sample(actor, draw_offset, action.age, &camera.definition)
         })
     }
 }

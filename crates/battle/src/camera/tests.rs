@@ -230,6 +230,38 @@ fn start_shot(actor: u8) -> crate::ActionRequest {
 }
 
 #[test]
+fn attack_shot_follows_the_drawn_root_during_traversal() -> Result<()> {
+    use crate::tests::{attack_mut, model_definition, models};
+    use std::sync::Arc;
+
+    let mut prepared = prepare_attack_shots()?;
+    let action = Arc::make_mut(&mut prepared.resources.actions.entries[0]);
+    attack_mut(action).events.push((
+        0,
+        crate::AttackEvent::TraverseTarget {
+            duration: 1,
+            clearance: 70.,
+            max_distance: 170.,
+        },
+    ));
+    let mut battle = prepared.finish()?;
+    let body = Arc::new(model_definition(1, [(0, 30.)]));
+    battle.set_models(models(battle.actors(), [Some(body), None, None])?);
+    let mut frame = battle.step(start_shot(0).into())?;
+    battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
+    let focus = frame.camera.unwrap().focus;
+    assert_eq!(focus, frame.models[0].world[3][..3]);
+    assert_ne!(focus, frame.actors[0].position);
+
+    battle.actors[0].position[0] += 60.;
+    assert_eq!(
+        battle.snapshot().camera.unwrap().focus,
+        battle.actors[0].position
+    );
+    Ok(())
+}
+
+#[test]
 fn command_strip_reframes_the_leader_without_spending_attack_shot_ticks() -> Result<()> {
     let mut battle = battle_with_attack_shots()?;
     let start = battle.step(start_shot(0).into())?;
