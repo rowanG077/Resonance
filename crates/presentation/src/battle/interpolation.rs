@@ -24,7 +24,14 @@ pub(crate) fn continuous_camera(
     a: resonance_battle::CameraPose,
     b: resonance_battle::CameraPose,
 ) -> bool {
-    nearby(a.eye, b.eye) && nearby(a.focus, b.focus)
+    // Even nearby eyes can cross directly over the focus and lose the screen's right axis.
+    let horizontal = |pose: resonance_battle::CameraPose| {
+        Vec2::new(pose.eye[0] - pose.focus[0], pose.eye[2] - pose.focus[2])
+    };
+    let (from, to) = (horizontal(a), horizontal(b));
+    nearby(a.eye, b.eye)
+        && nearby(a.focus, b.focus)
+        && (from.dot(to) >= 0. || from.perp_dot(to) != 0.)
 }
 struct Skeleton {
     world: MatrixEndpoint,
@@ -763,6 +770,32 @@ mod tests {
         to.frame.models[0].world[3][0] = 1000.;
         let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.9);
         assert_eq!(frame.models, from.models);
+    }
+
+    #[test]
+    fn steep_camera_reversal_holds_the_committed_view_at_midpoint() {
+        let from = BattleFrame {
+            camera: Some(resonance_battle::CameraPose {
+                eye: [0., 498., 44.],
+                focus: [0.; 3],
+                pitch: 85.,
+                yaw: 90.,
+                radius: 500.,
+            }),
+            ..Default::default()
+        };
+        let mut to = endpoint(from.clone());
+        let camera = to.frame.camera.as_mut().unwrap();
+        camera.eye[2] = -44.;
+        camera.yaw = -90.;
+        let mut cache = Cache::default();
+        let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
+        assert_eq!(frame.camera, from.camera);
+
+        // A sweep past the side of the focus still interpolates.
+        to.frame.camera.as_mut().unwrap().eye[0] = 24.;
+        let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.5);
+        assert_eq!(frame.camera.unwrap().eye, [12., 498., 0.]);
     }
 
     fn particles() -> Result<Vec<ParticleFrame>> {
