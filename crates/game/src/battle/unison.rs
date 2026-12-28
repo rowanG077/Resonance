@@ -62,7 +62,6 @@ pub(crate) struct Plan {
 struct Ingredient {
     key: arte::document::Key,
     placement: battle_unison::Placement,
-    elemental: bool,
 }
 
 #[derive(Clone)]
@@ -106,7 +105,6 @@ fn ingredients(
                 Ingredient {
                     key: ingredient.clone(),
                     placement: placement.clone(),
-                    elemental: entry.menu.elemental_base.is_some(),
                 },
             );
         }

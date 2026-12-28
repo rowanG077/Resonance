@@ -254,6 +254,45 @@ fn complete_unison(mut battle: Battle, slots: &[u8]) -> UnisonCompletion {
 }
 
 #[test]
+fn unison_advances_past_maximum_and_extended_deadlines() -> Result<()> {
+    let mut battle = fixture(true);
+    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+    definition.entry_recovery = u16::MAX - definition.members[0].artes[0].duration;
+    definition.combination_prelude.as_mut().unwrap().duration = u16::MAX;
+    definition.recipes.as_mut().unwrap()[0].duration = u16::MAX;
+    let opener = opening(&mut battle);
+    contact(&mut battle, opener);
+    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+    battle.step(select(1))?;
+    advance_to_phase(&mut battle, UnisonPhase::Executing, 1);
+
+    // The second participant joins on the last tick of the first recovery.
+    let max = u32::from(u16::MAX);
+    let run = battle.unison.run.as_mut().unwrap();
+    assert_eq!(run.deadline, max);
+    run.elapsed = max;
+    battle.step(select(2))?;
+    for (phase, deadline) in [
+        (UnisonPhase::Executing, 2 * max),
+        (UnisonPhase::CombinationPose, max),
+        (UnisonPhase::Combined, max),
+    ] {
+        let run = battle.unison.run.as_mut().unwrap();
+        assert_eq!((run.phase, run.deadline), (phase, deadline));
+        run.elapsed = deadline;
+        let last = battle.step(Default::default())?.unison.unwrap();
+        assert_eq!((last.phase, last.elapsed), (phase, deadline + 1));
+        battle.step(Default::default())?;
+    }
+    assert_eq!(
+        battle.unison.run.as_ref().unwrap().phase,
+        UnisonPhase::Restoring
+    );
+    assert!(battle.step(Default::default())?.unison.is_none());
+    Ok(())
+}
+
+#[test]
 fn shared_ingredient_skips_unbound_actors_and_respects_role_order() {
     // All three selected the same arte, but only 0 and 1 have combination tracks.
     for slots in [[2, 0, 1], [1, 2, 0]] {
@@ -569,8 +608,8 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
     for variant in elemental::VARIANTS {
         let mut battle = fixture(true);
         battle.prepared.elemental_variants.insert(
-            (TechniqueId(variant.base), variant.element),
-            (TechniqueId(variant.id), 200),
+            TechniqueId(variant.id),
+            (TechniqueId(variant.base), variant.element, 200),
         );
         battle.actors[0].equipment.base_element = Some(variant.element);
         let action = battle.prepared.actions.insert(ActionDefinition {
@@ -623,6 +662,68 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
 }
 
 #[test]
+fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()> {
+    for (manual, airborne, luck, duration) in [
+        (false, false, 800, 80),
+        (true, false, 800, 80),
+        (true, false, 0, 30),
+        (false, true, 0, 80),
+    ] {
+        let mut battle = fixture(true);
+        let variants = [30, 80].map(|ticks| Arc::new(crate::tests::action(ticks)));
+        let choice = if airborne {
+            AttackEvent::ChooseAirborne(variants)
+        } else {
+            AttackEvent::ChooseLucky {
+                variants,
+                minimum_uses: 0,
+                luck_divisor: 8,
+            }
+        };
+        let mut entry = crate::tests::action(30);
+        crate::tests::attack_mut(&mut entry).events = vec![(0, choice)];
+        let ice = battle.prepared.actions.insert(entry);
+        battle.prepared.actor_setup[0]
+            .techniques
+            .push(offensive(ice, 2));
+        battle
+            .prepared
+            .elemental_variants
+            .insert(TechniqueId(2), (TechniqueId(1), crate::Element::Ice, 1));
+        battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
+        battle.actors[0].equipment.luck = luck;
+        battle.learning_members[0] =
+            crate::tests::counted_techniques(ActorId(0), &[1, 2], &[(1, 0), (2, 0)]);
+        let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+        definition.entry_recovery = 12;
+        let member = &mut definition.members[0];
+        if airborne {
+            member.artes[0].altitude = 50.;
+        }
+        if manual {
+            member.selected = Some(TechniqueId(2));
+            member.artes[0].action = ice;
+        }
+        let opener = opening(&mut battle);
+        contact(&mut battle, opener);
+        advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+        battle.step(select(1))?;
+        let mut expected = battle.random;
+        let orbit = Orbit::new(&mut expected, CAMERA_PITCH);
+        if !airborne {
+            expected.next_u16();
+        }
+        battle.step(Default::default())?;
+        let run = battle.unison.run.as_ref().unwrap();
+        assert_eq!(run.camera.unwrap().yaw, orbit.yaw);
+        assert_eq!(battle.random, expected);
+        assert_eq!(run.deadline, duration + 12);
+        assert_eq!(run.selections[0].arte.native_id, UnisonArteId(1));
+    }
+    Ok(())
+}
+
+#[test]
 fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
     use resonance_content::arte::elemental;
 
@@ -634,8 +735,8 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
     ] {
         let mut battle = fixture(false);
         battle.prepared.elemental_variants.insert(
-            (TechniqueId(40), crate::Element::Ice),
-            (TechniqueId(elemental::ICE_HAMMER), 200),
+            TechniqueId(elemental::ICE_HAMMER),
+            (TechniqueId(40), crate::Element::Ice, 200),
         );
         battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
         battle.actors[0].equipment.luck = luck;
@@ -670,7 +771,7 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         if minimum_uses <= uses {
             expected_random.next_u16();
         }
-        let duration = battle
+        let elemental = battle
             .start_unison_arte(
                 ActionRequest {
                     actor: ActorId(0),
@@ -681,9 +782,9 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
             )
             .unwrap();
         assert_eq!(battle.random, expected_random);
-        let sequence = battle.sequences().next().unwrap().1;
+        let (&id, sequence) = battle.sequences().next().unwrap();
         assert_eq!(sequence.action, if toss { ActionKey(0) } else { ice });
-        assert_eq!(duration, if toss { 0 } else { 30 });
+        assert_eq!(elemental, (!toss).then_some(id));
         let ActionExecution::Attack(attack) = &sequence.definition.execution else {
             unreachable!()
         };

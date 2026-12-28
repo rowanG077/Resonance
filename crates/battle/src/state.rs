@@ -3083,6 +3083,11 @@ impl Battle {
                 }
             }
             self.choose_attack_entry(sequence);
+            if sequence.unison
+                && let crate::ActionExecution::Attack(attack) = &sequence.definition.execution
+            {
+                self.unison.attack_entry(id, attack.end_at);
+            }
         }
         if actor_action && self.action_substep.is_none() && !sequence.at_admission(self.update) {
             self.sample_action_combo(sequence);
@@ -3430,11 +3435,12 @@ impl Battle {
 
     /// The Unison scene has selected and placed this actor. Run its prepared arte
     /// without ordinary TP admission, learning rolls or player action chaining.
+    /// Return the elemental action whose chosen track can extend the scene.
     pub(crate) fn start_unison_arte(
         &mut self,
         request: ActionRequest,
         cues: &mut Vec<Cue>,
-    ) -> Result<u16> {
+    ) -> Result<Option<ActionId>> {
         self.start_unison_action(request, true, cues)
     }
 
@@ -3451,7 +3457,7 @@ impl Battle {
         request: ActionRequest,
         arte: bool,
         cues: &mut Vec<Cue>,
-    ) -> Result<u16> {
+    ) -> Result<Option<ActionId>> {
         let owner = self.actor(request.actor)?;
         let target = self.actor(request.target)?;
         ensure!(
@@ -3481,10 +3487,13 @@ impl Battle {
         if let Some(definition) = variation {
             sequence.select_attack_track(definition);
         }
-        let duration = match (&sequence.definition.execution, action != request.action) {
-            (crate::ActionExecution::Attack(attack), true) => attack.end_at,
-            _ => 0,
-        };
+        // A manually selected variant and an automatic substitution both need
+        // the actual entry track. Leave its luck roll on the normal actor visit.
+        let elemental = arte
+            && self
+                .technique_catalogue_for_action(request.actor, action)
+                .and_then(|id| self.prepared.elemental_base(id))
+                .is_some();
         sequence.elemental_change = action != request.action;
         self.cancel_pending_item(request.actor);
         self.interrupt_actor(request.actor, cues);
@@ -3506,7 +3515,7 @@ impl Battle {
             action: id,
             actor: request.actor,
         });
-        Ok(duration)
+        Ok(elemental.then_some(id))
     }
 
     pub(crate) fn select_weapon_trail_palette(&mut self, actor: ActorId, action: crate::ActionKey) {

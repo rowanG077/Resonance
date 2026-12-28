@@ -100,18 +100,10 @@ pub(crate) fn prepare_host(
                 .get(&handle)
                 .context("missing prepared Unison arte")?;
             let placement = &ingredient.placement;
-            let duration = if ingredient.elemental
-                && let resonance_battle::ActionExecution::Attack(attack) =
-                    &actions[action].execution
-            {
-                placement.duration.max(attack.end_at)
-            } else {
-                placement.duration
-            };
             artes.push(UnisonArte {
                 action,
                 native_id: arte_id(&ingredient.key)?,
-                duration,
+                duration: placement.duration,
                 distance: f32::from(placement.distance),
                 altitude: placement.altitude as f32,
             });

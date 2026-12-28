@@ -205,7 +205,7 @@ pub struct UnisonFrame {
     pub phase: UnisonPhase,
     pub initiator: ActorId,
     pub target: Option<ActorId>,
-    pub elapsed: u16,
+    pub elapsed: u32,
     pub blocked_slots: u8,
     pub selected: Vec<ActorId>,
     pub selected_actions: Vec<(ActorId, ActionKey)>,
@@ -242,6 +242,8 @@ impl UnisonFrame {
 struct Selection {
     member_index: usize,
     arte: UnisonArte,
+    started_at: u32,
+    elemental_action: Option<ActionId>,
 }
 
 #[derive(Clone)]
@@ -292,8 +294,10 @@ struct Combined {
 struct Run {
     initiator: ActorId,
     phase: UnisonPhase,
-    elapsed: u16,
-    deadline: u16,
+    // Each participant can add an arte and recovery. The clock must also tick
+    // past the inclusive deadline, even for a single maximum-length phase.
+    elapsed: u32,
+    deadline: u32,
     blocked: u8,
     geometric_contact: Option<ActorId>,
     effective_contact: Option<ActorId>,
@@ -357,6 +361,21 @@ impl State {
 
     pub(crate) fn active(&self) -> bool {
         self.run.is_some()
+    }
+
+    pub(crate) fn attack_entry(&mut self, action: ActionId, duration: u16) {
+        let Some(run) = &mut self.run else {
+            return;
+        };
+        if let Some(selection) = run
+            .selections
+            .iter_mut()
+            .find(|s| s.elemental_action == Some(action))
+            && duration > selection.arte.duration
+        {
+            selection.arte.duration = duration;
+            run.schedule_artes(self.definition.as_ref().unwrap().entry_recovery);
+        }
     }
 
     pub(crate) fn camera_update(&self) -> Option<crate::camera::Update> {
@@ -933,9 +952,8 @@ impl State {
             battle.actors[target.index()].position = [0.; 3];
             run.phase = UnisonPhase::Executing;
             run.elapsed = 0;
-            run.deadline = 0;
+            run.launch(battle, definition, cues)?;
             let first = run.selections[0];
-            run.launch(battle, definition, first, cues)?;
             let performer =
                 battle.actors[definition.members[first.member_index].actor.index()].position;
             let target = &mut battle.actors[target.index()];
@@ -959,19 +977,23 @@ impl State {
                 let Some(arte) = member.selected_arte(battle) else {
                     continue;
                 };
-                let selection = Selection { member_index, arte };
                 run.blocked |= button;
-                run.selections.push(selection);
+                run.selections.push(Selection {
+                    member_index,
+                    arte,
+                    started_at: 0,
+                    elemental_action: None,
+                });
                 if run.phase == UnisonPhase::Selecting {
                     run.stage(battle, definition, cues)?;
                     return Ok(());
                 }
-                run.launch(battle, definition, selection, cues)?;
+                run.launch(battle, definition, cues)?;
                 break;
             }
         }
         match run.phase {
-            UnisonPhase::Windup if run.elapsed > WINDUP_TICKS => {
+            UnisonPhase::Windup if run.elapsed > u32::from(WINDUP_TICKS) => {
                 let member_index = definition
                     .members
                     .iter()
@@ -994,7 +1016,7 @@ impl State {
                 });
                 run.phase = UnisonPhase::Opening;
                 run.elapsed = 1;
-                run.deadline = definition.members[member_index].opener_contact_ticks;
+                run.deadline = u32::from(definition.members[member_index].opener_contact_ticks);
                 return Ok(());
             }
             UnisonPhase::Opening if run.elapsed >= run.deadline => {
@@ -1016,7 +1038,7 @@ impl State {
                 self.run = None;
                 return Ok(());
             }
-            UnisonPhase::Selecting if run.elapsed > FIRST_SELECTION_TICKS => {
+            UnisonPhase::Selecting if run.elapsed > u32::from(FIRST_SELECTION_TICKS) => {
                 self.completion = Some(UnisonCompletion::Cancelled);
                 self.run = None;
                 return Ok(());
@@ -1060,7 +1082,7 @@ impl State {
         if run.phase == UnisonPhase::Combined && run.elapsed >= run.deadline.saturating_sub(15) {
             run.color = None;
         }
-        run.elapsed = run.elapsed.saturating_add(1);
+        run.elapsed += 1;
         Ok(())
     }
 
@@ -1245,9 +1267,9 @@ impl Run {
         &mut self,
         battle: &mut Battle,
         definition: &UnisonDefinition,
-        selection: Selection,
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
+        let selection = self.selections.last_mut().unwrap();
         let member = &definition.members[selection.member_index];
         let slot = battle.actors[member.actor.index()].control_slot.index();
         let target = self.target.unwrap();
@@ -1264,7 +1286,8 @@ impl Run {
             gap,
             selection.arte.altitude,
         )?;
-        let duration = battle.start_unison_arte(
+        selection.started_at = self.elapsed;
+        selection.elemental_action = battle.start_unison_arte(
             ActionRequest {
                 actor: member.actor,
                 action: selection.arte.action,
@@ -1272,14 +1295,20 @@ impl Run {
             },
             cues,
         )?;
-        let end = self
-            .elapsed
-            .saturating_add(selection.arte.duration.max(duration));
-        // An arte that ends inside the existing recovery window adds no extra time.
-        if end > self.deadline {
-            self.deadline = end.saturating_add(definition.entry_recovery);
-        }
+        self.schedule_artes(definition.entry_recovery);
         Ok(())
+    }
+
+    // Entry tracks can resolve in actor order. Apply recovery in selection order
+    // so an arte ending inside the previous recovery adds no extra time.
+    fn schedule_artes(&mut self, recovery: u16) {
+        self.deadline = 0;
+        for selection in &self.selections {
+            let end = selection.started_at + u32::from(selection.arte.duration);
+            if end > self.deadline {
+                self.deadline = end + u32::from(recovery);
+            }
+        }
     }
 
     fn begin_combination(
@@ -1383,7 +1412,7 @@ impl Run {
             priority: 2,
         });
         self.phase = UnisonPhase::CombinationPose;
-        self.deadline = prelude.duration;
+        self.deadline = u32::from(prelude.duration);
         self.elapsed = 1;
         self.orbit = None;
         self.camera = Some(prelude.camera);
@@ -1441,7 +1470,7 @@ impl Run {
         }
         self.phase = UnisonPhase::Combined;
         self.elapsed = 0;
-        self.deadline = recipe.duration;
+        self.deadline = u32::from(recipe.duration);
         self.color = execution.color;
         if let Some((_, speaker, sound)) = execution
             .voices
