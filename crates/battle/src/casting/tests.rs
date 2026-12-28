@@ -113,7 +113,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
         member.select_after_count(attempt, |_| true, || 0)?,
         Some(TechniqueId(1))
     );
-    for available in [false, true] {
+    for (available, requires_overlimit) in [(false, false), (true, false), (true, true)] {
         let mut prepared = prepared_cast(Control::Manual, 1, 7);
         prepared.resources.actor_setup[0].techniques[0].catalogue = TechniqueId(2);
         if available {
@@ -140,6 +140,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
             assert_eq!(learned, ALTERNATE);
             let mut technique = casting_technique(learned, 1);
             technique.capabilities.target = crate::TechniqueTarget::Ally;
+            technique.capabilities.requires_overlimit = requires_overlimit;
             prepared.resources.actor_setup[0].techniques.push(technique);
         }
         let mut battle = prepared
@@ -165,6 +166,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
         let mut residents = 0;
         let mut learning_start = None;
         if available {
+            battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
             battle.actors[1].time_stop = 2;
         }
         for tick in 0..180 {
@@ -191,6 +193,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
                     if available { None } else { Some(90) }
                 );
                 if available {
+                    assert_eq!(battle.actors[0].overlimit.is_active(), !requires_overlimit);
                     learning_start = Some((
                         sequence.age,
                         battle.actors[1].overlimit.remaining(),

@@ -725,6 +725,14 @@ impl CastRun {
                 };
                 self.definition = Arc::clone(cast);
                 self.spend_overlimit = false;
+                // Learning skips admission, where the spell normally spends Over Limit.
+                if battle
+                    .prepared
+                    .technique(actor, action)
+                    .is_some_and(|row| row.capabilities.requires_overlimit)
+                {
+                    battle.end_overlimit(actor)?;
+                }
                 sequence.action = action;
                 sequence.definition = definition;
                 battle.snapshot_technique_proficiency(actor, action);
