@@ -391,6 +391,16 @@ impl Cache {
                     },
                     MatrixEndpoint::new(&a.particle_world, &b.particle_world),
                 ));
+            } else if matches!(a.grounded_host, Some(GroundedHost::Captor(_)))
+                && !to
+                    .frame
+                    .models
+                    .iter()
+                    .any(|b| b.actor == a.actor && b.grounded_host == a.grounded_host)
+            {
+                // A released victim holds its drawn height through the cut.
+                // A visibility change alone still follows the same captor.
+                self.frame.models[index].grounded_host = None;
             }
         }
         for (index, a) in from.weapons.iter().enumerate() {
@@ -689,6 +699,7 @@ mod tests {
     fn visible_capture_and_release_keep_the_same_draw_height() {
         let mut captor = model();
         captor.sole_points = Some(Arc::from([(0, [0., -10., 0.])]));
+        captor.world[3][1] = 10.;
         captor.ground_soles();
         let mut victim = model();
         victim.actor = ActorId::from_index(1).unwrap();
@@ -701,16 +712,32 @@ mod tests {
         });
         // The hand is ten units lower, but the captor's lift makes up the difference.
         let mut held = endpoint(free.frame.clone());
+        held.frame.models[0].world[3][1] = 0.;
+        held.frame.models[0].ground_soles();
         held.frame.models[1].sole_points = None;
         held.frame.models[1].grounded_host = Some(GroundedHost::Captor(free.frame.models[0].actor));
-        held.frame.models[1].sole_lift = free.frame.models[0].sole_lift;
+        held.frame.models[1].sole_lift = held.frame.models[0].sole_lift;
 
         for (from, to) in [(&free, &held), (&held, &free)] {
             let mut cache = Cache::default();
-            let (drawn, _) = cache.sample((1, 1), &from.frame, &[], to, 0.5);
-            assert_eq!(drawn.models[1].world[3][1], 20.);
-            assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
+            for t in [0.5, 1.] {
+                let (drawn, _) = cache.sample((1, 1), &from.frame, &[], to, t);
+                assert_eq!(drawn.models[1].world[3][1], 20.);
+                assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
+            }
         }
+
+        let mut hidden = endpoint(held.frame.clone());
+        hidden.frame.models[0] = free.frame.models[0].clone();
+        hidden.frame.models[1].visible = false;
+        hidden.frame.models[1].world[3][1] = 10.;
+        hidden.frame.models[1].sole_lift = 0.;
+        hidden.frame.weapons[0].visible = false;
+        hidden.frame.weapons[0].world = hidden.frame.models[1].world;
+        let mut cache = Cache::default();
+        let (drawn, _) = cache.sample((1, 1), &held.frame, &[], &hidden, 0.5);
+        assert_eq!(drawn.models[1].world[3][1], 15.);
+        assert_eq!(drawn.weapons[0].world, drawn.models[1].world);
     }
 
     #[test]
