@@ -2,27 +2,25 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackOrigin, SealDefinition};
-use resonance_content::battle_martial::{Attack, Seal, SealProjectile};
+use resonance_content::battle_martial::{Launch, Seal, SealProjectile};
 use std::sync::Arc;
 
 impl Resources<'_> {
     pub(in crate::battle) fn seal_events(
         &mut self,
-        attack: &Attack,
+        launches: &[Launch],
+        hits: &std::collections::BTreeMap<u8, resonance_content::battle_action::ActionHit>,
         seal: Seal,
         clock: impl Fn(u16) -> u16,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
         let release = |index: usize| -> Result<u16> {
-            let launch = attack.launches.get(index).context("missing seal release")?;
+            let launch = launches.get(index).context("missing seal release")?;
             Ok(clock(launch.at))
         };
         let projectile = |resources: &mut Resources<'_>, shot: SealProjectile| {
             let row = resources.projectiles.member(shot.member)?;
-            let hit = attack
-                .callback_hits
-                .get(&shot.hit)
-                .context("missing seal hit")?;
+            let hit = hits.get(&shot.hit).context("missing seal hit")?;
             super::projectile::prepare(resources, row, hit, None, resources.recoil)
         };
         let tint = || -> Result<[u8; 3]> {

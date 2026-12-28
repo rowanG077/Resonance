@@ -16,7 +16,7 @@ const SPELL_COMPLETION_BUDGET: u32 = 1000;
 
 #[test]
 #[ignore = "requires current Steam encounters and stored scenes at RESONANCE_TEST_ASSETS"]
-fn steam_enemy_casts_prepare_their_native_scenes() -> Result<()> {
+fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
     use resonance_content::{action, arte::document::Entry, monster::Monster};
 
     // Mithos's Tetraspell and Abyssion's Indignation Judgment.
@@ -56,7 +56,7 @@ fn steam_enemy_casts_prepare_their_native_scenes() -> Result<()> {
             .get(row)
             .and_then(|choice| prepared.feedback.casting.get(&choice.action))
             .with_context(|| format!("{monster} row {row} has no prepared cast"))?;
-        let (_, entry) = fixture
+        let (owner, entry) = fixture
             .library
             .catalogue::<Entry>()?
             .entry(usize::from(cast.catalogue.0))?;
@@ -64,13 +64,25 @@ fn steam_enemy_casts_prepare_their_native_scenes() -> Result<()> {
             .library
             .catalogue::<action::Definition>()?
             .get(&entry.action)?;
-        let action::Execution::NativeRecipe { original_arte } = action.execution else {
-            anyhow::bail!("{monster} row {row} has no native recipe");
+        let action::Execution::Cast { release } = &action.execution else {
+            anyhow::bail!("{monster} row {row} has no cast");
         };
-        assert_eq!(original_arte, arte, "{monster} row {row}");
-        assert_eq!(entry.rules.casting.action, Some(scene));
+        assert_eq!(
+            *owner,
+            fixture.library.native_key::<Entry>(arte)?,
+            "{monster} row {row}"
+        );
+        let action::Release::Scene { scene: key } = release.as_ref() else {
+            anyhow::bail!("missing scene")
+        };
+        let bindings = fixture
+            .library
+            .document::<resonance_content::resources::NativeBindings<
+                resonance_content::battle_scene::document::Definition,
+            >>(resonance_content::battle_scene::document::TECHNIQUES)?;
+        assert_eq!(key, bindings.target(scene)?);
         ensure!(
-            fixture.has_scene_artwork(u32::from(scene))?,
+            fixture.has_scene_artwork(scene)?,
             "{monster} lacks scene {scene} artwork"
         );
     }
@@ -149,17 +161,17 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
             let entry = assets.files.catalogue::<document::Entry>()?.get(&key)?;
             let fire_ball =
                 super::native_key::<resonance_content::arte::document::Entry>(&assets.files, 66)?;
-            let fire_ball = &assets
-                .files
-                .catalogue::<resonance_content::arte::document::Entry>()?
-                .get(&fire_ball)?
-                .action;
             let cast = entry
                 .rules
                 .actions
                 .rows
                 .iter()
-                .position(|row| row.execution.as_ref() == Some(fire_ball))
+                .position(|row| {
+                    row.execution
+                        .as_ref()
+                        .and_then(|execution| execution.spell())
+                        == Some(&fire_ball)
+                })
                 .context("missing native Fire Ball")?;
             Ok((
                 enemy.actor,

@@ -1,13 +1,12 @@
 //! Stealing keeps authored contacts and exchanges its tail on acquisition.
-use super::{PreparedAttack, Sound, Technique};
+use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
 use resonance_battle::{AttackEvent, StealDefinition};
 use resonance_content::battle_martial::{Attack, Steal};
 use std::sync::Arc;
-use symphonia_constants::BattleStream;
 
-impl Technique {
+impl Technique<'_> {
     pub(super) fn prepare_steal(
         self,
         resources: &mut Resources<'_>,
@@ -33,14 +32,13 @@ impl Technique {
         let source = resources.source()?;
         let success_voice = resources.voices.absolute(
             source.clone(),
-            Some(Sound::from(BattleStream::ColetteStealSuccess)),
+            recipe.success_voice,
             &mut resources.sound,
         )?;
-        let failure_voice = resources.voices.absolute(
-            source,
-            Some(Sound::from(BattleStream::ColetteStealFailure)),
-            &mut resources.sound,
-        )?;
+        let failure_voice =
+            resources
+                .voices
+                .absolute(source, recipe.failure_voice, &mut resources.sound)?;
         let mut definition = self.prepare_authored_attack(resources, model, timeline)?;
         definition.events.extend([
             (recipe.bonus_at, AttackEvent::StealBonus(projectile)),

@@ -8,30 +8,18 @@ use serde::{Deserialize, Serialize};
 pub mod document;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(
-    deny_unknown_fields,
-    bound(
-        serialize = "E: Serialize, C: Serialize + Default + PartialEq",
-        deserialize = "E: Deserialize<'de>, C: Deserialize<'de> + Default"
-    )
-)]
-pub struct Attack<E = Event, C = Continuation> {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub continuation: C,
+#[serde(deny_unknown_fields)]
+pub struct Attack {
     pub duration: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
-    /// A second combo decision on the same attack timeline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chain_retry_at: Option<u16>,
     /// Inclusive input deadline for this attack when earlier than its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combo_input_until: Option<u16>,
     pub recovery: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_pose: Option<ActionPose>,
-    pub reach: [u16; 2],
-    pub events: Vec<(u16, E)>,
+    pub events: Vec<(u16, Event)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -219,23 +207,6 @@ impl Event {
             .chain(choices.iter().copied())
             .chain(short)
     }
-}
-
-/// Directional successors and the selection used for any other input.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-pub struct Continuation {
-    pub directions: u8,
-    pub fallback: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]

@@ -237,7 +237,7 @@ fn variant(
         finish_pose,
         hammer: None,
         steal: None,
-        fierce_fang: None,
+        shockwaves: Vec::new(),
         contact_burst: None,
         shots: None,
         chain_delay: None,

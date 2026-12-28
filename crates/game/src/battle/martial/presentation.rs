@@ -18,7 +18,7 @@ impl Resources<'_> {
             }
             Presentation::SkillEffect { member, bone } => {
                 let bank = &self
-                    .skill_scenes
+                    .arte_scenes
                     .get(&skill)
                     .context("authored presentation has no stored skill artwork")?
                     .bank;
@@ -74,7 +74,7 @@ impl Resources<'_> {
                     _ => image,
                 };
                 ensure!(
-                    self.skill_scenes
+                    self.arte_scenes
                         .get(&skill)
                         .and_then(|scene| scene.choreography.cutin.as_ref())
                         .and_then(|cutin| cutin.images.get(usize::from(image)))

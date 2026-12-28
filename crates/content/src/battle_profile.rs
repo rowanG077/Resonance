@@ -2,7 +2,7 @@
 use crate::{battle_conditions::ConditionSet, battle_voice::Sound};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 mod casting;
 pub use casting::Casting;
@@ -18,9 +18,6 @@ pub use shadow::Shadow;
 pub struct Table {
     pub members: BTreeMap<crate::characters::Key, crate::battle_rules::Character>,
     pub common: crate::battle_rules::Party,
-    pub martial_attacks: Arc<crate::battle_martial::Catalogue>,
-    pub native_openers: Arc<crate::battle_rules::NativeOpeners>,
-    pub native_normals: Arc<crate::battle_rules::NativeNormals>,
 }
 impl std::ops::Deref for Table {
     type Target = crate::battle_rules::Party;
@@ -59,31 +56,6 @@ impl Table {
             .get(&policy)
             .copied()
             .ok_or_else(|| anyhow::anyhow!("invalid target strategy {choice}"))
-    }
-    pub fn martial_attack(
-        &self,
-        catalogue: u16,
-        original_character: u8,
-    ) -> Result<&crate::battle_martial::Attack> {
-        self.martial_attacks.attack(catalogue, original_character)
-    }
-    pub fn native_opener(
-        &self,
-        owner: crate::overworld::PartyCharacter,
-    ) -> Result<&crate::battle_unison::Opener> {
-        self.native_openers
-            .get(&owner)
-            .ok_or_else(|| anyhow::anyhow!("missing original Unison opener for {owner:?}"))
-    }
-    pub fn native_normal(
-        &self,
-        owner: crate::overworld::PartyCharacter,
-        role: crate::battle_normal::document::Role,
-    ) -> Result<&crate::battle_normal::Attack> {
-        self.native_normals
-            .get(&owner)
-            .and_then(|tracks| tracks.get(&role))
-            .ok_or_else(|| anyhow::anyhow!("missing original normal recipe for {owner:?}/{role:?}"))
     }
 }
 

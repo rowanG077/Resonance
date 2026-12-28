@@ -41,15 +41,11 @@ pub(super) fn resources(
             let definition = files
                 .catalogue::<resonance_content::action::Definition>()?
                 .get(&normal.action)?;
-            let resonance_content::action::Execution::NativeNormal {
-                original_character,
-                role: source_role,
-            } = definition.execution
+            let resonance_content::action::Execution::Normal { track } = &definition.execution
             else {
-                bail!("native normal fixture requires an explicit native recipe");
+                bail!("normal fixture requires a directional action track");
             };
-            let attack = profiles.native_normal(original_character, source_role)?;
-            let mut action = battle::normal::prepare_native(
+            let mut action = battle::normal::prepare(
                 &battle::normal::Resources {
                     voices_enabled: profile.profile.voices.is_some(),
                     recoil: &recoil,
@@ -57,7 +53,7 @@ pub(super) fn resources(
                     common: &common,
                     tints: Some(&tints),
                 },
-                attack,
+                track,
                 role,
                 &mut resources,
                 &mut |request| Ok(Some(request)),

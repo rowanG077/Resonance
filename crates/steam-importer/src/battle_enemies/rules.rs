@@ -1,13 +1,13 @@
 //! Enemy choices, timing and contact rules read directly from the Steam tables.
 use super::*;
+use crate::battle_martial::Binding;
 use crate::{battle_callbacks, preview_model::member, source::Source};
 use resonance_content::battle_action::{
     ActionHit, AffinityNormalization, Condition, EnemyAction, EnemyActionVoices, EnemyApproach,
     EnemyAttack, EnemyBackRow, EnemyBehavior, EnemyPolicy, EnemyPredicate, EnemyRequirements,
     EnemyStation, EnemyWalkOverride, WeaponDrop, WeaponSlot,
 };
-use resonance_content::battle_enemy::WeaponVisibility;
-use resonance_content::battle_martial::Binding;
+use resonance_content::battle_enemy::{Physical, WeaponVisibility};
 use resonance_importer::{
     battle_enemy_projectiles::{projectile, with_model_effect},
     battle_party_native::{contact as melee_contact, damage_kind, hit_condition, hit_rule},
@@ -158,7 +158,12 @@ fn requirements(row: &Choice, flags: u32, code: Callback<'_>) -> Result<EnemyReq
     })
 }
 
-fn choice(row: &Choice, flags: u32, technique: u16, code: Callback<'_>) -> Result<EnemyAction> {
+fn choice(
+    row: &Choice,
+    flags: u32,
+    technique: u16,
+    code: Callback<'_>,
+) -> Result<EnemyAction<Execution>> {
     let requirements = requirements(row, flags, code)?;
     // A zero maximum selects Steam's default engagement distance.
     let maximum = match signed(row, 18)? {
@@ -303,8 +308,39 @@ fn silent_voice(source: &Source, banks: &mut BTreeMap<u16, Vec<u8>>, stream: u16
 }
 
 pub(super) struct Decoded {
-    pub actions: EnemyActions,
+    pub actions: EnemyActions<Execution>,
     pub weapon_visibility: BTreeMap<u8, WeaponVisibility>,
+}
+
+pub(super) enum Execution {
+    Spell(u16),
+    Track(Box<EnemyExecution>),
+}
+
+fn physical_callbacks(artes: &Artes, technique: u16) -> Result<Physical> {
+    let common = artes.martial.variant(Binding::enemy(technique))?;
+    let opening_blend = common
+        .events
+        .iter()
+        .filter_map(|(at, event)| match event {
+            resonance_content::battle_normal::Event::Pose(pose) if *at == 0 => {
+                Some(u16::from(pose.blend))
+            }
+            _ => None,
+        })
+        .fold(0, u16::saturating_add);
+    Ok(Physical {
+        arte: artes.keys.target(u32::from(technique))?.clone(),
+        opening_blend,
+        effect: common.effect,
+        skill_effects: common.skill_effects,
+        callback_hits: common.callback_hits.clone(),
+        launches: common.launches.clone(),
+        landing: common.landing,
+        shockwaves: common.shockwaves.clone(),
+        contact_burst: common.contact_burst.clone(),
+        seal: common.seal,
+    })
 }
 
 /// Decode all actions on the enemy's own animation and gameplay clocks.
@@ -314,7 +350,7 @@ pub(super) fn decode(
     library: &Path,
     enemy_id: u16,
     installation: &Source,
-    martial: &Catalogue,
+    artes: &Artes,
     callbacks: Callbacks,
 ) -> Result<Decoded> {
     crate::monsters::metadata(data)?;
@@ -376,16 +412,19 @@ pub(super) fn decode(
         let technique = half(row, 68)?;
         let mut action = choice(row, flags, technique, code)?;
         if flags & 0x0200_0000 != 0 {
-            action.execution = Some(EnemyExecution::LeaveArena);
+            action.execution = Some(Execution::Track(Box::new(EnemyExecution::LeaveArena)));
             rows.push(action);
             continue;
         }
         if technique >= FIRST_SPELL_ACTION {
-            action.execution = Some(EnemyExecution::Spell(technique));
+            action.execution = Some(Execution::Spell(technique));
             rows.push(action);
             continue;
         }
         let physical = technique != 0;
+        let physical_track = physical
+            .then(|| physical_callbacks(artes, technique))
+            .transpose()?;
         let (hit, recovery_ticks) = if physical {
             crate::battle_martial::enemy_rules(technique, common)?
         } else {
@@ -399,6 +438,7 @@ pub(super) fn decode(
             half(row, 14)?,
             &timing.holds,
             timing.opening_hold,
+            &artes.keys,
         )?;
         let mut events = Vec::with_capacity(raw_events.len() + poses.len());
         for (at, mut event) in raw_events {
@@ -456,9 +496,9 @@ pub(super) fn decode(
         let bind_hit = |hit: &mut ActionHit| -> Result<()> {
             // Stored skills supply their own effect bank. Only resolve
             // aliases in the monster's package for local hit effects.
-            if physical
+            if let Some(track) = &physical_track
                 && let Some(effect) = hit.effect
-                && !martial.variant(Binding::enemy(technique))?.skill_effects
+                && !track.skill_effects
             {
                 hit.effect = Some(physical_effect(data, effect)?);
             }
@@ -594,7 +634,7 @@ pub(super) fn decode(
         }
         for (at, event) in battle_callbacks::enemy_finisher(
             &installation.executable,
-            martial,
+            &artes.martial,
             technique,
             enemy_id,
         )? {
@@ -642,11 +682,15 @@ pub(super) fn decode(
             armor: row[49],
             events,
         };
-        action.execution = Some(if physical {
-            EnemyExecution::Physical { technique, attack }
+        let track = if let Some(physical) = physical_track {
+            EnemyExecution::Physical {
+                physical: Box::new(physical),
+                attack,
+            }
         } else {
             EnemyExecution::Attack(attack)
-        });
+        };
+        action.execution = Some(Execution::Track(Box::new(track)));
         rows.push(action);
     }
     Ok(decoded)

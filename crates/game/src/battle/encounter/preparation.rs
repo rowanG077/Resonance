@@ -17,7 +17,6 @@ use std::{
     sync::Arc,
 };
 use symphonia_constants::BattleCue;
-use symphonia_constants::BattleSequenceId;
 use symphonia_constants::CommonEffect;
 use symphonia_constants::EquipmentSlot;
 use symphonia_constants::TechniqueEffect;
@@ -1597,76 +1596,65 @@ impl Assets {
             });
         }
         let mut unison_weapons = BTreeMap::new();
-        let native_unison_scenes: BTreeSet<_> = self
-            .unison
-            .combinations
-            .iter()
-            .filter(|row| self.scenes.contains_key(&row.scene))
-            .filter_map(|row| {
-                row.native
-                    .and_then(|native| BattleSequenceId::try_from(native.scene).ok())
-                    .map(|sequence| (row.scene.clone(), sequence))
-            })
-            .filter(|(_, original)| {
-                matches!(
-                    original,
-                    BattleSequenceId::PowBlade
-                        | BattleSequenceId::PowDevastation
-                        | BattleSequenceId::PowSpear
-                )
-            })
-            .collect();
-        for (scene_key, original) in native_unison_scenes {
-            let scene = &self
-                .scenes
-                .get(&scene_key)
-                .with_context(|| format!("uncaptured native Unison scene {scene_key}"))?
-                .choreography;
-            let single = scene
+        // A scene can be shared by several recipes. Prepare each requested rig once.
+        let mut requests = BTreeMap::new();
+        for row in &self.unison.combinations {
+            let Some(execution) = &row.execution else {
+                continue;
+            };
+            if !self.scenes.contains_key(&row.scene) {
+                continue;
+            }
+            for (index, role) in execution.roles.iter().enumerate() {
+                let Some(weapon) = &role.temporary_weapons else {
+                    continue;
+                };
+                for (slot, input) in self.party_actors.iter().enumerate() {
+                    let track = match &input.form_unison {
+                        Some(tracks) => match tracks.get(&row.scene) {
+                            Some(track) => Some(track),
+                            None => continue,
+                        },
+                        None => None,
+                    };
+                    if battle::unison::phase(role, index, &input.character, track).is_some() {
+                        requests
+                            .entry(&row.scene)
+                            .or_insert_with(BTreeSet::new)
+                            .insert((slot, track.is_none() && weapon.duplicate));
+                    }
+                }
+            }
+        }
+        for (scene_key, slots) in requests {
+            let single = self.scenes[scene_key]
+                .choreography
                 .weapon
                 .as_ref()
                 .context("missing combination weapon")?;
-            let mut weapon = single.clone();
-            if original == BattleSequenceId::PowBlade {
-                // Pow Blade equips the same hammer in both of Lloyd's hands.
-                let part = weapon
-                    .parts
-                    .get(&0)
-                    .context("missing Pow Blade hammer")?
-                    .clone();
-                weapon.parts.insert(1, part);
-                if let Some(trail) = weapon.trails.get(&0).cloned() {
-                    weapon.trails.insert(1, trail);
-                }
-                if let Some(animation) = weapon.uv_animation.get(&0).cloned() {
-                    weapon.uv_animation.insert(1, animation);
-                }
-            }
-            for (slot, input) in self.party_actors.iter().enumerate() {
-                let native_role = self.native_role(&input.character)?;
-                let (owner, prop) = match &input.form_unison {
-                    Some(tracks) if tracks.get(&scene_key).is_some_and(|track| track.role == 0) => {
-                        (None, single)
+            for (slot, duplicate) in slots {
+                let input = &self.party_actors[slot];
+                let mut weapon = std::borrow::Cow::Borrowed(single);
+                if duplicate {
+                    let weapon = weapon.to_mut();
+                    let part = weapon
+                        .parts
+                        .get(&0)
+                        .context("missing first combination weapon part")?
+                        .clone();
+                    weapon.parts.insert(1, part);
+                    if let Some(trail) = weapon.trails.get(&0).cloned() {
+                        weapon.trails.insert(1, trail);
                     }
-                    None if matches!(
-                        (original, native_role),
-                        (BattleSequenceId::PowBlade, Some(Character::Lloyd))
-                            | (BattleSequenceId::PowDevastation, Some(Character::Presea))
-                            | (
-                                BattleSequenceId::PowSpear,
-                                Some(Character::Zelos | Character::Kratos)
-                            )
-                    ) =>
-                    {
-                        (native_role, &weapon)
+                    if let Some(animation) = weapon.uv_animation.get(&0).cloned() {
+                        weapon.uv_animation.insert(1, animation);
                     }
-                    _ => continue,
-                };
+                }
                 let mut prepared = self.prepare_weapon(
-                    owner,
+                    None,
                     rows[slot].profile,
                     &input.source,
-                    prop,
+                    &weapon,
                     false,
                     &mut handles,
                 )?;
@@ -1675,16 +1663,16 @@ impl Assets {
                 unison_weapons
                     .entry(slot)
                     .or_insert_with(BTreeMap::new)
-                    .insert((scene_key.clone(), original.raw()), prepared.weapons);
+                    .insert((scene_key.clone(), duplicate), prepared.weapons);
             }
         }
         let mut skill_weapons = BTreeMap::new();
-        for (&catalogue, selected) in &self.skill_scenes {
+        for (&catalogue, selected) in &self.arte_scenes {
             let Some(weapon) = &selected.choreography.weapon else {
                 continue;
             };
             for (slot, input) in self.party_actors.iter().enumerate() {
-                if !input.native_skills.contains(&catalogue) {
+                if !input.scene_owners.contains(&catalogue) {
                     continue;
                 }
                 let mut prepared = self.prepare_weapon(
@@ -1720,16 +1708,12 @@ impl Assets {
         // Prepare inventory variants too, so the existing effect binding follows swaps.
         let mut thrown_weapons = Vec::new();
         for (slot, input) in self.party_actors.iter().enumerate() {
-            if input.form_unison.is_some() || rows[slot].model.is_none() {
+            if input.weapon_models.is_empty() {
                 continue;
             }
-            let Some((skill, model_slot)) = thrown_weapon(self.native_role(&input.character)?)
-            else {
+            let Some(model) = &rows[slot].model else {
                 continue;
             };
-            if skill.is_some_and(|id| !input.native_skills.contains(&id)) {
-                continue;
-            }
             let mut variants = BTreeMap::new();
             let mut prepare_variant =
                 |weapons: &[Arc<WeaponDefinition>], artwork: &battle_model::Weapon| -> Result<()> {
@@ -1755,6 +1739,9 @@ impl Assets {
                     }
                     Ok(())
                 };
+            if let Some(art) = &input.form_weapon {
+                prepare_variant(&model.weapons, art)?;
+            }
             for ((owner, item), weapons) in &prepared_equipment {
                 if *owner == slot && !weapons.is_empty() {
                     prepare_variant(weapons, &self.weapons[item])?;
@@ -1780,7 +1767,7 @@ impl Assets {
                 if owner == &input.character {
                     prepare_variant(
                         weapons,
-                        self.skill_scenes[id]
+                        self.arte_scenes[id]
                             .choreography
                             .weapon
                             .as_ref()
@@ -1788,7 +1775,9 @@ impl Assets {
                     )?;
                 }
             }
-            thrown_weapons.push((skill, model_slot, slot, variants));
+            for &(skill, model_slot) in &input.weapon_models {
+                thrown_weapons.push((skill, model_slot, slot, variants.clone()));
+            }
         }
         let hammer_effect = technique_models.contains_key(&HAMMER_MODEL).then_some(
             resonance_battle::EffectAppearance {
@@ -1887,15 +1876,11 @@ impl Assets {
                 prepared_banks.insert(id, prepared.clone());
                 Ok(prepared)
             };
-        let mut prepare_native =
-            |scenes: &BTreeMap<_, super::EncounterScene<_>>| -> Result<BTreeMap<_, _>> {
-                scenes
-                    .iter()
-                    .map(|(&id, scene)| Ok((id, scene.map_bank(&mut prepare_scene)?)))
-                    .collect()
-            };
-        let spell_scenes = prepare_native(&self.spell_scenes)?;
-        let skill_scenes = prepare_native(&self.skill_scenes)?;
+        let arte_scenes = self
+            .arte_scenes
+            .iter()
+            .map(|(&id, scene)| Ok((id, scene.map_bank(&mut prepare_scene)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let authored_effects = self
             .authored_effects
             .iter()
@@ -1920,7 +1905,7 @@ impl Assets {
             .into_iter()
             .map(|(skill, model_slot, slot, variants)| {
                 let resource = if let Some(id) = skill {
-                    let bank = &skill_scenes
+                    let bank = &arte_scenes
                         .get(&id)
                         .context("equipped-weapon skill scene is not prepared")?
                         .bank;
@@ -1930,6 +1915,10 @@ impl Assets {
                     );
                     bank.resource
                 } else {
+                    ensure!(
+                        !technique_models.contains_key(&model_slot),
+                        "equipped weapon overlaps a shared technique model"
+                    );
                     techniques_id
                 };
                 Ok((resource, model_slot, slot, variants))
@@ -2112,8 +2101,9 @@ impl Assets {
                         .actions
                         .rows
                         .iter()
-                        .filter_map(|row| row.execution.clone())
-                        .collect();
+                        .filter_map(|row| row.execution.as_ref())
+                        .map(|execution| execution.resolve(&self.catalogue).cloned())
+                        .collect::<Result<_>>()?;
                     &enemy_keys
                 }
                 _ => unreachable!(),
@@ -2124,13 +2114,8 @@ impl Assets {
                     .get(key)
                     .context("selected action was not captured")?;
                 match &mut row.model {
-                    Some(model) => {
-                        authored_motions.bind(&self.files, key, &selected.definition, model)?
-                    }
-                    None => ensure!(
-                        selected.definition.motions.is_empty(),
-                        "action {key} requires a model"
-                    ),
+                    Some(model) => authored_motions.bind(&self.files, key, selected, model)?,
+                    None => ensure!(selected.motions.is_empty(), "action {key} requires a model"),
                 }
             }
         }
@@ -2173,8 +2158,7 @@ impl Assets {
             current_arte: None,
             unison_scenes,
             enemy_effects: enemy_banks,
-            spell_scenes,
-            skill_scenes,
+            arte_scenes,
             skill_weapons,
             prepared: Default::default(),
             feedback: &mut feedback,

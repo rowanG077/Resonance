@@ -2,7 +2,7 @@
 use crate::battle::{
     encounter::{Assets, PrepareOptions},
     party::Character,
-    results::item_tests::{native_handle, native_key},
+    results::item_tests::native_key,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActionKey, ActorId, Battle, BattleInput, BattlePhase, TechniqueId};
@@ -41,6 +41,7 @@ pub(super) fn release(
         .raise_level(&data, index, level, None, || growth.next_u32())
         .map_err(anyhow::Error::msg)?;
     let arte = native_key::<arte::document::Entry>(&data, u32::from(catalogue))?;
+    let handle = u16::try_from(data.catalogue::<arte::document::Entry>()?.resolve(&arte)?)?;
     let member = &mut party.members[index];
     member.techniques = [arte.clone()].into();
     member.disabled_techniques.clear();
@@ -70,7 +71,7 @@ pub(super) fn release(
         .is_some()
     {
         ensure!(
-            inputs.skill_scenes.contains_key(&catalogue),
+            inputs.arte_scenes.contains_key(&handle),
             "skill artwork {catalogue} was not captured"
         );
     }
@@ -107,7 +108,6 @@ pub(super) fn release(
         core.phase() == BattlePhase::Combat,
         "battle entry never finished"
     );
-    let handle = native_handle::<arte::document::Entry>(&data, u32::from(catalogue))?;
     let action = core
         .prepared_technique(owner, TechniqueId(handle))
         .context("technique has no executable action")?

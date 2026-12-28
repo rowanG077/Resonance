@@ -61,7 +61,7 @@ def supported(definition):
             and any(abs(value) >= 1 for value in velocity_jitter(motion))
             and not any(motion.get(key) for key in (
                 "bone_direction", "departure", "velocity_reset",
-                "aim_at_target", "stop_on_ground", "aqua_edge", "contact_path",
+                "aim_at_target", "stop_on_ground", "turn", "contact_path",
                 "speed", "steering"))
             and (ricochet or deflect_only or not response))
 

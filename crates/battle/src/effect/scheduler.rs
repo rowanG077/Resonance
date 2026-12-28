@@ -537,9 +537,9 @@ impl Active {
                 // Preserve timeline indices and random draws for invisible equipment.
                 if let Some(binding) = definition.model
                     && birth.model.is_none()
-                    && !effects.banks[&self.appearance.resource]
-                        .models
-                        .contains_key(&binding.slot)
+                    && effects.banks[&self.appearance.resource]
+                        .model(self.actor, binding.slot)
+                        .is_none()
                 {
                     self.spawned.push(None);
                     return Ok(());

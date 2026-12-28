@@ -150,23 +150,16 @@ pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
     let captured = enemy::capture(snapshot, &key, &Diagnostics::new(true), &|| false)?;
     let actions = captured
         .actions
-        .iter()
-        .map(|(key, action)| (key.clone(), action.definition.clone()))
+        .into_iter()
+        .map(|(key, action)| (key, action.definition))
         .collect::<BTreeMap<_, _>>();
-    let native = captured
-        .actions
-        .iter()
-        .filter_map(|(key, action)| {
-            action
-                .native_enemy
-                .as_ref()
-                .map(|execution| (key.clone(), execution.clone()))
-        })
-        .collect::<BTreeMap<_, _>>();
-    Ok(
-        json!({"entry":key.entry_path(),"rules":normalized(&captured.definition)?,"actions":normalized(&actions)?,
-        "native_executions":normalized(&native)?,"body":captured.artwork.as_ref().map(|artwork| &artwork.source),"preview":captured.artwork.as_ref().map(|artwork| &artwork.preview)}),
-    )
+    Ok(json!({
+        "entry": key.entry_path(),
+        "rules": normalized(&captured.definition)?,
+        "actions": normalized(&actions)?,
+        "body": captured.artwork.as_ref().map(|artwork| &artwork.source),
+        "preview": captured.artwork.as_ref().map(|artwork| &artwork.preview),
+    }))
 }
 pub fn rules(snapshot: &mut Snapshot, domain: Domain) -> Result<Value> {
     Ok(match domain {

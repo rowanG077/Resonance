@@ -2,7 +2,9 @@ use super::*;
 use crate::battle_scene::SceneAction;
 use serde_json::{Value, json};
 
-fn member_document(contact_power: Value, projectile_override: bool) -> Value {
+type Variants = BTreeMap<u8, SceneAction>;
+
+fn variants(contact_power: Value, projectile_override: bool) -> Result<Variants> {
     let hit = json!({"kind":"slash","power":"normal","element":"inherited","guard_pressure":1,
         "hitstun":30,"cooldown":60,"stun_chance":0,"stagger":2,"recoil":1});
     let mut contact_hit = hit.clone();
@@ -21,54 +23,50 @@ fn member_document(contact_power: Value, projectile_override: bool) -> Value {
         "callback_hits":{"1":hit},"pose_sequence":[{"start":{"at":0},"pose":pose}],
         "finish_pose":pose,
         "hammer":{"member":7,"birth_effects":[15,16,17],"pattern":{"kind":"single","toss_luck_divisor":8,
-            "ice":{"member":17,"variant":1},"toss":{"member":17,"variant":2}},
+            "ice":1,"toss":2},
             "hits":[hit,hit,hit],"impact_effect":1,"impact_sound":2},
         "steal":{"attempt_at":10,"bonus_at":15,"success_duration":60,"success_events":[[3,contact]],
             "bonus_member":7,"bonus_effect":14,"bonus_hit":hit,
             "bonus_offset":[0.0,0.0,0.0],"bonus_forward_speed":1.0,"bonus_velocity_jitter":[0.0,0.0,0.0]},
-        "fierce_fang":{"hits":[hit,hit],"earth_projectile":9,"earth_effect":11,"finisher_recoil":7,"lifetime":2,"size":90.0},
+        "shockwaves":[{"at":5,"hit":hit,"offset":[0,20,40],"lifetime":2,"size":90.0}],
         "contact_burst":{"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
     });
-    json!({"variants":{
+    Ok(serde_json::from_value(json!({
         "0":attack,
         "1":{"status":"prepared","duration":50,"recovery":10,"events":[[2,contact],[4,shot]]},
         "2":{"status":"prepared","duration":55,"recovery":15,"events":[[6,shot]]},
         "3":{"status":"unsupported","reason":"unresolved authored command"}
-    }})
+    }))?)
 }
 
-fn member() -> Result<Member> {
-    Ok(serde_json::from_value(member_document(
-        json!("normal"),
-        true,
-    ))?)
+fn action(tracks: &Variants) -> Result<crate::action::Definition> {
+    Ok(serde_json::from_value(json!({"execution":{
+        "kind":"technique", "track":tracks[&0].prepared()?,
+        "alternates":{"1":tracks[&1].prepared()?, "2":tracks[&2].prepared()?}
+    }}))?)
 }
 
 #[test]
 fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() -> Result<()> {
     use crate::battle_action::Power;
-    use crate::battle_rules::MARTIAL_ATTACKS;
 
-    let original = member()?;
-    let decoded: Member = crate::library::decode(&serde_json::to_vec(&original)?)?;
+    let original = variants(json!("normal"), true)?;
+    let decoded: Variants = crate::library::decode(&serde_json::to_vec(&original)?)?;
     assert_eq!(
         serde_json::to_value(&decoded)?,
         serde_json::to_value(&original)?
     );
 
-    let f = crate::library::tests::Fixture::new();
-    let edited = member_document(json!({"fixed":0}), false);
-    f.publish(
-        "base",
-        MARTIAL_ATTACKS,
-        json!({"members":{"17":edited},"bindings":{}}),
-    );
-    let library = f.open(&[])?;
-    let catalogue = library.document::<Catalogue>(MARTIAL_ATTACKS)?;
-    let attack = catalogue.variant(Binding {
-        member: 17,
-        variant: 0,
-    })?;
+    let definition = action(&variants(json!({"fixed":0}), false)?)?;
+    crate::resources::Resource::validate(&definition)?;
+    let crate::action::Execution::Technique {
+        track: attack,
+        alternates,
+        ..
+    } = &definition.execution
+    else {
+        unreachable!()
+    };
     let hammer = attack.hammer.as_ref().unwrap();
     let HammerPattern::Single { ice, toss, .. } = &hammer.pattern else {
         panic!("expected single hammer pattern")
@@ -76,11 +74,8 @@ fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() ->
     let theft = attack.steal.as_ref().unwrap();
     for (events, expected) in [
         (&attack.events, &[(0, None), (0, Some(2)), (3, Some(3))][..]),
-        (
-            &catalogue.variant(*ice)?.events,
-            &[(2, None), (4, Some(2))][..],
-        ),
-        (&catalogue.variant(*toss)?.events, &[(6, Some(2))][..]),
+        (&alternates[ice].events, &[(2, None), (4, Some(2))][..]),
+        (&alternates[toss].events, &[(6, Some(2))][..]),
         (&theft.success_events, &[(3, None)][..]),
     ] {
         let observed: Vec<_> = events
@@ -108,101 +103,46 @@ fn native_contacts_keep_main_hammer_and_theft_tracks_and_explicit_overrides() ->
     assert!(attack.presentation.as_ref().is_some_and(Vec::is_empty));
     assert_eq!(hammer.hits.len(), 3);
     assert_eq!(theft.success_duration, 60);
-    assert!(
-        catalogue
-            .variant(Binding {
-                member: 17,
-                variant: 3
-            })
-            .is_err()
-    );
+    assert!(original[&3].prepared().is_err());
     Ok(())
 }
 
 #[test]
-fn explicit_native_bindings_require_existing_members_and_variants() -> Result<()> {
-    let mut catalogue = Catalogue {
-        members: [(17, member()?)].into(),
-        bindings: [(
-            41,
-            [(
-                6,
-                Binding {
-                    member: 17,
-                    variant: 1,
-                },
-            )]
-            .into(),
-        )]
-        .into(),
-    };
-    catalogue.members.insert(
-        16,
-        Member {
-            variants: BTreeMap::new(),
-            unsupported_reason: Some("native common action directory slot is empty".into()),
-        },
-    );
-    catalogue.bindings.insert(
-        40,
-        [(
-            6,
-            Binding {
-                member: 16,
-                variant: 0,
-            },
-        )]
-        .into(),
-    );
-    catalogue.validate_bindings()?;
-    let decoded: Catalogue = crate::library::decode(&serde_json::to_vec(&catalogue)?)?;
-    assert_eq!(decoded.attack(41, 6)?.duration, 50);
-    assert!(decoded.attack(40, 6).is_err());
-    assert!(decoded.members[&16].variants.is_empty());
-    assert!(
-        decoded
-            .variant(Binding {
-                member: 17,
-                variant: 4
-            })
-            .is_err()
-    );
-    catalogue.members.get_mut(&17).unwrap().variants.remove(&1);
-    assert!(catalogue.validate_bindings().is_err());
-    catalogue
-        .bindings
-        .get_mut(&41)
-        .unwrap()
-        .get_mut(&6)
-        .unwrap()
-        .member = 18;
-    assert!(catalogue.validate_bindings().is_err());
-    assert!(
-        serde_json::from_value::<Catalogue>(json!({"techniques":{},"mappings":{},"bindings":{}}))
-            .is_err()
-    );
+fn hammer_requires_both_alternate_tracks() -> Result<()> {
+    use crate::resources::Resource;
+    let original = action(&variants(json!("normal"), true)?)?;
+    original.validate()?;
+    for index in [1, 2] {
+        let mut edited = original.clone();
+        let crate::action::Execution::Technique { alternates, .. } = &mut edited.execution else {
+            unreachable!()
+        };
+        alternates.remove(&index);
+        assert!(edited.validate().is_err());
+    }
     Ok(())
 }
+
 #[test]
 fn secondary_track_changes_remain_local_without_equal_recipe_aliases() -> Result<()> {
-    let mut original = member()?;
-    let SceneAction::Prepared(ice) = original.variants.get_mut(&1).unwrap() else {
+    let mut original = variants(json!("normal"), true)?;
+    let SceneAction::Prepared(ice) = original.get_mut(&1).unwrap() else {
         panic!()
     };
     let Event::Contact(contact) = &mut ice.events[0].1 else {
         panic!()
     };
     contact.radius += 1.;
-    let decoded: Member = crate::library::decode(&serde_json::to_vec(&original)?)?;
+    let decoded: Variants = crate::library::decode(&serde_json::to_vec(&original)?)?;
     assert_eq!(
         serde_json::to_value(&decoded)?,
         serde_json::to_value(&original)?
     );
-    let attack = decoded.variants[&0].prepared()?;
+    let attack = decoded[&0].prepared()?;
     let Event::Contact(main) = &attack.events[0].1 else {
         panic!()
     };
-    let Event::Contact(alternate) = &decoded.variants[&1].prepared()?.events[0].1 else {
+    let Event::Contact(alternate) = &decoded[&1].prepared()?.events[0].1 else {
         panic!()
     };
     let Event::Contact(theft) = &attack.steal.as_ref().unwrap().success_events[0].1 else {

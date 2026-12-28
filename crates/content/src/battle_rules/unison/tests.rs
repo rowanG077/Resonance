@@ -21,13 +21,25 @@ fn fixture() -> Result<(Unison, tempfile::TempDir)> {
             json!({"name":name}),
         )?;
     }
-    for name in ["strike", "late-strike"] {
-        write(
-            root.path(),
-            &format!("battle/artes/{name}/action.jsonc"),
-            json!({"execution":{"kind":"martial","duration":30,"recovery":10,"events":[]}}),
-        )?;
-    }
+    write(
+        root.path(),
+        "battle/artes/strike/action.jsonc",
+        json!({"execution":{"kind":"martial","duration":30,"recovery":10,"events":[]}}),
+    )?;
+    write(
+        root.path(),
+        "battle/artes/late-strike/action.jsonc",
+        json!({"execution":{"kind":"opener","track":{
+            "duration":35,"recovery":10,"events":[[4,{"forward":1.5}]]
+        }}}),
+    )?;
+    write(
+        root.path(),
+        "battle/artes/neutral/action.jsonc",
+        json!({"execution":{"kind":"normal","track":{
+            "duration":20,"recovery":8,"events":[[1,{"forward":2.0}]]
+        }}}),
+    )?;
     for name in ["thrust", "other-thrust", "lightning", "no-placement"] {
         write(
             root.path(),
@@ -57,7 +69,7 @@ fn fixture() -> Result<(Unison, tempfile::TempDir)> {
                 "camera_target":[0,75,0],"color":[64,64,64]}},
         "members":{
             "characters/first":{"opener":"battle/artes/strike","contact_ticks":30},
-            "characters/second":{"opener":"battle/artes/strike","contact_ticks":30},
+            "characters/second":{"opener":"battle/artes/neutral","contact_ticks":30},
             "characters/third":{"opener":"battle/artes/late-strike","contact_ticks":45,"voice":"audio/sounds/voice"}},
         "placements":{
             "battle/artes/thrust":{"distance":350,"duration":65},
@@ -112,9 +124,18 @@ fn named_groups_preserve_shared_matching_and_order_without_native_table_sizes() 
         document.members[&characters::Key::new("characters/third")?].opener,
         action::Key::new("battle/artes/late-strike")?
     );
+    let third = &document.members[&characters::Key::new("characters/third")?];
+    assert_eq!(third.contact_ticks, 45);
+    let opener = library
+        .catalogue::<action::Definition>()?
+        .get(&third.opener)?;
+    let action::Execution::Opener { track } = &opener.execution else {
+        panic!("expected an opener timeline");
+    };
+    assert_eq!(track.duration, 35);
     assert_eq!(
-        document.members[&characters::Key::new("characters/third")?].contact_ticks,
-        45
+        track.events,
+        [(4, crate::battle_normal::Event::Forward(1.5))]
     );
     assert_eq!(
         document.members[&characters::Key::new("characters/third")?].voice,
@@ -232,5 +253,48 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
         change(&mut edited);
         assert!(admit(root.path(), &edited).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn participant_tracks_accept_new_owners_and_check_scene_links_without_native_bindings() -> Result<()>
+{
+    let (mut document, root) = fixture()?;
+    write(
+        root.path(),
+        "battle/scenes/pair/scene.jsonc",
+        json!({"duration":100,"actions":{
+            "2":{"status":"prepared","duration":80,"recovery":0,"events":[]},
+            "7":{"status":"prepared","duration":90,"recovery":0,"events":[]}
+        }}),
+    )?;
+    let row = &mut document.combinations[0];
+    row.scene = crate::battle_scene::document::Key::new("battle/scenes/pair")?;
+    row.execution = Some(serde_json::from_value(json!({
+        "roles":[
+            {"phases":{"characters/first":7},"visible":true,"form_phase":7,
+             "events":[[8,{"feedback":{"duration":12,"limit":3}}]]},
+            {"phases":{"characters/second":2},"visible":false}
+        ],
+        "voices":[{"characters":["characters/first","characters/second"],
+                   "speaker":1,"sound":{"stream":8}}]
+    }))?);
+    let admitted = admit(root.path(), &document)?;
+    let saved = admitted.document::<Unison>(crate::battle_unison::PATH)?;
+    assert_eq!(
+        saved.combinations[0].execution,
+        document.combinations[0].execution
+    );
+    let mut invalid_pair = document.clone();
+    invalid_pair.combinations[0]
+        .execution
+        .as_mut()
+        .unwrap()
+        .voices[0]
+        .characters
+        .swap(0, 1);
+    assert!(admit(root.path(), &invalid_pair).is_err());
+    document.combinations[0].execution.as_mut().unwrap().roles[0].form_phase = Some(3);
+    assert!(admit(root.path(), &document).is_err());
     Ok(())
 }

@@ -20,7 +20,6 @@ pub mod entry;
 pub mod escape;
 pub mod event;
 pub mod feedback;
-pub mod fire_ball;
 mod hit;
 pub mod items;
 pub mod learning;

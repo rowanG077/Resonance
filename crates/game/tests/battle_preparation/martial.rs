@@ -94,7 +94,7 @@ fn raine_first_aid_prepares_without_admitting_an_unpublished_finisher() -> Resul
 
 #[test]
 #[ignore = "requires cooked Steam party arte recipes"]
-fn steam_party_artes_prepare_from_native_recipes() -> Result<()> {
+fn steam_party_artes_prepare_from_action_documents() -> Result<()> {
     let mut fixture = ColdEncounter::load()?;
     for (character, learned) in [
         (

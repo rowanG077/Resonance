@@ -495,7 +495,7 @@ impl Effects {
                 let mut model = self
                     .banks
                     .get(&resource)
-                    .and_then(|bank| bank.models.get(&binding.slot))
+                    .and_then(|bank| bank.model(owner, binding.slot))
                     .ok_or_else(|| anyhow::anyhow!("unprepared particle model"))?
                     .clone();
                 if let Some(animation) = binding.animation {
@@ -651,14 +651,16 @@ impl Effects {
         let mut model_state = self
             .banks
             .get(&bank)
-            .and_then(|bank| bank.models.get(&model))
+            .and_then(|bank| bank.model(particle.frame.owner, model))
             .context("unprepared particle model")?
             .clone();
         if let Some(animation) = animation {
             model_state.play(animation)?;
         } else if let Some(clip) = binding.animation {
             model_state.play_repeating_from(
-                &self.banks[&bank].models[&binding.slot],
+                self.banks[&bank]
+                    .model(particle.frame.owner, binding.slot)
+                    .context("unprepared particle source model")?,
                 clip,
                 binding.repeat,
             )?;

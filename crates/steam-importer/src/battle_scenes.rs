@@ -398,16 +398,15 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     Ok(())
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
-    let atlases = effect_atlas::Directory::read(image)?;
-    let residents = effect_atlas::residents(source, image)?;
-    let scenes: NativeBindings<Definition> = authoring::read_json(library, document::TECHNIQUES)?;
-    let mut work = scenes
-        .iter()
-        .map(|(id, key)| Ok((u16::try_from(id)?, key.clone())))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut skills = BTreeMap::new();
+#[derive(Default)]
+pub(crate) struct Skills {
+    pub(crate) by_arte: BTreeMap<u32, Key>,
+    packages: BTreeMap<u16, Key>,
+}
+
+/// Artes sharing a physical package use its first owner's stable scene key.
+pub(crate) fn skills(image: &pe::Image) -> Result<Skills> {
+    let mut skills = Skills::default();
     for (id, row) in crate::techniques::technique_rows(image)? {
         let slot = pe::word(row, 0x58)?;
         if slot == 0 {
@@ -420,14 +419,27 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             .as_str()
             .rsplit_once('/')
             .context("missing skill arte name")?;
-        ensure!(
-            scenes.find(u32::from(physical)).is_none(),
-            "skill owner crosses category"
-        );
-        let owner = work
+        let owner = skills
+            .packages
             .entry(physical)
             .or_insert(Key::new(format!("battle/skills/{name}-{logical:04}"))?);
-        skills.insert(logical, owner.clone());
+        skills.by_arte.insert(logical, owner.clone());
+    }
+    Ok(skills)
+}
+
+pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
+    let image = source.executable.as_ref();
+    let atlases = effect_atlas::Directory::read(image)?;
+    let residents = effect_atlas::residents(source, image)?;
+    let scenes: NativeBindings<Definition> = authoring::read_json(library, document::TECHNIQUES)?;
+    let skills = skills(image)?;
+    let mut work = skills.packages;
+    for (id, key) in scenes.iter() {
+        ensure!(
+            work.insert(id.try_into()?, key.clone()).is_none(),
+            "skill owner crosses category"
+        );
     }
     // Some native callbacks load a package directly rather than through an
     // inventory arte row (including the last stored skill package).
@@ -459,7 +471,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     }
     output::json(
         &library.join(document::SKILLS),
-        &NativeBindings::new(skills)?,
+        &NativeBindings::new(skills.by_arte)?,
     )?;
     ensure!(
         failures.is_empty(),

@@ -122,7 +122,7 @@ fn original_template_receipt_is_independent_of_current_order() -> Result<()> {
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; reads one enemy without cooking"]
-fn enemy_evidence_retains_named_rules_and_selected_native_actions() -> Result<()> {
+fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
     use resonance_content::{battle_enemy, library::Library, prepared::Files};
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
     let work = tempfile::tempdir()?;
@@ -165,36 +165,40 @@ fn enemy_evidence_retains_named_rules_and_selected_native_actions() -> Result<()
     let (actual, _) = evidence.enemy(0)?;
     assert_eq!(
         serde_json::to_value(&actual.rules)?,
-        serde_json::to_value(expected.definition)?
+        serde_json::to_value(&expected.definition)?
     );
     assert_eq!(actual.actions.len(), expected.actions.len());
-    assert_eq!(
-        actual.native_executions.len(),
-        expected
-            .actions
-            .values()
-            .filter(|action| action.native_enemy.is_some())
-            .count()
-    );
     for (key, action) in &expected.actions {
         assert_eq!(
             serde_json::to_value(&actual.actions[key])?,
             serde_json::to_value(&action.definition)?
         );
+    }
+    for (index, row) in expected.definition.actions.rows.iter().enumerate() {
+        let track = row
+            .execution
+            .as_ref()
+            .and_then(|choice| choice.action())
+            .and_then(|key| expected.actions[key].definition.enemy());
         assert_eq!(
-            serde_json::to_value(actual.native_executions.get(key))?,
-            serde_json::to_value(&action.native_enemy)?
+            serde_json::to_value(actual.track(index)?)?,
+            serde_json::to_value(track)?
         );
     }
-    assert!(actual.native_executions.values().any(|execution| {
-        serde_json::to_value(execution).unwrap()["attack"]["events"]
-            .as_array()
-            .is_some_and(|events| {
-                events
-                    .iter()
-                    .any(|event| event[1]["projectile"].is_object())
+    assert!(
+        actual
+            .actions
+            .values()
+            .filter_map(action::Definition::enemy)
+            .any(|track| {
+                track.events().iter().any(|(_, event)| {
+                    matches!(
+                        event,
+                        resonance_content::battle_action::EnemyEvent::Projectile { .. }
+                    )
+                })
             })
-    }));
+    );
     assert!(
         evidence.enemy(1).is_err(),
         "enemy ID must match the pinned owner"

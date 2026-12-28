@@ -76,3 +76,81 @@ fn preparation_rejects_unsupported_gameplay() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Result<()> {
+    use resonance_battle::{Power, Sound, SpellLaunch, SpellOrigin, SpellStartup};
+    use resonance_content::battle_projectile::ResidentSpell;
+    let files = files();
+    let table = resonance_content::battle_rules::projectiles(&files)?;
+    let recoil = battle::recoil::Parameters::load(&files)?;
+    let bank = fixture_effect(&files, Vec::new())?;
+    let prepare = |rule: &ResidentSpell| {
+        battle::resident_spells::prepare(
+            &files,
+            &recoil,
+            &table,
+            rule,
+            &bank,
+            &mut ActionResources::default(),
+            &mut |sound| match sound {
+                Sound::Cue(42) => Ok(Some(Sound::Cue(43))),
+                Sound::Cue(44) => Ok(Some(Sound::Named(7))),
+                Sound::Cue(45) => Ok(None),
+                _ => bail!("unexpected spell sound {sound:?}"),
+            },
+        )
+    };
+    let mut rule: ResidentSpell = serde_json::from_value(serde_json::json!({
+        "duration": 30, "origin": {"kind": "caster_root"}, "sound": {"cue": 42},
+        "startup": {"tick": 2, "member": 9, "deferred": true},
+        "volume": {"radius": 17, "height": 21, "recoil_direction": "travel"},
+        "contacts": [
+            {"tick": 3, "projectile": 0, "velocity": [2, 5, 6],
+             "aim": {"caster_above": {"center_height_scale": 3, "height_offset": 4}}},
+            {"tick": 3, "projectile": 0, "hit_variant": 1, "offset": [2, 1, 0]},
+            {"tick": 20, "projectile": 0}
+        ],
+        "hits": [
+            {"kind": "magic", "power": {"fixed": 7}, "sound": 44},
+            {"kind": "magic", "power": {"fixed": 12}, "cooldown": 8, "sound": 45}
+        ]
+    }))?;
+    let spell = prepare(&rule)?;
+    assert_eq!(spell.origin, SpellOrigin::CasterRoot);
+    assert_eq!(spell.sound, Some(Sound::Cue(43)));
+    assert!(
+        matches!(spell.startup, Some((2, SpellStartup::DeferredEffect(effect))) if effect.member == 9)
+    );
+    let [first, second, last] = spell.projectiles.as_slice() else {
+        bail!("missing volley")
+    };
+    assert_eq!([first.at, second.at, last.at], [4, 4, 21]);
+    assert!(matches!(
+        first.launch,
+        SpellLaunch::CasterAbove {
+            center_height_scale: 3.,
+            height_offset: 4.
+        }
+    ));
+    assert_eq!(first.definition.velocity, [2., 5., 6.]);
+    assert_eq!(last.definition.velocity, [0.; 3]);
+    for shot in [first, last] {
+        let contact = shot.definition.contact.as_ref().unwrap();
+        assert_eq!(contact.hit.sound, Some(Sound::Named(7)));
+    }
+    assert_eq!(second.origin_offset, [2., 1., 0.]);
+    let contact = second.definition.contact.as_ref().unwrap();
+    assert_eq!(contact.hit.sound, None);
+    assert_eq!(
+        (contact.hit.power, contact.cooldown, contact.radius),
+        (Power::Fixed(12), 8, 17.)
+    );
+    assert_eq!(table.records[0].contact.radius, 10.);
+    rule.contacts[1].hit_variant = Some(2);
+    assert!(prepare(&rule).is_err());
+    rule.contacts[1].hit_variant = None;
+    rule.contacts[2].tick = u16::MAX;
+    assert!(prepare(&rule).is_err());
+    Ok(())
+}

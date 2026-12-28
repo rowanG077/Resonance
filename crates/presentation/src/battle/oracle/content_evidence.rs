@@ -2,7 +2,7 @@
 //! original byte identities belong to independent evidence, never to mod files.
 use super::random_inputs::Pin;
 use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_content::{battle_effect, battle_scene, diagnostics::Diagnostics, media};
+use resonance_content::{action, battle_effect, battle_scene, diagnostics::Diagnostics, media};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -10,15 +10,11 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Serialize)]
 pub(super) struct EnemyEvidence {
     pub rules: resonance_content::battle_enemy::document::Rules,
-    pub actions: BTreeMap<resonance_content::action::Key, resonance_content::action::Definition>,
-    pub native_executions: BTreeMap<
-        resonance_content::action::Key,
-        Arc<resonance_content::battle_action::EnemyExecution>,
-    >,
+    pub actions: BTreeMap<action::Key, action::Definition>,
 }
 
 impl EnemyEvidence {
-    pub fn native_execution(
+    pub fn track(
         &self,
         row: usize,
     ) -> Result<Option<&resonance_content::battle_action::EnemyExecution>> {
@@ -31,8 +27,9 @@ impl EnemyEvidence {
         Ok(row
             .execution
             .as_ref()
-            .and_then(|key| self.native_executions.get(key))
-            .map(AsRef::as_ref))
+            .and_then(|choice| choice.action())
+            .and_then(|key| self.actions.get(key))
+            .and_then(action::Definition::enemy))
     }
 }
 
@@ -226,7 +223,8 @@ impl Evidence {
         resonance_content::model_preview::ModelPreview,
     )> {
         use resonance_content::{
-            battle_enemy::document as enemy, battle_model, model_preview::document as previews,
+            arte, battle_enemy::document as enemy, battle_model,
+            model_preview::document as previews, resources::Resource,
         };
         let mappings: resonance_content::resources::NativeBindings<enemy::Entry> =
             self.json(enemy::MAPPINGS)?;
@@ -237,37 +235,21 @@ impl Evidence {
         let entry: enemy::Entry = self.json(&self.entry)?;
         let artwork = entry.artwork.context("enemy evidence has no artwork")?;
         let rules = entry.rules;
-        let mut actions = BTreeMap::new();
-        let mut native_executions = BTreeMap::new();
-        for key in rules
+        let mut keys = rules
             .actions
             .rows
             .iter()
-            .filter_map(|row| row.execution.as_ref())
-        {
-            if actions.contains_key(key) {
-                continue;
-            }
-            let action: resonance_content::action::Definition = self.json(&key.entry_path())?;
-            if let resonance_content::action::Execution::NativeEnemy {
-                original_enemy,
-                attack,
-            } = &action.execution
-            {
-                let bindings: resonance_content::resources::NativeBindings<enemy::NativeActions> =
-                    self.json(enemy::NATIVE_ACTIONS)?;
-                let native: enemy::NativeActions =
-                    self.json(&bindings.target(u32::from(*original_enemy))?.entry_path())?;
-                native_executions.insert(
-                    key.clone(),
-                    native
-                        .0
-                        .get(attack)
-                        .context("missing selected native enemy execution")?
-                        .clone(),
-                );
-            }
-            actions.insert(key.clone(), action);
+            .filter_map(|row| row.execution.as_ref()?.action().cloned())
+            .collect::<std::collections::BTreeSet<_>>();
+        for key in rules.spells() {
+            let arte: arte::document::Entry = self.json(&key.entry_path())?;
+            keys.insert(arte.action);
+        }
+        let mut actions = BTreeMap::new();
+        for key in keys {
+            let action: action::Definition = self.json(&key.entry_path())?;
+            action.validate()?;
+            actions.insert(key, action);
         }
         let mut preview = previews::read(&artwork.model.entry_path(), |path| self.read(path))?;
         previews::prepare(&mut preview, self)?;
@@ -284,14 +266,7 @@ impl Evidence {
                 .all(|clip| !rules.null_motions.contains(&clip.resource_slot)),
             "enemy evidence declares a populated motion as empty"
         );
-        Ok((
-            EnemyEvidence {
-                rules,
-                actions,
-                native_executions,
-            },
-            preview,
-        ))
+        Ok((EnemyEvidence { rules, actions }, preview))
     }
 
     pub fn recoil(&self) -> Result<serde_json::Value> {
@@ -421,7 +396,7 @@ pub(super) fn enemy_execution(
     );
     let (enemy, _) = evidence.enemy(id)?;
     enemy
-        .native_execution(row)?
+        .track(row)?
         .map(serde_json::to_value)
         .transpose()
         .map_err(Into::into)

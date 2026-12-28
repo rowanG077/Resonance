@@ -186,6 +186,13 @@ impl ProjectileDefinition {
             "invalid projectile velocity reset"
         );
         ensure!(
+            self.motion.turn.is_none_or(|turn| turn.ticks > 0
+                && turn.braking.is_finite()
+                && turn.acceleration.is_finite()
+                && self.motion.speed.is_some()),
+            "invalid projectile turn"
+        );
+        ensure!(
             (self.motion.contact_path.is_empty() || self.contact.is_some())
                 && self.motion.contact_path.iter().all(|points| {
                     !points.is_empty() && points.iter().flatten().all(|v| v.is_finite())
@@ -328,10 +335,6 @@ pub(crate) struct Projectile {
     hits: Vec<u8>,
 }
 
-const AQUA_EDGE_TURN_TICKS: u32 = 30;
-const AQUA_EDGE_BRAKING: f32 = 0.5;
-const AQUA_EDGE_ACCELERATION: f32 = 0.75;
-
 impl Projectile {
     pub fn new(
         definition: Arc<ProjectileDefinition>,
@@ -410,7 +413,8 @@ impl Projectile {
             } else {
                 rotate(local_velocity, self.frame.heading)
             };
-            if self.definition.motion.aqua_edge {
+            if self.definition.motion.turn.is_some() {
+                // Turning flights rotate their initial spread again at launch.
                 self.velocity = rotate(self.velocity, self.frame.heading);
             }
         }
@@ -497,20 +501,23 @@ impl Projectile {
 
     pub fn step(&mut self) -> Result<()> {
         let fresh = self.age == 0;
-        for axis in 0..3 {
-            if let Some(mut speed) = self.definition.motion.speed {
-                if self.definition.motion.aqua_edge {
-                    speed -= AQUA_EDGE_BRAKING * self.age.min(AQUA_EDGE_TURN_TICKS - 1) as f32;
-                    speed += AQUA_EDGE_ACCELERATION
-                        * self.age.saturating_sub(AQUA_EDGE_TURN_TICKS) as f32;
-                }
+        let turn = self.definition.motion.turn;
+        if let Some(mut speed) = self.definition.motion.speed {
+            if let Some(turn) = turn {
+                // The first step in the new direction retains the final braking speed.
+                speed -= turn.braking * self.age.min(turn.ticks - 1) as f32;
+                speed += turn.acceleration * self.age.saturating_sub(turn.ticks) as f32;
+            }
+            for axis in 0..3 {
                 self.frame.position[axis] += self.velocity[axis] * speed;
-            } else {
+            }
+        } else {
+            for axis in 0..3 {
                 self.frame.position[axis] += self.velocity[axis];
                 self.velocity[axis] += self.acceleration[axis];
             }
         }
-        if self.definition.motion.aqua_edge && self.age + 1 == AQUA_EDGE_TURN_TICKS {
+        if turn.is_some_and(|turn| self.age + 1 == turn.ticks) {
             let direction = [
                 self.target_point[0] - self.frame.position[0],
                 0.,
@@ -983,7 +990,11 @@ mod tests {
         let mut projectile = instance(
             [0., 0., 1.],
             ProjectileMotion {
-                aqua_edge: true,
+                turn: Some(resonance_content::battle_projectile::ProjectileTurn {
+                    ticks: 30,
+                    braking: 0.5,
+                    acceleration: 0.75,
+                }),
                 unlimited_range: true,
                 speed: Some(15.),
                 ..Default::default()
@@ -1020,6 +1031,22 @@ mod tests {
         }
         assert!(projectile.frame.position[0] > 2200.);
         assert!(!projectile.retiring);
+
+        let mut motion = projectile.definition.motion.clone();
+        let turn = motion.turn.as_mut().unwrap();
+        turn.ticks = 2;
+        turn.braking = 3.;
+        turn.acceleration = 2.;
+        let mut edited = instance([0., 0., 1.], motion);
+        edited.target_point = [100., 0., 27.];
+        for _ in 0..4 {
+            edited.step()?;
+        }
+        assert_eq!(edited.frame.position, [26., 5., 27.]);
+        let definition = Arc::make_mut(&mut edited.definition);
+        definition.validate()?;
+        definition.motion.turn.as_mut().unwrap().ticks = 0;
+        assert!(definition.validate().is_err());
         Ok(())
     }
 

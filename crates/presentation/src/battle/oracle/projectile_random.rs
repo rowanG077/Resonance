@@ -306,7 +306,7 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Validated> {
                 && motion.velocity_reset.is_none()
                 && !motion.aim_at_target
                 && !motion.stop_on_ground
-                && !motion.aqua_edge
+                && motion.turn.is_none()
                 && motion.contact_path.is_empty()
                 && motion.speed.is_none()
                 && motion.steering.is_none(),
@@ -651,8 +651,8 @@ fn validate_authored_action(launch: &Launch) -> Result<()> {
     let enemy = action.content.enemy(action.enemy)?.0;
     let execution = serde_json::to_value(
         enemy
-            .native_execution(action.index)?
-            .context("launch has no native enemy execution counterpart")?,
+            .track(action.index)?
+            .context("launch has no enemy action track")?,
     )?;
     let events = execution["attack"]["events"]
         .as_array()
@@ -1717,8 +1717,8 @@ fn launch_definition(launch: &Launch) -> Result<Value> {
         let enemy = action.content.enemy(action.enemy)?.0;
         let execution = serde_json::to_value(
             enemy
-                .native_execution(action.index)?
-                .context("launch has no native enemy execution counterpart")?,
+                .track(action.index)?
+                .context("launch has no enemy action track")?,
         )?;
         let events = execution["attack"]["events"]
             .as_array()

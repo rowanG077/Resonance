@@ -1398,6 +1398,7 @@ impl LearningFixture {
         let entries = self.rules.into_iter().enumerate().map(|(id, rules)| {
             let key = arte_key(id.try_into().unwrap());
             let entry = resonance_content::arte::document::Entry {
+                skill: None,
                 action: resonance_content::action::Key::new(key.as_str()).unwrap(),
                 rules,
                 menu: Default::default(),

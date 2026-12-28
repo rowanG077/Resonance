@@ -460,22 +460,20 @@ impl Oracle {
             let definition = captured.definition;
             let body = captured.artwork.context("enemy artwork is missing")?.source;
             for (row, action) in definition.actions.rows.iter().enumerate() {
-                let selected = action
-                    .execution
-                    .as_ref()
-                    .and_then(|key| captured.actions.get(key));
-                let execution = selected.and_then(|action| action.native_enemy.as_deref());
+                let selected = action.execution.as_ref();
+                let execution = selected
+                    .and_then(|choice| choice.action())
+                    .and_then(|key| captured.actions.get(key))
+                    .and_then(|action| action.definition.enemy());
                 let attack = match execution {
                     Some(
                         EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. },
                     ) => Some(attack),
                     _ => None,
                 };
-                let offensive_spell = match selected.map(|action| &action.definition.execution) {
-                    Some(resonance_content::action::Execution::NativeRecipe { original_arte }) => {
-                        self.arte(*original_arte)?.capabilities.offensive
-                    }
-                    _ => false,
+                let offensive_spell = match selected.and_then(|choice| choice.spell()) {
+                    Some(arte) => self.catalogue.definition(arte)?.capabilities.offensive,
+                    None => false,
                 };
                 let context = if matches!(execution, Some(EnemyExecution::LeaveArena)) {
                     ContextKind::Departure
@@ -619,8 +617,9 @@ impl Oracle {
                     let execution = definition.actions.rows[row]
                         .execution
                         .as_ref()
+                        .and_then(|choice| choice.action())
                         .and_then(|key| captured.actions.get(key))
-                        .and_then(|action| action.native_enemy.as_deref());
+                        .and_then(|action| action.definition.enemy());
                     let attack = match execution {
                         Some(
                             EnemyExecution::Attack(attack)
@@ -751,8 +750,9 @@ impl Oracle {
             let execution = definition.actions.rows[row]
                 .execution
                 .as_ref()
+                .and_then(|choice| choice.action())
                 .and_then(|key| captured.actions.get(key))
-                .and_then(|action| action.native_enemy.as_deref());
+                .and_then(|action| action.definition.enemy());
             let attack = match execution {
                 Some(EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. }) => {
                     attack

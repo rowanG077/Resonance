@@ -100,13 +100,13 @@ pub fn cook_all(installation: &Path, output: &Path) -> Result<()> {
 }
 
 const TABLE_PASSES: usize = 11;
-const ALL_PASSES: usize = TABLE_PASSES + 52;
+const ALL_PASSES: usize = TABLE_PASSES + 51;
 
 fn cook_tables(
     source: &source::Source,
     output: &Path,
     heading: &mut impl FnMut(&'static str),
-) -> Result<menu_art::Atlas> {
+) -> Result<(menu_art::Atlas, battle_martial::Catalogue)> {
     heading("descriptor");
     resonance_importer::descriptor::cook(output).context("library descriptor")?;
     heading("scripts");
@@ -116,26 +116,26 @@ fn cook_tables(
     script::treasure(source, output).context("Steam treasure notices")?;
     heading("field directory and foraging");
     field_directory::cook(source, output).context("Steam field directory")?;
-    let atlas = cook_table_text(source, output, heading)?;
+    let tables = cook_table_text(source, output, heading)?;
     heading("battle formations");
     formations::cook(source, output).context("Steam battle formations")?;
     heading("recoil");
     recoil::cook(source, output).context("Steam battle recoil")?;
-    Ok(atlas)
+    Ok(tables)
 }
 
 fn cook_table_text(
     source: &source::Source,
     output: &Path,
     heading: &mut impl FnMut(&'static str),
-) -> Result<menu_art::Atlas> {
+) -> Result<(menu_art::Atlas, battle_martial::Catalogue)> {
     heading("items");
     let atlas = menu_art::sprites(source).context("Steam menu sprites")?;
     items::cook(source, output, &atlas).context("Steam items")?;
     heading("recipes and ingredient groups");
     cooking::cook(source, output, &atlas).context("Steam cooking rules")?;
-    heading("techniques");
-    let learning = techniques::cook(source, output).context("Steam techniques")?;
+    heading("techniques and battle actions");
+    let (learning, martial) = techniques::cook(source, output).context("Steam techniques")?;
     heading("EX skills");
     let menu = source.menu().context("Steam EX skills")?;
     let ex = ex_skills::cook(output, &menu).context("Steam EX skills")?;
@@ -143,7 +143,7 @@ fn cook_table_text(
     let titles = titles::cook(source, output).context("Steam titles")?;
     heading("character defaults and progression");
     characters::cook(output, &menu, &ex, learning, &titles).context("Steam characters")?;
-    Ok(atlas)
+    Ok((atlas, martial))
 }
 
 fn cook_menu_text(
@@ -191,7 +191,7 @@ fn cook_audio(
 fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     let start = Instant::now();
     let mut heading = crate::pass_logger(ALL_PASSES);
-    let atlas = cook_tables(source, output, &mut heading)?;
+    let (atlas, martial) = cook_tables(source, output, &mut heading)?;
     heading("manual, name editor and options");
     menu_settings::cook(source, output).context("Steam menu settings")?;
     heading("dialogue font and artwork");
@@ -242,7 +242,7 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     battle_defense::cook(source, output).context("Steam Defense System")?;
     heading("Unison rules and scene mappings");
     battle_unison::cook(source, output).context("Steam Unison rules")?;
-    heading("resident projectiles and spell rules");
+    heading("resident projectiles");
     battle_projectiles::cook(source, output).context("Steam resident projectiles")?;
     heading("resident battle effect banks");
     battle_effects::cook_resident(source, output).context("Steam resident effects")?;
@@ -251,11 +251,10 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("battle party models and motions");
     battle_party_model::cook(source, output, output).context("Steam battle party models")?;
     heading("party normal attacks");
-    battle_normal::cook(source, output).context("Steam normal attacks")?;
-    heading("party martial attacks");
-    battle_martial::cook(source, output).context("Steam martial attacks")?;
+    let normals = battle_normal::cook(source, output).context("Steam normal attacks")?;
     heading("party battle profiles and policies");
-    battle_party_rules::cook(source, output).context("Steam party battle rules")?;
+    battle_party_rules::cook(source, output, normals, &martial)
+        .context("Steam party battle rules")?;
     heading("equipment models and controls");
     equipment::cook(source, output).context("Steam equipment")?;
     heading("battle environments and local effects");

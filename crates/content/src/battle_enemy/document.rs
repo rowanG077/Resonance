@@ -1,20 +1,9 @@
-//! Named enemy owners. Native executions are explicit private recipe inputs.
+//! Named enemies reference the same action documents as party members.
 use super::*;
 use crate::{diagnostics::Diagnostics, library::Snapshot};
 use anyhow::{Result, ensure};
 use std::collections::BTreeMap;
 pub const MAPPINGS: &str = "bindings/enemies.jsonc";
-pub const NATIVE_ACTIONS: &str = "bindings/native-enemy-actions.jsonc";
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(transparent)]
-pub struct NativeActions(
-    pub BTreeMap<String, std::sync::Arc<crate::battle_action::EnemyExecution>>,
-);
-impl crate::resources::Resource for NativeActions {
-    const FAMILY: &'static str = "native_enemy_actions";
-    const ROOT: &'static str = "battle/native-enemy-actions";
-    const ENTRY: &'static str = "actions.jsonc";
-}
 pub type Key = crate::resources::Key<Entry>;
 pub type EffectsKey = crate::resources::Key<crate::battle_effect::document::Definition>;
 impl crate::resources::Resource for crate::battle_effect::document::Definition {
@@ -67,18 +56,16 @@ pub fn capture(
     snapshot.capture_resource(&entry.monster)?;
     let definition = entry.rules;
     let mut actions = BTreeMap::new();
-    let periodic = definition
-        .periodic_spell
-        .iter()
-        .flat_map(|spell| &spell.choices)
+    let spells = definition
+        .spells()
         .map(|arte| Ok(snapshot.resource(arte)?.action.clone()))
         .collect::<Result<Vec<_>>>()?;
     for action in definition
         .actions
         .rows
         .iter()
-        .filter_map(|row| row.execution.as_ref())
-        .chain(&periodic)
+        .filter_map(|row| row.execution.as_ref()?.action())
+        .chain(&spells)
     {
         if !actions.contains_key(action) {
             actions.insert(

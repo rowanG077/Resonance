@@ -3,7 +3,6 @@
 use super::*;
 use resonance_content::{
     battle_effect::document as effects,
-    battle_scene::document as scenes,
     battle_victory::{LINEUPS, Lineups},
     diagnostics::Diagnostics,
     library::Snapshot,
@@ -305,8 +304,7 @@ impl Assets {
         let mut combat_party = party.clone();
         let mut party_actors = Vec::new();
         let mut victory_owners = Vec::new();
-        let mut party_spells = BTreeSet::new();
-        let mut party_skills = BTreeSet::new();
+        let mut selected = SelectedArtes::default();
         for (owner, position) in party.formation.iter().zip(positions) {
             let member = party.member(owner).context("missing battle member")?;
             let mut equipment: BTreeMap<_, _> = available_equipment
@@ -408,13 +406,13 @@ impl Assets {
                     )
                 })
                 .transpose()?;
-            let learned =
-                learned_actions(snapshot.library(), &rules.techniques, &rules.party, [owner])?;
-            party_spells.extend(learned.spells);
-            party_skills.extend(&learned.skills);
+            let learned = learned_actions(snapshot.library(), &rules.techniques, [owner])?;
+            let scene_owners = learned.scenes.keys().copied().collect();
+            selected.scenes.extend(learned.scenes);
             party_actors.push(PartyInput {
                 actions: learned.actions,
-                native_skills: learned.skills,
+                scene_owners,
+                weapon_models: learned.weapon_models,
                 character: owner.clone(),
                 position,
                 source,
@@ -452,6 +450,9 @@ impl Assets {
                 captured.monster == resource.monster_key,
                 "enemy monster binding changed"
             );
+            for key in captured.definition.spells() {
+                selected.select(snapshot.library(), &rules.techniques, key)?;
+            }
             captured_actions.extend(captured.actions);
             presentation_effects.extend(
                 captured
@@ -575,13 +576,11 @@ impl Assets {
         let tints = snapshot.read(battle_effect::TINTS_PATH, JSON_LIMIT);
         diagnostics.attempt(battle_effect::TINTS_PATH, tints)?;
         let catalogue = Arc::new(rules.techniques);
-        let mut action_keys: BTreeSet<_> = party_actors
-            .iter()
-            .flat_map(|input| input.actions.iter().cloned())
-            .collect();
-        action_keys.extend(captured_actions.keys().cloned());
-        let [spell_keys, skill_keys] =
-            choreography_keys(snapshot, party_spells, party_skills, &captured_actions)?;
+        for (key, action) in &captured_actions {
+            selected.actions.insert(key.clone());
+            selected.enemy(snapshot.library(), &catalogue, &action.definition)?;
+        }
+        let mut action_keys = selected.actions;
         for input in &mut party_actors {
             let profile = rules.party.member(&input.character)?;
             input.actions.extend(
@@ -603,15 +602,14 @@ impl Assets {
         )?;
         let scene_keys: BTreeSet<_> = unison_keys
             .iter()
-            .chain(spell_keys.values())
-            .chain(skill_keys.values())
+            .chain(selected.scenes.values())
             .cloned()
             .collect();
         let native_unison_scenes = rules
             .unison
             .combinations
             .iter()
-            .filter(|row| row.native.is_some())
+            .filter(|row| row.execution.is_some())
             .map(|row| &row.scene)
             .collect::<BTreeSet<_>>();
         let mut scenes = BTreeMap::new();
@@ -620,7 +618,7 @@ impl Assets {
                 Some(scene) => scene.clone(),
                 None => EncounterScene::capture(snapshot, &key, &diagnostics, cancelled)?,
             };
-            // Only original scene recipes use the resident indexed texture namespace.
+            // Model-slot tracks share the resident texture namespace.
             if native_unison_scenes.contains(&key)
                 && let Some(bank) = &mut scene.bank
             {
@@ -640,7 +638,7 @@ impl Assets {
             }
             scenes.insert(key, scene);
         }
-        for key in native_action_closure(snapshot.library(), action_keys)? {
+        for key in action_keys {
             ensure!(!cancelled(), "action capture cancelled");
             let captured = match captured_actions.remove(&key) {
                 Some(captured) => captured,
@@ -654,7 +652,7 @@ impl Assets {
             for sound in captured.sounds {
                 audio.select_key(&mut event_audio, &sound, Role::ActionVoice)?;
             }
-            if let Some(execution) = &captured.native_enemy {
+            if let Some(execution) = captured.definition.enemy() {
                 for sound in execution.sounds() {
                     audio.collect(&mut event_audio, &diagnostics, sound)?;
                 }
@@ -665,33 +663,28 @@ impl Assets {
                     .into_iter()
                     .map(|(key, bank)| (key, Arc::new(bank))),
             );
-            actions.insert(
-                key,
-                super::super::resources::SelectedAction {
-                    definition: captured.definition,
-                    native_enemy: captured.native_enemy,
-                },
-            );
+            actions.insert(key, captured.definition);
         }
-        let mut native_scenes = BTreeMap::new();
-        for key in spell_keys.values().chain(skill_keys.values()) {
-            if let std::collections::btree_map::Entry::Vacant(entry) = native_scenes.entry(key) {
-                entry.insert(scenes[key].map_bank(|bank| {
-                    let mut bank = bank
-                        .clone()
-                        .with_context(|| format!("native scene {key} requires effect bank"))?;
-                    super::super::common::inherit_textures(&mut bank, common_effects.as_deref());
-                    Ok(bank)
-                })?);
-            }
+        let mut banks = BTreeMap::new();
+        let mut arte_scenes = BTreeMap::new();
+        for (id, key) in selected.scenes {
+            let scene = match banks.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(scenes[&key].map_bank(|bank| {
+                        let mut bank = bank
+                            .clone()
+                            .with_context(|| format!("arte scene {key} requires effect bank"))?;
+                        super::super::common::inherit_textures(
+                            &mut bank,
+                            common_effects.as_deref(),
+                        );
+                        Ok(bank)
+                    })?)
+                }
+            };
+            arte_scenes.insert(id, scene.clone());
         }
-        let bind = |keys: &BTreeMap<u16, scenes::Key>| {
-            keys.iter()
-                .map(|(&id, key)| (id, native_scenes[key].clone()))
-                .collect()
-        };
-        let spell_scenes = bind(&spell_keys);
-        let skill_scenes = bind(&skill_keys);
         scenes.retain(|key, _| unison_keys.contains(key));
         for input in &mut party_actors {
             input.actions.extend(crate::battle::unison::scene_actions(
@@ -795,8 +788,7 @@ impl Assets {
             stage_effects,
             enemy_effects,
             presentation_effects,
-            spell_scenes,
-            skill_scenes,
+            arte_scenes,
         })
     }
 }

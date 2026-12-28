@@ -49,12 +49,6 @@ impl Fixture {
         let member = &mut party.members[index];
         // Keep learning transitions from replacing an input during these loops.
         let catalogue = resonance_content::arte::Catalogue::load(&self.files)?;
-        let role = self
-            .files
-            .catalogue::<resonance_content::characters::Entry>()?
-            .get(&owner)?
-            .native_role;
-        let profiles = resonance_content::battle_rules::party(&self.files)?;
         for key in catalogue.learned_by(&owner)? {
             let entry = self
                 .files
@@ -64,20 +58,14 @@ impl Fixture {
                 .files
                 .catalogue::<resonance_content::action::Definition>()?
                 .get(&entry.action)?;
-            let supported = match action.execution {
-                resonance_content::action::Execution::NativeRecipe { original_arte } => role
-                    .is_some_and(|role| {
-                        if entry.rules.capabilities.spell {
-                            entry.rules.casting.action.is_some()
-                        } else {
-                            profiles.martial_attack(original_arte, role as u8).is_ok()
-                        }
-                    }),
-                resonance_content::action::Execution::Martial(_)
-                | resonance_content::action::Execution::Spell(_) => true,
-                _ => false,
-            };
-            if supported {
+            use resonance_content::action::Execution;
+            if matches!(
+                action.execution,
+                Execution::Technique { .. }
+                    | Execution::Cast { .. }
+                    | Execution::Martial(_)
+                    | Execution::Spell(_)
+            ) {
                 member.techniques.insert(key.clone());
             }
         }

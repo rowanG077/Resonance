@@ -726,6 +726,7 @@ pub(super) mod tests {
                 (
                     key(id),
                     resonance_content::arte::document::Entry {
+                        skill: None,
                         action: key(id),
                         rules: resonance_content::arte::Definition {
                             learn_on_level_up: id == 1,

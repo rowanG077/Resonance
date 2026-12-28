@@ -214,7 +214,8 @@ mod tests {
     #[test]
     #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
     fn martial_effect_members_match_steam_callbacks() -> Result<()> {
-        use resonance_content::battle_martial::{Binding, Seal};
+        use crate::battle_martial::Binding;
+        use resonance_content::battle_martial::Seal;
         use symphonia_constants::TechniqueEffect;
 
         let source = crate::tests::english_source()?;

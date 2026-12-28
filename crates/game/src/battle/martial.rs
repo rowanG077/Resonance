@@ -19,7 +19,6 @@ mod attack;
 pub(crate) mod authored;
 #[cfg(all(test, feature = "test-support"))]
 mod falcon_tests;
-mod fierce;
 #[cfg(all(test, feature = "test-support"))]
 mod grand_fall_tests;
 mod guard;
@@ -39,9 +38,20 @@ pub(crate) use projectile::projectile_with_local;
 /// The selected arte supplies the skill bank, even when it shares its attack
 /// track with a non-elemental version.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Technique {
+pub(super) struct Technique<'a> {
+    pub(super) alternates:
+        &'a std::collections::BTreeMap<u8, resonance_content::battle_martial::Attack>,
     pub(super) catalogue: u16,
     pub(super) elemental: bool,
+}
+
+impl Technique<'_> {
+    fn alternate(self, index: u8) -> anyhow::Result<resonance_content::battle_martial::Attack> {
+        self.alternates
+            .get(&index)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing alternate track {index}"))
+    }
 }
 
 fn attack_definition(attack: PreparedAttack, tp_cost: u16) -> ActionDefinition {

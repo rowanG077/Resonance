@@ -65,29 +65,100 @@ impl FormTrack {
     }
 }
 
-pub(super) fn prepare(
-    source: &resonance_content::battle_martial::Attack,
-    actor: &Participant<'_>,
+/// The shared part of a participant's choreography and an opening attack.
+struct Track<'a> {
+    duration: u16,
+    recovery: u16,
+    events: &'a [(u16, Event)],
+    effect: Option<u16>,
+    finish_pose: Option<ActionPose>,
+}
+
+pub(super) fn prepare_opener(
+    source: &battle_unison::Opener,
+    actor: &HostMember<'_>,
     bank: &EffectResource,
     resources: &mut Resources<'_>,
 ) -> Result<resonance_battle::PreparedAttack> {
+    let mut events = source.events.clone();
+    remove_empty_opening_blend(&mut events, actor.null_motions)?;
+    for (_, event) in &mut events {
+        if let Event::Contact(contact) = event
+            && let ContactAttachments::Groups(groups) = &mut contact.attachments
+        {
+            groups.retain(|group| !actor.model.contact_group_anchors(*group).is_empty());
+            anyhow::ensure!(
+                !groups.is_empty(),
+                "Unison opener for {} has no contact anchors",
+                actor.character
+            );
+        }
+    }
+    prepare_track(
+        Track {
+            duration: source.duration,
+            recovery: source.recovery,
+            events: &events,
+            effect: None,
+            finish_pose: None,
+        },
+        actor.character,
+        actor.model,
+        actor.null_motions,
+        Some(bank),
+        resources,
+    )
+}
+
+pub(super) fn prepare(
+    source: &resonance_content::battle_martial::Attack,
+    actor: &Participant<'_>,
+    temporary_weapons: &[Arc<WeaponDefinition>],
+    bank: Option<&EffectResource>,
+    resources: &mut Resources<'_>,
+) -> Result<resonance_battle::PreparedAttack> {
     let mut model = actor.model.clone();
-    for weapon in &actor.temporary_weapons {
+    for weapon in temporary_weapons {
         model.weapons.retain(|old| old.slot != weapon.slot);
         model.weapons.push(Arc::clone(weapon));
     }
+    prepare_track(
+        Track {
+            duration: source.duration,
+            recovery: source.recovery,
+            events: &source.events,
+            effect: source.effect,
+            finish_pose: source.finish_pose,
+        },
+        actor.owner,
+        &model,
+        actor.null_motions,
+        bank,
+        resources,
+    )
+}
+
+fn prepare_track(
+    source: Track<'_>,
+    owner: &characters::Key,
+    model: &ModelDefinition,
+    null_motions: &BTreeSet<u16>,
+    bank: Option<&EffectResource>,
+    resources: &mut Resources<'_>,
+) -> Result<resonance_battle::PreparedAttack> {
     let pose = |source: ActionPose| {
         prepare_pose(
             source,
-            crate::battle::model::motion(Some(&model), source.clip),
-            actor.null_motions,
+            crate::battle::model::motion(Some(model), source.clip),
+            null_motions,
         )
     };
     let mut events = vec![(0, AttackEvent::Braking(0.55))];
     if let Some(member) = source.effect {
+        let bank = bank.context("Unison track effect requires a scene effects bank")?;
         events.push((0, resources.martial_effect(bank, member)?));
     }
-    for &(at, ref event) in &source.events {
+    for &(at, ref event) in source.events {
         let event = match event {
             Event::Pose(value) => {
                 let Some(pose) = pose(*value)? else { continue };
@@ -98,6 +169,7 @@ pub(super) fn prepare(
                     events.push((at, trail));
                 }
                 let hit = resources.native_hit(&contact.hit, |resources, member| {
+                    let bank = bank.context("Unison hit effect requires a scene effects bank")?;
                     resources.prepared.effect_member(bank, member)
                 })?;
                 let volume = crate::battle::hit::volume(contact, |attachments| {
@@ -115,16 +187,14 @@ pub(super) fn prepare(
                 hit,
                 *feedback,
                 resources.recoil,
-                Some(bank),
+                bank,
             )?),
             Event::Throw { .. } | Event::Projectile { .. } => {
                 anyhow::bail!("unsupported combination participant emission")
             }
             other => {
                 let Some(event) = resources.martial_event(other, bank, |_| {
-                    Ok(crate::battle::model::ModelSource::Party(
-                        actor.owner.clone(),
-                    ))
+                    Ok(crate::battle::model::ModelSource::Party(owner.clone()))
                 })?
                 else {
                     continue;
@@ -239,12 +309,11 @@ fn remove_holds(at: u16, holds: &[(u16, u8)]) -> Result<u16> {
         })
 }
 
-pub(super) fn remove_empty_opening_blend(
-    source: &mut resonance_content::battle_martial::Attack,
+fn remove_empty_opening_blend(
+    events: &mut [(u16, Event)],
     null_motions: &BTreeSet<u16>,
 ) -> Result<()> {
-    let hold = source
-        .events
+    let hold = events
         .iter()
         .find_map(|(at, event)| match event {
             Event::Pose(pose) if *at == 0 && empty_pose(*pose, null_motions) => {
@@ -253,7 +322,7 @@ pub(super) fn remove_empty_opening_blend(
             _ => None,
         })
         .unwrap_or(0);
-    for (at, _) in &mut source.events {
+    for (at, _) in events {
         if *at != 0 {
             *at = at.checked_sub(hold).context("invalid Unison opening age")?;
         }
@@ -381,7 +450,7 @@ mod tests {
             callback_hits: Default::default(),
             hammer: None,
             steal: None,
-            fierce_fang: None,
+            shockwaves: Vec::new(),
             contact_burst: None,
             shots: None,
             chain_delay: None,
@@ -415,7 +484,7 @@ mod tests {
             ),
             (11, Event::Forward(4.)),
         ];
-        remove_empty_opening_blend(&mut track, &nulls)?;
+        remove_empty_opening_blend(&mut track.events, &nulls)?;
         assert_eq!(
             track.events.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
             [0, 0, 8]

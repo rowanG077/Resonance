@@ -6,7 +6,7 @@ use resonance_battle::{AttackEvent, HammerProjectile, HammerRing};
 use resonance_content::battle_martial::{Attack, Hammer, HammerPattern, ProjectileFeedback};
 use std::sync::Arc;
 
-impl Technique {
+impl Technique<'_> {
     pub(super) fn prepare_hammer(
         self,
         resources: &mut Resources<'_>,
@@ -71,12 +71,7 @@ impl Technique {
                 toss,
                 toss_luck_divisor,
             } => {
-                let alternate = resources
-                    .voices
-                    .party_table()
-                    .martial_attacks
-                    .variant(if self.elemental { *ice } else { *toss })?
-                    .clone();
+                let alternate = self.alternate(if self.elemental { *ice } else { *toss })?;
                 let mut prepare = |timeline: Attack, index: usize| -> Result<PreparedAttack> {
                     let release = timeline
                         .launches

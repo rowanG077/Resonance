@@ -1,5 +1,5 @@
 //! Optional imported participant choreography, flattened into ordinary actions.
-use crate::{battle_normal::Event, battle_voice::Sound};
+use crate::{battle_normal::Event, battle_voice::Sound, characters};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -10,6 +10,9 @@ pub struct Execution {
     pub roles: [Role; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
+    /// Used when neither the recipe nor its scene sets a stage color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voices: Vec<PairVoice>,
 }
@@ -17,14 +20,40 @@ pub struct Execution {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Role {
-    pub phases: BTreeMap<String, u8>,
+    pub phases: BTreeMap<characters::Key, u8>,
+    /// Allow interchangeable form participants to use this lane's phase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_phase: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<RolePlacement>,
     pub visible: bool,
-    #[serde(default)]
-    pub temporary_weapons: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_weapons: Option<TemporaryWeapons>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_voice: Option<Sound>,
+    /// Start at the first positive forward movement on the participant track.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_feedback: Option<Feedback>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<(u16, Callback)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TemporaryWeapons {
+    /// Equip the scene's first part in both hands on the original rig.
+    #[serde(default)]
+    pub duplicate: bool,
+    pub release_bones: Vec<String>,
+    pub release_effect: u16,
+    pub release_sound: Sound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Feedback {
+    pub duration: u16,
+    pub limit: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -37,7 +66,7 @@ pub struct RolePlacement {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PairVoice {
-    pub characters: [String; 2],
+    pub characters: [characters::Key; 2],
     /// Index of the speaking role in this ordered pair.
     pub speaker: u8,
     pub sound: Sound,
@@ -79,9 +108,27 @@ pub enum Callback {
         heading: Option<f32>,
         height: Option<f32>,
     },
-    Feedback {
+    Feedback(Feedback),
+    /// Launch once per participant tick. Only every nth shot can hit.
+    ProjectileRing {
+        member: u8,
+        hit_variant: u8,
+        velocity: [f32; 3],
+        radius: f32,
+        directions: u16,
         duration: u16,
-        limit: u8,
+        contact_interval: u16,
+    },
+    Scatter {
+        members: Vec<u8>,
+        hit_variant: u8,
+        offset: [f32; 3],
+        step: [f32; 3],
+        range: u16,
+        duration: u16,
+    },
+    HideWeapons {
+        slots: Vec<u8>,
     },
     PositionFromTarget {
         height: f32,
@@ -92,16 +139,51 @@ pub enum Callback {
 
 impl Execution {
     pub fn validate(&self) -> Result<()> {
-        let names = symphonia_constants::PartyCharacterId::ALL.map(|id| id.resource_name());
         for role in &self.roles {
-            ensure!(
-                !role.phases.is_empty()
-                    && role
-                        .phases
-                        .keys()
-                        .all(|name| names.contains(&Some(name.as_str()))),
-                "invalid authored Unison role characters"
-            );
+            ensure!(!role.phases.is_empty(), "empty Unison role");
+            if let Some(weapons) = &role.temporary_weapons {
+                ensure!(
+                    weapons.release_bones.iter().all(|bone| !bone.is_empty()),
+                    "empty Unison weapon release bone"
+                );
+            }
+            for (tick, event) in &role.events {
+                match event {
+                    Callback::ProjectileRing {
+                        duration,
+                        contact_interval,
+                        directions,
+                        velocity,
+                        radius,
+                        ..
+                    } => ensure!(
+                        *duration > 0
+                            && tick.checked_add(duration - 1).is_some()
+                            && *contact_interval > 0
+                            && *directions > 0
+                            && velocity.iter().all(|v| v.is_finite())
+                            && radius.is_finite()
+                            && *radius > 0.,
+                        "invalid Unison projectile ring"
+                    ),
+                    Callback::Scatter {
+                        duration,
+                        members,
+                        range,
+                        offset,
+                        step,
+                        ..
+                    } => ensure!(
+                        *duration > 0
+                            && tick.checked_add(duration - 1).is_some()
+                            && !members.is_empty()
+                            && *range > 0
+                            && offset.iter().chain(step).all(|v| v.is_finite()),
+                        "invalid Unison projectile scatter"
+                    ),
+                    _ => {}
+                }
+            }
             if let Some(placement) = role.placement {
                 ensure!(
                     placement.direction.iter().all(|v| v.is_finite())

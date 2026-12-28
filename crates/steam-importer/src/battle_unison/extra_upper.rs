@@ -1,5 +1,5 @@
 //! Native Wyrm Wrath through Purgatory Seal, expressed as shared choreography.
-use super::{double, effect, execution, projectile, role, scalar, voice};
+use super::{double, effect, execution, owner, projectile, role, scalar, voice};
 use crate::{battle_scenes, battle_voices, pe};
 use anyhow::{Context, Result};
 use resonance_content::battle_unison::{Callback, Execution, Origin, PairVoice};
@@ -99,7 +99,7 @@ pub(super) fn read(image: &pe::Image, native: u16) -> Result<Execution> {
                 ("kratos", 0x424894),
             ] {
                 voices.push(PairVoice {
-                    characters: [character.to_owned(), "raine".to_owned()],
+                    characters: [owner(character), owner("raine")],
                     speaker: 1,
                     sound: battle_voices::sound(pe::word(image.slice(address, 4)?, 0)?)?
                         .context("Gungnir pair voice is disabled")?,

@@ -1,5 +1,5 @@
 //! Added native Unison319–322 callbacks, lowered into ordinary shared events.
-use super::{double, effect, execution, projectile, role, scalar, voice};
+use super::{double, effect, execution, owner, projectile, role, scalar, voice};
 use crate::{battle_scenes, battle_voices, pe};
 use anyhow::{Context, Result};
 use resonance_content::battle_unison::{Callback, Execution, NativeCombination, Origin, PairVoice};
@@ -103,10 +103,7 @@ pub(super) fn read(image: &pe::Image, combination: &NativeCombination) -> Result
             ] {
                 let sound = battle_voices::sound(pe::word(image.slice(operand, 4)?, 0)?)?
                     .context("Rock Pillar pair voice is disabled")?;
-                for characters in [
-                    [first.to_owned(), second.to_owned()],
-                    [second.to_owned(), first.to_owned()],
-                ] {
+                for characters in [[owner(first), owner(second)], [owner(second), owner(first)]] {
                     voices.push(PairVoice {
                         characters,
                         speaker: 0,

@@ -1,8 +1,52 @@
 //! Enemy gameplay inputs, available independently of body and attachment artwork.
+use crate::battle_martial::{ContactBurst, Landing, Launch, Seal, Shockwave};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub mod document;
 pub mod rules;
+
+/// Extra effects and releases for an enemy's physical arte. The attack itself
+/// owns the enemy's poses, contacts, captions and recovery.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Physical {
+    pub arte: crate::arte::document::Key,
+    /// Blend time already included in callback ages, before applying enemy poses.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub opening_blend: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skill_effects: bool,
+    #[asset_schema(as = "BTreeMap<u8, crate::battle_action::ActionHit>")]
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::battle_martial::read_slots"
+    )]
+    pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launches: Vec<Launch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<Landing>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shockwaves: Vec<Shockwave>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_burst: Option<ContactBurst>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal: Option<Seal>,
+}
+
+impl Physical {
+    pub(crate) fn sounds(&self) -> impl Iterator<Item = crate::battle_voice::Sound> + '_ {
+        self.callback_hits
+            .values()
+            .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
+            .chain(self.contact_burst.iter().map(|burst| &burst.hit))
+            .filter_map(|hit| hit.sound.map(crate::battle_voice::Sound::Cue))
+    }
+}
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,

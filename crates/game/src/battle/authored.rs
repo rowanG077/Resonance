@@ -202,7 +202,6 @@ impl Context<'_> {
         root.validate()?;
         Ok(root)
     }
-    /// NativeRecipe is dispatched explicitly by the caller with its declared native role.
     pub fn prepare(
         &mut self,
         action: &source::Definition,
@@ -210,16 +209,11 @@ impl Context<'_> {
     ) -> Result<engine::ActionDefinition> {
         use source::Execution;
         let execution = match &action.execution {
-            Execution::NativeRecipe { .. }
-            | Execution::NativeNormal { .. }
-            | Execution::NativeUnisonOpener { .. }
-            | Execution::NativeEnemy { .. } => {
-                bail!("native recipe requires the declared native-role preparer")
-            }
             Execution::Martial(attack) => engine::ActionExecution::Attack(self.martial(attack)?),
             Execution::Spell(spell) => {
                 engine::ActionExecution::Casting(Arc::new(self.casting(spell)?))
             }
+            _ => bail!("expected a local-motion martial or spell timeline"),
         };
         Ok(engine::ActionDefinition {
             normal: None,

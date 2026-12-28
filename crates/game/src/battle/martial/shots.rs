@@ -2,10 +2,32 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackOrigin, HitShape, ProjectileScatter, ProjectileShot};
-use resonance_content::battle_martial::{Attack, BurstProjectile, ContactBurst, Launch, Shots};
+use resonance_content::battle_martial::{
+    Attack, BurstProjectile, ContactBurst, Launch, Shockwave, Shots,
+};
 use std::sync::Arc;
 
 impl Resources<'_> {
+    pub(in crate::battle) fn shockwaves(
+        &mut self,
+        pulses: &[Shockwave],
+        events: &mut Vec<(u16, AttackEvent)>,
+    ) -> Result<()> {
+        for pulse in pulses {
+            let mut definition = super::stationary_contact(
+                self,
+                &pulse.hit,
+                pulse.lifetime,
+                HitShape::Box,
+                [pulse.size; 2],
+            )?;
+            definition.offset = pulse.offset;
+            definition.validate()?;
+            events.push((pulse.at, AttackEvent::Projectile(Arc::new(definition))));
+        }
+        Ok(())
+    }
+
     pub(super) fn shot_events(
         &mut self,
         source: &Attack,
@@ -116,8 +138,8 @@ impl Resources<'_> {
                 radius,
                 height,
             } => Arc::new(super::stationary_contact(
+                self,
                 &burst.hit,
-                self.recoil,
                 lifetime,
                 HitShape::Cylinder,
                 [radius, height],

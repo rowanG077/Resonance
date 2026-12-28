@@ -2358,7 +2358,7 @@ impl Battle {
             let rebound = projectile.take_rebound_projectile();
             if let Some(target) = projectile.pending_rebound_target() {
                 projectile.target_point = self.actors[target.index()].position;
-            } else if projectile.definition.motion.aqua_edge {
+            } else if projectile.definition.motion.turn.is_some() {
                 projectile.target_point = self.actors[projectile.frame.target.index()].position;
             } else if projectile.definition.motion.departure.is_some() {
                 projectile.target_point = self.actors[projectile.frame.owner.index()].position;

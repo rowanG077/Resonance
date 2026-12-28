@@ -128,8 +128,19 @@ it. Give the variant its own action key for an independent attack.
 
 ## Change how the enemy fights
 
-Follow a row's `execution` key to its action. A native enemy action selects
-an original attack from `battle/native-enemy-actions/<name>/actions.jsonc`.
+Follow a row's `execution` key to `action.jsonc`. For an `enemy`
+action, edit `execution.track.attack` for a regular attack. Physical
+artes have their own `execution.track.physical.attack` timeline and
+`execution.track.physical.callbacks` for the arte key and extra hits.
+The model supplies the motion slots and effect bank. Check both when
+moving a track to another enemy. A `release_spell` event names the
+arte to release. To have an enemy chant a spell, give the row an arte
+reference such as `"execution": {"spell": "battle/artes/fire-ball-genis"}`.
+The enemy follows the arte's current action, including mod overrides.
+An enemy's own nonzero TP cost takes precedence for payment. Set the
+row's `target_allies` and `target_policy` to match the spell. For example,
+when replacing an attack with a heal, aim it at the enemy's allies.
+
 You can also give the row an authored [martial or spell action](artes.md).
 Check for shared projectile keys under `battle/projectiles/` before editing
 a shot. For an example with several attacks, see how the

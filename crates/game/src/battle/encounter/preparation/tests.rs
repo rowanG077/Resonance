@@ -158,7 +158,7 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
             files.diagnostics().clone(),
             &(|| false),
         )?;
-        assert!(inputs.spell_scenes.contains_key(&213));
+        assert!(inputs.arte_scenes.contains_key(&technique(75)?.0));
         use resonance_battle::learning::{
             LearningAttempt, LearningCatalogue, LearningEntry, LearningMode,
         };
@@ -860,6 +860,105 @@ impl GhostWolfFixture {
 #[test]
 #[cfg(feature = "test-support")]
 #[ignore = "requires current cooked encounter assets; CPU only"]
+fn unison_tracks_require_a_scene_bank_only_for_local_effects() -> Result<()> {
+    use resonance_content::battle_scene::{SceneAction, document::Key};
+    let mut fixture = GhostWolfFixture::load(&[1, 6], false)?;
+    let key = Key::new("battle/scenes/cross-thrust-0302")?;
+    let scene = fixture
+        .inputs
+        .scenes
+        .get_mut(&key)
+        .context("missing Cross Thrust")?;
+    scene.bank = None;
+    let error = fixture
+        .battle(1234)
+        .err()
+        .context("missing track effect was accepted")?;
+    assert!(format!("{error:#}").contains("Unison track effect"));
+
+    // Both participants keep their movement, melee contacts and feedback.
+    let scene = fixture.inputs.scenes.get_mut(&key).unwrap();
+    for action in Arc::make_mut(&mut scene.choreography).actions.values_mut() {
+        if let SceneAction::Prepared(track) = action {
+            track.effect = None;
+        }
+    }
+    fixture.battle(1234)?;
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "test-support")]
+#[ignore = "requires current cooked encounter assets; CPU only"]
+fn stationary_technique_contacts_bind_edited_sounds_and_effects() -> Result<()> {
+    use resonance_content::action::{Execution, Key};
+    let mut fixture = GhostWolfFixture::load(&[1], false)?;
+    let edits = [
+        (
+            "fierce-demon-fang-lloyd",
+            65000,
+            TechniqueEffect::FireBall.raw(),
+        ),
+        (
+            "hurricane-thrust-lloyd",
+            65001,
+            TechniqueEffect::Healing.raw(),
+        ),
+    ];
+    for (name, cue, effect) in edits {
+        let key = Key::new(format!("battle/artes/{name}"))?;
+        let action = fixture
+            .inputs
+            .actions
+            .get_mut(&key)
+            .context("missing action")?;
+        let Execution::Technique { track, .. } = &mut action.execution else {
+            anyhow::bail!("missing technique track for {name}");
+        };
+        let hit = if let Some(pulse) = track.shockwaves.first_mut() {
+            &mut pulse.hit
+        } else {
+            &mut track.contact_burst.as_mut().context("missing burst")?.hit
+        };
+        hit.sound = Some(cue);
+        hit.effect = Some(effect);
+    }
+
+    let mut resolved = BTreeSet::new();
+    let prepared = fixture
+        .inputs
+        .prepare(&fixture.menus, PrepareOptions::default(), |sound| {
+            resolved.insert(sound);
+            Ok(Some(sound))
+        })?;
+    let source = fixture
+        .inputs
+        .technique_effects
+        .as_ref()
+        .context("missing technique bank")?;
+    let render = prepared
+        .effects
+        .iter()
+        .find(|row| Arc::ptr_eq(&row.source, source))
+        .context("missing technique effects")?;
+    let bank = prepared
+        .effect_banks
+        .iter()
+        .find(|bank| bank.resource() == render.resource)
+        .context("missing prepared technique bank")?;
+    for (name, cue, effect) in edits {
+        assert!(
+            resolved.contains(&Sound::Cue(cue)),
+            "missing sound for {name}"
+        );
+        assert!(bank.member(effect).is_some(), "missing effect for {name}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "test-support")]
+#[ignore = "requires current cooked encounter assets; CPU only"]
 fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Result<()> {
     use resonance_content::{action, battle_audio, battle_normal::Event};
     let fixture = GhostWolfFixture::load(&[1], false)?;
@@ -883,10 +982,12 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
         overlimit_boost: false,
     };
     // Reuse Demon Fang's physical flight/contact settings in an ordinary named projectile.
-    let member = fixture
-        .inputs
-        .party_profiles
-        .martial_attack(1, Character::Lloyd as u8)?
+    let action::Execution::Technique { track, .. } =
+        &fixture.inputs.actions[&action::Key::new("battle/artes/demon-fang-lloyd")?].execution
+    else {
+        anyhow::bail!("Demon Fang track missing")
+    };
+    let member = track
         .events
         .iter()
         .find_map(|(_, event)| match event {

@@ -3,7 +3,7 @@ use crate::pe::{Image, word};
 use anyhow::Result;
 use resonance_content::{
     battle_action::ActionPose,
-    battle_martial::{Binding, Landing, LandingKind},
+    battle_martial::{Landing, LandingKind},
 };
 use symphonia_constants::{BattleCue, TechniqueId};
 
@@ -19,13 +19,12 @@ pub(super) fn read(
         Some(OmegaTempest | PsiTempest) => (0x407a2a, LandingKind::AfterStrikes),
         Some(RisingFalcon) if variant == 0 => {
             // Rising Falcon selects the elemental pair, then adds one when airborne.
-            let track = |variant| Binding { member, variant };
             (
                 0x407d10,
                 LandingKind::Dive {
                     sound: BattleCue::RisingFalconLanding.raw(),
-                    airborne: track(1),
-                    elemental: [track(2), track(3)],
+                    airborne: 1,
+                    elemental: [2, 3],
                 },
             )
         }

@@ -1,16 +1,16 @@
-//! Bind fixed spatial patterns to the existing native released-spell lifecycle.
+//! Bind stored and resident spell patterns to the release clock.
 use super::{
     ActionResources, EffectResource,
     encounter::EncounterScene,
     recoil,
     stored_spells::{self, CONTACT_INITIALIZATION_TICKS, TRANSITION_TICKS},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use resonance_battle::{
     PreparedSpell, SpellEffect, SpellEffectPlacement, SpellLaunch, SpellOrigin,
 };
 use resonance_content::{
-    battle_scene::{PatternAim, PatternPolicy, PatternSpell},
+    battle_scene::{PatternAim, PatternContact, PatternEffect, PatternPolicy, PatternSpell},
     prepared::Files,
 };
 
@@ -79,17 +79,44 @@ pub(super) fn prepare(
         files,
         recoil,
         resources,
-        pattern.contacts.iter().map(|contact| {
-            (
-                contact.tick,
-                usize::from(contact.projectile),
-                contact.hit_variant.map(usize::from),
-            )
-        }),
+        launches(&pattern.contacts),
         banks,
     )?;
-    let (sin, cos) = pattern.heading_offset.to_radians().sin_cos();
-    for (shot, contact) in spell.projectiles.iter_mut().zip(&pattern.contacts) {
+    place(
+        &mut spell,
+        active,
+        pattern.heading_offset,
+        &pattern.contacts,
+        &pattern.effects,
+        bank,
+        resources,
+    )?;
+    Ok(spell)
+}
+
+pub(super) fn launches(
+    contacts: &[PatternContact],
+) -> impl Iterator<Item = (u16, usize, Option<usize>)> {
+    contacts.iter().map(|contact| {
+        (
+            contact.tick,
+            usize::from(contact.projectile),
+            contact.hit_variant.map(usize::from),
+        )
+    })
+}
+
+pub(super) fn place(
+    spell: &mut PreparedSpell,
+    active: u16,
+    heading_offset: f32,
+    contacts: &[PatternContact],
+    effects: &[PatternEffect],
+    bank: &EffectResource,
+    resources: &mut ActionResources,
+) -> Result<()> {
+    let (sin, cos) = heading_offset.to_radians().sin_cos();
+    for (shot, contact) in spell.projectiles.iter_mut().zip(contacts) {
         let [x, y, z] = contact.offset;
         let offset = [x * cos + z * sin, y, z * cos - x * sin];
         shot.origin_offset = offset;
@@ -101,7 +128,7 @@ pub(super) fn prepare(
                 center_height_scale,
                 height_offset,
             },
-            PatternAim::Captured => SpellLaunch::Captured(pattern.heading_offset),
+            PatternAim::Captured => SpellLaunch::Captured(heading_offset),
             PatternAim::Live => SpellLaunch::Live,
             PatternAim::AtHeight(height) => SpellLaunch::AtHeight(height),
             PatternAim::ForwardCone {
@@ -124,6 +151,7 @@ pub(super) fn prepare(
             if let Some(animation) = contact.departure_animation {
                 projectile.effects.departure_animation = Some(animation);
             }
+            projectile.validate()?;
         }
         for &member in &contact.effect_members {
             spell.effects.push(SpellEffect {
@@ -131,13 +159,15 @@ pub(super) fn prepare(
                 appearance: resources.effect_member(bank, member)?,
                 placement: SpellEffectPlacement::Scene(offset),
                 deferred: true,
-                captured_heading_offset: Some(pattern.heading_offset),
+                captured_heading_offset: Some(heading_offset),
             });
         }
     }
-    for event in &pattern.effects {
+    for event in effects {
         spell.effects.push(SpellEffect {
-            at: active + event.tick,
+            at: active
+                .checked_add(event.tick)
+                .context("spell effect tick overflow")?,
             appearance: resources.effect_member(bank, event.member)?,
             placement: event.placement,
             deferred: event.deferred,
@@ -145,7 +175,7 @@ pub(super) fn prepare(
         });
     }
     spell.effects.sort_by_key(|effect| effect.at);
-    Ok(spell)
+    Ok(())
 }
 
 #[cfg(test)]

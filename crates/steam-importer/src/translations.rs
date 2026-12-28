@@ -50,9 +50,7 @@ fn publish(language: Language, root: &Path, stage: &Path) -> Result<()> {
                 continue;
             }
             ensure!(
-                changes.get("").is_none_or(Value::is_string)
-                    && (!path.starts_with("bindings/")
-                        || path == resonance_content::battle_rules::MARTIAL_ATTACKS),
+                changes.get("").is_none_or(Value::is_string) && !path.starts_with("bindings/"),
                 "localized resource identities changed in {path}"
             );
             output::json(&destination, &changes)?;

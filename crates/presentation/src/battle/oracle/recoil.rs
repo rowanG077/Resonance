@@ -106,7 +106,7 @@ fn qualify(
         "projectile action differs from its current enemy rules"
     );
     let row = authored["index"].as_u64().context("missing action row")? as usize;
-    let Some(execution) = enemy.native_execution(row)? else {
+    let Some(execution) = enemy.track(row)? else {
         return decline();
     };
     let execution = serde_json::to_value(execution)?;

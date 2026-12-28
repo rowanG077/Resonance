@@ -257,9 +257,8 @@ class Snapshot:
         observed = self.observe("monsters")
         return observed["monsters"][observed["bindings"][str(original)]]
 
-    def item(self, original):
-        observed = self.observe("items")
-        return observed["items"][observed["bindings"][str(original)]]
+    def item(self, key):
+        return self.observe("items")["items"][key]
 
     def scene_path(self, identity, *, skill=False):
         return self.resolve("bindings/skills.jsonc" if skill else "bindings/scenes.jsonc", identity, "scene.jsonc")
@@ -334,21 +333,25 @@ class Snapshot:
 
     def enemy_execution(self, identity, row, package=None):
         observed = self.enemy_inputs(identity)
-        key = observed["rules"]["actions"]["rows"][row].get("execution")
-        if key is None:
+        choice = observed["rules"]["actions"]["rows"][row].get("execution")
+        if choice is None:
             return None
-        if key not in observed["native_executions"]:
-            action = observed["actions"][key]["execution"]
-            if action["kind"] != "native_recipe" or package is None:
-                raise ValueError(f"action {key} needs an explicit original native execution input")
-            from enemy_catalogue import ACTION_BYTES, COMMON_SPELL_START, section
-            _, rows = section(resolved_content.read_bytes(package), 10)
-            magic = struct.unpack_from(">H", rows, row * ACTION_BYTES + 64)[0]
-            if magic < COMMON_SPELL_START:
-                raise ValueError("native spell action disagrees with its original package row")
-            # This is independent original observation metadata, never Rules.
-            return {"spell": magic}
-        return copy.deepcopy(observed["native_executions"][key])
+        if isinstance(choice, str):
+            action = observed["actions"][choice]["execution"]
+            if action["kind"] != "enemy":
+                raise ValueError(f"action {choice} has no original enemy track")
+            return copy.deepcopy(action["track"])
+        arte = observed["documents"][f'{choice["spell"]}/arte.jsonc']
+        key = arte["action"]
+        if observed["actions"][key]["execution"]["kind"] != "cast" or package is None:
+            raise ValueError(f"action {key} needs an explicit original cast input")
+        from enemy_catalogue import ACTION_BYTES, COMMON_SPELL_START, section
+        _, rows = section(resolved_content.read_bytes(package), 10)
+        magic = struct.unpack_from(">H", rows, row * ACTION_BYTES + 64)[0]
+        if magic < COMMON_SPELL_START:
+            raise ValueError("cast action disagrees with its original package row")
+        # This is independent original observation metadata, never Rules.
+        return {"spell": magic}
 
     def enemy_rules(self, identity):
         return copy.deepcopy(self.enemy_inputs(identity)["rules"])

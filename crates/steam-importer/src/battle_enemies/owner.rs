@@ -7,6 +7,7 @@ use resonance_content::{
     battle_enemy::{
         EntryRow,
         document::{self as enemy, Entry, Rules},
+        rules::Execution,
     },
     battle_model::{
         AttachedModel, AttachmentPlacement,
@@ -160,56 +161,52 @@ fn artwork(
     })
 }
 
-/// Keep spell references shared. Each remaining execution gets a private entry
-/// and a named action document pointing into that entry.
+fn action_key(owner: &str, index: usize) -> Result<action::Key> {
+    action::Key::new(format!("battle/artes/enemies/{owner}/action-{}", index + 1))
+}
+
+/// Spells follow the named arte. All other rows own an editable track.
 fn publish_actions(
     library: &Path,
     id: u16,
-    native_actions: EnemyActions,
-    spell_actions: &BTreeMap<u16, action::Key>,
+    actions: EnemyActions<rules::Execution>,
+    spell_actions: &BTreeMap<u16, arte::document::Key>,
     mut audio: impl FnMut(Sound) -> Result<resonance_content::sound::Key>,
-) -> Result<EnemyActions<action::Key, resonance_content::sound::Key, enemy::Key>> {
+) -> Result<EnemyActions<Execution, resonance_content::sound::Key, enemy::Key>> {
     let name = monsters::symbol(id);
-    let action_root = format!("battle/artes/enemies/{name}");
-    let mut private = BTreeMap::new();
     let mut rows = Vec::new();
-    for (index, row) in native_actions.rows.into_iter().enumerate() {
+    for (index, row) in actions.rows.into_iter().enumerate() {
         rows.push(row.try_map(
             |execution| {
-                if let EnemyExecution::Spell(magic) = execution {
-                    return spell_actions.get(&magic).cloned().with_context(|| {
-                        format!("enemy {name} native spell {magic} has no actual arte action")
-                    });
-                }
-                let attack = format!("action-{}", index + 1);
-                let key = action::Key::new(format!("{action_root}/{attack}"))?;
-                private.insert(attack.clone(), std::sync::Arc::new(execution));
+                let track = match execution {
+                    rules::Execution::Spell(magic) => {
+                        let spell = spell_actions
+                            .get(&magic)
+                            .cloned()
+                            .with_context(|| format!("enemy {name} spell {magic} has no arte"))?;
+                        return Ok(Execution::Spell { spell });
+                    }
+                    rules::Execution::Track(track) => track,
+                };
+                let key = action_key(&name, index)?;
                 output::resource(
                     library,
                     &key,
                     &action::Definition {
                         motions: BTreeMap::new(),
-                        execution: action::Execution::NativeEnemy {
-                            original_enemy: id,
-                            attack,
-                        },
+                        execution: action::Execution::Enemy { track },
                     },
                 )?;
-                Ok(key)
+                Ok(Execution::Action(key))
             },
             &mut audio,
             monsters::enemy_key,
         )?);
     }
 
-    output::resource(
-        library,
-        &monsters::native_actions_key(id)?,
-        &enemy::NativeActions(private),
-    )?;
     Ok(EnemyActions {
         rows,
-        policy: native_actions.policy,
+        policy: actions.policy,
     })
 }
 
@@ -220,30 +217,18 @@ fn retired_actions(inputs: &Path, stage: &Path, id: u16, retired: &mut Vec<Strin
     let Some(previous) = authoring::optional_json::<Entry>(inputs, &path)? else {
         return Ok(());
     };
-    let prefix = format!("battle/artes/enemies/{}/", monsters::symbol(id));
-    for key in previous
-        .rules
-        .actions
-        .rows
-        .into_iter()
-        .filter_map(|row| row.execution)
-    {
-        let Some(name) = key.as_str().strip_prefix(&prefix) else {
+    let name = monsters::symbol(id);
+    for (index, row) in previous.rules.actions.rows.into_iter().enumerate() {
+        let Some(Execution::Action(key)) = row.execution else {
             continue;
         };
         let path = key.entry_path();
-        if !name
-            .strip_prefix("action-")
-            .is_some_and(|slot| slot.parse::<u8>().is_ok())
-            || stage.join(&path).try_exists()?
-        {
+        if key != action_key(&name, index)? || stage.join(&path).try_exists()? {
             continue;
         }
         // An authored replacement may still use the generated key.
         let old: action::Definition = authoring::read_json(inputs, &path)?;
-        if matches!(old.execution, action::Execution::NativeEnemy { original_enemy, attack }
-            if original_enemy == id && attack == name)
-        {
+        if old.enemy().is_some() {
             retired.push(path);
         }
     }
@@ -267,7 +252,10 @@ pub(crate) fn cook(
     let usual = source.require("btlusual.pac")?;
     let package = Package::parse(&usual)?;
     let common = Package::parse(package.member(8)?.context("missing common enemy actions")?)?;
-    let martial = crate::battle_martial::read(source)?;
+    let artes = Artes {
+        martial: crate::battle_martial::read(source)?,
+        keys: primary_artes(image)?,
+    };
     let durations = package
         .member(12)?
         .context("missing enemy presentation durations")?;
@@ -321,7 +309,7 @@ pub(crate) fn cook(
             let rules::Decoded {
                 mut actions,
                 weapon_visibility,
-            } = rules::decode(&bytes, &common, inputs, id, source, &martial, callbacks)?;
+            } = rules::decode(&bytes, &common, inputs, id, source, &artes, callbacks)?;
             rig_names::bind(&mut actions.policy, &nodes)?;
             let strategy = section(&bytes, 6)?
                 .get(..3)

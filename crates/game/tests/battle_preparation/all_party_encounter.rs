@@ -1269,7 +1269,7 @@ fn colette_saved_wing_state_selects_floating_backstep() -> Result<()> {
 #[test]
 #[ignore = "requires cooked party attacks and voices; CPU only"]
 fn colettes_battle_voice_follows_her_saved_story_state() -> Result<()> {
-    use resonance_battle::{Character, Sound};
+    use resonance_battle::Sound;
     use resonance_content::battle_normal::{Event, document::Role};
 
     let mut fixture = ColdEncounter::load()?;
@@ -1287,9 +1287,15 @@ fn colettes_battle_voice_follows_her_saved_story_state() -> Result<()> {
     party.settings.battle_controls[0] = 0;
     let colette = resonance_battle::ActorId::from_index(0)?;
     let table = resonance_content::battle_rules::party(&fixture.files)?;
-    let events = &table
-        .native_normal(Character::Colette, Role::Neutral)?
-        .events;
+    let profile = table.member(&party.formation[0])?;
+    let action = fixture
+        .files
+        .catalogue::<resonance_content::action::Definition>()?
+        .get(&profile.normal_attacks[&Role::Neutral].action)?;
+    let resonance_content::action::Execution::Normal { track } = &action.execution else {
+        bail!("missing neutral normal attack track");
+    };
+    let events = &track.events;
     let swing = events
         .iter()
         .find_map(|(_, event)| match event {

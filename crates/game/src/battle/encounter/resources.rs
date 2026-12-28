@@ -1,4 +1,4 @@
-//! Resolve native action resources for this encounter.
+//! Resolve action resources for this encounter.
 use crate::battle::{self, ActionResources, EffectResource};
 use anyhow::{Context, Result};
 use resonance_battle::{ModelDefinition, Sound};
@@ -9,35 +9,7 @@ use std::{
 };
 use symphonia_constants::{BattleCue, CommonEffect};
 
-pub(in crate::battle) struct SelectedAction {
-    pub definition: action::Definition,
-    pub native_enemy: Option<Arc<resonance_content::battle_action::EnemyExecution>>,
-}
-
-pub(in crate::battle) type SelectedActions = BTreeMap<action::Key, SelectedAction>;
-
-pub(super) enum NativeTechnique<'a> {
-    Spell(u16),
-    Martial(&'a resonance_content::battle_martial::Attack),
-}
-
-/// Capture and execution must agree about which learned entries have a track.
-/// Unused prototype rows in the source learning lists have no prepared action.
-pub(super) fn native_technique<'a>(
-    profiles: &'a resonance_content::battle_profile::Table,
-    character: battle::party::Character,
-    original: u16,
-    rules: &resonance_content::arte::Definition,
-) -> Option<NativeTechnique<'a>> {
-    if rules.capabilities.spell {
-        rules.casting.action.map(NativeTechnique::Spell)
-    } else {
-        profiles
-            .martial_attack(original, character as u8)
-            .ok()
-            .map(NativeTechnique::Martial)
-    }
-}
+pub(in crate::battle) type SelectedActions = BTreeMap<action::Key, action::Definition>;
 
 pub(crate) struct Resources<'a> {
     pub files: &'a Files,
@@ -63,18 +35,14 @@ pub(crate) struct Resources<'a> {
         super::EncounterScene<Option<EffectResource>>,
     >,
     pub enemy_effects: BTreeMap<u8, EffectResource>,
-    pub spell_scenes: BTreeMap<u16, super::EncounterScene<EffectResource>>,
-    pub skill_scenes: BTreeMap<u16, super::EncounterScene<EffectResource>>,
+    pub arte_scenes: BTreeMap<u16, super::EncounterScene<EffectResource>>,
     pub skill_weapons: BTreeMap<
         (resonance_content::characters::Key, u16),
         Vec<Arc<resonance_battle::WeaponDefinition>>,
     >,
     pub prepared: ActionResources,
     pub feedback: &'a mut battle::feedback::Feedback,
-    pub spells: BTreeMap<
-        (u16, Option<resonance_content::arte::document::Key>),
-        Arc<resonance_battle::PreparedSpell>,
-    >,
+    pub spells: BTreeMap<u16, Arc<resonance_battle::PreparedSpell>>,
     pub sound: &'a mut dyn FnMut(Sound) -> Result<Option<Sound>>,
 }
 
@@ -95,21 +63,18 @@ impl Resources<'_> {
     pub fn party_owner(&self) -> Result<&resonance_content::characters::Key> {
         match &self.current_source {
             Some(battle::model::ModelSource::Party(owner)) => Ok(owner),
-            _ => anyhow::bail!("native party action requires a selected party owner"),
+            _ => anyhow::bail!("party action requires a selected party owner"),
         }
     }
     pub fn rule(&self) -> Result<&resonance_content::arte::Definition> {
         self.catalogue.definition(
             self.current_arte
                 .as_ref()
-                .context("native arte has no selected metadata")?,
+                .context("arte has no selected metadata")?,
         )
     }
-    pub fn native_arte(&self, original: u16) -> Result<resonance_content::arte::document::Key> {
-        self.files
-            .library()
-            .context("battle namespace missing")?
-            .native_key::<resonance_content::arte::document::Entry>(u32::from(original))
+    pub fn arte_handle(&self, key: &resonance_content::arte::document::Key) -> Result<u16> {
+        Ok(u16::try_from(self.catalogue.entries().resolve(key)?)?)
     }
     pub fn authored(
         &mut self,
@@ -171,9 +136,7 @@ impl Resources<'_> {
         use resonance_content::{action::Execution, battle_normal::document::Role};
         let source = battle::model::ModelSource::Party(character.clone());
         self.current_source = Some(source.clone());
-        let original = self.voices.original_role(&source)?;
         let member = self.voices.party_table().member(character)?;
-        let voices_enabled = self.voices.available_voices(&source)?.is_some();
         let mut normals = Vec::new();
         self.current_arte = None;
         for role in Role::ALL {
@@ -182,36 +145,9 @@ impl Resources<'_> {
                 .actions
                 .get(&normal.action)
                 .context("uncaptured normal action")?;
-            let mut action = match &selected.definition.execution {
-                Execution::NativeNormal {
-                    original_character,
-                    role: source_role,
-                } => {
-                    anyhow::ensure!(
-                        original == Some(*original_character),
-                        "native normal role differs from character provenance"
-                    );
-                    let attack = self
-                        .voices
-                        .party_table()
-                        .native_normal(*original_character, *source_role)?;
-                    battle::normal::prepare_native(
-                        &battle::normal::Resources {
-                            voices_enabled,
-                            model,
-                            recoil: self.recoil,
-                            common: &self.common,
-                            tints: self.tints,
-                        },
-                        attack,
-                        role,
-                        &mut self.prepared,
-                        &mut self.sound,
-                    )?
-                }
-                Execution::Martial(_) => {
-                    self.authored(&normal.action, &selected.definition, model, 0)?
-                }
+            let mut action = match &selected.execution {
+                Execution::Normal { track } => self.prepare_normal(track, role, model)?,
+                Execution::Martial(_) => self.authored(&normal.action, selected, model, 0)?,
                 _ => anyhow::bail!("directional normal requires a martial action"),
             };
             action.normal = Some(role);
@@ -270,100 +206,98 @@ impl Resources<'_> {
             let form_guard = form.is_some_and(|f| &f.guard == key);
             let special_guard = guard.is_some() || form_guard;
             anyhow::ensure!(
-                !form_guard || matches!(selected.definition.execution, Execution::Martial(_)),
+                !form_guard
+                    || matches!(
+                        selected.execution,
+                        Execution::Martial(_) | Execution::Technique { .. }
+                    ),
                 "battle form guard {key} must be a martial action"
             );
-            let action = match selected.definition.execution {
-                Execution::NativeRecipe { original_arte } => {
-                    let original =
-                        original.context("native arte recipe requires explicit character role")?;
-                    let Some(technique) = native_technique(
-                        self.voices.party_table(),
-                        original,
-                        original_arte,
-                        &entry.rules,
-                    ) else {
-                        continue;
-                    };
-                    match technique {
-                        NativeTechnique::Spell(scene) => {
-                            let (mut cast, feedback) =
-                                self.casting(source.clone(), key, original_arte, None)?;
-                            use resonance_content::battle_scene::SpellRecipe;
-                            let recipe = self
-                                .spell_scenes
-                                .get(&scene)
-                                .and_then(|scene| scene.choreography.spell_recipe.as_ref());
-                            if let Some(SpellRecipe::Prayer { gesture, .. }) = recipe
-                                && !null_motions.contains(&gesture.clip)
-                                && let resonance_battle::SpellPolicy::CasterPose { pose, .. } =
-                                    &mut Arc::make_mut(&mut Arc::make_mut(&mut cast).release).policy
-                            {
-                                *pose = Some(
-                                    battle::model::action_pose(model, *gesture)
-                                        .context("prayer gesture is not prepared")?,
-                                );
-                            }
-                            let profile = self.voices.profile(source.clone())?;
-                            if let Some(model) = model
-                                && !profile.traits.body_motion_disabled
-                            {
-                                Arc::make_mut(&mut cast).chant = self
-                                    .voices
-                                    .party_table()
-                                    .member(character)?
-                                    .chant_sequence
-                                    .iter()
-                                    .map(|&(at, pose)| {
-                                        Ok((
-                                            at,
-                                            battle::model::action_pose(Some(model), pose)
-                                                .context("native chant motion is not prepared")?,
-                                        ))
-                                    })
-                                    .collect::<Result<_>>()?;
-                            }
-                            if cast.release.transition_ticks > 0 && cast.release.summon.is_none() {
-                                Arc::make_mut(&mut cast).release_pose = stored_cast_pose(
-                                    model.context("stored spell requires caster model")?,
-                                    profile.casting,
-                                    null_motions,
-                                    cast.release.transition_ticks,
-                                )?;
-                                Arc::make_mut(&mut cast).hide_primary_weapons = matches!(recipe,Some(SpellRecipe::FixedPattern(p)) if p.hide_primary_weapons);
-                            } else if cast.release.summon.is_none() {
-                                Arc::make_mut(&mut cast).release_pose = anticipated_cast_pose(
-                                    model,
-                                    profile.casting,
-                                    !profile.traits.body_motion_disabled,
-                                )?;
-                            }
-                            let action = bindings.insert(battle::ActionDefinition {
-                                normal: None,
-                                tp_cost: cost,
-                                execution: battle::ActionExecution::Casting(cast),
-                            });
-                            self.feedback.casting.insert(action, feedback);
-                            action
-                        }
-                        NativeTechnique::Martial(track) => {
-                            let technique = battle::martial::Technique {
-                                catalogue: original_arte,
-                                elemental: self.catalogue.elemental_base(entry).is_some(),
-                            };
-                            bindings.insert(technique.prepare(
-                                self,
-                                model,
-                                track.clone(),
-                                guard,
-                                cost,
-                            )?)
-                        }
+            let action = match &selected.execution {
+                Execution::Unavailable => continue,
+                Execution::Cast { release } => {
+                    let (mut cast, feedback) = self.casting(source.clone(), key, release, None)?;
+                    use resonance_content::battle_scene::SpellRecipe;
+                    let recipe = self
+                        .arte_scenes
+                        .get(&core)
+                        .and_then(|scene| scene.choreography.spell_recipe.as_ref());
+                    if let Some(SpellRecipe::Prayer { gesture, .. }) = recipe
+                        && !null_motions.contains(&gesture.clip)
+                        && let resonance_battle::SpellPolicy::CasterPose { pose, .. } =
+                            &mut Arc::make_mut(&mut Arc::make_mut(&mut cast).release).policy
+                    {
+                        *pose = Some(
+                            battle::model::action_pose(model, *gesture)
+                                .context("prayer gesture is not prepared")?,
+                        );
                     }
+                    let profile = self.voices.profile(source.clone())?;
+                    if let Some(model) = model
+                        && !profile.traits.body_motion_disabled
+                    {
+                        Arc::make_mut(&mut cast).chant = self
+                            .voices
+                            .party_table()
+                            .member(character)?
+                            .chant_sequence
+                            .iter()
+                            .map(|&(at, pose)| {
+                                Ok((
+                                    at,
+                                    battle::model::action_pose(Some(model), pose)
+                                        .context("chant motion is not prepared")?,
+                                ))
+                            })
+                            .collect::<Result<_>>()?;
+                    }
+                    if cast.release.transition_ticks > 0 && cast.release.summon.is_none() {
+                        Arc::make_mut(&mut cast).release_pose = stored_cast_pose(
+                            model.context("stored spell requires caster model")?,
+                            profile.casting,
+                            null_motions,
+                            cast.release.transition_ticks,
+                        )?;
+                        Arc::make_mut(&mut cast).hide_primary_weapons = matches!(recipe,Some(SpellRecipe::FixedPattern(p)) if p.hide_primary_weapons);
+                    } else if cast.release.summon.is_none() {
+                        Arc::make_mut(&mut cast).release_pose = anticipated_cast_pose(
+                            model,
+                            profile.casting,
+                            !profile.traits.body_motion_disabled,
+                        )?;
+                    }
+                    let action = bindings.insert(battle::ActionDefinition {
+                        normal: None,
+                        tp_cost: cost,
+                        execution: battle::ActionExecution::Casting(cast),
+                    });
+                    self.feedback.casting.insert(action, feedback);
+                    action
+                }
+                Execution::Technique {
+                    track,
+                    variants,
+                    alternates,
+                    ..
+                } => {
+                    let technique = battle::martial::Technique {
+                        catalogue: core,
+                        elemental: entry.menu.elemental_base.is_some(),
+                        alternates,
+                    };
+                    let track = variants.get(character).unwrap_or(track);
+                    let mut action = technique.prepare(self, model, track.clone(), guard, cost)?;
+                    if form_guard
+                        && let battle::ActionExecution::Attack(attack) = &mut action.execution
+                    {
+                        attack
+                            .events
+                            .insert(0, (0, resonance_battle::AttackEvent::SpecialGuard));
+                    }
+                    bindings.insert(action)
                 }
                 Execution::Martial(_) | Execution::Spell(_) => {
-                    let mut action =
-                        self.authored(&entry.action, &selected.definition, model, cost)?;
+                    let mut action = self.authored(&entry.action, selected, model, cost)?;
                     let feedback = if let battle::ActionExecution::Casting(cast) =
                         &mut action.execution
                     {
@@ -440,85 +374,81 @@ impl Resources<'_> {
     }
 
     /// Resolve a spell once, independently of whether an actor chants or releases it directly.
-    pub(crate) fn spell(&mut self, technique: u16) -> Result<Arc<resonance_battle::PreparedSpell>> {
-        Ok(
-            if let Some(spell) = self.spells.get(&(technique, self.current_arte.clone())) {
-                Arc::clone(spell)
-            } else {
-                let action = self
-                    .rule()?
-                    .casting
-                    .action
-                    .context("missing spell action")?;
-                let spell = if let Some(spell) = self.projectiles.resident_spells.get(&action) {
-                    battle::resident_spells::prepare(
+    pub(crate) fn spell(
+        &mut self,
+        technique: u16,
+        release: &action::Release,
+    ) -> Result<Arc<resonance_battle::PreparedSpell>> {
+        if let Some(spell) = self.spells.get(&technique) {
+            return Ok(Arc::clone(spell));
+        }
+        let spell = match release {
+            action::Release::Resident { spell } => battle::resident_spells::prepare(
+                self.files,
+                self.recoil,
+                self.projectiles,
+                spell,
+                &self.techniques,
+                &mut self.prepared,
+                &mut self.sound,
+            )?,
+            action::Release::Support { spell } => battle::support_spells::prepare(
+                spell,
+                self.rule()?.element,
+                self.tints,
+                &self.techniques,
+                &self.common,
+                &mut self.prepared,
+            )?,
+            action::Release::Scene { scene } => {
+                let scene = self
+                    .arte_scenes
+                    .get(&technique)
+                    .with_context(|| format!("missing spell scene {scene} for arte {technique}"))?;
+                use resonance_content::battle_scene::SpellRecipe;
+                if let Some(SpellRecipe::Summon(recipe)) = &scene.choreography.spell_recipe {
+                    battle::summons::prepare(
                         self.files,
                         self.recoil,
-                        self.projectiles,
-                        spell,
-                        &self.techniques,
+                        recipe,
+                        scene,
+                        battle::summons::EffectBanks {
+                            common: &self.common,
+                            techniques: &self.techniques,
+                            voices: self.voices,
+                        },
                         &mut self.prepared,
                         &mut self.sound,
                     )?
-                } else if let Some(spell) = self.projectiles.support_spells.get(&action) {
-                    battle::support_spells::prepare(
-                        spell,
-                        self.rule()?.element,
-                        self.tints,
-                        &self.techniques,
-                        &self.common,
-                        &mut self.prepared,
-                    )?
                 } else {
-                    let scene = self.spell_scenes.get(&action).with_context(|| {
-                        format!("missing spell scene {action} for arte {technique}")
-                    })?;
-                    use resonance_content::battle_scene::SpellRecipe;
-                    if let Some(SpellRecipe::Summon(recipe)) = &scene.choreography.spell_recipe {
-                        battle::summons::prepare(
-                            self.files,
-                            self.recoil,
-                            recipe,
-                            scene,
-                            battle::summons::EffectBanks {
-                                common: &self.common,
-                                techniques: &self.techniques,
-                                voices: self.voices,
-                            },
-                            &mut self.prepared,
-                            &mut self.sound,
+                    let mut prepared = battle::stored_spells::prepare(
+                        self.files,
+                        self.recoil,
+                        scene,
+                        &self.common,
+                        &self.techniques,
+                        &mut self.prepared,
+                    )?;
+                    if let Some(SpellRecipe::FixedPattern(pattern)) =
+                        &scene.choreography.spell_recipe
+                        && let Some((sound, priority)) = &pattern.contact_sound
+                        && let Some(sound) = (self.sound)(
+                            self.voices
+                                .sound(sound, resonance_content::sound::Role::Effect)?,
                         )?
-                    } else {
-                        let mut prepared = battle::stored_spells::prepare(
-                            self.files,
-                            self.recoil,
-                            scene,
-                            &self.common,
-                            &self.techniques,
-                            &mut self.prepared,
-                        )?;
-                        if let Some(SpellRecipe::FixedPattern(pattern)) =
-                            &scene.choreography.spell_recipe
-                            && let Some((sound, priority)) = &pattern.contact_sound
-                            && let Some(sound) = (self.sound)(
-                                self.voices
-                                    .sound(sound, resonance_content::sound::Role::Effect)?,
-                            )?
-                        {
-                            prepared.contact_sound = Some((sound, *priority));
-                        }
-                        prepared
+                    {
+                        prepared.contact_sound = Some((sound, *priority));
                     }
-                };
-                let spell = Arc::new(spell);
-                self.spells
-                    .insert((technique, self.current_arte.clone()), Arc::clone(&spell));
-                spell
-            },
-        )
+                    prepared
+                }
+            }
+        };
+        let spell = Arc::new(spell);
+        self.spells.insert(technique, Arc::clone(&spell));
+        Ok(spell)
     }
 
-    fn casting_feedback(
+    pub(crate) fn casting_feedback(
         &mut self,
         source: battle::model::ModelSource,
         key: &resonance_content::arte::document::Key,
@@ -594,15 +524,14 @@ impl Resources<'_> {
         &mut self,
         source: &battle::model::ModelSource,
         technique: u16,
+        release: &action::Release,
     ) -> Result<Arc<resonance_battle::PreparedSpell>> {
         use battle::{model::ModelSource, stored_spells};
         use resonance_content::battle_scene::{EnemyPortrait, SpellRecipe};
-        let mut spell = self.spell(technique)?;
+        let mut spell = self.spell(technique, release)?;
         let recipe = self
-            .rule()?
-            .casting
-            .action
-            .and_then(|id| self.spell_scenes.get(&id))
+            .arte_scenes
+            .get(&technique)
             .and_then(|scene| scene.choreography.spell_recipe.as_ref());
         let Some(cutin) = recipe.and_then(SpellRecipe::cutin) else {
             return Ok(spell);
@@ -657,13 +586,13 @@ impl Resources<'_> {
         &mut self,
         source: battle::model::ModelSource,
         key: &resonance_content::arte::document::Key,
-        technique: u16,
+        release: &action::Release,
         cast_ticks: Option<u32>,
     ) -> Result<(
         Arc<resonance_battle::CastingDefinition>,
         battle::feedback::CastingFeedback,
     )> {
-        let spell = self.cast_spell(&source, technique)?;
+        let spell = self.cast_spell(&source, self.arte_handle(key)?, release)?;
         let rule = self.catalogue.definition(key)?;
         let profile = self.voices.profile(source.clone())?;
         let mut cast = resonance_battle::CastingDefinition {

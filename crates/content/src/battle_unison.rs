@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 mod execution;
 mod host;
-pub use execution::{Callback, Execution, Origin, PairVoice, Role, RolePlacement};
+pub use execution::{
+    Callback, Execution, Feedback, Origin, PairVoice, Role, RolePlacement, TemporaryWeapons,
+};
 pub use host::{Host, Prelude};
 
 pub const PATH: &str = "battle/unison.jsonc";
@@ -17,7 +19,7 @@ pub struct NativeCatalogue {
     /// Characters 1 through 9; an absent sound is an authored silent request.
     pub voices: [Option<crate::battle_voice::Sound>; 9],
     /// Indexed by party character ID minus one.
-    pub openers: Vec<Opener>,
+    pub openers: Vec<NativeOpener>,
     /// Selection priority follows the authored row order.
     pub combinations: Vec<NativeCombination>,
     /// Keyed by nonzero catalogue technique ID.
@@ -25,12 +27,17 @@ pub struct NativeCatalogue {
     pub placements: std::collections::BTreeMap<u16, NativePlacement>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeOpener {
+    pub track: Opener,
+    pub contact_ticks: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Opener {
     pub duration: u16,
     pub recovery: u16,
-    /// The team-attack owner can wait longer than the shared action track.
-    pub contact_ticks: u16,
     pub events: Vec<(u16, crate::battle_normal::Event)>,
 }
 
@@ -72,7 +79,7 @@ impl NativeCatalogue {
         self.host.validate()?;
         for opener in &self.openers {
             ensure!(
-                opener.duration > 0 && opener.contact_ticks > 0,
+                opener.track.duration > 0 && opener.contact_ticks > 0,
                 "empty Unison opener"
             );
         }

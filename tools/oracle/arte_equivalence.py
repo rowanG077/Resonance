@@ -203,8 +203,12 @@ def resolve_cases(assets, descriptors, packages=None):
     content = ContentSnapshot(assets)
     learning = content.native_learning()
     placements = content.unison_placements()
+
+    def action_selector(key):
+        # The original attack selector can be shared by multiple named artes.
+        return placements[content.original("bindings/artes.jsonc", key)]["native_id"]
+
     contact_fixtures = read(Path(__file__).with_name("fixtures") / "enemy_contacts.json")
-    items = None
     result = []
     for descriptor in descriptors:
         binding = descriptor["binding"]
@@ -226,19 +230,24 @@ def resolve_cases(assets, descriptors, packages=None):
             definition = enemy_definition["actions"]["rows"][row]
             execution = content.enemy_execution(enemy, row, None if packages is None else Path(packages) / f"{enemy:03}.bin")
             resolved = dict(id=f"enemy:{enemy}:{row}", enemy=enemy, action_row=row, definition=definition, native_execution=execution)
-            if isinstance(execution, dict) and "spell" in execution:
-                resolved["native"] = execution["spell"]
             execution = execution if isinstance(execution, dict) else {}
-            if "spell" in execution and any(
-                    item["capabilities"]["healing"] and arte in placements and placements[arte]["native_id"] == execution["spell"]
-                    for arte in placements for item in [content.technique(arte)]):
-                resolved["healing"] = True
-            attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
+            if "spell" in execution:
+                resolved["native"] = execution["spell"]
+                spell = definition["execution"]["spell"]
+                if content.techniques()["definitions"][spell]["capabilities"]["healing"]:
+                    resolved["healing"] = True
+            physical = execution.get("physical")
+            if physical:
+                resolved["native"] = action_selector(physical["callbacks"]["arte"])
+            attack = physical["attack"] if physical else execution.get("attack", {})
+            releases = {action_selector(event["release_spell"]["technique"])
+                        for _, event in attack.get("events", [])
+                        if isinstance(event, dict) and "release_spell" in event}
+            if releases:
+                resolved["released_spells"] = sorted(releases)
             for _, event in attack.get("events", []):
                 if isinstance(event, dict) and "use_item" in event:
-                    if items is None:
-                        items = {id: content.item(id) for id in map(int, content.observe("items")["bindings"])}
-                    item = items[event["use_item"]["item"]].get("field_use")
+                    item = content.item(event["use_item"]["item"]).get("field_use")
                     if item and item["kind"] == "recover":
                         if item.get("hp", 0):
                             resolved["healing"] = True
@@ -996,13 +1005,9 @@ def detached_contact_bindings(state, usual, enemy_packages=()):
 def stored_effect_banks(case, rows, setup, terminal_path, assets, usual, evidence_directory):
     """Register loaded scene bytes against the authored package and retained RAM."""
     owner = setup["initial_battle"]["actors"][setup["owner"]]["address"]
-    execution = case.get("native_execution")
-    attack = execution.get("attack", {}) if isinstance(execution, dict) else {}
-    release_ids = {event["release_spell"]["technique"]
-        for _, event in attack.get("events", [])
-        if isinstance(event, dict) and "release_spell" in event}
+    release_ids = case.get("released_spells", [])
     physical_release = len(release_ids) == 1
-    requested_native = next(iter(release_ids)) if physical_release else case.get("native")
+    requested_native = release_ids[0] if physical_release else case.get("native")
     content = ContentSnapshot(assets, evidence_directory)
     observed = {(slot, row[f"battle_stored_{slot}_resource_word"],
                  row[f"battle_stored_{slot}_flags_technique_word"] & 65535)

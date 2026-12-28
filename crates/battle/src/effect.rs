@@ -34,19 +34,15 @@ pub struct EffectBank {
     pub(crate) resource: ResourceId,
     pub(crate) models: BTreeMap<u8, crate::PreparedEffectModel>,
     members: BTreeMap<u16, Arc<crate::EffectDefinition>>,
-    weapon_model: Option<WeaponModel>,
+    weapon_models: BTreeMap<(ActorId, u8), WeaponModel>,
     /// Cues bound for this encounter. Absent ids are muted.
     sounds: BTreeMap<u16, crate::Sound>,
 }
 
 #[derive(Debug, Clone)]
 struct WeaponModel {
-    owner: ActorId,
     weapon_slot: crate::WeaponSlot,
-    model_slot: u8,
     variants: BTreeMap<ResourceId, crate::PreparedEffectModel>,
-    /// The variant last installed in `model_slot`. Installing it again would
-    /// store an identical copy: nothing else writes the slot.
     installed: Option<ResourceId>,
 }
 
@@ -143,7 +139,7 @@ impl EffectBank {
             resource,
             models,
             members: admitted,
-            weapon_model: None,
+            weapon_models: BTreeMap::new(),
             sounds: sounds
                 .into_iter()
                 .filter_map(|(id, sound)| Some((id, sound?)))
@@ -163,14 +159,22 @@ impl EffectBank {
         weapon_slot: crate::WeaponSlot,
         variants: BTreeMap<ResourceId, crate::PreparedEffectModel>,
     ) {
-        self.models.remove(&model_slot);
-        self.weapon_model = Some(WeaponModel {
-            owner,
-            weapon_slot,
-            model_slot,
-            variants,
-            installed: None,
-        });
+        self.weapon_models.insert(
+            (owner, model_slot),
+            WeaponModel {
+                weapon_slot,
+                variants,
+                installed: None,
+            },
+        );
+    }
+
+    /// The effect bank can be shared by actors with different equipment.
+    pub(crate) fn model(&self, owner: ActorId, slot: u8) -> Option<&crate::PreparedEffectModel> {
+        if let Some(binding) = self.weapon_models.get(&(owner, slot)) {
+            return binding.variants.get(&binding.installed?);
+        }
+        self.models.get(&slot)
     }
 
     pub fn sound(&self, id: u16) -> Option<crate::Sound> {
@@ -461,12 +465,20 @@ impl Effects {
     pub fn particle_model_slot(&self, id: ParticleId) -> Option<u8> {
         let particle = self.particles.get(&id)?;
         let resource = particle.model.as_ref()?.resource();
-        let mut slots = self
-            .banks
-            .get(&particle.frame.resource)?
+        let bank = self.banks.get(&particle.frame.resource)?;
+        let mut slots = bank
             .models
-            .iter()
-            .filter_map(|(&slot, model)| (model.resource() == resource).then_some(slot));
+            .keys()
+            .copied()
+            .chain(
+                bank.weapon_models
+                    .keys()
+                    .filter_map(|&(actor, slot)| (actor == particle.frame.owner).then_some(slot)),
+            )
+            .filter(|&slot| {
+                bank.model(particle.frame.owner, slot)
+                    .is_some_and(|model| model.resource() == resource)
+            });
         let slot = slots.next()?;
         slots.next().is_none().then_some(slot)
     }
@@ -1136,26 +1148,19 @@ impl Effects {
             }
         }
         for bank in self.banks.values_mut() {
-            let Some(binding) = &bank.weapon_model else {
-                continue;
+            let equipped = |owner, slot| {
+                frame
+                    .weapons
+                    .iter()
+                    .find(|weapon| weapon.owner == owner && weapon.slot == Some(slot))
+                    .map(|weapon| weapon.resource)
             };
-            let equipped = frame
-                .weapons
-                .iter()
-                .find(|weapon| {
-                    weapon.owner == binding.owner && weapon.slot == Some(binding.weapon_slot)
-                })
-                .map(|weapon| weapon.resource);
-            if binding.installed == equipped {
-                continue;
-            }
-            let bank = Arc::make_mut(bank);
-            let binding = bank.weapon_model.as_mut().unwrap();
-            binding.installed = equipped;
-            if let Some(model) = equipped.and_then(|id| binding.variants.get(&id)) {
-                bank.models.insert(binding.model_slot, model.clone());
-            } else {
-                bank.models.remove(&binding.model_slot);
+            if bank.weapon_models.iter().any(|(&(owner, _), binding)| {
+                binding.installed != equipped(owner, binding.weapon_slot)
+            }) {
+                for (&(owner, _), binding) in &mut Arc::make_mut(bank).weapon_models {
+                    binding.installed = equipped(owner, binding.weapon_slot);
+                }
             }
         }
         let mut cues = Vec::new();

@@ -9,8 +9,8 @@ use resonance_content::{
     arte::elemental,
     battle_action::{ActionHit, HitElement},
     battle_martial::{
-        Attack, BurstProjectile, ChainDelay, ContactBurst, FierceFang, Hammer, HammerOdds,
-        HammerPattern, Launch, PoseStart, PoseStep, ProjectileFeedback, ShotBurst, Shots, Steal,
+        Attack, BurstProjectile, ChainDelay, ContactBurst, Hammer, HammerOdds, HammerPattern,
+        Launch, PoseStart, PoseStep, ProjectileFeedback, Shockwave, ShotBurst, Shots, Steal,
         animation_rate_tick, gameplay_tick, pose_tick,
     },
     battle_normal::Event,
@@ -698,34 +698,75 @@ fn attack(
         landing: super::landing::read(source.image, id, tracks.member, variant)?,
         hammer: None,
         steal: None,
-        fierce_fang: if id == Some(FierceDemonFangLloyd) {
-            let hit = |operand, recoil| {
-                hit_rule(
-                    rules,
-                    hit_index(source.image.byte(operand)?)?,
-                    DamageKind::Slash,
-                    recoil,
-                )
-            };
-            Some(FierceFang {
-                earth_projectile: source.projectile_member(0x407023)?,
-                // The earth effect selects a byte offset directly in the
-                // technique bank's table of 16-bit program offsets.
-                earth_effect: u16::from(source.image.byte(0x406eb7)?) / 2,
-                hits: [
-                    hit(0x4070ab, source.image.byte(0x406f81)?)?,
-                    hit(0x40703b, source.callback_projectile(0x407023)?[0x13])?,
-                ],
-                // The callback indexes the packed recoil pair by pulse / 2.
-                finisher_recoil: source.image.byte(0x406f82)?,
-                lifetime: source.image.byte(0x4070c9)?.into(),
-                size: source.image.float(0x730444)?,
-            })
-        } else {
-            None
-        },
+        shockwaves: Vec::new(),
         contact_burst: contact_burst(id, rules, source)?,
     })
+}
+
+/// Split the two callback branches after converting their releases to elapsed
+/// ticks. Neither the pulses nor the rocks wait for previous melee contacts.
+pub(super) fn grave_blade(
+    base: &mut Attack,
+    variant: usize,
+    tracks: &Tracks<'_>,
+    source: &Recipes<'_>,
+) -> Result<Attack> {
+    let image = source.image;
+    let launches = std::mem::take(&mut base.launches);
+    let mut earth = base.clone();
+    let id = if variant == 0 {
+        elemental::GRAVE_BLADE
+    } else {
+        elemental::KNIGHT_GRAVE_BLADE
+    };
+    let alternate = source
+        .elemental
+        .iter()
+        .find(|v| v.id == id)
+        .context("missing Grave Blade variant")?;
+    elemental_events(alternate, tracks, source, &mut earth.events)?;
+    // The effect operand is a byte offset into the bank's table of u16s.
+    earth.effect = Some(u16::from(image.byte(0x406eb7)?) / 2);
+    let hit = |operand, recoil| {
+        hit_rule(
+            &tracks.rules,
+            hit_index(image.byte(operand)?)?,
+            DamageKind::Slash,
+            recoil,
+        )
+    };
+    let member = source.projectile_member(0x407023)?.try_into()?;
+    let rock = hit(0x40703b, source.callback_projectile(0x407023)?[0x13])?;
+    let mut pulse = hit(0x4070ab, image.byte(0x406f81)?)?;
+    let finisher = image.byte(0x406f82)?;
+    let lifetime = image.byte(0x4070c9)?.into();
+    let size = image.float(0x730444)?;
+    for launch in launches {
+        if launch.secondary {
+            earth.events.push((
+                launch.at,
+                Event::Projectile {
+                    member,
+                    hit: Some(rock),
+                    feedback: None,
+                },
+            ));
+        } else {
+            // The callback indexes the packed recoil pair by pulse / 2.
+            if base.shockwaves.len() == 2 {
+                pulse.recoil = finisher;
+            }
+            base.shockwaves.push(Shockwave {
+                at: launch.at,
+                offset: launch.offset,
+                hit: pulse,
+                lifetime,
+                size,
+            });
+        }
+    }
+    earth.events.sort_by_key(|(at, _)| *at);
+    Ok(earth)
 }
 
 /// All three callbacks release a blockable burst on contact. The two
@@ -965,8 +1006,6 @@ fn launches(
 }
 
 fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<Hammer> {
-    use resonance_content::battle_martial::Binding;
-
     let all_rules = tracks.rules.as_ref();
     let rules = if id == HammerRain {
         all_rules.get(28..).context("missing hammer ring hits")?
@@ -1007,14 +1046,10 @@ fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<
         PowHammer => {
             // The high nibble selects the track. Ice uses variant one,
             // and a successful luck check selects Toss directly.
-            let sibling = |variant| Binding {
-                member: tracks.member,
-                variant,
-            };
             HammerPattern::Single {
                 toss_luck_divisor: divisor(0x408417)?,
-                ice: sibling(1),
-                toss: sibling(image.byte(0x40842a)? >> 4),
+                ice: 1,
+                toss: image.byte(0x40842a)? >> 4,
             }
         }
         PowPowHammer => HammerPattern::Volley {
@@ -1109,7 +1144,10 @@ fn steal(
     let image = source.image;
     let jitter = image.float(0x72f418)?;
     ensure!(jitter >= 0., "invalid Item Thief bonus motion");
+    use symphonia_constants::BattleStream;
     Ok(Steal {
+        success_voice: Some(BattleStream::ColetteStealSuccess.into()),
+        failure_voice: Some(BattleStream::ColetteStealFailure.into()),
         // The steal variants share the acquisition logic. Only the matching
         // arte awards extra gald.
         gald: id.raw() == half(image.slice(0x408d79, 2)?, 0)?,

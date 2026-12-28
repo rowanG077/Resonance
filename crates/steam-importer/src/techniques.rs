@@ -1,5 +1,6 @@
 //! Native technique rows and learning lists directly into named rules.
 use crate::{
+    battle_martial, battle_projectiles, battle_scenes, battle_unison,
     pe::{Image, half, word},
     source::Source,
     text::Menu,
@@ -13,11 +14,15 @@ use resonance_content::{
         TechniqueTarget,
         document::{Entry, Key, Menu as ArteMenu},
     },
+    battle_scene::document as scene,
     menu_data::{Element, NamedText, TechniqueUse},
     resources::NativeBindings,
 };
 use resonance_importer::{authoring, output};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 use symphonia_constants::{FIRST_SPELL_ACTION, MartialActionId, PartyCharacterId, TechniqueId};
 
 const TECHNIQUES: u32 = 0x8d84b0;
@@ -199,16 +204,59 @@ fn spell_action(image: &Image, row: &[u8]) -> Result<Option<u16>> {
         .then_some(selector))
 }
 
-pub(crate) fn spell_actions(image: &Image) -> Result<BTreeMap<u16, action::Key>> {
+pub(crate) fn spell_actions(image: &Image) -> Result<BTreeMap<u16, Key>> {
     let mut actions = BTreeMap::new();
     for (id, row) in technique_rows(image)? {
         if let Some(selector) = spell_action(image, row)? {
-            actions
-                .entry(selector)
-                .or_insert(action::Key::new(source_key(id.into())?.as_str())?);
+            actions.entry(selector).or_insert(source_key(id.into())?);
         }
     }
     Ok(actions)
+}
+
+/// A focused resident-effects cook only replaces spells using the resident
+/// bank. A full table cook also links casts to their named stored scenes.
+pub(crate) fn casts(
+    source: &Source,
+    library: &Path,
+    scenes: Option<&NativeBindings<scene::Definition>>,
+) -> Result<BTreeSet<u32>> {
+    let image = source.executable.as_ref();
+    let spells = battle_projectiles::spells(source)?;
+    let mut casts = BTreeSet::new();
+    for (native, row) in technique_rows(image)? {
+        let Some(selector) = spell_action(image, row)? else {
+            continue;
+        };
+        let release = if let Some(spell) = spells.resident_spells.get(&selector) {
+            action::Release::Resident {
+                spell: spell.clone(),
+            }
+        } else if let Some(&spell) = spells.support_spells.get(&selector) {
+            action::Release::Support { spell }
+        } else if let Some(scenes) = scenes {
+            action::Release::Scene {
+                scene: scenes.target(selector.into())?.clone(),
+            }
+        } else {
+            continue;
+        };
+        let id = logical_id(native.into());
+        let key = action::Key::new(logical_key(id)?.as_str())?;
+        let execution = action::Execution::Cast {
+            release: Box::new(release),
+        };
+        output::resource(
+            library,
+            &key,
+            &action::Definition {
+                motions: BTreeMap::new(),
+                execution,
+            },
+        )?;
+        casts.insert(id);
+    }
+    Ok(casts)
 }
 
 fn capabilities(flags: u32, ai_target_scope: AiTargetScope) -> TechniqueCapabilities {
@@ -406,7 +454,6 @@ fn rules(
         },
         learn_on_level_up: flags & 0x80000000 != 0,
         casting: Casting {
-            action: spell_action(image, row)?,
             fixed_timing: flags & 0x60000020 != 0,
             // Finishers cannot use the shorter incantation.
             fallback_when_idle: flags & 0xa0 == 0x80,
@@ -493,7 +540,10 @@ fn progression(
     Ok((learning, angel_requirements))
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<Learning> {
+pub(crate) fn cook(
+    source: &Source,
+    library: &Path,
+) -> Result<(Learning, battle_martial::Catalogue)> {
     let menu = source.menu()?;
     let rows = menu
         .image
@@ -516,6 +566,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Learning> {
             .with_context(|| format!("technique {id}"))?;
         let entry = Entry {
             action: action::Key::new(key.as_str())?,
+            skill: None,
             rules,
             menu: options,
             text: serde_json::to_value(text)?,
@@ -557,6 +608,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Learning> {
             "duplicate elemental technique key {key}"
         );
     }
+    let scenes = battle_unison::scene_mappings(source, menu.image, &[])?;
+    let casts = casts(source, library, Some(&scenes))?;
+    let skills = battle_scenes::skills(menu.image)?;
+    let martial = battle_martial::read(source)?;
     for (id, key) in bindings.iter() {
         let owner = key
             .as_str()
@@ -567,17 +622,20 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Learning> {
             "native arte must occupy one owner directory"
         );
         let entry = techniques
-            .get(key)
+            .get_mut(key)
             .with_context(|| format!("missing native arte {key}"))?;
+        entry.skill = skills.by_arte.get(&id).cloned();
         output::resource(library, key, entry)?;
+        if casts.contains(&id) {
+            continue;
+        }
         let action = action::Definition {
             motions: BTreeMap::new(),
-            execution: action::Execution::NativeRecipe {
-                original_arte: u16::try_from(id)?,
-            },
+            execution: battle_martial::execution(&martial, id.try_into()?)
+                .with_context(|| format!("technique action {key}"))?,
         };
         output::resource(library, &entry.action, &action)?;
     }
     output::json(&library.join(arte::document::BINDINGS), &bindings)?;
-    Ok(learning)
+    Ok((learning, martial))
 }

@@ -93,10 +93,7 @@ pub fn cook_category(
                 battle_party_mappings::cook(&source, output)?;
                 battle_party_model::cook(&source, inputs, output)
             }
-            Category::MartialAttacks => {
-                battle_martial::cook(&source, output)?;
-                techniques::cook(&source, output).map(drop)
-            }
+            Category::MartialAttacks => techniques::cook(&source, output).map(drop),
             Category::EnemyModels => monsters::models_selected(&source, output, selected),
             Category::EnemyEffects => {
                 battle_effects::cook_enemies(&source, inputs, output, selected)
@@ -107,6 +104,7 @@ pub fn cook_category(
             }
             Category::ResidentEffects => {
                 battle_projectiles::cook(&source, output)?;
+                techniques::casts(&source, output, None)?;
                 battle_effects::cook_resident(&source, output)
             }
         }?;

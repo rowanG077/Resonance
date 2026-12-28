@@ -5,8 +5,8 @@ use resonance_content::{
     battle_normal::Event,
     battle_scene::document as scene,
     battle_unison::{
-        Callback, Execution, Host, NativeCatalogue, NativeCombination, NativePlacement, Opener,
-        Origin, PairVoice, Prelude, Role, RolePlacement,
+        Callback, Execution, Feedback, Host, NativeCatalogue, NativeCombination, NativeOpener,
+        NativePlacement, Origin, PairVoice, Prelude, Role, RolePlacement,
     },
     resources::NativeBindings,
 };
@@ -19,6 +19,7 @@ use symphonia_constants::BattleSequenceId;
 mod extra_lower;
 mod extra_upper;
 mod innocent;
+mod stock;
 
 pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
     use resonance_content::battle_unison::{Catalogue, PATH};
@@ -48,7 +49,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             306 => Some(innocent::read(menu.image)?),
             319..=322 => Some(extra_lower::read(menu.image, row)?),
             323..=326 => Some(extra_upper::read(menu.image, row.native_id)?),
-            _ => None,
+            _ => stock::read(row)?,
         };
     }
     let mut placements = BTreeMap::new();
@@ -92,7 +93,7 @@ fn combinations(menu: &Menu<'_>) -> Result<Vec<NativeCombination>> {
     battle_unison::decode_combinations(table, |index| menu.caption(captions, index))
 }
 
-fn scene_mappings(
+pub(crate) fn scene_mappings(
     source: &Source,
     image: &pe::Image,
     combinations: &[NativeCombination],
@@ -149,7 +150,7 @@ fn scene_mappings(
     NativeBindings::new(names)
 }
 
-fn openers(image: &pe::Image) -> Result<Vec<Opener>> {
+fn openers(image: &pe::Image) -> Result<Vec<NativeOpener>> {
     let mut extra = [0; 9];
     extra[..4].copy_from_slice(image.slice(0x471266, 4)?);
     let base = u16::from(image.slice(0x4712d5, 1)?[0]);
@@ -162,7 +163,7 @@ fn openers(image: &pe::Image) -> Result<Vec<Opener>> {
         contact_ticks: extra.map(|extra| base + u16::from(extra)),
     })?;
     for opener in &mut openers {
-        for (_, event) in &mut opener.events {
+        for (_, event) in &mut opener.track.events {
             if let Event::Contact(contact) = event {
                 contact.hit.sound = contact.hit.sound.map(audio_effects::id).transpose()?;
             }
@@ -221,19 +222,27 @@ fn double(image: &pe::Image, at: u32) -> Result<f32> {
     image.double_as_float(at)
 }
 
+fn owner(name: &str) -> resonance_content::characters::Key {
+    resonance_content::characters::Key::new(format!("characters/{name}"))
+        .expect("static Unison owner name")
+}
+
 fn role(phases: &[(&str, u8)], angle: f32, distance: f32) -> Role {
     let (sin, cos) = angle.sin_cos();
     Role {
         phases: phases
             .iter()
-            .map(|&(name, variant)| (name.to_owned(), variant))
+            .map(|&(name, variant)| (owner(name), variant))
             .collect(),
         placement: Some(RolePlacement {
             direction: [cos, 0., sin],
             distance,
         }),
         visible: true,
-        temporary_weapons: false,
+        temporary_weapons: None,
+        form_phase: None,
+        opening_voice: None,
+        forward_feedback: None,
         events: Vec::new(),
     }
 }
@@ -272,12 +281,13 @@ fn execution(
     // Each native participant owns its own feedback clock.
     for role in &mut roles {
         role.events
-            .push((at, Callback::Feedback { duration, limit }));
+            .push((at, Callback::Feedback(Feedback { duration, limit })));
         role.events.sort_by_key(|(at, _)| *at);
     }
     Execution {
         roles,
         color: Some(color),
+        fallback_color: None,
         voices,
     }
 }

@@ -1783,13 +1783,13 @@ impl Volley {
                 });
             }
         }
-        // Water blades finish contacts before their independent scene retires them.
+        // Turning projectiles finish contacts before their independent scene retires them.
         let retired: Vec<_> = battle
             .projectiles
             .iter()
             .filter_map(|(&flight, projectile)| {
                 (projectile.action == id
-                    && projectile.definition.motion.aqua_edge
+                    && projectile.definition.motion.turn.is_some()
                     && projectile.retiring)
                     .then_some(flight)
             })

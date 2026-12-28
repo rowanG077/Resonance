@@ -1960,3 +1960,33 @@ fn shared_timelines_keep_bank_audio_isolated_and_muted_cues_do_not_hold_emitters
     assert!(effects.emitters.is_empty());
     Ok(())
 }
+
+#[test]
+fn shared_effect_slots_use_the_emitting_actors_weapon() -> Result<()> {
+    let mut bank = bank([])?;
+    let first = ActorId(0);
+    let second = ActorId(1);
+    for (actor, slot, resource) in [(first, 0, 7), (second, 0, 8), (first, 2, 9)] {
+        let model = crate::PreparedEffectModel::new(Arc::new(crate::EffectModelDefinition {
+            resource: ResourceId(resource),
+            skeleton: crate::tests::model_definition(77, [(0, 1.)]).skeleton,
+            motions: Default::default(),
+            secondary_motion: vec![],
+        }))?;
+        bank.bind_weapon_models(
+            slot,
+            actor,
+            crate::WeaponSlot(0),
+            [(ResourceId(10), model)].into(),
+        );
+        bank.weapon_models
+            .get_mut(&(actor, slot))
+            .unwrap()
+            .installed = Some(ResourceId(10));
+    }
+    assert_eq!(bank.model(first, 0).unwrap().resource(), ResourceId(7));
+    assert_eq!(bank.model(second, 0).unwrap().resource(), ResourceId(8));
+    assert_eq!(bank.model(first, 2).unwrap().resource(), ResourceId(9));
+    assert!(bank.model(second, 2).is_none());
+    Ok(())
+}

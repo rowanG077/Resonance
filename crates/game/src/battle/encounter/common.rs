@@ -421,18 +421,13 @@ impl Common {
         let learned = assets::learned_actions(
             snapshot.library(),
             &rules.techniques,
-            &rules.party,
             owners.iter().map(|(key, _)| key),
         )?;
-        let mut native_scenes: BTreeSet<_> =
-            assets::choreography_keys(snapshot, learned.spells, learned.skills, &BTreeMap::new())?
-                .into_iter()
-                .flat_map(BTreeMap::into_values)
-                .collect();
+        let mut native_scenes: BTreeSet<_> = learned.scenes.into_values().collect();
         let mut scene_keys = native_scenes.clone();
         for row in &rules.unison.combinations {
             scene_keys.insert(row.scene.clone());
-            if row.native.is_some() {
+            if row.execution.is_some() {
                 native_scenes.insert(row.scene.clone());
             }
         }
@@ -668,7 +663,7 @@ fn capture_actions(
     }
     let mut actions = BTreeSet::new();
     let mut sounds = Selection::default();
-    for key in assets::native_action_closure(snapshot.library(), keys)? {
+    for key in keys {
         if let Some(captured) =
             diagnostics.preload(&format!("common action {key}"), cancelled, || {
                 resonance_content::action::capture_additional(snapshot, &key, cancelled, |effect| {
@@ -736,7 +731,6 @@ pub(super) fn inherit_textures(bank: &mut Arc<SourceBank>, common: Option<&Sourc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::battle_scene::document::Kind;
 
     fn library() -> Result<(tempfile::TempDir, resonance_content::library::Library)> {
         let root = tempfile::tempdir()?;
@@ -971,23 +965,20 @@ mod tests {
                 serde_json::to_value(&fresh.stage)?,
                 serde_json::to_value(&cached.stage)?
             );
-            for (kind, fresh, cached) in [
-                (Kind::Technique, &fresh.spell_scenes, &cached.spell_scenes),
-                (Kind::Skill, &fresh.skill_scenes, &cached.skill_scenes),
-            ] {
-                for (&id, bank) in cached {
-                    let key = common.files.document::<resonance_content::resources::NativeBindings<scenes::Definition>>(kind.mapping())?.target(u32::from(id))?;
-                    if let Some(warmed) = common.scenes.get(key)
-                        && let Some(shared) = &warmed.bank
-                    {
-                        assert!(Arc::ptr_eq(&bank.choreography, &warmed.choreography));
-                        assert!(Arc::ptr_eq(&bank.bank, shared));
-                    }
-                    assert_eq!(
-                        serde_json::to_value(fresh[&id].bank.as_ref())?,
-                        serde_json::to_value(bank.bank.as_ref())?
-                    );
+            for (&id, bank) in &cached.arte_scenes {
+                let (key, _) = cached.catalogue.entries().entry(usize::from(id))?;
+                let mut selected = assets::SelectedArtes::default();
+                selected.select(&library, &cached.catalogue, key)?;
+                if let Some(warmed) = common.scenes.get(&selected.scenes[&id])
+                    && let Some(shared) = &warmed.bank
+                {
+                    assert!(Arc::ptr_eq(&bank.choreography, &warmed.choreography));
+                    assert!(Arc::ptr_eq(&bank.bank, shared));
                 }
+                assert_eq!(
+                    serde_json::to_value(fresh.arte_scenes[&id].bank.as_ref())?,
+                    serde_json::to_value(bank.bank.as_ref())?
+                );
             }
             for (path, bytes) in fresh.files.iter() {
                 assert_eq!(

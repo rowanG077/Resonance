@@ -13,7 +13,15 @@ fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
     let root = std::path::PathBuf::from(
         std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
     );
-    let library = Library::open(&root, &[])?;
+    // A replacement party animation must not take away the enemy's cut-in.
+    let layer = tempfile::tempdir()?;
+    let directory = layer.path().join("battle/artes/fanged-finality");
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(
+        directory.join("action.jsonc"),
+        br#"{"execution":{"kind":"martial","duration":12,"recovery":1,"events":[]}}"#,
+    )?;
+    let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
     let diagnostics = Diagnostics::new(true);
     let files =
         resonance_content::preparation::capture(&library, &[], || false, diagnostics.clone())?;
@@ -43,8 +51,9 @@ fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
         diagnostics.clone(),
         &|| false,
     )?;
+    let final_fury = native_handle::<resonance_content::arte::document::Entry>(&session, 200)?;
     anyhow::ensure!(
-        inputs.cutins().contains_key(&200),
+        inputs.cutins().contains_key(&final_fury),
         "enemy Final Fury did not prepare its portrait"
     );
     let prepared = inputs.prepare(
@@ -75,10 +84,7 @@ fn native_final_fury_enemy_prepares_its_explicit_skill_artwork() -> Result<()> {
         .context("missing Convict choices")?;
     let action = choices[6].action;
     anyhow::ensure!(
-        prepared.feedback.action_catalogues[&action]
-            == resonance_battle::TechniqueId(native_handle::<
-                resonance_content::arte::document::Entry,
-            >(&session, 200)?),
+        prepared.feedback.action_catalogues[&action] == resonance_battle::TechniqueId(final_fury),
         "Final Fury lost its action catalogue"
     );
     anyhow::ensure!(

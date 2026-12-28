@@ -384,11 +384,14 @@ impl TryFrom<u8> for TargetPolicy {
 
 /// Decoded action data, independent of an enemy's catalogue identity.
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum EnemyExecution<A = EnemyAttack> {
     Attack(A),
-    Physical { technique: u16, attack: A },
-    Spell(u16),
+    Physical {
+        attack: A,
+        #[serde(rename = "callbacks")]
+        physical: Box<crate::battle_enemy::Physical>,
+    },
     LeaveArena,
 }
 
@@ -402,7 +405,7 @@ pub enum SpellSlot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(bound(deserialize = "E: Deserialize<'de>"))]
+#[serde(bound(deserialize = "E: Deserialize<'de>"), deny_unknown_fields)]
 pub struct EnemyAttack<E = EnemyEvent> {
     /// Elapsed gameplay ticks, including animation blend holds.
     pub duration: u16,
@@ -490,12 +493,12 @@ pub struct MeleeContact<H = ActionHit> {
 pub enum EnemyEvent {
     /// A callback command uses the ordinary authored action contract and this skill's artwork.
     AuthoredCallback {
-        skill: u16,
+        skill: crate::arte::document::Key,
         event: Box<crate::battle_normal::Event>,
     },
     /// A stored skill presentation command on this enemy's own action clock.
     SkillPresentation {
-        skill: u16,
+        skill: crate::arte::document::Key,
         event: crate::battle_martial::Presentation,
     },
     Effect(u16),
@@ -560,11 +563,11 @@ pub enum EnemyEvent {
     },
     /// Release a prepared spell from the attack timeline without chanting.
     ReleaseSpell {
-        technique: u16,
+        technique: crate::arte::document::Key,
         slot: SpellSlot,
     },
     UseItem {
-        item: u16,
+        item: crate::items::Key,
         party: bool,
     },
     Forward(f32),
@@ -628,16 +631,50 @@ pub enum EnemyEvent {
 }
 
 impl EnemyExecution {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let attack = match self {
+            Self::LeaveArena => return Ok(()),
+            Self::Attack(attack) => attack,
+            Self::Physical { attack, physical } => {
+                ensure!(
+                    physical.landing.is_none_or(|landing| matches!(
+                        landing.kind,
+                        crate::battle_martial::LandingKind::Chain { .. }
+                    )),
+                    "enemy landing must open a chain window"
+                );
+                ensure!(
+                    (physical.contact_burst.is_none() && physical.seal.is_none())
+                        || !physical.launches.is_empty(),
+                    "missing enemy physical arte release"
+                );
+                attack
+            }
+        };
+        // The source can leave later cues on the track when an attack ends early.
+        ensure!(
+            attack.duration > 0
+                && attack.chain_at.is_none_or(|at| at <= attack.duration)
+                && attack.events.windows(2).all(|p| p[0].0 <= p[1].0),
+            "invalid enemy attack timeline"
+        );
+        Ok(())
+    }
+
     pub fn events(&self) -> &[(u16, EnemyEvent)] {
         match self {
             Self::Attack(attack) | Self::Physical { attack, .. } => &attack.events,
-            Self::Spell(_) | Self::LeaveArena => &[],
+            Self::LeaveArena => &[],
         }
     }
     /// Native dependencies remain explicit until the selected audio catalogue binds them.
     pub fn sounds(&self) -> std::collections::BTreeSet<crate::battle_voice::Sound> {
         use crate::battle_voice::Sound;
         let mut sounds = std::collections::BTreeSet::new();
+        if let Self::Physical { physical, .. } = self {
+            sounds.extend(physical.sounds());
+        }
         if let Self::Attack(attack) | Self::Physical { attack, .. } = self {
             sounds.extend(
                 attack

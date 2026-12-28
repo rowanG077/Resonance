@@ -158,7 +158,7 @@ impl Resources<'_> {
     pub(in crate::battle) fn martial_event(
         &mut self,
         event: &Event,
-        bank: &crate::battle::EffectResource,
+        bank: Option<&crate::battle::EffectResource>,
         voice_owner: impl FnOnce(&Self) -> Result<crate::battle::model::ModelSource>,
     ) -> Result<Option<AttackEvent>> {
         Ok(Some(match event {
@@ -184,13 +184,16 @@ impl Resources<'_> {
                     .choice(voice_owner(self)?, *choice, &mut self.sound)?,
                 priority: resonance_battle::VoicePriority::Action,
             },
-            Event::Effect(member) => self.martial_effect(bank, *member)?,
+            Event::Effect(member) => self.martial_effect(
+                bank.context("action effect requires an effects bank")?,
+                *member,
+            )?,
             other => crate::battle::normal::movement_event(other)?,
         }))
     }
 }
 
-impl Technique {
+impl Technique<'_> {
     pub(super) fn prepare_authored_attack(
         self,
         resources: &mut Resources<'_>,
@@ -205,7 +208,7 @@ impl Technique {
                 .map(|motion| motion.duration_frames)
         })?;
         let local = resources
-            .skill_scenes
+            .arte_scenes
             .get(&self.catalogue)
             .map(|scene| scene.bank.clone());
         let effect_bank = if attack.skill_effects {
@@ -304,7 +307,7 @@ impl Technique {
                 }
                 other => {
                     let Some(event) =
-                        resources.martial_event(other, &effect_bank, Resources::source)?
+                        resources.martial_event(other, Some(&effect_bank), Resources::source)?
                     else {
                         continue;
                     };
@@ -374,7 +377,13 @@ impl Technique {
             events.push((at, resources.contact_burst(burst)?));
         }
         if let Some(seal) = attack.seal {
-            resources.seal_events(&attack, seal, |at| at, &mut events)?;
+            resources.seal_events(
+                &attack.launches,
+                &attack.callback_hits,
+                seal,
+                |at| at,
+                &mut events,
+            )?;
         }
         for (at, event) in attack.presentation.into_iter().flatten() {
             ensure!(
@@ -386,6 +395,7 @@ impl Technique {
                 resources.skill_presentation(self.catalogue, Some(model), event)?,
             ));
         }
+        resources.shockwaves(&attack.shockwaves, &mut events)?;
         super::default_notice(&mut events);
         events.sort_by_key(|(at, _)| *at);
         Ok(PreparedAttack {
@@ -487,7 +497,7 @@ mod tests {
             finish_pose: None,
             hammer: None,
             steal: None,
-            fierce_fang: None,
+            shockwaves: Vec::new(),
             contact_burst: None,
             shots: None,
             chain_delay: None,

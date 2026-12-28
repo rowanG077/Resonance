@@ -4,9 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const OPENERS: &str = "bindings/unison-openers.jsonc";
 pub const MATCHING: &str = "bindings/unison-artes.jsonc";
-pub type NativeOpeners = BTreeMap<crate::overworld::PartyCharacter, crate::battle_unison::Opener>;
 pub type NativeMatching = NativeBindings<arte::document::Entry>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -22,6 +20,7 @@ pub struct Unison {
 #[serde(deny_unknown_fields)]
 pub struct Member {
     pub opener: action::Key,
+    /// The team-attack owner can wait longer than the shared action track.
     pub contact_ticks: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<sound::Key>,
@@ -55,7 +54,7 @@ pub struct Combination {
     pub camera_pitch: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeFamily>,
-    /// Native participant callbacks when the imported choreography supplies them.
+    /// Participant tracks and callbacks. Omit to use the scene's named actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<crate::battle_unison::Execution>,
 }
@@ -121,8 +120,8 @@ impl Unison {
             }
             if let Some(execution) = &row.execution {
                 ensure!(
-                    row.native.is_some() && row.participants == 2,
-                    "native Unison callbacks require two participants and a native family"
+                    row.participants == 2,
+                    "Unison participant tracks require two participants"
                 );
                 execution.validate()?;
             }
@@ -141,9 +140,11 @@ impl Unison {
             ensure!(
                 matches!(
                     action.execution,
-                    action::Execution::Martial(_) | action::Execution::NativeUnisonOpener { .. }
+                    action::Execution::Martial(_)
+                        | action::Execution::Normal { .. }
+                        | action::Execution::Opener { .. }
                 ),
-                "Unison opener for {owner} requires a martial action"
+                "Unison member {owner} requires an opener, normal or martial action"
             );
         }
         for row in &self.combinations {
@@ -160,6 +161,23 @@ impl Unison {
                     "native Unison scene provenance differs for {}",
                     row.name
                 );
+            }
+            if let Some(execution) = &row.execution {
+                for role in &execution.roles {
+                    ensure!(
+                        role.phases
+                            .values()
+                            .chain(&role.form_phase)
+                            .all(|phase| scene.actions.contains_key(phase)),
+                        "Unison recipe {} references an absent scene phase",
+                        row.name
+                    );
+                    ensure!(
+                        role.temporary_weapons.is_none() || scene.weapon.is_some(),
+                        "Unison recipe {} requires a scene weapon",
+                        row.name
+                    );
+                }
             } else {
                 let performance = scene.unison.as_ref().with_context(|| {
                     format!("Unison scene {} has no ordinary choreography", row.scene)

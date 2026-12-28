@@ -11,8 +11,6 @@ use std::{collections::BTreeMap, sync::Arc};
 
 pub const PARTY: &str = "battle/party/rules.jsonc";
 pub const ENEMY_AI: &str = "battle/enemy-ai.jsonc";
-pub const NORMAL_ATTACKS: &str = "bindings/normal-attacks.jsonc";
-pub const MARTIAL_ATTACKS: &str = "bindings/martial-attacks.jsonc";
 
 type Reader<'a> = dyn FnMut(&str) -> Result<Arc<[u8]>> + 'a;
 
@@ -27,9 +25,6 @@ pub use party::{
     AffinityVoice, Character, Finisher, FinisherCondition, FinisherTrigger, Normal, Party,
     ProfileKey, SpecialGuard, Strategy,
 };
-
-pub type NativeNormals =
-    BTreeMap<crate::overworld::PartyCharacter, crate::battle_normal::document::NativeAttacks>;
 
 fn read_party(
     namespace: &crate::library::Library,
@@ -47,26 +42,7 @@ fn read_party(
             );
         }
     }
-    Ok(profile::Table {
-        members,
-        common,
-        native_normals: native_bank(namespace, read, NORMAL_ATTACKS)?,
-        martial_attacks: native_bank(namespace, read, MARTIAL_ATTACKS)?,
-        native_openers: native_bank(namespace, read, UNISON_OPENERS)?,
-    })
-}
-
-fn native_bank<T: Default + Send + Sync + 'static>(
-    namespace: &crate::library::Library,
-    read: &mut Reader<'_>,
-    path: &str,
-) -> Result<Arc<T>> {
-    if namespace.contains_key(path) {
-        read(path)?;
-        namespace.document_arc(path)
-    } else {
-        Ok(Arc::default())
-    }
+    Ok(profile::Table { members, common })
 }
 
 #[path = "battle_rules/defense.rs"]
@@ -82,8 +58,7 @@ fn read_defense(
 
 pub mod unison;
 pub use unison::{
-    MATCHING as UNISON_MATCHING, Member as UnisonMember, NativeFamily, NativeMatching,
-    NativeOpeners, OPENERS as UNISON_OPENERS, Unison,
+    MATCHING as UNISON_MATCHING, Member as UnisonMember, NativeFamily, NativeMatching, Unison,
 };
 
 fn read_unison(

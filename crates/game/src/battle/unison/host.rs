@@ -17,7 +17,7 @@ pub(crate) struct HostMember<'a> {
     pub null_motions: &'a BTreeSet<u16>,
     pub techniques: &'a BTreeMap<u16, ActionKey>,
     pub temporary_weapons: &'a BTreeMap<
-        (resonance_content::battle_scene::document::Key, u16),
+        (resonance_content::battle_scene::document::Key, bool),
         Vec<Arc<WeaponDefinition>>,
     >,
     pub short_weapon: bool,
@@ -62,81 +62,28 @@ pub(crate) fn prepare_host(
             .actions
             .get(&settings.opener)
             .context("uncaptured Unison opener")?;
-        let opener = match selected.definition.execution {
-            Execution::NativeUnisonOpener { original_character } => {
-                anyhow::ensure!(
-                    resources.voices.original_role(&source)? == Some(original_character),
-                    "native Unison opener differs from character provenance"
-                );
-                let opener = resources
-                    .voices
-                    .party_table()
-                    .native_opener(original_character)?;
-                let mut track = resonance_content::battle_martial::Attack {
-                    duration: opener.duration,
-                    recovery: opener.recovery,
-                    events: opener.events.clone(),
-                    chain_at: None,
-                    effect: None,
-                    skill_effects: false,
-                    presentation: None,
-                    finish_pose: None,
-                    pose_sequence: None,
-                    launches: Vec::new(),
-                    callback_hits: Default::default(),
-                    hammer: None,
-                    steal: None,
-                    fierce_fang: None,
-                    contact_burst: None,
-                    shots: None,
-                    chain_delay: None,
-                    manual_trails: false,
-                    landing: None,
-                    seal: None,
-                };
-                action::remove_empty_opening_blend(&mut track, actor.null_motions)?;
-                for (_, event) in &mut track.events {
-                    if let resonance_content::battle_normal::Event::Contact(contact) = event
-                        && let resonance_content::battle_action::ContactAttachments::Groups(groups) =
-                            &mut contact.attachments
-                    {
-                        groups
-                            .retain(|group| !actor.model.contact_group_anchors(*group).is_empty());
-                        anyhow::ensure!(
-                            !groups.is_empty(),
-                            "Unison opener for {} has no contact anchors",
-                            actor.character
-                        );
-                    }
-                }
-                action::prepare(
-                    &track,
-                    &Participant {
-                        track: None,
-                        actor: actor.actor,
-                        character: original_character,
-                        owner: actor.character,
-                        model: actor.model,
-                        null_motions: actor.null_motions,
-                        temporary_weapons: Vec::new(),
-                    },
-                    &common,
-                    resources,
-                )?
+        let execution = match &selected.execution {
+            Execution::Opener { track } => {
+                ActionExecution::Attack(action::prepare_opener(track, actor, &common, resources)?)
+            }
+            Execution::Normal { track } => {
+                resources
+                    .prepare_normal(
+                        track,
+                        resonance_battle::NormalAttack::Neutral,
+                        Some(actor.model),
+                    )?
+                    .execution
             }
             Execution::Martial(_) => {
-                let prepared = resources.authored(
-                    &settings.opener,
-                    &selected.definition,
-                    Some(actor.model),
-                    0,
-                )?;
-                let ActionExecution::Attack(attack) = prepared.execution else {
-                    anyhow::bail!("Unison opener must prepare an attack");
-                };
-                attack
+                resources
+                    .authored(&settings.opener, selected, Some(actor.model), 0)?
+                    .execution
             }
-            _ => anyhow::bail!("Unison opener requires a martial action"),
+            _ => anyhow::bail!("Unison requires an opener, normal or martial action"),
+        };
+        let ActionExecution::Attack(opener) = execution else {
+            anyhow::bail!("Unison opener must prepare an attack");
         };
         let mut artes = Vec::new();
         for (&handle, &action) in actor.techniques {
@@ -214,58 +161,44 @@ pub(crate) fn prepare_host(
                 .get(&combination.scene)
                 .cloned()
                 .context("uncaptured Unison scene")?;
-            if let Some(native) = combination.native {
+            if let Some(execution) = &combination.execution {
                 let mut participants = Vec::new();
                 for actor in party {
-                    if let Some(character) = resources.voices.original_role(
-                        &crate::battle::model::ModelSource::Party(actor.character.clone()),
-                    )? {
-                        let track = match actor.form {
-                            Some(form) => match form.get(&combination.scene) {
-                                Some(track) => Some(track),
-                                None => continue,
-                            },
-                            None => None,
-                        };
-                        participants.push(Participant {
-                            track,
-                            actor: actor.actor,
-                            character,
-                            owner: actor.character,
-                            model: actor.model,
-                            null_motions: actor.null_motions,
-                            temporary_weapons: actor
-                                .temporary_weapons
-                                .get(&(combination.scene.clone(), native.scene))
-                                .cloned()
-                                .unwrap_or_default(),
-                        });
-                    }
+                    let track = match actor.form {
+                        Some(form) => match form.get(&combination.scene) {
+                            Some(track) => Some(track),
+                            None => continue,
+                        },
+                        None => None,
+                    };
+                    participants.push(Participant {
+                        track,
+                        actor: actor.actor,
+                        owner: actor.character,
+                        model: actor.model,
+                        null_motions: actor.null_motions,
+                        temporary_weapons: execution.roles.each_ref().map(|role| {
+                            role.temporary_weapons
+                                .as_ref()
+                                .and_then(|weapon| {
+                                    let duplicate = track.is_none() && weapon.duplicate;
+                                    actor
+                                        .temporary_weapons
+                                        .get(&(combination.scene.clone(), duplicate))
+                                })
+                                .map(Vec::as_slice)
+                                .unwrap_or_default()
+                        }),
+                    });
                 }
-                if let Some(execution) = &combination.execution {
-                    authored::prepare(
-                        execution,
-                        &scene.choreography,
-                        scene.bank.as_ref(),
-                        &participants,
-                        resources,
-                        actions,
-                    )?
-                } else if family::has_pair(native.scene, &participants) {
-                    family::prepare(
-                        native,
-                        &scene.choreography,
-                        scene
-                            .bank
-                            .as_ref()
-                            .context("native Unison scene has no effects bank")?,
-                        &participants,
-                        resources,
-                        actions,
-                    )?
-                } else {
-                    None
-                }
+                authored::prepare(
+                    execution,
+                    &scene.choreography,
+                    scene.bank.as_ref(),
+                    &participants,
+                    resources,
+                    actions,
+                )?
             } else {
                 ordinary(
                     combination,
@@ -392,7 +325,7 @@ fn ordinary(
                     actor: actor.actor,
                     action: actions.insert(resources.authored(
                         &role.action,
-                        &selected.definition,
+                        selected,
                         Some(actor.model),
                         0,
                     )?),

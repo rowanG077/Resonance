@@ -140,11 +140,13 @@ If you stretch a GLB, check the [pose and hit timing](prism-cross.md).
 
 ## Change a normal attack
 
-Follow `normal_attacks.neutral` in `battle/profiles/lloyd/profile.jsonc`
-to `battle/artes/normals/lloyd/neutral/action.jsonc`. Its `native_normal`
-execution selects a character and role from `bindings/normal-attacks.jsonc`.
-To give Lloyd an original neutral attack, point that role at your own
-martial action. Check three settings on the profile.
+Follow `normal_attacks.neutral.action` in `battle/profiles/lloyd/profile.jsonc`
+to `battle/artes/normals/lloyd/neutral/action.jsonc`. For a `normal` action,
+edit `execution.track` to change the poses, hits, combo timing and recovery.
+To share the attack, point another role at the same action and check that
+the model has the motion slots and contact anchors it uses. You can also
+assign a `martial` action with its own motions. Check three settings on the
+profile.
 
 - `reach` is **[maximum, minimum]** in world units.
 - `continuation` controls the next normal. Grounded up, down and side
@@ -154,8 +156,35 @@ martial action. Check three settings on the profile.
 - Put any `chain_retry_at` between the action's `chain_at` and its end.
   Omitting `chain_at` leaves no opening for a follow-up.
 
-For imported artes with `native_recipe`, inspect
-`bindings/martial-attacks.jsonc`. Several variants can use one track.
+## Copy a technique from the game
+
+Use `battle/artes/demon-fang-lloyd` as a starting point for a new sword
+attack. Copy its `arte.jsonc` and `action.jsonc` into a new directory in
+your mod, for example `battle/artes/echo-fang`. In the copied arte set
+`action` to `battle/artes/echo-fang`. Add the new arte key to the
+character's learning table as shown above. The original and the copy
+can now have different timings. Try increasing `execution.track.recovery`
+by 17 ticks on the copy.
+
+A `technique` uses motion slots on the acting model. The default `track`
+works for any compatible skeleton. An entry in `variants` replaces that
+track for a named character. Check those overrides when editing a shared
+move. A `martial` action supplies its own named motion files.
+
+- `alternates` contains extra tracks local to this action. For example,
+  Pow Hammer selects its ice or toss track by slot.
+- `skill` in `arte.jsonc` points to a scene with effects, weapons or
+  cut-in art. Enemies can use this artwork with their own timelines.
+  Replacing the party action leaves their artwork intact. To give a new
+  arte its own artwork, copy the scene and change the new arte's `skill` key.
+- `weapon_model` assigns the equipped weapon to a model slot in the
+  effect bank. Crimson Devastation uses slot 14 in its skill scene.
+- `unavailable` marks a menu entry without a playable track. Give it an
+  execution and check `rules.capabilities.target`. If the target is
+  `unavailable`, choose a valid target such as `enemy` for a sword attack.
+  These entries require level 256. Set achievable learning requirements
+  and add the arte to the character's learning list if it's missing.
+
 Launch ticks already include pose blends. A `contact_burst` needs a hit.
 If chaining seems late, check `chain_delay`. Sword Rain Alpha opens at
 tick 57 with a 27-tick penalty below proficiency 4 (200 uses).
@@ -167,6 +196,13 @@ at tick 20. Only the first pauses combat. Enemies use `skill_presentation`
 for these commands.
 
 ## Put Ghost Wolf in Unison
+
+To change the opening strike, follow the character's `opener` key under
+`members` in `battle/unison.jsonc`. An `opener` action stores its movement,
+poses and hit events in `execution.track`. The member's `contact_ticks`
+sets how long Unison waits for contact and can exceed the track duration.
+You can also assign a `normal` or `martial` action. A battle form uses
+its neutral attack for this strike.
 
 Read `mods/ghost-wolf/battle/unison.patch.sym`. It inserts the arte key
 into `placements` with `distance: 80` and `duration: 62`. A learned
@@ -182,7 +218,12 @@ Elemental variants use their base placement. Summons are excluded.
 Preserve recipe order and repeated ingredients. For example, Cross Thrust
 accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
 disables it. Each combination selects a scene, participant count and
-duration. Optional `execution` sets the two roles' phases, events and voices.
+duration. In `execution.roles`, each participant's `phases` map selects
+a scene phase by character key. Use `form_phase` for an interchangeable
+form. The role's `events` pair an update number with a callback, such as a
+flash at the target's position. For a temporary weapon, `duplicate` equips
+the first part in both hands and `release_bones` lists the attachment
+points for the release effect.
 
 To adjust pauses, look under `host`. An arte that ends after the current
 deadline extends it by `entry_recovery` past that arte's end. An earlier
@@ -221,13 +262,21 @@ the actor's voice channel is free.
 
 ## Retime Angel Feathers
 
-For Steam spells, look up `rules.casting.action` in the arte. Some numbers
-lead to shared releases in `battle/projectiles.jsonc`. Editing
-`support_spells.236` changes First Aid for Raine, Kratos and Zelos in battle.
-Field healing still uses each arte's `menu.field_use`. For Fire Ball's
-velocity and timing, open `resident_spells.204.release`.
+Follow `action` from the arte to the spell's `action.jsonc`. A `cast`
+uses the caster's gestures and chant. To share the release between two
+artes, set both `action` keys to the same value. Each arte keeps its own
+targeting rules and TP cost. The release has three forms.
 
-Angel Feathers uses action 267, a stored scene. In a Steam import the
+- `support` describes a benefit and when to apply it. Edit
+  `execution.release.spell` on `battle/artes/first-aid-raine` to change
+  Raine's battle heal. Kratos and Zelos share a separate First Aid
+  action. Field healing uses each arte's `menu.field_use`.
+- `resident` schedules contacts and effects using shared projectiles.
+  See the Fire Ball example below.
+- `scene` points to stored choreography by key. Multiple casts can
+  share a scene.
+
+Angel Feathers uses `battle/scenes/angel-feathers-0267`. The
 caster gets 60 ticks of armor and the three feathers launch at active ticks
 20, 28 and 36. To extend protection and advance the first launch, run
 `./resonance mod init workshop/feathers` and save this patch as
@@ -277,3 +326,32 @@ Other scene clocks have different starting points. For a healing spell,
 window lasting `recovery.duration` updates. A `scene_target` stays bound
 to the original ally while an `area` checks current positions each update.
 A summon starts its own clock after its entry animation.
+
+## Edit a resident spell
+
+Follow the arte's `action` key to `action.jsonc`. For a `cast` with
+`execution.release.kind` set to `resident`, edit `execution.release.spell`.
+Fire Ball has three entries in `contacts` at ticks 3, 11 and 19. Add this
+fourth entry to keep the eight-tick spacing and change the launch direction.
+
+```json
+{
+  "tick": 27,
+  "projectile": 3,
+  "velocity": [0.2, 0.1, 0.5],
+  "aim": { "caster_above": { "center_height_scale": 2, "height_offset": 50 } }
+}
+```
+
+Release is tick 0. Keep contacts in tick order. Several can share a tick,
+as in Aqua Edge. The fourth shot starts moving on tick 28, so `duration`
+must be at least 28. The caster's current body height sets the launch height.
+For a fixed pattern, use `"aim": "captured"` and an `offset` from the
+spell's `origin` instead.
+
+`projectile` indexes `records` in `battle/projectiles.jsonc`, starting at 0.
+The spell's `volume`, `lifetime` and `turn` override shared settings for this
+action. Contacts use `hits[0]` unless `hit_variant` selects another index.
+Icicle uses 1 for its second hit. The optional `sound` plays once per shot.
+Use `startup` for the opening effect or `effects` for independently timed
+visuals with their own placement.

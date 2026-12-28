@@ -635,45 +635,167 @@ fn enemy_portrait_is_cooked_without_a_particle_reference() -> Result<()> {
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
+fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
+    use resonance_content::{
+        action::{Definition, Execution, Release},
+        arte,
+        battle_martial::Presentation,
+    };
+    use resonance_importer::output;
+    let english = english_source()?;
+    let base = tempfile::tempdir()?;
+    techniques::cook(english, base.path())?;
+    let resident = tempfile::tempdir()?;
+    let focused = techniques::casts(english, resident.path(), None)?;
+    let bindings: NativeBindings<arte::document::Entry> =
+        json(base.path(), arte::document::BINDINGS)?;
+    let spells = techniques::spell_actions(&english.executable)?;
+    // Both Genis and the knights have Fire Ball. Enemy rows use the first matching arte.
+    assert_eq!(
+        &spells[&symphonia_constants::ResidentSpellId::FireBall.raw()],
+        bindings.target(66)?
+    );
+    let mut unavailable = Vec::new();
+    let mut counts = [0; 4];
+    for (id, key) in bindings.iter() {
+        let entry: arte::document::Entry = json(base.path(), &key.entry_path())?;
+        let path = entry.action.entry_path();
+        let action: Definition = json(base.path(), &path)?;
+        action.validate().with_context(|| format!("action {key}"))?;
+        match action.execution {
+            Execution::Technique {
+                track,
+                variants,
+                alternates,
+                weapon_model,
+            } => {
+                counts[0] += 1;
+                assert_eq!(
+                    entry.skill.is_some(),
+                    matches!(id, 51 | 153 | 200 | 228 | 249 | 260 | 261)
+                );
+                assert_eq!(weapon_model.is_some(), matches!(id, 35..=39 | 50 | 261));
+                match id {
+                    29 | 259 => assert!(alternates.keys().copied().eq([1, 2, 3])),
+                    40 | 257 => assert!(alternates.keys().copied().eq([1, 2])),
+                    _ => assert!(alternates.is_empty()),
+                }
+                if matches!(id, 4 | 209 | 255 | 256) {
+                    use resonance_content::{
+                        battle_action::HitElement, battle_normal::Event, menu_data::Element,
+                    };
+                    for row in std::iter::once(track.as_ref()).chain(variants.values()) {
+                        assert!(row.launches.is_empty());
+                        if matches!(id, 4 | 209) {
+                            let pulses = &row.shockwaves;
+                            assert!(!pulses.is_empty());
+                            assert!(pulses.windows(2).all(|p| p[0].at < p[1].at));
+                            for (i, pulse) in pulses.iter().enumerate() {
+                                let operand = if i < 2 { 0x406f81 } else { 0x406f82 };
+                                assert_eq!(pulse.hit.recoil, english.executable.byte(operand)?);
+                            }
+                        } else {
+                            assert!(row.shockwaves.is_empty());
+                            assert!(row.events.iter().any(|(_, event)| matches!(
+                                event,
+                                Event::Projectile { hit: Some(_), .. }
+                            )));
+                            for (_, event) in &row.events {
+                                if let Event::Contact(contact) = event {
+                                    assert_eq!(
+                                        contact.hit.element,
+                                        HitElement::Element(Element::Earth)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if id == 30 {
+                    assert!(track.manual_trails && track.presentation.is_none());
+                }
+                if id == 207 {
+                    assert!(
+                        variants
+                            .keys()
+                            .map(|key| key.as_str())
+                            .eq(["characters/kratos"])
+                    );
+                }
+                if id == 228 {
+                    assert!(
+                        track
+                            .presentation
+                            .context("missing Falcon's Crest presentation")?
+                            .contains(&(
+                                130,
+                                Presentation::Notice {
+                                    text: "Falcon's Crest".into(),
+                                    duration: 90
+                                }
+                            ))
+                    );
+                }
+            }
+            Execution::Cast { release } => {
+                assert!(entry.rules.capabilities.spell);
+                let index = match *release {
+                    Release::Scene { .. } => 1,
+                    Release::Resident { .. } => 2,
+                    Release::Support { .. } => 3,
+                };
+                counts[index] += 1;
+                assert_eq!(focused.contains(&id), index >= 2);
+                if focused.contains(&id) {
+                    assert_eq!(
+                        output::read(&base.path().join(&path))?,
+                        output::read(&resident.path().join(&path))?
+                    );
+                }
+            }
+            Execution::Unavailable => unavailable.push(id),
+            _ => anyhow::bail!("unexpected action for {key}"),
+        }
+    }
+    assert_eq!(counts, [143, 81, 10, 20]);
+    assert_eq!(
+        unavailable,
+        [31, 32, 33, 47, 49, 53, 54, 55, 61, 87, 158, 166, 174]
+    );
+    translations::stage(Language::French, base.path(), |stage| {
+        techniques::cook(&english.localized(Language::French), stage).map(drop)
+    })?;
+    let notices: BTreeMap<String, String> = json(
+        base.path(),
+        "localization/french/battle/artes/falcons-crest/action.jsonc",
+    )?;
+    assert_eq!(
+        notices["/execution/track/presentation/6/1/notice/text"],
+        "Emblème du faucon"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
 fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
     use resonance_content::{
-        action, arte, battle_martial::Presentation, battle_rules, characters, grade, menu::Sprite,
-        menu_data, overworld, strategy as orders,
+        arte, characters, grade, menu::Sprite, menu_data, overworld, strategy as orders,
     };
     let base = tempfile::tempdir()?;
     let english = english_source()?;
-    battle_martial::cook(english, base.path())?;
-    let martial: resonance_content::battle_martial::Catalogue =
-        json(base.path(), battle_rules::MARTIAL_ATTACKS)?;
-    martial.validate_bindings()?;
-    let tempest = martial.attack(30, 1)?;
-    assert!(tempest.manual_trails && tempest.presentation.is_none());
-    let crest = martial.attack(228, 1)?;
-    assert!(
-        crest
-            .presentation
-            .as_deref()
-            .context("missing Falcon's Crest presentation")?
-            .contains(&(
-                130,
-                Presentation::Notice {
-                    text: "Falcon's Crest".into(),
-                    duration: 90,
-                },
-            ))
-    );
     let font = dialogue_font::cook(english, base.path())?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     let mut journal_keys = None;
     for language in Language::ALL {
         let source = &english.localized(language);
         let stage;
-        let (output, atlas) = if language == Language::English {
+        let (output, (atlas, _)) = if language == Language::English {
             (&base, cook_tables(english, base.path(), &mut |_| {})?)
         } else {
             stage = tempfile::tempdir()?;
-            let atlas = localization::tables(source, base.path(), stage.path())?;
-            (&stage, atlas)
+            let tables = localization::tables(source, base.path(), stage.path())?;
+            (&stage, tables)
         };
         // These are the only regional cells in the shared icon sheet.
         for index in [1, 3] {
@@ -831,15 +953,6 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
                     items.get(&ingredient)?;
                     assert!(count > 0);
                 }
-            }
-            let techniques: NativeBindings<arte::document::Entry> =
-                json(output.path(), arte::document::BINDINGS)?;
-            for (id, key) in techniques.iter() {
-                let entry: arte::document::Entry = json(output.path(), &key.entry_path())?;
-                let action: action::Definition = json(output.path(), &entry.action.entry_path())?;
-                assert!(
-                    matches!(action.execution, action::Execution::NativeRecipe { original_arte } if u32::from(original_arte) == id)
-                );
             }
             assert_eq!(synopsis.record(0)?.title, "Light of the Oracle");
             assert_eq!(synopsis.months["january"], "Jan");

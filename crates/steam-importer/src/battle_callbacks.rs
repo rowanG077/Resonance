@@ -17,11 +17,12 @@ use schedule::Callback;
 /// callback ages here so the enemy compiler applies those blend holds once.
 pub(crate) fn enemy_finisher(
     image: &pe::Image,
-    catalogue: &resonance_content::battle_martial::Catalogue,
+    catalogue: &crate::battle_martial::Catalogue,
     member: u16,
     enemy: u16,
 ) -> Result<Vec<(u16, resonance_content::battle_action::EnemyEvent)>> {
-    use resonance_content::{battle_action::EnemyEvent, battle_martial::Binding};
+    use crate::battle_martial::Binding;
+    use resonance_content::battle_action::EnemyEvent;
     if !matches!(member, 140 | 148 | 151 | 152) {
         return Ok(Vec::new());
     }
@@ -32,17 +33,14 @@ pub(crate) fn enemy_finisher(
     let skill = catalogue
         .bindings
         .iter()
-        .find(|(_, roles)| {
-            roles
-                .values()
-                .any(|row| row.member == member && row.variant == binding.variant)
-        })
+        .find(|(_, roles)| roles.values().any(|row| *row == binding))
         .map(|(&skill, _)| skill)
         .context("enemy finisher has no stored skill")?;
+    let skill = crate::techniques::logical_key(skill.into())?;
     let mut events = Vec::new();
     let mut ages = script.launches()?.into_iter();
     let callback = |event| EnemyEvent::AuthoredCallback {
-        skill,
+        skill: skill.clone(),
         event: Box::new(event),
     };
     for (_, event) in &attack.events {
@@ -92,7 +90,13 @@ pub(crate) fn enemy_finisher(
             _ if *at == 0 => (0, event.clone()),
             _ => continue,
         };
-        events.push((at, EnemyEvent::SkillPresentation { skill, event }));
+        events.push((
+            at,
+            EnemyEvent::SkillPresentation {
+                skill: skill.clone(),
+                event,
+            },
+        ));
     }
     Ok(events)
 }

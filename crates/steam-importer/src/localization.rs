@@ -24,7 +24,11 @@ fn translate(
     Ok(())
 }
 
-pub(super) fn tables(source: &Source, english: &Path, stage: &Path) -> Result<menu_art::Atlas> {
+pub(super) fn tables(
+    source: &Source,
+    english: &Path,
+    stage: &Path,
+) -> Result<(menu_art::Atlas, battle_martial::Catalogue)> {
     // Characters and shops refer to fields by the common English bindings.
     output::write(
         &stage.join(FIELDS),
@@ -35,7 +39,7 @@ pub(super) fn tables(source: &Source, english: &Path, stage: &Path) -> Result<me
 
 pub(crate) fn cook(source: &Source, output: &Path, font: &BitmapFont) -> Result<()> {
     translate(source, output, |source, stage| {
-        let atlas = tables(source, output, stage)?;
+        let (atlas, martial) = tables(source, output, stage)?;
         menu_settings::cook(source, stage)?;
         menu_art::localized(source, output, stage, atlas)?;
         game_over::localized(source, output, stage)?;
@@ -50,8 +54,6 @@ pub(crate) fn cook(source: &Source, output: &Path, font: &BitmapFont) -> Result<
         battle_defense::publish(source, output, stage)?;
         battle_party_rules::localized(output, stage)?;
         battle_unison::localized(source, output, stage)?;
-        let martial = battle_martial::read(source)?;
-        battle_martial::publish(stage, &martial)?;
         battle_enemies::localized(source, output, stage, &martial)?;
         battle_effects::localized(source, output, stage)?;
         battle_ui::localized(source, output, stage)?;
@@ -76,7 +78,6 @@ pub(crate) fn category(source: &Source, output: &Path, category: Category) -> Re
             field_settings::localized(source, output, stage)
         }),
         Category::MartialAttacks => translate(source, output, |source, stage| {
-            battle_martial::publish(stage, &battle_martial::read(source)?)?;
             techniques::cook(source, stage).map(drop)
         }),
         Category::EnemyRules => translate(source, output, |source, stage| {

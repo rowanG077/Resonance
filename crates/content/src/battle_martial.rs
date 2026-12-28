@@ -1,108 +1,8 @@
 //! Party melee techniques with resolved gameplay timelines.
 use crate::{battle_action::ActionPose, battle_normal::Event};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use symphonia_constants::MartialActionId;
-
-/// Every common action is cooked independently of the characters using it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Catalogue {
-    pub members: BTreeMap<u16, Member>,
-    pub bindings: BTreeMap<u16, BTreeMap<u8, Binding>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Member {
-    pub variants: BTreeMap<u8, crate::battle_scene::SceneAction>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unsupported_reason: Option<String>,
-}
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-pub struct Binding {
-    pub member: u16,
-    pub variant: u8,
-}
-
-impl Binding {
-    pub fn enemy(member: u16) -> Self {
-        Self {
-            member,
-            variant: u8::from(matches!(
-                MartialActionId::try_from(member),
-                Ok(MartialActionId::DemonFang
-                    | MartialActionId::DoubleDemonFang
-                    | MartialActionId::FierceDemonFang)
-            )),
-        }
-    }
-}
-
-impl Catalogue {
-    pub fn validate_bindings(&self) -> Result<()> {
-        for rows in self.bindings.values() {
-            for binding in rows.values() {
-                let member = self
-                    .members
-                    .get(&binding.member)
-                    .context("missing native martial member")?;
-                if member.unsupported_reason.is_none() {
-                    anyhow::ensure!(
-                        member.variants.contains_key(&binding.variant),
-                        "missing native martial variant {}",
-                        binding.variant
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn attack(&self, catalogue: u16, character: u8) -> Result<&Attack> {
-        let binding = self
-            .bindings
-            .get(&catalogue)
-            .and_then(|characters| characters.get(&character))
-            .with_context(|| {
-                format!("missing martial binding {catalogue} for character {character}")
-            })?;
-        self.variant(*binding)
-    }
-
-    pub fn variant(&self, binding: Binding) -> Result<&Attack> {
-        let member = self
-            .members
-            .get(&binding.member)
-            .with_context(|| format!("missing common action {}", binding.member))?;
-        if let Some(reason) = &member.unsupported_reason {
-            bail!("common action {} is not prepared: {reason}", binding.member);
-        }
-        member
-            .variants
-            .get(&binding.variant)
-            .with_context(|| {
-                format!(
-                    "missing common action {} variant {}",
-                    binding.member, binding.variant
-                )
-            })?
-            .prepared()
-    }
-}
 
 /// A pose waits for the full duration of every earlier blend.
 pub fn pose_tick(at: u16, holds: &[(u16, u8)]) -> Result<u16> {
@@ -171,7 +71,7 @@ pub struct Attack<E = Event> {
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "read_callback_hits"
+        deserialize_with = "read_slots"
     )]
     pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
     /// Elapsed releases of projectiles constructed by the action callback.
@@ -192,8 +92,8 @@ pub struct Attack<E = Event> {
     pub hammer: Option<Hammer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steal: Option<Steal<E>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fierce_fang: Option<FierceFang>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shockwaves: Vec<Shockwave>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contact_burst: Option<ContactBurst>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -295,7 +195,7 @@ impl Attack {
         let hits = self
             .callback_hits
             .values()
-            .chain(self.fierce_fang.iter().flat_map(|fang| &fang.hits))
+            .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
             .chain(self.contact_burst.iter().map(|burst| &burst.hit));
         extra.extend(hits.filter_map(|hit| hit.sound).map(Sound::Cue));
         if let Some(LandingKind::Dive { sound, .. }) = self.landing.map(|landing| landing.kind) {
@@ -315,6 +215,8 @@ impl Attack {
             }
         }
         if let Some(steal) = &self.steal {
+            extra.extend(steal.success_voice);
+            extra.extend(steal.failure_voice);
             extra.extend(
                 steal
                     .success_events
@@ -331,13 +233,13 @@ impl Attack {
 }
 
 // Internally tagged SceneAction buffers JSON keys as strings before reading Attack.
-fn read_callback_hits<'de, D>(
+pub(crate) fn read_slots<'de, D, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<BTreeMap<u8, crate::battle_action::ActionHit>, D::Error>
+) -> Result<BTreeMap<u8, T>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    BTreeMap::<String, crate::battle_action::ActionHit>::deserialize(deserializer)?
+    BTreeMap::<String, T>::deserialize(deserializer)?
         .into_iter()
         .map(|(slot, hit)| {
             slot.parse()
@@ -370,15 +272,15 @@ pub struct ProjectileFeedback {
     pub on_guard: bool,
 }
 
+/// A stationary box released at an elapsed tick, relative to the attacker's facing.
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct FierceFang {
-    /// Ordinary shockwave and Earth projectile damage.
-    pub hits: [crate::battle_action::ActionHit; 2],
-    pub earth_projectile: u16,
-    pub earth_effect: u16,
-    pub finisher_recoil: u8,
-    pub lifetime: u32,
+#[serde(deny_unknown_fields)]
+pub struct Shockwave {
+    pub at: u16,
+    pub offset: [f32; 3],
     pub size: f32,
+    pub lifetime: u32,
+    pub hit: crate::battle_action::ActionHit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -427,8 +329,8 @@ pub enum LandingKind {
     /// Select the dive track at takeoff. Elemental tracks are ground, air.
     Dive {
         sound: u16,
-        airborne: Binding,
-        elemental: [Binding; 2],
+        airborne: u8,
+        elemental: [u8; 2],
     },
     /// The landing opens the chain window and can release a projectile.
     Chain {
@@ -509,8 +411,8 @@ pub struct HammerOdds {
 pub enum HammerPattern {
     Single {
         toss_luck_divisor: u16,
-        ice: Binding,
-        toss: Binding,
+        ice: u8,
+        toss: u8,
     },
     Volley {
         odds: HammerOdds,
@@ -537,6 +439,10 @@ pub enum HammerPattern {
 /// Item Thief changes only its remaining track after a successful transaction.
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Steal<E = Event> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success_voice: Option<crate::battle_voice::Sound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_voice: Option<crate::battle_voice::Sound>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gald: bool,
     pub attempt_at: u16,
@@ -568,19 +474,23 @@ mod tests {
                 [1,{"projectile":{"member":0,"hit":hit(2),"feedback":{"effect":0,"sound":3,"on_guard":false}}}]],
             "callback_hits":{"0":hit(4),"1":hit(5)},
             "hammer":{"member":7,"birth_effects":[15,16,17],"pattern":{"kind":"single","toss_luck_divisor":8,
-                "ice":{"member":40,"variant":1},"toss":{"member":40,"variant":2}},
+                "ice":1,"toss":2},
                 "hits":[hit(6),hit(7),hit(8)],"impact_effect":0,"impact_sound":9},
             "steal":{"attempt_at":0,"bonus_at":1,"success_duration":10,
+                "success_voice":{"stream":18},"failure_voice":{"stream":19},
                 "success_events":[[0,{"sound":{"cue":10,"priority":2}}],[0,{"voice":{"stream":15}}]],
                 "bonus_member":7,"bonus_effect":14,"bonus_hit":hit(11),
                 "bonus_offset":[0,0,0],"bonus_forward_speed":0,"bonus_velocity_jitter":[0,0,0]},
-            "fierce_fang":{"hits":[hit(12),hit(13)],"earth_projectile":9,"earth_effect":11,"finisher_recoil":7,"lifetime":2,"size":90.0},
+            "shockwaves":[
+                {"at":1,"hit":hit(12),"offset":[0,20,40],"lifetime":2,"size":90.0},
+                {"at":3,"hit":hit(13),"offset":[0,20,80],"lifetime":1,"size":60.0}
+            ],
             "contact_burst":{"hit":hit(14),"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
         }))?;
         let observed: std::collections::BTreeSet<_> = attack.sounds().collect();
         let expected = (1..=14)
             .map(Sound::Cue)
-            .chain([Sound::Stream(15), Sound::Stream(17)])
+            .chain([15, 17, 18, 19].map(Sound::Stream))
             .collect();
         assert_eq!(observed, expected);
         attack.hammer.as_mut().unwrap().pattern = HammerPattern::Ring {
@@ -674,7 +584,7 @@ mod authored_tests {
     }
 
     #[test]
-    fn authored_actions_reject_native_recipes_without_changing_native_schema() -> Result<()> {
+    fn local_motion_actions_reject_model_slot_track_fields() -> Result<()> {
         let hit = serde_json::json!({"kind": "slash", "power": {"percent": 100}});
         let recipes = [
             ("finish_pose", serde_json::json!({"clip": "slot-110"})),
@@ -683,7 +593,7 @@ mod authored_tests {
                 serde_json::json!({
                     "member": 7, "birth_effects": [15, 16, 17],
                     "pattern": {"kind": "single", "toss_luck_divisor": 8,
-                        "ice": {"member": 40, "variant": 1}, "toss": {"member": 40, "variant": 2}},
+                        "ice": 1, "toss": 2},
                     "hits": [hit.clone(), hit.clone(), hit.clone()],
                     "impact_effect": 0, "impact_sound": 60
                 }),
@@ -698,8 +608,8 @@ mod authored_tests {
                 }),
             ),
             (
-                "fierce_fang",
-                serde_json::json!({"hits":[hit,hit],"earth_projectile":9,"earth_effect":11,"finisher_recoil":7,"lifetime":2,"size":90.0}),
+                "shockwaves",
+                serde_json::json!([{"at":4,"hit":hit,"offset":[0,20,40],"lifetime":2,"size":90.0}]),
             ),
             (
                 "contact_burst",

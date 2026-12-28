@@ -1,13 +1,16 @@
 //! Steam enemy packages contain a halfword section directory and absolute member pointers.
 use crate::{
-    audio_effects, battle_profiles, battle_voices,
+    audio_effects,
+    battle_martial::Catalogue,
+    battle_profiles, battle_voices,
     pe::{self, half, word},
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
+    arte,
     battle_action::{ActionPose, EnemyActions, EnemyEvent, EnemyExecution},
-    battle_martial::Catalogue,
     battle_voice::Sound,
+    resources::NativeBindings,
 };
 use resonance_importer::le::signed;
 use std::{
@@ -24,6 +27,29 @@ mod rules;
 pub(crate) use carried::{bind_effects as bind_carried_effects, trail_material};
 pub(crate) use owner::cook;
 
+type ArteKeys = NativeBindings<arte::document::Entry>;
+
+struct Artes {
+    martial: Catalogue,
+    keys: ArteKeys,
+}
+
+/// Enemy callbacks use the same first matching technique as Unison. Derive
+/// this from the source even for category updates with no staged bindings.
+fn primary_artes(image: &pe::Image) -> Result<ArteKeys> {
+    NativeBindings::new(
+        crate::techniques::primary_actions(image)?
+            .into_iter()
+            .map(|(selector, id)| {
+                Ok((
+                    u32::from(selector),
+                    crate::techniques::logical_key(id.into())?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    )
+}
+
 /// Enemy finishers borrow party callbacks, but use their own animation clock
 /// and omit some party notices. Translate those callbacks without rebuilding
 /// the models and effects. A category update contains only selected enemies.
@@ -33,25 +59,39 @@ pub(crate) fn localized(
     stage: &Path,
     martial: &Catalogue,
 ) -> Result<()> {
-    use resonance_content::{battle_enemy::document::NativeActions, battle_martial::Presentation};
+    use resonance_content::{
+        action,
+        battle_enemy::{document::Entry, rules::Execution},
+        battle_martial::Presentation,
+    };
     use resonance_importer::{authoring, output};
     let image = source.executable.as_ref();
+    let keys = primary_artes(image)?;
     for id in 0..u16::try_from(crate::monsters::count(image)?)? {
-        let key = crate::monsters::native_actions_key(id)?;
-        let Some(mut actions) =
-            authoring::optional_json::<NativeActions>(english, &key.entry_path())?
-        else {
+        let path = crate::monsters::enemy_key(id)?.entry_path();
+        let Some(enemy) = authoring::optional_json::<Entry>(english, &path)? else {
             continue;
         };
-        let mut changed = false;
-        for execution in actions.0.values_mut() {
-            let EnemyExecution::Physical { technique, attack } =
-                std::sync::Arc::make_mut(execution)
-            else {
-                continue;
+        for execution in enemy
+            .rules
+            .actions
+            .rows
+            .into_iter()
+            .filter(|row| row.physical_arte)
+            .filter_map(|row| row.execution)
+        {
+            let Execution::Action(key) = execution else {
+                anyhow::bail!("enemy {id} physical action references a spell");
             };
-            let callbacks =
-                crate::battle_callbacks::enemy_finisher(image, martial, *technique, id)?;
+            let mut action: action::Definition = authoring::read_json(english, &key.entry_path())?;
+            let action::Execution::Enemy { track } = &mut action.execution else {
+                anyhow::bail!("missing physical enemy track for {key}");
+            };
+            let EnemyExecution::Physical { physical, attack } = track.as_mut() else {
+                anyhow::bail!("missing physical enemy callbacks for {key}");
+            };
+            let technique = u16::try_from(keys.original(&physical.arte)?)?;
+            let callbacks = crate::battle_callbacks::enemy_finisher(image, martial, technique, id)?;
             let mut titles = callbacks
                 .into_iter()
                 .filter_map(|(_, callback)| match callback {
@@ -61,6 +101,7 @@ pub(crate) fn localized(
                     } => Some(text),
                     _ => None,
                 });
+            let mut changed = false;
             for (_, event) in &mut attack.events {
                 if let EnemyEvent::SkillPresentation {
                     event: Presentation::Notice { text, .. },
@@ -77,9 +118,9 @@ pub(crate) fn localized(
                 titles.next().is_none(),
                 "extra translated enemy finisher notice for {id}"
             );
-        }
-        if changed {
-            output::resource(stage, &key, &actions)?;
+            if changed {
+                output::resource(stage, &key, &action)?;
+            }
         }
     }
     Ok(())

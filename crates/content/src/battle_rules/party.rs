@@ -125,6 +125,7 @@ pub struct Normal {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub continuation: crate::battle_normal::document::Choices,
     pub reach: [u16; 2],
+    /// A second combo decision on the same attack timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_retry_at: Option<u16>,
 }
@@ -164,10 +165,9 @@ impl Resource for Character {
             ensure!(
                 matches!(
                     action.execution,
-                    crate::action::Execution::Martial(_)
-                        | crate::action::Execution::NativeNormal { .. }
+                    crate::action::Execution::Martial(_) | crate::action::Execution::Normal { .. }
                 ),
-                "profile {owner} normal {role:?} requires a martial action"
+                "profile {owner} normal {role:?} requires a normal or martial action"
             );
         }
         let mut rewards = BTreeMap::new();

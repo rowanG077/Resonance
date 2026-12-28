@@ -1,12 +1,12 @@
 //! Party profiles and policies directly into the shared named rules document.
 use crate::{
-    audio_effects, battle_profiles, battle_voices, characters, package::Package, pe, recoil,
-    source::Source, techniques,
+    audio_effects, battle_martial, battle_profiles, battle_voices, characters, package::Package,
+    pe, recoil, source::Source, techniques,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_action::{ActionPose, TargetPolicy},
-    battle_martial, battle_profile as profile,
+    battle_profile as profile,
     battle_rules::{self, Party},
     battle_voice::Sound,
     strategy::TechniqueStrategy,
@@ -15,13 +15,18 @@ use resonance_importer::{authoring::read_json, battle_party_rules as shared, out
 use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::{ExSkillId, ItemId, MartialActionId, PartyCharacterId};
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
+pub(crate) fn cook(
+    source: &Source,
+    library: &Path,
+    normals: shared::Normals,
+    martial: &battle_martial::Catalogue,
+) -> Result<()> {
     let image = source.executable.as_ref();
     let usual = source.require("btlusual.pac")?;
     let durations = Package::parse(&usual)?
         .member(12)?
         .context("missing casting voice durations")?;
-    let table = read(image, library, durations)?;
+    let table = read(image, library, durations, normals, martial)?;
     table.validate()?;
     output::write_files(library, shared::profile_files(&table)?)?;
     output::json(&library.join(battle_rules::PARTY), &table.common)
@@ -314,7 +319,13 @@ fn rescue_names(library: &Path) -> Result<[String; 5]> {
     ])
 }
 
-fn read(image: &pe::Image, library: &Path, durations: &[u8]) -> Result<profile::Table> {
+fn read(
+    image: &pe::Image,
+    library: &Path,
+    durations: &[u8],
+    mut normals: shared::Normals,
+    martial_attacks: &battle_martial::Catalogue,
+) -> Result<profile::Table> {
     let records = battle_profiles::party(image)?;
     let audio = resonance_importer::battle_audio::sound_keys(library)?;
     let columns = recoil::strategy_defaults(image)?;
@@ -403,9 +414,6 @@ fn read(image: &pe::Image, library: &Path, durations: &[u8]) -> Result<profile::
     for limit in limits {
         limit.validate()?;
     }
-    let native_normals = read_json(library, battle_rules::NORMAL_ATTACKS)?;
-    let martial_attacks: battle_martial::Catalogue =
-        read_json(library, battle_rules::MARTIAL_ATTACKS)?;
     let guard_effects = party_column(image, 0x407e0c, 0x407e14, 0x407e02)?;
     let guard_sound = audio(Sound::Cue(cue(0x4080d5)?))?;
     let casting = battle_voices::casting_policies(image, library, durations)?;
@@ -441,7 +449,9 @@ fn read(image: &pe::Image, library: &Path, durations: &[u8]) -> Result<profile::
                 default_strategy: battle_rules::Strategy::from_ids(std::array::from_fn(|kind| {
                     columns[kind * 10 + index]
                 }))?,
-                normal_attacks: shared::normal_attacks(&native_normals, original)?,
+                normal_attacks: normals
+                    .remove(&original)
+                    .with_context(|| format!("missing normal attacks for {original:?}"))?,
                 special_guard: Some(battle_rules::SpecialGuard {
                     arte: techniques::logical_key(guard.into())?,
                     effect: guard_effects[index].into(),
@@ -462,9 +472,6 @@ fn read(image: &pe::Image, library: &Path, durations: &[u8]) -> Result<profile::
     }
     Ok(profile::Table {
         members,
-        native_normals: native_normals.into(),
-        martial_attacks: martial_attacks.into(),
-        native_openers: Default::default(),
         common: Party {
             target_strategies: TargetPolicy::PARTY.into_iter().zip(targets).collect(),
             technique_strategies: TechniqueStrategy::ALL

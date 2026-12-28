@@ -7,7 +7,7 @@ use resonance_battle::{
 };
 use resonance_content::{battle_martial::Attack, battle_rules::SpecialGuard, sound::Role};
 
-impl Technique {
+impl Technique<'_> {
     pub(super) fn prepare_guard(
         self,
         resources: &mut Resources<'_>,

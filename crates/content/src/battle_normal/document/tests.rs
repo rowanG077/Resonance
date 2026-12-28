@@ -1,131 +1,68 @@
 use super::*;
+use crate::{
+    action::{Definition, Execution},
+    battle_normal::Event,
+    resources::Resource,
+};
+use anyhow::Result;
 use serde_json::json;
 
-fn attacks() -> Result<[Attack; 7]> {
-    let attack: Attack = serde_json::from_value(json!({
-        "continuation":{"directions":14,"fallback":4},
-        "duration":34,"chain_at":19,"combo_input_until":9,"recovery":10,"reach":[120,0],
+#[test]
+fn normal_actions_preserve_independent_timelines_without_character_bindings() -> Result<()> {
+    let source = json!({"execution":{"kind":"normal","track":{
+        "duration":34,"chain_at":19,"combo_input_until":9,"recovery":10,
         "events":[[0,{"pose":{"clip":"slot-30","rate":0.0,"blend":4}}],
             [12,{"contact":{"duration":11,"groups":[0],"shape":{"kind":"box"},
                 "radius":30.0,"height":30.0,"hit":{
                     "kind":"slash","power":"normal","element":"inherited",
                     "guard_pressure":1,"hitstun":30,"cooldown":120,"stun_chance":0,
-                    "stagger":2,"armor_damage":1,"recoil":1}}}],
-            [12,{"projectile":{"member":2}}]]
-    }))?;
-    Ok(std::array::from_fn(|_| attack.clone()))
-}
-
-fn document() -> Result<NativeAttacks> {
-    Ok(Role::ALL.into_iter().zip(attacks()?).collect())
-}
-
-#[test]
-fn named_roles_and_independent_edits_preserve_timelines_and_explicit_values() -> Result<()> {
-    let original = document()?;
-    let text = serde_json::to_string(&original)?;
-    assert!(text.contains("aerial-thrust") && text.contains(r#""rate":0.0"#));
-    let mut decoded: NativeAttacks = serde_json::from_str(&text)?;
+                    "stagger":2,"armor_damage":1,"recoil":1}}}]]
+    }}});
+    let original: Definition = serde_json::from_value(source.clone())?;
+    original.validate()?;
+    let encoded = serde_json::to_string(&original)?;
+    assert!(encoded.contains(r#""rate":0.0"#));
+    let mut edited: Definition = serde_json::from_str(&encoded)?;
     assert_eq!(
-        serde_json::to_value(&decoded)?,
+        serde_json::to_value(&edited)?,
         serde_json::to_value(&original)?
     );
-    validate_native(&decoded)?;
-    for attack in decoded.values_mut() {
-        let super::super::Event::Contact(contact) = &mut attack.events[1].1 else {
-            panic!()
-        };
-        contact.hit.power = crate::battle_action::Power::Fixed(0);
-        let super::super::Event::Projectile { hit, .. } = &attack.events[2].1 else {
-            panic!()
-        };
-        assert!(
-            hit.is_none(),
-            "absent projectile hit retains the inherited recipe"
-        );
-    }
-    let super::super::Event::Contact(contact) =
-        &mut decoded.get_mut(&Role::AerialThrust).unwrap().events[1].1
-    else {
+    let Execution::Normal { track } = &mut edited.execution else {
+        panic!()
+    };
+    let Event::Contact(contact) = &mut track.events[1].1 else {
         panic!()
     };
     contact.hit.power = crate::battle_action::Power::Percent(250);
-    for (role, attack) in &decoded {
-        let super::super::Event::Contact(contact) = &attack.events[1].1 else {
-            panic!()
-        };
-        assert_eq!(
-            contact.hit.power,
-            if *role == Role::AerialThrust {
-                crate::battle_action::Power::Percent(250)
-            } else {
-                crate::battle_action::Power::Fixed(0)
-            }
-        );
-        assert_eq!(attack.duration, original[role].duration);
-        assert_eq!(attack.continuation, original[role].continuation);
+    track.duration = 38;
+    edited.validate()?;
+    let Execution::Normal { track } = &original.execution else {
+        panic!()
+    };
+    let Event::Contact(contact) = &track.events[1].1 else {
+        panic!()
+    };
+    assert_eq!(contact.hit.power, crate::battle_action::Power::Normal);
+    assert_eq!(track.duration, 34);
+
+    // Input policy belongs to the directional role in the battle profile.
+    for field in ["continuation", "reach", "chain_retry_at"] {
+        let mut malformed = source.clone();
+        malformed["execution"]["track"][field] = json!(0);
+        assert!(serde_json::from_value::<Definition>(malformed).is_err());
     }
     Ok(())
 }
-#[test]
-fn native_normals_require_roles_and_valid_directional_choices() -> Result<()> {
-    let mut missing = document()?;
-    missing.remove(&Role::Rising);
-    assert!(validate_native(&missing).is_err());
-    for invalid in [
-        Continuation {
-            directions: 128,
-            fallback: None,
-        },
-        Continuation {
-            directions: 0,
-            fallback: Some(7),
-        },
-    ] {
-        assert!(Choices::try_from(invalid).is_err());
-        let mut malformed = document()?;
-        malformed.get_mut(&Role::Thrust).unwrap().continuation = invalid;
-        assert!(validate_native(&malformed).is_err());
-    }
-    assert!(serde_json::from_value::<Choices>(json!({"directions":["up"]})).is_err());
-    let choices = Choices::try_from(Continuation {
-        directions: 14,
-        fallback: Some(4),
-    })?;
-    let json = serde_json::to_value(&choices)?;
-    assert_eq!(
-        json,
-        json!({"directions":["rising","thrust","low"],"fallback":"finisher"})
-    );
-    assert_eq!(
-        Continuation::from(choices),
-        Continuation {
-            directions: 14,
-            fallback: Some(4)
-        }
-    );
-    assert!(
-        serde_json::from_value::<NativeAttacks>(serde_json::to_value(vec![attacks()?])?).is_err()
-    );
-    Ok(())
-}
+
 #[test]
 fn direction_names_are_explicit_and_do_not_select_party_identity() -> Result<()> {
-    let native: crate::battle_rules::NativeNormals =
-        [(crate::overworld::PartyCharacter::Lloyd, document()?)].into();
-    let restored: crate::battle_rules::NativeNormals =
-        crate::library::decode(&serde_json::to_vec(&native)?)?;
-    assert_eq!(
-        serde_json::to_value(&restored)?,
-        serde_json::to_value(&native)?
-    );
-    assert_eq!(
-        restored.len(),
-        1,
-        "a native adapter is not an authored nine-owner registration gate"
-    );
-    let malformed = json!({"lloyd":{"unknown-role":{}}});
-    assert!(serde_json::from_value::<crate::battle_rules::NativeNormals>(malformed).is_err());
+    let document = json!({"directions":["rising","thrust","low"],"fallback":"finisher"});
+    let choices: Choices = serde_json::from_value(document.clone())?;
+    assert_eq!(choices.mask(), 14);
+    assert_eq!(choices.fallback, Some(Role::Finisher));
+    assert_eq!(serde_json::to_value(&choices)?, document);
+    assert_eq!(serde_json::to_value(Role::AerialThrust)?, "aerial-thrust");
+    assert!(serde_json::from_value::<Choices>(json!({"directions":["up"]})).is_err());
     Ok(())
 }
 

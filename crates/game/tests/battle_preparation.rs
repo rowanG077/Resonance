@@ -428,7 +428,6 @@ fn files() -> Files {
             resonance_content::battle_projectile::PATH,
             &serde_json::json!({
                 "version": resonance_content::battle_projectile::VERSION,
-                "resident_spells": {}, "support_spells": {},
                 "records": [{
                     "lifetime": 20, "clamp_ground": true, "active": null,
                     "ground_effect": {"bank": 0, "member": 0},

@@ -310,10 +310,6 @@ def spell_debuffs(case, rows, setup, frames, events):
 def seal_branches(case, rows, setup, frames, events, banks):
     """Register witnessed conditional seal emissions without forcing their rolls."""
     native = case.get("native")
-    if native is None:
-        execution = case.get("native_execution")
-        physical = execution.get("physical") if isinstance(execution, dict) else None
-        native = (physical or {}).get("technique")
     supported = {
         technique: binding
         for techniques, binding in (

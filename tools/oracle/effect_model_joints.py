@@ -8,11 +8,7 @@ STORED_MODEL_BANKS = (6, 7)
 
 
 def prepare(case, assets, usual, evidence_directory):
-    execution = case.get("native_execution")
-    attack = execution.get("attack", {}) if isinstance(execution, dict) else {}
-    natives = {event["release_spell"]["technique"]
-               for _, event in attack.get("events", [])
-               if isinstance(event, dict) and "release_spell" in event}
+    natives = set(case.get("released_spells", []))
     if case.get("native") is not None:
         natives.add(case["native"])
     result = []

@@ -2,6 +2,11 @@
 use crate::output;
 use anyhow::{Context, Result};
 use resonance_content::{
+    action,
+    battle_normal::{
+        Attack,
+        document::{Choices, Role},
+    },
     battle_profile::{self as profile, VoicePolicy},
     battle_rules,
 };
@@ -33,31 +38,47 @@ pub fn colette_fallbacks(
     Ok(())
 }
 
-/// Native normal roles are named identically for every source format.
-pub fn normal_attacks(
-    native_normals: &battle_rules::NativeNormals,
-    original: PartyCharacterId,
-) -> Result<BTreeMap<resonance_content::battle_normal::document::Role, battle_rules::Normal>> {
-    native_normals
-        .get(&original)
-        .with_context(|| format!("missing normal attacks for {original:?}"))?
-        .iter()
-        .map(|(role, attack)| {
-            Ok((
-                *role,
-                battle_rules::Normal {
-                    action: resonance_content::action::Key::new(format!(
-                        "battle/artes/normals/{}/{}",
-                        original.resource_name().unwrap(),
-                        role.name()
-                    ))?,
-                    continuation: attack.continuation.try_into()?,
-                    reach: attack.reach,
-                    chain_retry_at: attack.chain_retry_at,
+/// Profiles keep the input policy while the action owns the timeline.
+pub type Normals = BTreeMap<PartyCharacterId, BTreeMap<Role, battle_rules::Normal>>;
+
+pub struct Normal {
+    pub track: Attack,
+    pub continuation: Choices,
+    pub reach: [u16; 2],
+    pub chain_retry_at: Option<u16>,
+}
+
+impl Normal {
+    pub fn publish(
+        self,
+        library: &Path,
+        original: PartyCharacterId,
+        role: Role,
+    ) -> Result<battle_rules::Normal> {
+        let action = action::Key::new(format!(
+            "battle/artes/normals/{}/{}",
+            original
+                .resource_name()
+                .context("unnamed normal attack owner")?,
+            role.name()
+        ))?;
+        output::resource(
+            library,
+            &action,
+            &action::Definition {
+                motions: BTreeMap::new(),
+                execution: action::Execution::Normal {
+                    track: Box::new(self.track),
                 },
-            ))
+            },
+        )?;
+        Ok(battle_rules::Normal {
+            action,
+            continuation: self.continuation,
+            reach: self.reach,
+            chain_retry_at: self.chain_retry_at,
         })
-        .collect()
+    }
 }
 
 /// Resonance's fixed envelope for model-less movement, framing and shadows.
@@ -114,9 +135,8 @@ pub fn casting_artes(
     })
 }
 
-/// Emit named profiles and the directional action documents they reference.
+/// Emit named profiles referencing the published directional actions.
 pub fn profile_files(table: &profile::Table) -> Result<Vec<(String, Vec<u8>)>> {
-    use resonance_content::action;
     let mut files = Vec::new();
     for original in PartyCharacterId::ALL {
         let name = original.resource_name().unwrap();
@@ -125,18 +145,6 @@ pub fn profile_files(table: &profile::Table) -> Result<Vec<(String, Vec<u8>)>> {
             &battle_rules::ProfileKey::new(format!("battle/profiles/{name}"))?,
             profile,
         )?);
-        for (role, normal) in &profile.normal_attacks {
-            files.push(output::resource_file(
-                &normal.action,
-                &action::Definition {
-                    motions: BTreeMap::new(),
-                    execution: action::Execution::NativeNormal {
-                        original_character: original,
-                        role: *role,
-                    },
-                },
-            )?);
-        }
     }
     Ok(files)
 }

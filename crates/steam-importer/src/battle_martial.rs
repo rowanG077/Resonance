@@ -1,13 +1,13 @@
 //! Read Steam martial action members and bind the party techniques that select them.
-use crate::{audio_effects, output, package::Package, pe, source::Source, techniques};
+use crate::{audio_effects, characters, package::Package, pe, source::Source, techniques};
 use anyhow::{Context, Result};
 use resonance_content::{
+    action::Execution,
     battle_action::ActionHit,
-    battle_martial::{Attack, Binding, Catalogue, HammerPattern, Member},
+    battle_martial::{Attack, HammerPattern, LandingKind},
     battle_normal::Event,
-    battle_scene::SceneAction,
 };
-use std::{borrow::Cow, collections::BTreeMap, path::Path};
+use std::{borrow::Cow, collections::BTreeMap};
 use symphonia_constants::{FIRST_SPELL_ACTION, MartialActionId, PartyCharacterId, TechniqueId};
 mod actions;
 mod landing;
@@ -16,34 +16,102 @@ mod landing;
 // rows, so their row numbers cannot identify behavior.
 const STEAM_ACTIONS: std::ops::RangeInclusive<u16> = 146..=152;
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let catalogue = read(source)?;
-    let mut prepared = 0;
-    for (&id, member) in &catalogue.members {
-        if let Some(reason) = &member.unsupported_reason {
-            eprintln!("  Action {id}: {reason}");
-        }
-        for (&variant, action) in &member.variants {
-            match action {
-                SceneAction::Prepared(_) => prepared += 1,
-                SceneAction::Unsupported { reason } => {
-                    eprintln!("  Action {id}:{variant}: {reason}");
-                }
-            }
-        }
-    }
-    eprintln!(
-        "  Martial actions: {} members, {prepared} prepared tracks",
-        catalogue.members.len()
-    );
-    publish(library, &catalogue)
+/// Temporary Steam selectors shared by the party and enemy converters.
+pub(crate) struct Catalogue {
+    tracks: BTreeMap<Binding, Attack>,
+    pub(crate) bindings: BTreeMap<u16, BTreeMap<u8, Binding>>,
 }
 
-pub(crate) fn publish(library: &Path, catalogue: &Catalogue) -> Result<()> {
-    output::json(
-        &library.join(resonance_content::battle_rules::MARTIAL_ATTACKS),
-        catalogue,
-    )
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Binding {
+    pub(crate) member: u16,
+    variant: u8,
+    /// The callback can supply a second timeline for the same pose track.
+    elemental: bool,
+}
+
+impl Binding {
+    pub(crate) fn enemy(member: u16) -> Self {
+        Self {
+            member,
+            elemental: false,
+            variant: u8::from(matches!(
+                MartialActionId::try_from(member),
+                Ok(MartialActionId::DemonFang
+                    | MartialActionId::DoubleDemonFang
+                    | MartialActionId::FierceDemonFang)
+            )),
+        }
+    }
+}
+
+impl Catalogue {
+    pub(crate) fn variant(&self, binding: Binding) -> Result<&Attack> {
+        self.tracks.get(&binding).with_context(|| {
+            format!(
+                "missing common action {} variant {}",
+                binding.member, binding.variant
+            )
+        })
+    }
+}
+
+pub(crate) fn execution(catalogue: &Catalogue, id: u16) -> Result<Execution> {
+    let Some(owners) = catalogue.bindings.get(&id) else {
+        return Ok(Execution::Unavailable);
+    };
+    // The first owner supplies the default. The two knights sometimes use
+    // different choreography, while all owners of Guardian share one track.
+    let &binding = owners.values().next().context("missing technique owner")?;
+    let track = catalogue.variant(binding)?;
+    let mut variants = BTreeMap::new();
+    for (&owner, &other) in owners {
+        if other != binding {
+            variants.insert(
+                characters::source_key(owner.into())?,
+                catalogue.variant(other)?.clone(),
+            );
+        }
+    }
+
+    // Only callback-selected siblings belong to this action. Other tracks
+    // in the same source member can belong to entirely different artes.
+    let mut alternates = BTreeMap::new();
+    let mut alternate = |variant| -> Result<()> {
+        let attack = catalogue.variant(Binding { variant, ..binding })?;
+        alternates.insert(variant, attack.clone());
+        Ok(())
+    };
+    if let Some(HammerPattern::Single { ice, toss, .. }) =
+        track.hammer.as_ref().map(|hammer| &hammer.pattern)
+    {
+        alternate(*ice)?;
+        alternate(*toss)?;
+    }
+    if let Some(LandingKind::Dive {
+        airborne,
+        elemental,
+        ..
+    }) = track.landing.map(|landing| landing.kind)
+    {
+        alternate(airborne)?;
+        for variant in elemental {
+            alternate(variant)?;
+        }
+    }
+    let weapon_model = match id {
+        // Ray Thrust, Ray Satellite and Grand Chariot launch projectiles
+        // 6, 11 and 25. Their birth effects all use the current chakram.
+        35..=39 | 50 => Some(0),
+        261 => Some(14), // Crimson Devastation's equipped axe.
+        _ => None,
+    };
+    Ok(Execution::Technique {
+        track: Box::new(track.clone()),
+        variants,
+        alternates,
+        weapon_model,
+    })
 }
 
 pub(crate) fn read(source: &Source) -> Result<Catalogue> {
@@ -60,75 +128,68 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
         image,
         reset_scale: image.double_as_float(0x882b38)?,
     };
-    let mut members = BTreeMap::new();
+    let mut prepared = BTreeMap::new();
     for index in 0..directory.len() {
         let id = u16::try_from(index)?;
-        let result = (|| -> Result<_> {
-            let bytes = directory
-                .member(index)?
-                .context("native common action directory slot is empty")?;
-            // These unregistered members retain the original big-endian
-            // directory. The PC action table has no dispatch entry for them.
-            if (141..=145).contains(&id)
-                && pe::word(image.slice(0x8e98d0 + u32::from(id) * 4, 4)?, 0)? == 0
-                && bytes.starts_with(&128u32.to_be_bytes())
-            {
-                return Ok(BTreeMap::new());
+        let Some(bytes) = directory.member(index)? else {
+            continue;
+        };
+        // These unregistered members retain the original big-endian
+        // directory. The PC action table has no dispatch entry for them.
+        if (141..=145).contains(&id)
+            && pe::word(image.slice(0x8e98d0 + u32::from(id) * 4, 4)?, 0)? == 0
+            && bytes.starts_with(&128u32.to_be_bytes())
+        {
+            continue;
+        }
+        let tracks =
+            actions::Tracks::read(id, bytes).with_context(|| format!("martial action {id}"))?;
+        let technique = if STEAM_ACTIONS.contains(&id) {
+            None
+        } else {
+            primary
+                .get(&id)
+                .copied()
+                .map(TechniqueId::try_from)
+                .transpose()?
+        };
+        for (variant, row) in tracks.variants.iter().enumerate() {
+            if pe::half(row, 0)? == 0 {
+                continue;
             }
-            let tracks = actions::Tracks::read(id, bytes)?;
-            let technique = if STEAM_ACTIONS.contains(&id) {
-                None
-            } else {
-                primary
-                    .get(&id)
-                    .copied()
-                    .map(TechniqueId::try_from)
-                    .transpose()?
+            let mut attack = actions::prepare(technique, variant, &tracks, &input)
+                .with_context(|| format!("martial action {id} variant {variant}"))?;
+            crate::battle_callbacks::attach(
+                source,
+                text,
+                id,
+                bytes,
+                input.projectiles,
+                &mut attack,
+            )
+            .with_context(|| format!("martial callbacks {id} variant {variant}"))?;
+            // These tracks suppress automatic contact ribbons. Some
+            // supply their own trails, while others use no trails at all.
+            attack.manual_trails = matches!(id, 132 | 134 | 135 | 140 | 148 | 149 | 151);
+            let binding = Binding {
+                member: id,
+                variant: variant.try_into()?,
+                elemental: false,
             };
-            let mut variants = BTreeMap::new();
-            for (variant, row) in tracks.variants.iter().enumerate() {
-                if pe::half(row, 0)? == 0 {
-                    continue;
-                }
-                let prepared = (|| -> Result<Attack> {
-                    let mut attack = actions::prepare(technique, variant, &tracks, &input)?;
-                    crate::battle_callbacks::attach(
-                        source,
-                        text,
-                        id,
-                        bytes,
-                        input.projectiles,
-                        &mut attack,
-                    )?;
-                    // These tracks suppress automatic contact ribbons. Some
-                    // supply their own trails, while others use no trails at all.
-                    attack.manual_trails = matches!(id, 132 | 134 | 135 | 140 | 148 | 149 | 151);
-                    sounds(&mut attack)?;
-                    Ok(attack)
-                })();
-                variants.insert(
-                    u8::try_from(variant)?,
-                    match prepared {
-                        Ok(attack) => SceneAction::Prepared(Box::new(attack)),
-                        Err(error) => SceneAction::Unsupported {
-                            reason: format!("{error:#}"),
-                        },
+            if id == MartialActionId::FierceDemonFang.raw() {
+                let mut alternate = actions::grave_blade(&mut attack, variant, &tracks, &input)?;
+                sounds(&mut alternate)?;
+                prepared.insert(
+                    Binding {
+                        elemental: true,
+                        ..binding
                     },
+                    alternate,
                 );
             }
-            Ok(variants)
-        })();
-        let (variants, unsupported_reason) = match result {
-            Ok(variants) => (variants, None),
-            Err(error) => (BTreeMap::new(), Some(format!("{error:#}"))),
-        };
-        members.insert(
-            id,
-            Member {
-                variants,
-                unsupported_reason,
-            },
-        );
+            sounds(&mut attack)?;
+            prepared.insert(binding, attack);
+        }
     }
     let selectors = techniques::technique_rows(image)?
         .map(|(native, row)| Ok((native, pe::half(row, 0)?)))
@@ -140,7 +201,9 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
             let member = *selectors
                 .get(&u16::from(native))
                 .context("missing martial selector")?;
-            if member >= FIRST_SPELL_ACTION {
+            // Some unused prototypes occur in the learning lists but have
+            // no action data. Never suppress errors on a populated track.
+            if member >= FIRST_SPELL_ACTION || directory.member(usize::from(member))?.is_none() {
                 continue;
             }
             let id = u16::try_from(techniques::logical_id(u32::from(native)))?;
@@ -150,24 +213,29 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
                 } else {
                     owner_variant(owner, primary[&member] != id)
                 };
-            bindings
-                .entry(id)
-                .or_default()
-                .insert(owner.raw(), Binding { member, variant });
+            let base = Binding {
+                member,
+                variant,
+                elemental: false,
+            };
+            bindings.entry(id).or_default().insert(owner.raw(), base);
             for alternate in variants.iter().filter(|v| v.base == id && v.allows(owner)) {
-                // Grave Blade, Ice Hammer and Rising Phoenix select their
-                // alternatives inside the base track's callback.
-                let variant = alternate.track.unwrap_or(variant);
+                let binding = Binding {
+                    member,
+                    variant: alternate.track.unwrap_or(variant),
+                    elemental: member == MartialActionId::FierceDemonFang.raw(),
+                };
                 bindings
                     .entry(alternate.id)
                     .or_default()
-                    .insert(owner.raw(), Binding { member, variant });
+                    .insert(owner.raw(), binding);
             }
         }
     }
-    let catalogue = Catalogue { members, bindings };
-    catalogue.validate_bindings()?;
-    Ok(catalogue)
+    Ok(Catalogue {
+        tracks: prepared,
+        bindings,
+    })
 }
 
 /// Enemy physical artes use the same member's hit table and recovery.
@@ -229,10 +297,8 @@ fn sounds(attack: &mut Attack) -> Result<()> {
     for hit in attack.callback_hits.values_mut() {
         hit_sound(hit)?;
     }
-    if let Some(fang) = &mut attack.fierce_fang {
-        for hit in &mut fang.hits {
-            hit_sound(hit)?;
-        }
+    for pulse in &mut attack.shockwaves {
+        hit_sound(&mut pulse.hit)?;
     }
     if let Some(burst) = &mut attack.contact_burst {
         hit_sound(&mut burst.hit)?;

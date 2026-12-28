@@ -154,23 +154,21 @@ class NamedContentTests(unittest.TestCase):
                              [[base, base], [base, base], [later, later]])
             self.assertEqual(set(observed["files"]), {"world/world.jsonc", entry, "bindings/arenas.jsonc"})
 
-    def test_enemy_rules_keep_action_keys_and_cache_selected_native_execution(self):
+    def test_enemy_rules_keep_action_keys_and_cache_selected_tracks(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = library(directory)
-            owner, bank = "battle/enemies/test", "battle/native-enemy-actions/test"
+            root = library(Path(directory) / "library")
+            owner = "battle/enemies/test"
             action = "battle/artes/test/spit"
             row = dict(weight=100, requirements=dict(difficulty=dict(start=0,end=2)), range=[0,100],
                        approach_range=100, guard_chance=0, execution=action)
             physical = "battle/artes/test/physical"
-            entry = enemy(root, owner, [row, row, dict(row, execution=physical)])
+            spell, cast = "battle/artes/test/rain", "battle/artes/test/shared-rain"
+            entry = enemy(root, owner, [row, row, dict(row, execution=physical), dict(row, execution=dict(spell=spell))])
             entry["artwork"] = dict(model="models/previews/test")
             write(root, f"{owner}/enemy.jsonc", entry)
             (root / "body.glb").write_bytes(mesh("hand"))
             (root / "unused.glb").write_bytes(mesh("unused"))
             write(root, "bindings/enemies.jsonc", {"0":owner})
-            write(root, "bindings/native-enemy-actions.jsonc", {"0":bank})
-            for key, member in ((action, "spit"), (physical, "physical")):
-                write(root, f"{key}/action.jsonc", dict(execution=dict(kind="native_enemy", original_enemy=0, attack=member)))
             hit = dict(kind="slash", power="normal")
             effect = dict(bank=0,member=0)
             contact = dict(duration=2, groups=[0], shape=dict(kind="box"), radius=3, height=1, hit=hit)
@@ -180,14 +178,35 @@ class NamedContentTests(unittest.TestCase):
                           events=[[1,dict(projectile=dict(definition=shot, hit=hit))], [2,dict(contact=contact)],
                                   [3,dict(continue_contact=contact)],
                                   [4,dict(ground_projectiles=dict(definitions=[shot,shot], hit=hit, retreat=2))]])
-            recipes = dict(spit=dict(attack=attack), physical=dict(physical=dict(technique=2, attack=attack)))
-            write(root, f"{bank}/actions.jsonc", recipes)
+            spit = dict(execution=dict(kind="enemy", track=dict(attack=attack)))
+            write(root, f"{action}/action.jsonc", spit)
+            write(root, f"{physical}/arte.jsonc", dict(action=physical, rules={}))
+            strike = dict(physical=dict(callbacks=dict(arte=physical), attack=attack))
+            write(root, f"{physical}/action.jsonc", dict(execution=dict(kind="enemy", track=strike)))
+            rain = dict(action=cast, rules=dict(capabilities=dict(spell=True)))
+            cast_action = dict(execution=dict(kind="cast", release=dict(kind="scene", scene="battle/scenes/rain")))
+            write(root, f"{spell}/arte.jsonc", rain)
+            write(root, "battle/scenes/rain/scene.jsonc", dict(duration=120))
+            write(root, f"{cast}/action.jsonc", cast_action)
             snapshot = Snapshot(root)
-            self.assertEqual([row["execution"] for row in snapshot.enemy_rules(0)["actions"]["rows"]], [action, action, physical])
+            self.assertEqual([row["execution"] for row in snapshot.enemy_rules(0)["actions"]["rows"]],
+                             [action, action, physical, dict(spell=spell)])
             first = snapshot.enemy_execution(0,0)
             with patch.object(resolved_content, "command", wraps=resolved_content.command) as query:
                 self.assertEqual(first, snapshot.enemy_execution(0,1))
-                self.assertEqual(snapshot.enemy_execution(0,2)["physical"], dict(technique=2, attack=first["attack"]))
+                selected = snapshot.enemy_execution(0,2)["physical"]
+                self.assertEqual(selected["callbacks"]["arte"], physical)
+                self.assertEqual(selected["attack"], first["attack"])
+                # Only the independently observed package binds the cast to an original spell ID.
+                from enemy_catalogue import ACTION_BYTES, PACKAGE_HEADER_BYTES
+                raw = bytearray(PACKAGE_HEADER_BYTES + 4 * ACTION_BYTES)
+                struct.pack_into(">H", raw, 10, PACKAGE_HEADER_BYTES)
+                struct.pack_into(">H", raw, PACKAGE_HEADER_BYTES + 3 * ACTION_BYTES + 64, 214)
+                package = Path(directory) / "enemy.bin"
+                package.write_bytes(raw)
+                self.assertEqual(snapshot.enemy_execution(0,3,package), {"spell":214})
+                with self.assertRaises(ValueError):
+                    snapshot.enemy_execution(0,3)
                 query.assert_not_called()
             self.assertEqual(snapshot.enemy_artwork(0)["model"], entry["artwork"]["model"])
             events = first["attack"]["events"]
@@ -202,17 +221,22 @@ class NamedContentTests(unittest.TestCase):
             self.assertEqual((ground["hit"], ground["retreat"]), (projectile["hit"], 2))
             self.assertEqual(set(snapshot.files), {
                 "content.jsonc", "bindings/enemies.jsonc", f"{owner}/enemy.jsonc",
-                f"{action}/action.jsonc", f"{physical}/action.jsonc",
-                "bindings/native-enemy-actions.jsonc", f"{bank}/actions.jsonc",
+                f"{action}/action.jsonc", f"{physical}/action.jsonc", f"{spell}/arte.jsonc", f"{cast}/action.jsonc",
                 "monsters/test/monster.jsonc", "models/previews/test/model.jsonc", "body.glb",
             })
             del entry["artwork"]
             write(root, f"{owner}/enemy.jsonc", entry)
             shot["velocity"][2] = 42
-            write(root, f"{bank}/actions.jsonc", recipes)
+            write(root, f"{action}/action.jsonc", spit)
+            replacement = "battle/artes/test/alternate-rain"
+            write(root, f"{replacement}/action.jsonc", cast_action)
+            write(root, f"{spell}/arte.jsonc", dict(rain, action=replacement))
             self.assertEqual(snapshot.enemy_execution(0,0), first)
             fresh = Snapshot(root)
             self.assertIsNone(fresh.enemy_artwork(0))
+            self.assertEqual(fresh.enemy_execution(0,3,package), {"spell":214})
+            self.assertIn(f"{replacement}/action.jsonc", fresh.files)
+            self.assertNotIn(f"{cast}/action.jsonc", fresh.files)
             self.assertEqual(fresh.enemy_execution(0,0)["attack"]["events"][0][1]["projectile"]["definition"]["velocity"][2], 42)
             entry["version"] = 1
             write(root, f"{owner}/enemy.jsonc", entry)

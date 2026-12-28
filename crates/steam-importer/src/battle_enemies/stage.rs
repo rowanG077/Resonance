@@ -44,7 +44,7 @@ pub(super) fn changes(image: &pe::Image, nodes: &[String]) -> Result<Vec<Variant
 
 pub(super) fn periodic_spell(
     image: &pe::Image,
-    spells: &BTreeMap<u16, action::Key>,
+    spells: &BTreeMap<u16, arte::document::Key>,
 ) -> Result<PeriodicSpell> {
     // The low random bit selects one of two pushes to the secondary spell
     // dispatcher. Both selectors share their ordinary arte definitions.
@@ -53,8 +53,10 @@ pub(super) fn periodic_spell(
         .into_iter()
         .map(|at| {
             let selector = u16::try_from(word(at)?)?;
-            let action = spells.get(&selector).context("missing periodic spell")?;
-            resonance_content::arte::document::Key::new(action.as_str())
+            spells
+                .get(&selector)
+                .cloned()
+                .context("missing periodic spell")
         })
         .collect::<Result<_>>()?;
     Ok(PeriodicSpell {

@@ -80,8 +80,8 @@ impl ActionResources {
 
 /// A stationary hit volume; each callback supplies its placement and visuals.
 pub(super) fn stationary_contact(
+    resources: &mut super::encounter::resources::Resources<'_>,
     hit: &resonance_content::battle_action::ActionHit,
-    recoil: &crate::battle::recoil::Parameters,
     lifetime: u32,
     shape: HitShape,
     [radius, height]: [f32; 2],
@@ -89,7 +89,11 @@ pub(super) fn stationary_contact(
     Ok(ProjectileDefinition {
         lifetime: Some(lifetime),
         contact: Some(ProjectileContact {
-            hit: crate::battle::hit::authored(hit, recoil)?,
+            hit: resources.native_hit(hit, |resources, member| {
+                resources
+                    .prepared
+                    .effect_member(&resources.techniques, member)
+            })?,
             cooldown: hit.cooldown,
             repeat_limit: 0,
             radius,

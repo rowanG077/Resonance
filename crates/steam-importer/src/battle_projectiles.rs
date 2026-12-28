@@ -10,26 +10,39 @@ use resonance_content::{
     battle_action::ActionHit,
     battle_conditions::{Condition, Duration},
     battle_projectile::{
-        self, DamageKind, ResidentRelease, ResidentSpell, SupportBenefit, SupportSpell, Table,
+        self, DamageKind, HitShape, ProjectileTurn, RecoilDirection, ResidentSpell,
+        ResidentStartup, ResidentVolume, SupportBenefit, SupportSpell, Table,
     },
+    battle_scene::{PatternAim, PatternContact, PatternEffect, PatternOrigin, PatternPlacement},
 };
 use resonance_importer::battle_projectiles::scene_record;
 use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::{
-    FIRST_SPELL_ACTION, ResidentProjectile, ResidentSpellId, SupportSpellId,
+    BattleCue, FIRST_SPELL_ACTION, ResidentProjectile, ResidentSpellId, SupportSpellId,
 };
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
     let usual = source.require("btlusual.pac")?;
+    let package = Package::parse(&usual)?;
+    let reset_scale = source.executable.double_as_float(0x882b38)?;
+    ensure!(reset_scale.is_finite(), "non-finite projectile reset scale");
+    let records = rows(&package)?
+        .iter()
+        .enumerate()
+        .map(|(index, row)| {
+            scene_record(row, reset_scale).with_context(|| format!("resident projectile {index}"))
+        })
+        .collect::<Result<_>>()?;
     output::json(
         &library.join(battle_projectile::PATH),
-        &read(image, &usual)?,
+        &Table {
+            version: battle_projectile::VERSION,
+            records,
+        },
     )
 }
 
-pub(crate) fn read(image: &pe::Image, usual: &[u8]) -> Result<Table> {
-    let package = Package::parse(usual)?;
+fn rows<'a>(package: &Package<'a>) -> Result<&'a [[u8; 400]]> {
     let source = package.member(7)?.context("missing resident projectiles")?;
     let length = source.len() / 400 * 400;
     ensure!(
@@ -38,16 +51,20 @@ pub(crate) fn read(image: &pe::Image, usual: &[u8]) -> Result<Table> {
             && source[length..].iter().all(|&b| b == 0),
         "invalid resident projectile padding"
     );
-    let reset_scale = image.double_as_float(0x882b38)?;
-    ensure!(reset_scale.is_finite(), "non-finite projectile reset scale");
-    let rows = source[..length].as_chunks::<400>().0;
-    let records = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            scene_record(row, reset_scale).with_context(|| format!("resident projectile {index}"))
-        })
-        .collect::<Result<_>>()?;
+    Ok(source[..length].as_chunks::<400>().0)
+}
+
+/// Imported actions receive their own copies of these spell schedules.
+pub(crate) struct Spells {
+    pub(crate) resident_spells: BTreeMap<u16, ResidentSpell>,
+    pub(crate) support_spells: BTreeMap<u16, SupportSpell>,
+}
+
+pub(crate) fn spells(source: &Source) -> Result<Spells> {
+    let image = source.executable.as_ref();
+    let usual = source.require("btlusual.pac")?;
+    let package = Package::parse(&usual)?;
+    let rows = rows(&package)?;
     let parameters = Package::parse(
         package
             .member(9)?
@@ -75,9 +92,7 @@ pub(crate) fn read(image: &pe::Image, usual: &[u8]) -> Result<Table> {
             Ok((id, support_spell(image, action, duration)?))
         })
         .collect::<Result<_>>()?;
-    Ok(Table {
-        version: battle_projectile::VERSION,
-        records,
+    Ok(Spells {
         resident_spells,
         support_spells,
     })
@@ -124,100 +139,154 @@ fn resident_spell(
 ) -> Result<ResidentSpell> {
     use ResidentSpellId::*;
     let operand = |address| image.byte(address).map(u16::from);
-    let recoil = |member: ResidentProjectile| -> Result<u8> {
-        Ok(rows
-            .get(usize::from(member.raw()))
-            .context("missing resident spell projectile")?[0x13])
+    let (projectile, origin) = match action {
+        AquaEdge => (ResidentProjectile::AquaEdge, PatternOrigin::CasterRoot),
+        FireBall => (ResidentProjectile::FireBall, PatternOrigin::Caster),
+        WindBlade => (ResidentProjectile::SpellContact, PatternOrigin::Target),
+        StoneBlast | Icicle => (
+            ResidentProjectile::SpellContact,
+            PatternOrigin::GroundAtRelease { toward_caster: 1. },
+        ),
+        Lightning => (
+            ResidentProjectile::Lightning,
+            PatternOrigin::SceneGround { toward_caster: 1. },
+        ),
     };
-    // The first callback follows release. Its projectile first runs one visit later.
-    let launch = |address| -> Result<u16> { Ok(operand(address)? + 2) };
-    let volley = |first: u16, step: u16| [first, first + step, first + 2 * step];
-    let (release, recoil) = match action {
-        AquaEdge => (
-            ResidentRelease::AquaEdge {
-                blades: image.byte(0x4102d2)?,
-                // The owner retires the blades before their last movement.
-                lifetime: operand(0x4102e9)?
+    let row = rows
+        .get(usize::from(projectile.raw()))
+        .context("missing resident spell projectile")?;
+    let member = u8::try_from(projectile.raw())?;
+    // The first callback follows release. Contacts start moving one tick after the callback.
+    let callback = |address| -> Result<u16> { Ok(operand(address)? + 1) };
+    let contact = |tick| PatternContact::new(tick, member, None);
+    let volley = |first: u16, step: u16| [first, first + step, first + 2 * step].map(contact);
+    let mut spell = ResidentSpell {
+        duration,
+        origin,
+        heading_offset: 0.,
+        sound: None,
+        startup: None,
+        effects: Vec::new(),
+        contacts: Vec::new(),
+        hits: Vec::new(),
+        volume: None,
+        lifetime: None,
+        turn: None,
+    };
+    let recoil = match action {
+        AquaEdge => {
+            let blades = image.byte(0x4102d2)?;
+            // The owner retires the blades before their last movement.
+            spell.lifetime = Some(u32::from(
+                operand(0x4102e9)?
                     .checked_sub(1)
                     .context("empty Aqua Edge flight")?,
-            },
-            recoil(ResidentProjectile::AquaEdge)?,
-        ),
+            ));
+            spell.turn = Some(ProjectileTurn {
+                ticks: 30,
+                braking: 0.5,
+                acceleration: 0.75,
+            });
+            for blade in 0..blades {
+                let angle = f32::from(blade) * std::f32::consts::TAU / f32::from(blades);
+                spell.contacts.push(PatternContact {
+                    velocity: Some([angle.sin(), 0., angle.cos()]),
+                    ..contact(1)
+                });
+            }
+            row[0x13]
+        }
         FireBall => {
             let forward = image.float(0x72f3b8)?;
             let small = image.float(0x882e7c)?;
             let wide = image.float(0x883068)?;
             // The callback tests (age - first) modulo a power of two.
             let interval = operand(0x4107ef)? + 1;
-            (
-                ResidentRelease::FireBall(battle_projectile::FireBall {
-                    effect: operand(0x410743)?,
-                    launches: volley(launch(0x4107d9)?, interval),
-                    velocities: [
-                        [small, wide, forward],
-                        [image.float(0x883070)?, image.float(0x88306c)?, forward],
-                        [wide, small, forward],
-                    ],
-                    height_offset: image.double_as_float(0x882b60)?,
-                    center_height_scale: 2.,
-                }),
-                recoil(ResidentProjectile::FireBall)?,
-            )
+            let velocities = [
+                [small, wide, forward],
+                [image.float(0x883070)?, image.float(0x88306c)?, forward],
+                [wide, small, forward],
+            ];
+            let aim = PatternAim::CasterAbove {
+                center_height_scale: 2.,
+                height_offset: image.double_as_float(0x882b60)?,
+            };
+            spell.sound = Some(BattleCue::FireBall.into());
+            spell.startup = Some(ResidentStartup {
+                tick: 0,
+                member: operand(0x410743)?,
+                deferred: false,
+            });
+            for (shot, velocity) in volley(callback(0x4107d9)?, interval)
+                .into_iter()
+                .zip(velocities)
+            {
+                spell.contacts.push(PatternContact {
+                    velocity: Some(velocity),
+                    aim,
+                    ..shot
+                });
+            }
+            row[0x13]
         }
-        // Wind Blade, Stone Blast and Icicle specify their contact dimensions
-        // and recoil directly for each spell.
-        WindBlade => (
-            ResidentRelease::WindBlade {
-                effect: operand(0x410e95)?,
-                startup_at: operand(0x410e60)?,
-                launches: volley(launch(0x410ebc)?, operand(0x410ecb)?),
-                size: image.float(0x882e10)?,
-            },
-            image.byte(0x410edf)?,
-        ),
-        StoneBlast => {
-            // Stone Blast uses the volley interval as its recoil value.
-            let interval = image.byte(0x4112cd)?;
-            (
-                ResidentRelease::StoneBlast {
-                    effect: operand(0x411281)?,
-                    launches: volley(launch(0x4112be)?, u16::from(interval)),
-                    radius: image.float(0x8832a8)?,
-                    height: image.float(0x882d94)?,
-                },
-                interval,
-            )
+        WindBlade => {
+            let size = image.float(0x882e10)?;
+            spell.startup = Some(ResidentStartup {
+                tick: operand(0x410e60)?,
+                member: operand(0x410e95)?,
+                deferred: true,
+            });
+            spell.volume = Some(ResidentVolume {
+                shape: None,
+                radius: size,
+                height: size,
+                recoil_direction: RecoilDirection::AwayFromContact,
+            });
+            spell.contacts = volley(callback(0x410ebc)?, operand(0x410ecb)?).into();
+            image.byte(0x410edf)?
         }
-        Lightning => (
-            ResidentRelease::Lightning {
-                at: launch(0x41187b)?,
-            },
-            recoil(ResidentProjectile::Lightning)?,
-        ),
-        Icicle => (
-            ResidentRelease::Icicle {
-                effect: operand(0x411e31)?,
-                launches: [launch(0x411e78)?, launch(0x411e82)?],
-                radius: image.float(0x730444)?,
-                height: image.float(0x882ea4)?,
-            },
-            image.byte(0x411e7c)?,
-        ),
+        StoneBlast | Icicle => {
+            let (effect, radius, height, recoil) = if action == StoneBlast {
+                // Stone Blast uses the volley interval as its recoil value.
+                let interval = image.byte(0x4112cd)?;
+                spell.contacts = volley(callback(0x4112be)?, u16::from(interval)).into();
+                (0x411281, 0x8832a8, 0x882d94, interval)
+            } else {
+                spell.contacts = vec![
+                    contact(callback(0x411e78)?),
+                    PatternContact::new(callback(0x411e82)?, member, Some(1)),
+                ];
+                (0x411e31, 0x730444, 0x882ea4, image.byte(0x411e7c)?)
+            };
+            spell.volume = Some(ResidentVolume {
+                shape: Some(HitShape::Cylinder),
+                radius: image.float(radius)?,
+                height: image.float(height)?,
+                recoil_direction: RecoilDirection::AwayFromOwner,
+            });
+            spell.effects.push(PatternEffect {
+                tick: 0,
+                member: operand(effect)?,
+                placement: PatternPlacement::Scene([0.; 3]),
+                deferred: true,
+                heading_offset: Some(0.),
+            });
+            recoil
+        }
+        Lightning => {
+            spell.contacts.push(contact(callback(0x41187b)?));
+            row[0x13]
+        }
     };
-    Ok(ResidentSpell {
-        duration,
-        release,
-        hit: scene_hit(rules.get(..28).context("spell has no hit")?, recoil, false)?,
-        followup_hit: (action == ResidentSpellId::Icicle)
-            .then(|| {
-                scene_hit(
-                    rules.get(28..56).context("spell has no followup hit")?,
-                    image.byte(0x411e86)?,
-                    false,
-                )
-            })
-            .transpose()?,
-    })
+    spell.hits.push(scene_hit(rules, recoil, false)?);
+    if action == Icicle {
+        spell.hits.push(scene_hit(
+            rules.get(28..56).context("spell has no followup hit")?,
+            image.byte(0x411e86)?,
+            false,
+        )?);
+    }
+    Ok(spell)
 }
 
 pub(crate) fn call(image: &pe::Image, at: u32) -> Result<u32> {

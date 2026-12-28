@@ -14,7 +14,31 @@ pub struct Resources<'a> {
     pub recoil: &'a super::recoil::Parameters,
 }
 
-pub fn prepare_native(
+impl super::encounter::resources::Resources<'_> {
+    /// A battle form can also use its neutral attack to open Unison.
+    pub(super) fn prepare_normal(
+        &mut self,
+        track: &Attack,
+        role: NormalAttack,
+        model: Option<&resonance_battle::ModelDefinition>,
+    ) -> Result<ActionDefinition> {
+        prepare(
+            &Resources {
+                voices_enabled: self.voices.available_voices(&self.source()?)?.is_some(),
+                model,
+                recoil: self.recoil,
+                common: &self.common,
+                tints: self.tints,
+            },
+            track,
+            role,
+            &mut self.prepared,
+            &mut self.sound,
+        )
+    }
+}
+
+pub fn prepare(
     actor: &Resources<'_>,
     attack: &Attack,
     normal: NormalAttack,
@@ -51,12 +75,13 @@ pub fn prepare_native(
                 if let Some(trail) = contact_trail(contact)? {
                     events.push((*at, trail));
                 }
-                let hit = super::hit::authored(&contact.hit, actor.recoil)?;
-                let anchors = actor
-                    .model
-                    .context("missing normal melee model")?
-                    .contact_anchors(&contact.attachments)?;
-                let volume = super::hit::attached(contact, anchors);
+                let hit = prepare_hit(actor, &contact.hit, resources, sound)?;
+                let volume = super::hit::volume(contact, |attachments| {
+                    actor
+                        .model
+                        .context("missing normal melee model")?
+                        .contact_anchors(attachments)
+                })?;
                 super::hit::contact(contact.duration, volume, hit)
             }
             Event::Projectile { .. } => {
@@ -68,7 +93,7 @@ pub fn prepare_native(
                 radius,
                 hit,
             } => {
-                let mut hit = super::hit::authored(hit, actor.recoil)?;
+                let mut hit = prepare_hit(actor, hit, resources, sound)?;
                 hit.overlimit_pause = false;
                 AttackEvent::Throw(Arc::new(flight(*slot, *profile, *radius, hit)))
             }
@@ -122,7 +147,7 @@ pub fn prepare_native(
             opening: None,
             events,
             chain_at: attack.chain_at,
-            chain_retry_at: attack.chain_retry_at,
+            chain_retry_at: None,
             combo_input_until: attack.combo_input_until,
             recovery_pose: attack
                 .recovery_pose
@@ -132,6 +157,22 @@ pub fn prepare_native(
         }),
         tp_cost: 0,
     })
+}
+
+fn prepare_hit(
+    actor: &Resources<'_>,
+    source: &resonance_content::battle_action::ActionHit,
+    resources: &mut super::ActionResources,
+    sound: &mut impl FnMut(Sound) -> Result<Option<resonance_battle::Sound>>,
+) -> Result<resonance_battle::HitRule> {
+    let mut hit = super::hit::authored(source, actor.recoil)?;
+    if let Some(cue) = hit.sound {
+        hit.sound = sound(cue)?;
+    }
+    if let Some(member) = source.effect {
+        hit.effect = Some(resources.effect_member(actor.common, member)?);
+    }
+    Ok(hit)
 }
 
 /// Activate the first carried slot's ribbon for four updates per authored
@@ -266,6 +307,69 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::{ActionExecution, ActionResources, EffectResource, recoil};
+
+    #[test]
+    fn normal_track_binds_centered_contacts_and_feedback_without_a_character_role() -> Result<()> {
+        let track = serde_json::from_value(serde_json::json!({
+            "duration": 12, "recovery": 3,
+            "events": [[4, {"contact":{
+                "duration": 3, "body_center": {}, "shape": {"kind": "box"},
+                "radius": 15., "height": 20.,
+                "hit": {"kind": "slash", "power": "normal", "sound": 9, "effect": 7}
+            }}]]
+        }))?;
+        let actor = Resources {
+            voices_enabled: false,
+            model: None,
+            common: &EffectResource {
+                bank: None,
+                resource: resonance_battle::ResourceId(10),
+                members: vec![],
+                models: Default::default(),
+            },
+            tints: None,
+            recoil: &recoil::Parameters::from_table(resonance_content::battle_recoil::Table {
+                impulses: vec![[0., 0.]; 2],
+                suppression_distance: 400.,
+                guard_speed: 0.75,
+                light_vertical_scale: 1.15,
+                heavy_vertical_scale: 0.75,
+                guard_recovery: Default::default(),
+                default_guard_recovery_bonuses: Default::default(),
+            }),
+        };
+        let mut resources = ActionResources::default();
+        let action = prepare(
+            &actor,
+            &track,
+            NormalAttack::Neutral,
+            &mut resources,
+            &mut |cue| {
+                assert_eq!(cue, Sound::Cue(9));
+                Ok(Some(Sound::Named(3)))
+            },
+        )?;
+        let ActionExecution::Attack(attack) = action.execution else {
+            panic!()
+        };
+        let [
+            (
+                4,
+                AttackEvent::Contact {
+                    definition,
+                    duration: 3,
+                },
+            ),
+        ] = attack.events.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(definition.hit.sound, Some(Sound::Named(3)));
+        assert_eq!(definition.hit.effect.unwrap().member, 7);
+        assert_eq!(resources.effects[&actor.common.resource].members, [7]);
+        Ok(())
+    }
 
     #[test]
     fn contact_ribbons_support_higher_carried_slots() -> Result<()> {

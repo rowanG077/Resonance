@@ -6,7 +6,7 @@ use resonance_battle::{AttackEvent, ModelDefinition};
 use resonance_content::battle_martial::{Attack, Landing, LandingKind};
 use std::sync::Arc;
 
-impl Technique {
+impl Technique<'_> {
     pub(super) fn prepare_landing(
         self,
         resources: &mut Resources<'_>,
@@ -30,14 +30,10 @@ impl Technique {
         // tracks already contain their hit elements and have their own clocks.
         let pose = crate::battle::model::action_pose(model, landing.pose)
             .context("missing dive landing pose")?;
-        let tracks = &resources.voices.party_table().martial_attacks;
         let [ground, air] = if self.elemental {
-            [
-                tracks.variant(elemental[0])?.clone(),
-                tracks.variant(elemental[1])?.clone(),
-            ]
+            [self.alternate(elemental[0])?, self.alternate(elemental[1])?]
         } else {
-            [timeline, tracks.variant(airborne)?.clone()]
+            [timeline, self.alternate(airborne)?]
         };
         let mut prepare = |timeline: Attack| -> Result<PreparedAttack> {
             let mut action = self.prepare_authored_attack(resources, model, timeline)?;

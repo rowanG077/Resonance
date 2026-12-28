@@ -12,7 +12,9 @@ use resonance_content::{
     battle_projectile::{DamageKind, HitShape},
     battle_rules::{Unison, UnisonMember, unison},
     battle_scene::document as scene,
-    battle_unison::{NativeCatalogue as Catalogue, NativeCombination as Combination, Opener},
+    battle_unison::{
+        NativeCatalogue as Catalogue, NativeCombination as Combination, NativeOpener, Opener,
+    },
 };
 use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::PartyCharacterId;
@@ -81,7 +83,7 @@ pub struct OpenerSource<'a> {
     pub contact_ticks: [u16; 9],
 }
 
-pub fn decode_openers(source: OpenerSource<'_>) -> Result<Vec<Opener>> {
+pub fn decode_openers(source: OpenerSource<'_>) -> Result<Vec<NativeOpener>> {
     let pose = source
         .pose
         .get(..12)
@@ -141,16 +143,18 @@ pub fn decode_openers(source: OpenerSource<'_>) -> Result<Vec<Opener>> {
     let common = Opener {
         duration,
         recovery,
-        contact_ticks: duration,
         events: contact_events(source.contacts[0])?,
     };
-    let mut openers = vec![common; 9];
-    openers[PartyCharacterId::Genis.index()].events = contact_events(source.contacts[1])?;
-    for (opener, ticks) in openers.iter_mut().zip(source.contact_ticks) {
-        ensure!(ticks > 0, "empty Unison opening contact interval");
-        opener.contact_ticks = ticks;
-    }
-    Ok(openers)
+    ensure!(
+        !source.contact_ticks.contains(&0),
+        "empty Unison opening contact interval"
+    );
+    let mut openers = source.contact_ticks.map(|contact_ticks| NativeOpener {
+        track: common.clone(),
+        contact_ticks,
+    });
+    openers[PartyCharacterId::Genis.index()].track.events = contact_events(source.contacts[1])?;
+    Ok(openers.into())
 }
 
 /// Read the ordered Steam recipes and resolve their localized captions.
@@ -213,7 +217,6 @@ pub fn publish(
     native.validate()?;
     let audio = crate::battle_audio::sound_keys(library)?;
     let mut members = BTreeMap::new();
-    let mut native_openers = BTreeMap::new();
     for (index, opener) in native.openers.into_iter().enumerate() {
         let original = PartyCharacterId::ALL[index];
         let owner = crate::characters::source_key(original.into())?;
@@ -226,8 +229,8 @@ pub fn publish(
             &key,
             &action::Definition {
                 motions: BTreeMap::new(),
-                execution: action::Execution::NativeUnisonOpener {
-                    original_character: original,
+                execution: action::Execution::Opener {
+                    track: Box::new(opener.track),
                 },
             },
         )?;
@@ -240,7 +243,6 @@ pub fn publish(
                 voice,
             },
         );
-        native_openers.insert(original, opener);
     }
     // The first technique row for a selector names the recipe ingredient.
     // Later aliases retain their own placement but match that ingredient.
@@ -270,7 +272,6 @@ pub fn publish(
         combinations: named_combinations(native.combinations, &matching, scene)?,
     };
     document.validate()?;
-    output::json(&library.join(unison::OPENERS), &native_openers)?;
     output::json(&library.join(unison::MATCHING), &matching)?;
     output::json(
         &library.join(resonance_content::battle_unison::PATH),

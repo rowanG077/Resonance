@@ -146,7 +146,7 @@ struct EnemyAction<'a> {
     model: Option<&'a resonance_battle::ModelDefinition>,
     source: &'a battle_enemy::rules::Rules,
     metadata: &'a resonance_content::battle_action::EnemyAction<
-        resonance_content::action::Key,
+        battle_enemy::rules::Execution,
         resonance_content::sound::Key,
         battle_enemy::document::Key,
     >,
@@ -194,49 +194,74 @@ impl super::encounter::resources::Resources<'_> {
             if let Some(reason) = &metadata.unsupported_reason {
                 anyhow::bail!("enemy {enemy} action {index}: {reason}");
             }
-            let key = metadata
+            let execution = metadata
                 .execution
                 .as_ref()
                 .context("missing enemy action")?;
+            let key = execution.resolve(self.catalogue)?;
             let selected = self
                 .actions
                 .get(key)
                 .with_context(|| format!("uncaptured enemy action {key}"))?;
-            self.current_arte = None;
+            self.current_arte = execution.spell().cloned();
+            let mut cost = metadata.tp;
+            if let Some(arte) = execution.spell() {
+                let rules = self.catalogue.definition(arte)?;
+                anyhow::ensure!(
+                    rules.capabilities.spell
+                        && matches!(
+                            selected.execution,
+                            Execution::Cast { .. } | Execution::Spell(_)
+                        ),
+                    "enemy spell {arte} must select a casting action"
+                );
+                if cost == 0 {
+                    cost = rules.tp_cost;
+                }
+            }
+            let cost = u16::from(cost);
             let input = EnemyAction {
                 enemy,
                 model,
                 source,
                 metadata,
             };
-            let action = match selected.definition.execution {
-                Execution::NativeEnemy { .. } => {
-                    let native = selected
-                        .native_enemy
-                        .as_deref()
-                        .with_context(|| format!("missing native execution for {key}"))?;
+            let action = match &selected.execution {
+                Execution::Enemy { track } => {
                     if let resonance_content::battle_action::EnemyExecution::Physical {
-                        technique,
+                        physical,
                         ..
-                    } = native
+                    } = track.as_ref()
                     {
-                        self.current_arte = Some(self.enemy_arte(*technique)?);
+                        self.current_arte = Some(physical.arte.clone());
                     }
-                    self.native_enemy(input, index, native, weapon_groups, bindings)?
+                    self.enemy_track(input, index, track, weapon_groups, bindings)?
                 }
-                Execution::NativeRecipe { original_arte } => {
-                    let catalogue = self.native_arte(original_arte)?;
-                    self.current_arte = Some(catalogue.clone());
-                    self.enemy_cast(input, &catalogue, original_arte, bindings)?
+                Execution::Cast { release } => {
+                    let arte = execution
+                        .spell()
+                        .context("cast actions require a spell arte key")?;
+                    self.enemy_cast(input, arte, release, cost, bindings)?
                 }
                 _ => {
-                    let mut action =
-                        self.authored(key, &selected.definition, model, u16::from(metadata.tp))?;
+                    let mut action = self.authored(key, selected, model, cost)?;
+                    let mut feedback = None;
                     if let resonance_battle::ActionExecution::Casting(cast) = &mut action.execution
                     {
                         let cast = std::sync::Arc::make_mut(cast);
                         cast.armor = metadata.cast_armor;
-                        if !metadata.target_allies {
+                        if let Some(arte) = execution.spell() {
+                            let rule = self.catalogue.definition(arte)?;
+                            cast.threat = Some(resonance_battle::CastingThreat {
+                                offensive: rule.capabilities.offensive,
+                                element: rule.element,
+                            });
+                            feedback = Some(self.casting_feedback(
+                                super::model::ModelSource::Enemy(enemy),
+                                arte,
+                                cast,
+                            )?);
+                        } else if !metadata.target_allies {
                             cast.threat = projectile_threat(&cast.release);
                         }
                         if let Some(ticks) = metadata.cast_ticks {
@@ -251,8 +276,17 @@ impl super::encounter::resources::Resources<'_> {
                                 .context("required enemy release voice was suppressed")?;
                             cast.release_voice = source.profile.voices.is_some().then_some(sound);
                         }
+                        if cast.release_voice.is_some()
+                            && let Some(data) = &mut feedback
+                        {
+                            data.release_voice = None;
+                        }
                     }
-                    bindings.insert(action)
+                    let action = bindings.insert(action);
+                    if let Some(data) = feedback {
+                        self.feedback.casting.insert(action, data);
+                    }
+                    action
                 }
             };
             // Selection checks the enemy row and the shared arte independently.
@@ -273,37 +307,24 @@ impl super::encounter::resources::Resources<'_> {
         }
         Ok(actions)
     }
-    fn enemy_arte(&self, native: u16) -> Result<resonance_content::arte::document::Key> {
-        self.files
-            .document::<resonance_content::battle_rules::NativeMatching>(
-                resonance_content::battle_rules::UNISON_MATCHING,
-            )?
-            .target(u32::from(native))
-            .cloned()
-    }
     pub(super) fn enemy_spell(
         &mut self,
         key: &resonance_content::arte::document::Key,
     ) -> Result<std::sync::Arc<resonance_battle::PreparedSpell>> {
-        let action = self
-            .files
-            .catalogue::<resonance_content::arte::document::Entry>()?
-            .get(key)?
-            .action
-            .clone();
+        let action = &self.catalogue.entries().get(key)?.action;
         let selected = self
             .actions
-            .get(&action)
+            .get(action)
             .context("uncaptured enemy spell action")?;
-        match &selected.definition.execution {
-            resonance_content::action::Execution::NativeRecipe { original_arte } => {
+        match &selected.execution {
+            resonance_content::action::Execution::Cast { release } => {
                 let previous = self.current_arte.replace(key.clone());
-                let result = self.spell(*original_arte);
+                let result = self.spell(self.arte_handle(key)?, release);
                 self.current_arte = previous;
                 result
             }
             resonance_content::action::Execution::Spell(spell) => {
-                self.with_authored(&action, None, |context| context.release(spell))
+                self.with_authored(action, None, |context| context.release(spell))
             }
             _ => anyhow::bail!("referenced enemy action is not a spell"),
         }
@@ -317,19 +338,16 @@ impl super::encounter::resources::Resources<'_> {
             metadata,
         }: EnemyAction<'_>,
         catalogue: &resonance_content::arte::document::Key,
-        original: u16,
+        release: &resonance_content::action::Release,
+        tp_cost: u16,
         bindings: &mut resonance_battle::ActionDefinitions,
     ) -> Result<resonance_battle::ActionKey> {
         use std::sync::Arc;
         let body_motion = !source.profile.traits.body_motion_disabled;
-        anyhow::ensure!(
-            self.catalogue.definition(catalogue)?.capabilities.spell,
-            "native enemy arte {original} requires a physical action"
-        );
         let (mut cast, mut feedback) = self.casting(
             super::model::ModelSource::Enemy(enemy),
             catalogue,
-            original,
+            release,
             metadata.cast_ticks.map(u32::from),
         )?;
         Arc::make_mut(&mut cast).armor = metadata.cast_armor;
@@ -364,17 +382,13 @@ impl super::encounter::resources::Resources<'_> {
             .flatten();
         let key = bindings.insert(ActionDefinition {
             normal: None,
-            tp_cost: u16::from(if metadata.tp == 0 {
-                self.catalogue.definition(catalogue)?.tp_cost
-            } else {
-                metadata.tp
-            }),
+            tp_cost,
             execution: super::ActionExecution::Casting(cast),
         });
         self.feedback.casting.insert(key, feedback);
         Ok(key)
     }
-    fn native_enemy(
+    fn enemy_track(
         &mut self,
         EnemyAction {
             enemy,
@@ -403,18 +417,15 @@ impl super::encounter::resources::Resources<'_> {
                     execution: super::ActionExecution::LeaveArena,
                 }));
             }
-            EnemyExecution::Spell(_) => {
-                anyhow::bail!("native enemy spell must refer to an actual Arte action")
-            }
             EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. } => attack,
         };
         let mut events = vec![(0, Event::Armor(attack.armor))];
         let mut dive_landing = None;
         let mut callback_bank = None;
-        if let EnemyExecution::Physical { technique, .. } = execution {
-            let common = self.voices.party_table().martial_attacks.variant(
-                resonance_content::battle_martial::Binding::enemy(*technique),
-            )?;
+        if let EnemyExecution::Physical {
+            physical: common, ..
+        } = execution
+        {
             if common.skill_effects {
                 let skill = attack
                     .events
@@ -425,8 +436,8 @@ impl super::encounter::resources::Resources<'_> {
                     })
                     .context("enemy physical action has no stored skill binding")?;
                 callback_bank = Some(
-                    self.skill_scenes
-                        .get(skill)
+                    self.arte_scenes
+                        .get(&self.arte_handle(skill)?)
                         .context("enemy action has no stored skill artwork")?
                         .bank
                         .clone(),
@@ -436,13 +447,7 @@ impl super::encounter::resources::Resources<'_> {
             // These callbacks run after the opening blend. The shared launch
             // includes the party pose's blend, but enemy poses can differ.
             let release = |mut at: u16| {
-                for (start, event) in &common.events {
-                    if let resonance_content::battle_normal::Event::Pose(pose) = event
-                        && *start == 0
-                    {
-                        at = at.saturating_sub(u16::from(pose.blend));
-                    }
-                }
+                at = at.saturating_sub(common.opening_blend);
                 for (start, event) in &attack.events {
                     if let EnemyEvent::Pose(pose) = event
                         && *start < at
@@ -474,10 +479,6 @@ impl super::encounter::resources::Resources<'_> {
             } else {
                 None
             };
-            let fierce_hit = common
-                .fierce_fang
-                .as_ref()
-                .map(|recipe| (recipe.clone(), common.launches.clone()));
             const ARTE_BRAKING: f32 = 0.55;
             events.push((0, Event::Braking(ARTE_BRAKING)));
             if let Some(member) = effect {
@@ -494,14 +495,18 @@ impl super::encounter::resources::Resources<'_> {
                 ));
             }
             if let Some(seal) = common.seal {
-                self.seal_events(common, seal, release, &mut events)?;
+                self.seal_events(
+                    &common.launches,
+                    &common.callback_hits,
+                    seal,
+                    release,
+                    &mut events,
+                )?;
             }
             if let Some((at, burst)) = burst {
                 events.push((at, self.contact_burst(&burst)?));
             }
-            if let Some((hit, launches)) = fierce_hit {
-                events.extend(self.fierce_fang_shockwaves(&hit, &launches)?);
-            }
+            self.shockwaves(&common.shockwaves, &mut events)?;
         }
         let weapons =
             if let Some(resonance_content::battle_action::EnemyBehavior::ActionWeapons {
@@ -545,7 +550,7 @@ impl super::encounter::resources::Resources<'_> {
             }
             let event = match event {
                 EnemyEvent::SkillPresentation { skill, event } => {
-                    self.skill_presentation(*skill, model, event.clone())?
+                    self.skill_presentation(self.arte_handle(skill)?, model, event.clone())?
                 }
                 EnemyEvent::AuthoredCallback { skill, event } => match event.as_ref() {
                     resonance_content::battle_normal::Event::EmitProjectile {
@@ -554,8 +559,8 @@ impl super::encounter::resources::Resources<'_> {
                         feedback,
                     } => {
                         let local = self
-                            .skill_scenes
-                            .get(skill)
+                            .arte_scenes
+                            .get(&self.arte_handle(skill)?)
                             .context("enemy callback has no stored skill artwork")?
                             .bank
                             .clone();
@@ -614,9 +619,8 @@ impl super::encounter::resources::Resources<'_> {
                     origin: resonance_battle::AttackOrigin::ActorAim,
                 },
                 EnemyEvent::ReleaseSpell { technique, slot } => {
-                    let catalogue = self.enemy_arte(*technique)?;
-                    let definition = self.enemy_spell(&catalogue)?;
-                    let rule = self.catalogue.definition(&catalogue)?;
+                    let definition = self.enemy_spell(technique)?;
+                    let rule = self.catalogue.definition(technique)?;
                     let tint = self
                         .tints
                         .and_then(|tints| tints.effect(usize::from(rule.element_index())))
@@ -643,15 +647,10 @@ impl super::encounter::resources::Resources<'_> {
                     }
                 }
                 EnemyEvent::UseItem { item, party } => {
-                    let key = self
-                        .files
-                        .library()
-                        .context("enemy item namespace missing")?
-                        .native_key::<resonance_content::items::Entry>(u32::from(*item))?;
                     let item = resonance_content::menu_data::ui_handle(
                         self.files
                             .catalogue::<resonance_content::items::Entry>()?
-                            .resolve(&key)?,
+                            .resolve(item)?,
                     )?;
                     let policy = self
                         .item_policies
@@ -965,13 +964,8 @@ impl super::encounter::resources::Resources<'_> {
             tp_cost: u16::from(metadata.tp),
             execution: super::ActionExecution::Attack(prepared),
         });
-        if let EnemyExecution::Physical { technique, .. } = execution {
-            let catalogue = self.enemy_arte(*technique)?;
-            let catalogue = u16::try_from(
-                self.files
-                    .catalogue::<resonance_content::arte::document::Entry>()?
-                    .resolve(&catalogue)?,
-            )?;
+        if let EnemyExecution::Physical { physical, .. } = execution {
+            let catalogue = self.arte_handle(&physical.arte)?;
             self.feedback
                 .action_catalogues
                 .insert(key, resonance_battle::TechniqueId(catalogue));

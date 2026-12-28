@@ -266,14 +266,38 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
     };
     use symphonia_constants::{
         BattleSequenceId::{AcidRain, Acuteness, FieldBarrier, Keenness, Permaguard},
-        ResidentSpellId::{AquaEdge, FireBall},
+        ResidentSpellId::{AquaEdge, FireBall, Icicle, Lightning, StoneBlast, WindBlade},
         SupportSpellId::{Barrier, Charge, FirstAid, PurgatorySeal, Sharpness},
     };
     let source = crate::tests::english_source()?;
     let image = source.executable.as_ref();
-    let spells = crate::battle_projectiles::read(image, &source.require("btlusual.pac")?)?;
+    let spells = crate::battle_projectiles::spells(source)?;
     assert_eq!(spells.resident_spells[&FireBall.raw()].duration, 91);
     assert_eq!(spells.resident_spells[&AquaEdge.raw()].duration, 151);
+    for (id, projectile, launches) in [
+        (AquaEdge, 8, &[2, 2, 2][..]),
+        (FireBall, 3, &[4, 12, 20]),
+        (WindBlade, 1, &[12, 22, 32]),
+        (StoneBlast, 1, &[32, 38, 44]),
+        (Lightning, 4, &[22]),
+        (Icicle, 1, &[4, 28]),
+    ] {
+        let spell = &spells.resident_spells[&id.raw()];
+        spell.validate()?;
+        assert!(spell.contacts.iter().all(|c| c.projectile == projectile));
+        assert_eq!(
+            spell
+                .contacts
+                .iter()
+                .map(|c| c.tick + 1)
+                .collect::<Vec<_>>(),
+            launches,
+            "{id}"
+        );
+    }
+    let icicle = &spells.resident_spells[&Icicle.raw()];
+    assert_eq!(icicle.contacts[1].hit_variant, Some(1));
+    assert!(icicle.hits[0].prevents_defeat && !icicle.hits[1].prevents_defeat);
     for (id, ticks) in [(FirstAid, 91), (Charge, 161), (PurgatorySeal, 1)] {
         assert_eq!(spells.support_spells[&id.raw()].duration, ticks, "{id}");
     }

@@ -16,6 +16,9 @@ impl crate::resources::Resource for Entry {
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub action: crate::action::Key,
+    /// Artwork shared by party and enemy timelines for this arte.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<crate::battle_scene::document::Key>,
     pub rules: Definition,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub menu: Menu,
