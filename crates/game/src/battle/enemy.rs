@@ -152,14 +152,15 @@ struct EnemyAction<'a> {
     >,
 }
 
-/// Direct enemy spells have no arte metadata. Only announce an element when
-/// the damaging projectiles in the release all specify the same one.
-fn projectile_threat(
+/// A direct spell can debuff the opponent and deal elemental damage together.
+/// Only damaging projectiles contribute to its Special Guard warning.
+pub(super) fn projectile_threat(
+    aim: resonance_battle::TechniqueTarget,
     spell: &resonance_battle::PreparedSpell,
 ) -> Option<resonance_battle::CastingThreat> {
-    use resonance_battle::{CastingThreat, HitElement, Power};
+    use resonance_battle::{CastingThreat, HitElement, Power, TechniqueTarget};
 
-    if !spell.recovery.is_empty() {
+    if aim != TechniqueTarget::Enemy {
         return None;
     }
     let mut hits = spell
@@ -347,9 +348,7 @@ impl super::encounter::resources::Resources<'_> {
             }
             Some(feedback)
         } else {
-            if !metadata.target_allies {
-                cast.threat = projectile_threat(&cast.release);
-            }
+            cast.threat = projectile_threat(cast.aim, &cast.release);
             None
         };
         let key = bindings.insert(ActionDefinition {

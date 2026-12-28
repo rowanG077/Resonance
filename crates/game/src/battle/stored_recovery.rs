@@ -300,6 +300,19 @@ mod tests {
         ));
         assert_eq!(spell.projectiles.len(), 1);
         assert_eq!(spell.projectiles[0].at, 253);
+        // A direct enemy spell with this mix of pulses and damage still
+        // announces the attack's element when aimed at an opponent.
+        use crate::battle::enemy::projectile_threat;
+        use resonance_battle::{CastingThreat, Element, TechniqueTarget as Aim};
+        assert_eq!(
+            projectile_threat(Aim::Enemy, &spell),
+            Some(CastingThreat {
+                offensive: true,
+                element: Some(Element::Light)
+            })
+        );
+        assert_eq!(projectile_threat(Aim::SelfTarget, &spell), None);
+        assert_eq!(projectile_threat(Aim::Ally, &spell), None);
         resources.prepare_effects(
             &Default::default(),
             &mut |_| Ok(None),
