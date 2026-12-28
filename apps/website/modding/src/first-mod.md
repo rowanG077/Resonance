@@ -6,42 +6,82 @@ off. The same technique works for other items, enemies and shop inventories.
 
 ## Start with a working installation
 
-You need Resonance, a text editor and a library imported from your
-Steam installation. If you haven't imported yet, follow the
-[installation guide](https://github.com/rowanG077/Resonance/blob/main/docs/installation.md).
-Use the importer that came with your game build. Check `local/steam-assets/content.jsonc`
-for the version. An older library needs a fresh import. Changing the version
-number by hand leaves the old layout in place.
-
+You only need Resonance and a text editor to start a mod. You’ll need
+your imported Steam library to check the price and try it in a shop.
 Run commands from the folder containing the game executable. This book uses
 `./resonance` on macOS and Linux. In Windows PowerShell use
 `.\resonance.exe` in its place. If you built from source, run from the
 repository root and substitute `cargo run --release -p resonance --`.
-The default library is `local/steam-assets`. For another location, add
-`--assets "/path/to/library"` to each invocation.
+
+## Start a mod
+
+Run this once to create your mod folder.
+
+```sh
+./resonance mod init workshop/gel-price
+```
+
+`mod init` works without an imported game. It creates two required files in
+`workshop/gel-price`, the **mod root**. It leaves existing files untouched.
+Open `mod.jsonc`, the mod’s **manifest**, and fill in the details. For
+Resonance 0.7 you could use the following.
+
+```json
+{
+  "name": "gel-price",
+  "version": "1.0.0",
+  "resonance": "0.7",
+  "title": "Gel Prices",
+  "description": "Sets the base price of Apple Gel to 200 Gald in every shop."
+}
+```
+
+All five fields are required. The loader uses `name` to identify your mod.
+Pick a unique name and keep it across releases. You can rename the folder or
+edit the player-facing `title` and `description` without changing that
+identity. The starter name comes from the folder, with any six-digit
+priority prefix removed. For example, `000300-gel-price` gives `gel-price`.
+
+`version` is your mod’s release number. `resonance` says which game
+versions can load it. The generated range starts at the version of
+Resonance that ran `mod init`. For example, `^0.7.0` and `0.7` both
+accept 0.7.x. See [choosing versions](sharing.md#choose-versions) before
+publishing.
+
+Keep `README.md` beside `mod.jsonc`. Write a short note in it
+so players know how to test the change. For example, “Visit Halo in
+Iselia. Apple Gel costs 400 Gald before discounts.”
 
 ## Read the original
 
-Open `local/steam-assets/items/apple-gel/item.jsonc`. Look for `"price": 50`,
-the name under `text`, and the two uses in the field and in battle. Close it
-without saving. A full import replaces this directory, so keep your work
-alongside it.
+If you haven't imported yet, follow the
+[installation guide](https://github.com/rowanG077/Resonance/blob/main/docs/installation.md).
+Use the importer that came with your game build. Check `local/steam-assets/content.jsonc`
+for the version. An older library needs a fresh import. For a library
+elsewhere, add `--assets "/path/to/library"` after `./resonance`.
 
-You can also ask the loader to show the entry with all optional mods disabled.
+Ask the loader to show Apple Gel with all optional mods disabled.
 
 ```sh
 ./resonance --no-default-mods --check-mods items/apple-gel/item.jsonc
 ```
 
-## Write one file
+Look for `"price":50`, the name under `text`, and the two uses in the field
+and in battle. This **document path** works whether the item has its own
+file or shares a [collection](resources.md#group-definitions-in-a-collection)
+with other items. A full import replaces the base library, so keep your
+work alongside it.
 
-Create an empty folder called `workshop` alongside `local`. Inside it create
-`gel-price`, your mod's root, then the nested folders and file below. Save as
+## Write the price patch
+
+Create the nested folders and patch file alongside the manifest. Save as
 plain UTF-8 text. Check that the editor hasn't appended `.txt`.
 
 ```text
 workshop/
 └── gel-price/
+    ├── mod.jsonc
+    ├── README.md
     └── items/
         └── apple-gel/
             └── item.patch.sym
@@ -66,23 +106,24 @@ loader understands. `original` is the item's value up to this point in load
 order. You make an editable copy, change its price and return the copy.
 The icon, text and healing behavior survive the edit.
 
-That's the whole mod. Leave `content.jsonc` and the original `item.jsonc`
-in the base library. Use regular files and directories throughout your mod.
+That's the whole mod. Leave the base library unchanged.
+Use regular files and directories throughout your mod.
 Resonance rejects symbolic links.
 
 ## Check the result
 
-Pass the directory **above** `items` to `--mod`. Ask about the **resulting
-document** with `--check-mods`.
+Pass the directory **containing** `mod.jsonc` to `--mod`. Ask about the
+**resulting document** with `--check-mods`.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/gel-price --check-mods items/apple-gel/item.jsonc
 ```
 
-The report lists your mod and attributes the changed `price` property to
-your patch. Find `"price":200` in the merged JSON. The original name and
-healing values should still be there. If the price is still 50, compare
-the folder tree character by character, starting immediately below `gel-price`.
+Look for `Gel Prices 1.0.0 (gel-price)` in the report. It attributes the
+changed `price` property to your patch. Find `"price":200` in the merged
+JSON. The original name and healing values should still be there. If the
+price is still 50, compare the folder tree character by character, starting
+immediately below `gel-price`.
 
 ## Try it in a shop
 

@@ -45,16 +45,28 @@ a new room in Martel Temple with a puzzle, roaming enemies,
 follow the filename link above it to open the example. To see the code
 inline and try the load order controls, [serve the book locally](https://github.com/rowanG077/Resonance/blob/main/apps/website/README.md#write-the-tutorial).
 
-The first lessons build new mods under `workshop/`. Later chapters also use
-complete projects in the
+For each new mod, [run `mod init`](first-mod.md#start-a-mod) once. For example,
+`./resonance mod init workshop/gel-price` creates the required manifest
+(`mod.jsonc`) and player instructions (`README.md`). Put your changes
+alongside those files and pass their folder to `--mod`.
+
+When a lesson starts from an existing mod, copy the **whole folder**,
+including those two files. The complete examples live in the
 [repository's mods folder](https://github.com/rowanG077/Resonance/tree/main/mods).
 If you installed the game from a release, get the source for your game
 version and copy the example folders you need into `mods/` beside the
-executable. Keep each project's files together. For example, you should
-have `mods/ossa-duel/audio/` and `mods/ossa-duel/fields/`.
+executable. For example, you should have `mods/ossa-duel/mod.jsonc`
+beside `README.md`, `audio/` and `fields/`. A copy still has the original
+mod's name. [Load just one copy](layers.md#work-out-the-order).
 
 Commands use the [first lesson's launch conventions](first-mod.md#start-with-a-working-installation).
 The examples use `--no-default-mods` so you can test exactly the layers shown.
+When a lesson asks you to open or copy a JSONC document, use
+[`--check-mods` with its document path](resources.md#read-a-definition).
+The importer can store many definitions together in a
+[collection](resources.md#group-definitions-in-a-collection).
+For a sprite, motion or recording named `bank#member`, see
+[Replace one media member](resources.md#replace-one-media-member).
 For play tests, `--save-directory local/modding-player` keeps your test
 slots separate. To start near a particular encounter,
 [bring a copy of an existing save](first-mod.md#use-an-existing-save).

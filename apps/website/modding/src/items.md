@@ -2,10 +2,18 @@
 
 Let's make **Pear Gel**, a consumable that restores 40% of one character's
 maximum HP. We'll sell it at Marble's in Palmacosta and use the same key
-in a later [quest](story.md). This is a two-file mod.
+in a later [quest](story.md). [Start a new mod](first-mod.md#start-a-mod).
+
+```sh
+./resonance mod init workshop/orchard
+```
+
+Add the item and an overlay alongside the two generated files.
 
 ```text
 workshop/orchard/
+├── mod.jsonc
+├── README.md
 ├── items/
 │   └── orchard/
 │       └── pear-gel/
@@ -14,8 +22,8 @@ workshop/orchard/
 ```
 
 The outer `orchard` names your installation folder. The inner `orchard`
-keeps your items grouped under a stable key even if somebody renames
-the installation folder to `000300-orchard`.
+groups your items under a stable key. Renaming the installation folder to
+`000300-orchard` leaves both the manifest name and the item key unchanged.
 
 ## Define the item
 

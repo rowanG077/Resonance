@@ -127,6 +127,12 @@ the available space.
 
 ## Check the trigger and the ending
 
+To rehearse the timing without a save, [preview the skit](skits.md#preview-a-skit).
+
+```sh
+./resonance --no-default-mods --mod mods/martel-chamber --preview-skit skits/martel-chamber-impressions
+```
+
 With the original project enabled, keep a separate test save from before
 the temple teleporter.
 

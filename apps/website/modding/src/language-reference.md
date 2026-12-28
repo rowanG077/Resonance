@@ -238,8 +238,8 @@ is disabled while the task is queued or running.
 
 ## Model behavior
 
-Open `models/previews/monsters/sword-dancer-0191/model.jsonc` and follow
-`behavior.module` to `scripts/preview/sword_dancer.sym`. Its `apply` function
+[Inspect](resources.md#read-a-definition) `models/previews/monsters/sword-dancer-0191/model.jsonc`.
+Follow `behavior.module` to `scripts/preview/sword_dancer.sym`. Its `apply` function
 takes no arguments and returns no value. This excerpt hides the tail until
 the second victory.
 

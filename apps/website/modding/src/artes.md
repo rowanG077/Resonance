@@ -12,7 +12,8 @@ a martial action with a spell.
 
 ## Reduce the TP cost without touching motion
 
-Make a patch that depends on Ghost Wolf. Save it as
+Run `./resonance mod init workshop/wolf-cost`. This patch depends
+on Ghost Wolf. Save it as
 `workshop/wolf-cost/battle/artes/ghost-wolf/arte.patch.sym`.
 
 ```text
@@ -222,7 +223,8 @@ velocity and timing, open `resident_spells.204.release`.
 
 Angel Feathers uses action 267, a stored scene. In a Steam import the
 caster gets 60 ticks of armor and the three feathers launch at active ticks
-20, 28 and 36. To extend protection and advance the first launch, save
+20, 28 and 36. To extend protection and advance the first launch, run
+`./resonance mod init workshop/feathers` and save this patch as
 `workshop/feathers/battle/scenes/angel-feathers-0267/scene.patch.sym`.
 
 ```text

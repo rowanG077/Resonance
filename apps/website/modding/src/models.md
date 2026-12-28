@@ -52,8 +52,14 @@ Inspect the resulting document directly.
 
 For a repaint that only applies to this costume, point the new model at
 a new KTX2 path in your mod. Replacing a shared image at its original path
-repaints every consumer. Check each part's own settings as well as
-`shared`. A part can replace the whole shared list of `textures`, `clips`
+repaints every consumer.
+
+Model textures also accept names such as `paint#coat`. Put the whole image
+in `media/paint/coat.ktx2` and use `"paint#coat"` in the model's `textures`
+list. A sprite region from an effect sheet cannot serve as a model texture.
+
+Check each part's own settings as well as `shared`. A part can replace
+the whole shared list of `textures`, `clips`
 or `secondary_motion`. An explicit `[]` clears an inherited list.
 Preserve slot and part order where an attachment or animation addresses
 a numbered part.
@@ -68,16 +74,16 @@ Look at `mods/traveller/animations/traveller/greeting/animation.jsonc`.
     {
       "actors": ["models/field/traveller/lloyd"],
       "parts": [0],
-      "motion": "models/field/characters/lloyd/nobleman/animations/motion-112.glb"
+      "motion": "models/field/characters/lloyd/nobleman/motions#motion-112"
     }
   ]
 }
 ```
 
-This sends one motion to part zero on a particular model. The script uses
-the animation bank key `animations/traveller/greeting`. Supplying the
-motion filename to that script argument would skip the bank that tells
-the engine where it belongs.
+The [named motion](resources.md#replace-one-media-member) `motion-112`
+plays on part zero. The script uses the animation bank key
+`animations/traveller/greeting`. That bank tells the engine which actor
+and part receive the motion.
 
 Read `mods/traveller/fields/ossa-trail-0350/scenario.sym.patch` in two
 passes. At entry it calls `set_character_costume` with the character and
@@ -98,11 +104,12 @@ for the supported key types.
 
 1. Copy `mods/traveller` to `workshop/greeting`. Leave the paths inside
    the mod intact.
-2. Put a compatible animation-only GLB at
-   `workshop/greeting/animations/traveller/greeting/wave.glb`. For a first
-   test, use another existing clip from the Nobleman rig locally.
+2. Put a compatible GLB with one animation at
+   `workshop/greeting/animations/traveller/greeting/wave.glb`.
 3. Set `motion` to `"animations/traveller/greeting/wave.glb"` in that
-   copy of the bank. Launch with `--mod workshop/greeting` alone.
+   copy of the bank. For a quick test without exporting anything,
+   keep the original bank and change just `#motion-112` to
+   `#motion-116`. Launch with `--mod workshop/greeting` alone.
 4. Repeat the entrance and watch the hands, feet and return to walking.
    A frozen limb can indicate a joint-name mismatch. A looping clip can
    keep a wait from completing.

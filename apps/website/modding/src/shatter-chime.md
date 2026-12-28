@@ -31,11 +31,11 @@ samples texture zero. Here the glass is an illustration painted for those
 texture coordinates. Highlights and shaded facets are baked into the
 picture. Alpha blending lets a little of the background show through.
 
-**Try a repaint.** From a source checkout, use the [texture tool](interface.md#replace-pixels-while-keeping-the-layout)
-to open the guardian's 1024 × 1024 sheet.
+**Try a repaint.** Use the [texture tool](interface.md#replace-pixels-while-keeping-the-layout)
+included with the game to open the guardian's 1024 × 1024 sheet.
 
 ```sh
-cargo run -p resonance-media-tools -- decode workshop/choir-full/models/previews/martel-chamber/hollow-bell/glass.ktx2 --output glass.png
+./resonance-texture decode workshop/choir-full/models/previews/martel-chamber/hollow-bell/glass.ktx2 --output glass.png
 ```
 
 The face is at the top center. The two round gold shoulder inlays sit
@@ -43,7 +43,7 @@ on opposite sides below it. Paint the gold rims red, keeping the alpha
 channel and the position of each design. Save as `ruby.png`.
 
 ```sh
-cargo run -p resonance-media-tools -- convert ruby.png --output workshop/choir-full/models/previews/martel-chamber/hollow-bell/ruby.ktx2 --transfer linear
+./resonance-texture convert ruby.png --output workshop/choir-full/models/previews/martel-chamber/hollow-bell/ruby.ktx2 --transfer linear
 ```
 
 Change both occurrences of `glass.ktx2` to `ruby.ktx2` in the overlay.
@@ -58,7 +58,7 @@ at the original one.
 ## Paint the warning on the floor
 
 ```sh
-./resonance --no-default-mods --mod workshop/choir-full --preview-effect battle/effects/martel-chamber/shatter-chime
+./resonance --no-default-mods --mod workshop/choir-full --preview-effect "battle/effects/martel-chamber/shatter-chime#main"
 ```
 
 Press **V** to look down on the ring. Pause, press **Home**, then step
@@ -111,7 +111,7 @@ borrows the same atlas for the star and spins five copies of
 `shard.glb` away from the contact point. Change its `glint` color and preview it separately.
 
 ```sh
-./resonance --no-default-mods --mod workshop/choir-full --preview-effect battle/effects/martel-chamber/glass-hit
+./resonance --no-default-mods --mod workshop/choir-full --preview-effect "battle/effects/martel-chamber/glass-hit#main"
 ```
 
 ## Time the blow
@@ -234,7 +234,7 @@ Each band lights up 41 ticks before the first crystals rise. Try the
 effect from above with **V**.
 
 ```sh
-./resonance --no-default-mods --mod workshop/choir-full --preview-effect battle/effects/martel-chamber/glass-choir
+./resonance --no-default-mods --mod workshop/choir-full --preview-effect "battle/effects/martel-chamber/glass-choir#main"
 ```
 
 | Beats | Floor marking | How to avoid the strike |

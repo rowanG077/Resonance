@@ -12,7 +12,8 @@ Adding a window or embedding a 3D character viewer requires engine work.
 
 Open `ui/title/title.jsonc`. The first entry in `artwork` selects
 `ui/title/logo.ktx2`, a 512 × 208 drawing area and a top edge of 24.
-Create `workshop/layout/ui/title/title.patch.sym`.
+Run `./resonance mod init workshop/layout`, then create
+`workshop/layout/ui/title/title.patch.sym`.
 
 ```text
 script assets;
@@ -46,12 +47,21 @@ Resonance accepts KTX2 textures in BC7 or RGBA8 format. For a new title
 logo, keep the original aspect ratio and preserve the alpha channel for
 transparent areas. Steam's 1024 × 416 image draws at 512 × 208.
 
-If you have the source checkout, save your artwork as an 8-bit RGBA PNG
-named `logo.png` in the repository root. From there, run the
-[texture converter](https://github.com/rowanG077/Resonance/tree/main/tools/media).
+The download includes [`resonance-texture`](https://github.com/rowanG077/Resonance/tree/main/tools/media)
+beside the game. Run it from that folder. In Windows PowerShell, use
+`.\resonance-texture.exe` in place of `./resonance-texture`.
+To start with the imported artwork, decode the logo to PNG.
 
 ```sh
-cargo run -p resonance-media-tools -- convert logo.png --output workshop/repaint/ui/title/logo.ktx2 --transfer linear
+./resonance-texture decode local/steam-assets/ui/title/logo.ktx2 --output logo.png
+```
+
+Edit `logo.png` or draw your own. Save it as an 8-bit RGBA PNG, then
+convert it straight into your mod.
+
+```sh
+./resonance mod init workshop/repaint
+./resonance-texture convert logo.png --output workshop/repaint/ui/title/logo.ktx2 --transfer linear
 ```
 
 The converter defaults to BC7 compression. Add `--format rgba8` for lossless
@@ -68,7 +78,7 @@ the same artwork move down.
 
 ## Repaint one icon on a shared sheet
 
-Open `items/apple-gel/item.jsonc` and inspect the icon object.
+[Read](resources.md#read-a-definition) `items/apple-gel/item.jsonc` and inspect the icon object.
 
 ```json
 {
@@ -123,7 +133,8 @@ also use mipmaps. Keep `lod` settings such as `bias`, `min`, `max` and
 ## Change the default message speed
 
 Steam's default speed is 0, which shows text immediately. Try making
-the preview reveal one character every three updates. Create
+the preview reveal one character every three updates. Run
+`./resonance mod init workshop/slow-text`, then create
 `workshop/slow-text/game/options.patch.sym`.
 
 ```text

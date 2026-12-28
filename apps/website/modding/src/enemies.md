@@ -12,7 +12,8 @@ library to decide how widely a change should apply.
 
 ## Guarantee a test reward
 
-Create `workshop/wolf-drops/monsters/wolf-0017/monster.patch.sym`.
+Run `./resonance mod init workshop/wolf-drops`, then create
+`workshop/wolf-drops/monsters/wolf-0017/monster.patch.sym`.
 
 ```text
 script assets;
@@ -104,7 +105,8 @@ Wolf. Read `mods/moonlit-pass/overlay.sym` from the second block onward.
 }
 ```
 
-To face two sentries, copy that file into the same path under
+To face two sentries, run `./resonance mod init workshop/twins`.
+Copy that file into the same path under
 `workshop/twins`. Add `"count": 2` alongside `"enemy"` in the actor object.
 
 ```sh
@@ -167,8 +169,9 @@ per battle update. For a neutral tint use RGB values of 64 and alpha 255.
 Set `victory_performance` to false on a formation to skip poses and speech
 while keeping the results lineup. To change one character's performance,
 open `battle/party/<name>/victory.jsonc` and follow the costume and result
-to the motion and timeline. The rare alternative replaces one in ten
-ordinary performances.
+to the motion and timeline. For example, Lloyd's default costume uses
+`battle/party/lloyd/default/victory#ordinary` for an ordinary win.
+The rare alternative replaces one in ten ordinary performances.
 
 For group exchanges, check `battle/victory/groups.jsonc`. Every entry in
 `requirements.conditions` must pass. Affection ranks start at zero.

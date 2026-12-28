@@ -6,7 +6,8 @@ gives you a way to test this system without playing through to the airship.
 
 ## Slow down the Rheairds
 
-Create `workshop/scenic/world/movement.patch.sym`.
+Run `./resonance mod init workshop/scenic`, then create
+`workshop/scenic/world/movement.patch.sym`.
 
 ```text
 script assets;
@@ -62,7 +63,8 @@ pool offers three formations weighted 51, 30 and 19. The second has a
 different set of opponents.
 
 To practice [testing Wolf drops](enemies.md#guarantee-a-test-reward),
-put the same single choice in **both** files. Keep `hunting` so the
+run `./resonance mod init workshop/practice`. Put the same single
+choice in **both** files. Keep `hunting` so the
 encounters still count toward Presea's Hunter title in the same group.
 
 - `workshop/practice/battle/encounter-pools/pool-0501/pool.jsonc`
@@ -103,8 +105,8 @@ selects the terrain within that region.
 
 ## Change a world pickup
 
-Open `world/locations/sylvarant/item-discovery-strike-ring/location.jsonc`.
-For a local test copy it to the same path under `workshop/scenic`.
+[Inspect](resources.md#read-a-definition) `world/locations/sylvarant/item-discovery-strike-ring/location.jsonc`.
+For a local test save its JSON at the same path under `workshop/scenic`.
 Change `reward_item` from `items/strike-ring` to `items/apple-gel` and
 update `name` to describe the new pickup. Leave the marker, event,
 coordinates and order alone. Inspect the result with this command.
@@ -216,6 +218,32 @@ branches translate the original selectors to music keys.
 Follow `world/sylvarant/continent.jsonc` to a cell's `terrain.jsonc`.
 Check for an independent story variant in `alternate.jsonc` before
 moving a coastline. Both versions have their own parts and collision.
+
+Each terrain texture has its own [media name](resources.md#replace-one-media-member).
+For example, part 0, slot 8 in Sylvarant's first cell uses
+`world/sylvarant/terrain#column-00-row-00-part-0-slot-8`. Put your KTX2 at
+`media/world/sylvarant/terrain/column-00-row-00-part-0-slot-8.ktx2` to repaint
+that slot. Other cells keep their own images even if they started with
+identical pixels.
+
+To share one image across several tiles, put it at
+`world/scenic/grass.ktx2` in your mod and redirect each chosen slot.
+For example, save this as
+`world/sylvarant/terrain/column-00-row-00/terrain.patch.sym`.
+
+```text
+script assets;
+use assets::WorldTerrain;
+
+pub fn patch(original: WorldTerrain) -> WorldTerrain {
+    let mut tile = original;
+    tile.parts[0].textures[8] = "world/scenic/grass.ktx2";
+    return tile;
+}
+```
+
+For a story variant, use `alternate.patch.sym` and `WorldAlternateTerrain`.
+Check its texture slots separately since their order can differ.
 
 Export the collision GLB as static Y-up triangles with **Custom Properties**.
 Preserve winding and `order` where objects overlap. Set each object's
