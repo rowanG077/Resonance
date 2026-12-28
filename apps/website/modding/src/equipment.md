@@ -141,10 +141,16 @@ skills. Start with `"compounds": {}` inside the board. To add a compound,
 map its skill key to an object whose `required` list uses skills on the board.
 
 For [elemental substitutions](artes.md), include both martial artes in
-the form with matching TP costs. On the variant, set `menu.elemental_base`
-to the base key and `rules.element` to the triggering element. Set
+the form. An automatic substitution uses the base arte's TP cost.
+Selecting a learned variant directly uses the variant's own TP cost.
+On the variant, set `menu.elemental_base` to the base key and
+`rules.element` to the triggering element. Set
 `menu.elemental_uses` to 200 to match Steam or omit it to allow the first
 use. The base link also controls permanent learning when enabled.
+
+The field Tech menu uses the active form's learned spells. A healing
+spell with `menu.field_use` works even if the wearer never learned it.
+Physical Arte Boost affects only martial costs.
 
 To start a new game with one doll, adapt the
 [party patch](characters.md#give-a-new-party-spending-money) in

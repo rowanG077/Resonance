@@ -90,6 +90,15 @@ impl TpDiscount {
         }
     }
 
+    fn technical(cost: u32, enabled: bool) -> u32 {
+        if enabled { cost - cost / 8 } else { cost }
+    }
+
+    /// Spells apply Technical after equipment discounts and ignore Physical Arte Boost.
+    pub fn spell_cost(self, raw: u32, technical: bool) -> u32 {
+        Self::technical(self.apply(raw), technical)
+    }
+
     /// Martial skills modify the base before equipment discounts. Special
     /// Guard falls back to the catalogue cost if its percentage rounds to zero.
     pub fn martial_cost(
@@ -100,10 +109,7 @@ impl TpDiscount {
         skill_boost: bool,
     ) -> u32 {
         let adjusted = |base: u16| {
-            let mut cost = u32::from(base);
-            if technical {
-                cost -= cost / 8;
-            }
+            let mut cost = Self::technical(u32::from(base), technical);
             if skill_boost {
                 cost += cost / 4;
             }
@@ -221,10 +227,9 @@ impl BattleForm {
                 !self.hidden.contains(id) && self.learnable.insert(id.clone()),
                 "elemental arte {id} cannot be a finisher or victory reward"
             );
-            let base = entries.get(base_id)?;
             ensure!(
-                known.contains(base_id) && base.rules.tp_cost == variant.rules.tp_cost,
-                "invalid substitution {base_id} -> {id}"
+                known.contains(base_id),
+                "elemental arte {id} requires {base_id} in form artes"
             );
         }
         // A reassigned guard is self-targeted, even if its shared arte has a placement.

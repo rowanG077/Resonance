@@ -768,6 +768,7 @@ pub(crate) mod tests {
                 Technique {
                     target: Default::default(),
                     tp,
+                    spell: field_use.is_some(),
                     unison_usable: false,
                     rank: 0,
                     element: 0,

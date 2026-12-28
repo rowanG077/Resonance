@@ -147,6 +147,8 @@ pub struct MenuData {
 pub struct Technique {
     pub target: crate::arte::TechniqueTarget,
     pub tp: u8,
+    #[serde(default)]
+    pub spell: bool,
     pub unison_usable: bool,
     /// Authored technique category marker.
     pub rank: u8,

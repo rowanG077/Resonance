@@ -28,10 +28,6 @@ impl crate::Battle {
     }
 }
 
-fn technical(cost: u32) -> u32 {
-    cost - cost / 8
-}
-
 fn discount(owner: &Actor) -> TpDiscount {
     let effective = owner.conditions.effective();
     if effective.contains(Condition::TpHalf) {
@@ -84,12 +80,7 @@ fn spell_quote(owner: &Actor, raw: u16, repeated: bool) -> u32 {
     } else {
         u32::from(raw)
     };
-    let cost = discount(owner).apply(cost);
-    if owner.equipment.tp_cost_reduction {
-        technical(cost)
-    } else {
-        cost
-    }
+    discount(owner).spell_cost(cost, owner.equipment.tp_cost_reduction)
 }
 
 pub(crate) fn initialize_random_clock(

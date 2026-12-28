@@ -351,10 +351,8 @@ fn recovery_uses_equipment_and_ex_skill_vital_bonuses() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<()> {
-    use resonance_content::input::{InputChord, PhysicalInput};
-    use resonance_content::session::{NARIKIRI_KIND, NARIKIRI_SLOT};
+fn doll_session() -> anyhow::Result<SessionData> {
+    use resonance_content::session::NARIKIRI_KIND;
 
     let mut data = super::super::tests::data();
     let mut menu = super::super::tests::technique_menu();
@@ -392,13 +390,105 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
         .battle_form
         .as_mut()
         .unwrap();
-    form.hidden.insert(hidden.clone());
-    form.learnable.extend([variant.clone(), reward.clone()]);
+    form.hidden.insert(hidden);
+    form.learnable.extend([variant, reward]);
     data.rules = Some(std::sync::Arc::new(menu));
+    Ok(data)
+}
+
+#[test]
+fn doll_field_casts_and_spell_costs_follow_the_active_wearer() -> anyhow::Result<()> {
+    use resonance_content::{menu_data::ex_effect as ex, session::NARIKIRI_SLOT};
+    use symphonia_constants::ServiceCue;
+
+    let mut data = doll_session()?;
+    let doll = key::<ItemEntry>(3);
+    let first_aid = key::<ArteEntry>(4);
+    let spell = key::<ArteEntry>(5);
+    let attack = key::<ArteEntry>(6);
+    let personal_heal = key::<ArteEntry>(7);
+    let menu = std::sync::Arc::make_mut(data.rules.as_mut().unwrap());
+    let form = menu.items[&doll].properties.battle_form.as_mut().unwrap();
+    form.artes
+        .extend([first_aid.clone(), spell.clone(), attack.clone()]);
+    for id in [&first_aid, &spell, &attack] {
+        menu.techniques[id].tp = 13;
+    }
+    menu.techniques[&spell].field_use = None;
+    menu.techniques[&attack].spell = false;
+    menu.ex_skills
+        .skills
+        .get_mut(&key(31))
+        .unwrap()
+        .effects
+        .extend([ex::PHYSICAL_ARTE_BOOST, ex::TP_COST_REDUCTION]);
+    menu.items.insert(
+        key(1),
+        serde_json::from_value(json!({
+            "category":0, "battle_usable":false, "equipment_stats":[0,0,0,0,0,0,0],
+            "price":0, "properties":{"tp_discount":"third"}
+        }))?,
+    );
+    data.characters.get_mut(&key(1)).unwrap().equipment[0] = Some(key(1));
+    let caster = data.characters.get_mut(&key(0)).unwrap();
+    caster.allowed_techniques.push(personal_heal.clone());
+    caster.techniques.insert(personal_heal.clone());
+    let mut party = Party::new(&data, Default::default())?;
+    let menu = data.rules.as_ref().unwrap();
+    party.members[0].hp = 1;
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+    assert_eq!(party.members[0].technique_cost(menu, &first_aid, true), 1);
+    assert_eq!(party.members[0].technique_cost(menu, &spell, false), 12);
+    assert_eq!(party.members[0].technique_cost(menu, &attack, false), 15);
+    assert_eq!(
+        party
+            .cast_technique(menu, 0, 0, &personal_heal, true)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        party.cast_technique(menu, 0, 0, &first_aid, false).unwrap(),
+        Some(ServiceCue::Recovery)
+    );
+    assert_eq!((party.members[0].hp, party.members[0].tp), (31, 8));
+
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
+    assert!(party.equip_slot(&data, 1, NARIKIRI_SLOT, Some(&doll))?);
+    party.members[0].tp = 13;
+    assert_eq!(
+        party.cast_technique(menu, 0, 0, &first_aid, false).unwrap(),
+        None
+    );
+    // The second wearer's gear reduces 13 to 8 before Technical reduces it to 7.
+    assert_eq!(party.members[1].technique_cost(menu, &spell, false), 7);
+    assert_eq!(party.members[1].technique_cost(menu, &attack, false), 10);
+    party.members[1].tp = 7;
+    assert_eq!(
+        party.cast_technique(menu, 1, 0, &first_aid, false).unwrap(),
+        Some(ServiceCue::Recovery)
+    );
+    assert_eq!((party.members[0].hp, party.members[0].tp), (61, 13));
+    assert_eq!(party.members[1].tp, 0);
+    party.validate(&data)
+}
+
+#[test]
+fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<()> {
+    use resonance_content::input::{InputChord, PhysicalInput};
+    use resonance_content::session::NARIKIRI_SLOT;
+
+    let data = doll_session()?;
+    let doll = key::<ItemEntry>(3);
+    let base = key::<ArteEntry>(0);
+    let variant = key::<ArteEntry>(1);
+    let hidden = key::<ArteEntry>(2);
+    let reward = key::<ArteEntry>(3);
     let mut party = Party::new(&data, Default::default())?;
     assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
     assert_eq!(party.members[0].active_shortcuts()[0], Some(base.clone()));
     assert!(!party.members[0].active_arte(&variant));
+    assert!(!party.members[0].active_arte(&hidden));
+    assert!(!party.members[0].active_arte(&reward));
     let command = TechniqueShortcut {
         character: key(0),
         technique: variant.clone(),
@@ -409,13 +499,16 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
             .record_arte_binding(1, command.clone(), chord.clone(), None)
             .is_err()
     );
-    assert!(!party.members[0].active_arte(&hidden));
-    assert!(!party.members[0].active_arte(&reward));
     let progress = party.members[0].doll_progress.as_mut().unwrap();
     progress.learned.extend([variant.clone(), reward.clone()]);
     progress.uses.insert(base.clone(), 42);
     progress.skills[0] = Some(key(32));
-    party.members[0].set_active_shortcuts([Some(variant.clone()), Some(reward.clone()), None, None]);
+    party.members[0].set_active_shortcuts([
+        Some(variant.clone()),
+        Some(reward.clone()),
+        None,
+        None,
+    ]);
     party
         .record_arte_binding(1, command.clone(), chord, None)
         .map_err(anyhow::Error::msg)?;
@@ -443,8 +536,6 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
     // The command still addresses the original caster, even when its owner wears the doll.
     assert!(!available(&party));
     party.validate(&data)?;
-    party.forget_elemental_artes();
-    assert!(party.members[1].recorded_bindings().next().is_none());
     // Progress from an uninstalled mod stays dormant until that mod returns.
     let absent = key::<ItemEntry>(97);
     let unknown = key::<ArteEntry>(999);
@@ -455,12 +546,13 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
         .learned
         .insert(unknown.clone());
     party.forget_elemental_artes();
+    assert!(party.members[1].recorded_bindings().next().is_none());
     assert!(party.stored_dolls[&absent].learned.contains(&unknown));
     let wearer = &party.members[1];
     assert!(!wearer.active_arte(&variant));
     assert!(!wearer.active_arte(&hidden));
     assert!(wearer.active_arte(&reward));
-    assert_eq!(wearer.active_shortcuts()[1], Some(reward));
+    assert_eq!(wearer.active_shortcuts(), [None, Some(reward), None, None]);
     party.validate(&data)
 }
 

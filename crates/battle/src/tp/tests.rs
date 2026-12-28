@@ -248,7 +248,7 @@ fn technical_and_rings_reduce_cost_without_signed_narrowing() {
         assert!(catalogue_quote(&owner, raw) <= u32::from(raw));
         assert!(spell_quote(&owner, raw, false) <= u32::from(raw));
     }
-    assert_eq!(technical(0), 0);
+    assert_eq!(spell_quote(&owner, 0, false), 0);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use super::stats::recover;
 use super::*;
-use resonance_content::menu_data::{MenuData, TechniqueUse};
+use resonance_content::menu_data::{MenuData, Technique, TechniqueUse};
 use symphonia_constants::ServiceCue;
 
 fn forms(data: &SessionData) -> impl Iterator<Item = &resonance_content::menu_data::BattleForm> {
@@ -122,15 +122,16 @@ impl Member {
         at_save_point: bool,
     ) -> Option<(TechniqueUse, u16)> {
         let action = tech.field_use?;
-        if !self.can_lead_field() || self.ailments.curse || !self.techniques.contains(id) {
+        if !self.can_lead_field() || self.ailments.curse || !self.active_arte(id) {
             return None;
         }
-        let cost = self.technique_cost_for(data, tech, at_save_point);
+        let cost = self.technique_cost(data, id, at_save_point);
         (self.tp >= cost).then_some((action, cost))
     }
 
     pub fn technique_cost(&self, data: &MenuData, id: &ArteKey, at_save_point: bool) -> u16 {
-        let raw = u16::from(data.techniques[id].tp);
+        let technique = &data.techniques[id];
+        let raw = u16::from(technique.tp);
         if at_save_point
             && let Some(cost) = self
                 .equipped_ex(&data.ex_skills)
@@ -143,10 +144,14 @@ impl Member {
         let guard = self.special_guard() == Some(id) && self.active_arte(id);
         if guard || self.battle_form().is_some() {
             use resonance_content::menu_data::ex_effect as ex;
+            let technical = self.has_ex_effect(ex::TP_COST_REDUCTION);
+            if !guard && technique.spell {
+                return discount.spell_cost(u32::from(raw), technical) as u16;
+            }
             return discount.martial_cost(
                 raw,
                 guard.then(|| self.maximum_vitals()[1]),
-                self.has_ex_effect(ex::TP_COST_REDUCTION),
+                technical,
                 self.has_ex_effect(ex::PHYSICAL_ARTE_BOOST),
             ) as u16;
         }
