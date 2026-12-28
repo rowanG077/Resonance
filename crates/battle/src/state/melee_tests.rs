@@ -431,16 +431,29 @@ fn attack_controls_blend_rehits_for_both_party_members_and_forms() -> anyhow::Re
         let attack =
             crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
         attack.rearm_on_blend = rearm;
-        attack.events = vec![contact(1, 5, &definition())];
+        let mut shot = crate::ProjectileDefinition::default();
+        shot.motion.origin = crate::ProjectileOrigin::ContactFloor;
+        attack.events = vec![
+            contact(1, 5, &definition()),
+            (5, crate::AttackEvent::projectile(Arc::new(shot))),
+        ];
         let mut battle = prepared.finish()?;
         let frame = battle.step(request(0))?;
         let id = started_action(&frame, ActorId(0));
         battle.sequence_mut(&id).unwrap().begin_pose_blend(3);
         let mut hits = 0;
-        for _ in 0..5 {
-            hits += recipients(&battle.step(BattleInput::default())?).len();
+        let mut shots = 0;
+        for _ in 0..7 {
+            let frame = battle.step(BattleInput::default())?;
+            hits += recipients(&frame).len();
+            shots += frame
+                .cues
+                .iter()
+                .filter(|cue| matches!(cue, Cue::ProjectileStarted { action, .. } if *action == id))
+                .count();
         }
         assert_eq!(hits, if rearm { 2 } else { 1 }, "form={form}");
+        assert_eq!(shots, 1, "form={form}, rearm={rearm}");
     }
     Ok(())
 }

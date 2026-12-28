@@ -273,6 +273,11 @@ Watch the HP boundary. `maximum_hp_percent` includes equality and
 trigger once per battle. To grant a separate arte afterward, use
 `learn_on_victory`. All rules with the same output must agree on it.
 
+For a martial arte with `family: "finisher"` and `requires_overlimit: true`,
+the target's current combo can span pauses between hits while the attack
+or its projectiles still have a hit pending. An Over Limit trigger on the
+profile alone does not extend the combo.
+
 When copying a profile, include each finisher's output, trigger arte,
 required-use artes and victory reward in the new character's learning
 list. Each needs a playable action, even when a story flag hides the

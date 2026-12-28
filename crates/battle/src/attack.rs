@@ -1157,20 +1157,19 @@ pub(crate) fn step(
         .is_some_and(|blend| sequence.age >= blend.end)
     {
         sequence.pose_blend = None;
-        if sequence.melee.is_some()
-            || attack.events[next_event..].iter().any(|(_, event)| {
-                matches!(
-                    event,
-                    AttackEvent::Contact { .. } | AttackEvent::ContinueContact { .. }
-                )
-            })
-        {
-            sequence.contact_target = None;
-            if attack.rearm_on_blend
-                && let Some(window) = &mut sequence.melee
-            {
+        if let Some(window) = &mut sequence.melee {
+            // A continuing window keeps its victim for contact-floor follow-ups.
+            if attack.rearm_on_blend {
+                sequence.contact_target = None;
                 window.struck.clear();
             }
+        } else if attack.events[next_event..].iter().any(|(_, event)| {
+            matches!(
+                event,
+                AttackEvent::Contact { .. } | AttackEvent::ContinueContact { .. }
+            )
+        }) {
+            sequence.contact_target = None;
         }
     }
     // A delayed continuation must not push pending movement past the action deadline.
