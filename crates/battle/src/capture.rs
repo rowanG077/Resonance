@@ -11,6 +11,7 @@ struct Link {
     captor: ActorId,
     action: ActionId,
     anchor: MeleeAnchor,
+    placed: bool,
     hidden: bool,
     release_kind: crate::RecoilKind,
     release_hitstun: Option<u16>,
@@ -33,6 +34,13 @@ impl State {
 impl Battle {
     pub(crate) fn held_victim(&self, captor: ActorId) -> Option<ActorId> {
         self.runtime[captor.index()].capture.held_victim
+    }
+
+    /// Contact can start a capture after this update's attachment visit.
+    pub(crate) fn victim_at_hand(&self, captor: ActorId) -> Option<ActorId> {
+        let victim = self.held_victim(captor)?;
+        let link = self.runtime[victim.index()].capture.held_by?;
+        link.placed.then_some(victim)
     }
 
     pub(crate) fn is_captured(&self, victim: ActorId) -> bool {
@@ -84,6 +92,7 @@ impl Battle {
             captor,
             action,
             anchor,
+            placed: false,
             hidden: false,
             release_kind: self.actors[victim.index()].reaction.recoil.kind,
             release_hitstun: None,
@@ -130,6 +139,8 @@ impl Battle {
         self.actors[victim.index()].position = position;
         if let Some(hitstun) = link.release_hitstun {
             self.release_captured(link.captor, hitstun);
+        } else if let Some(link) = &mut self.runtime[victim.index()].capture.held_by {
+            link.placed = true;
         }
         Ok(true)
     }
@@ -416,7 +427,7 @@ mod tests {
                     .find(|model| model.actor == victim)
                     .unwrap();
                 assert_eq!(body.visible, expected);
-                if battle.is_captured(victim) {
+                if battle.victim_at_hand(captor) == Some(victim) {
                     let mut placement =
                         battle.models().unwrap().body_placements()[victim.index()].unwrap();
                     if grounded {
@@ -435,9 +446,10 @@ mod tests {
                         body.world, placement,
                         "the victim follows the current hand pose"
                     );
-                } else if grounded && expected {
+                } else if grounded {
                     assert_eq!(body.grounded_host, None);
                     assert_eq!(body.world[3][1], 60.);
+                    assert_eq!(frame.weapons[0].world, body.world);
                 }
                 assert_eq!(
                     frame
@@ -456,6 +468,8 @@ mod tests {
                 continue;
             }
             assert_eq!(battle.held_victim(captor), Some(victim));
+            assert_eq!(battle.victim_at_hand(captor), None);
+            visible(&mut battle, true)?;
             let before = match battle.runtime[victim.index()].task() {
                 ActorTask::Hurt { remaining } => *remaining,
                 _ => panic!("capture did not retain hurt"),
@@ -492,6 +506,7 @@ mod tests {
                 matches!(battle.runtime[victim.index()].task(), ActorTask::Hurt { remaining } if *remaining == before)
             );
             assert!(battle.is_captured(victim));
+            assert_eq!(battle.victim_at_hand(captor), Some(victim));
             visible(&mut battle, false)?;
             if reflected {
                 let actor = &mut battle.actors[victim.index()];
@@ -547,6 +562,7 @@ mod tests {
                     bone: 1,
                 },
             )?;
+            assert_eq!(battle.victim_at_hand(captor), None);
             battle.captured_visibility(captor, false);
             visible(&mut battle, false)?;
             battle.enter_death(captor, &mut Vec::new());

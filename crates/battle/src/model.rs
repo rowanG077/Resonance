@@ -873,7 +873,7 @@ impl crate::Battle {
         }
         for index in 0..frame.models.len() {
             let captor = frame.models[index].actor;
-            if let Some(victim) = self.held_victim(captor) {
+            if let Some(victim) = self.victim_at_hand(captor) {
                 let grounded = frame.models[index].sole_points.is_some();
                 if let Some(body) = frame.models.iter_mut().find(|m| m.actor == victim)
                     && (grounded || body.sole_points.is_some())
