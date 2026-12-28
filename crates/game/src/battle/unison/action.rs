@@ -165,10 +165,12 @@ pub(super) fn prepare(
                 {
                     events.push((at, trail));
                 }
-                let hit = resources.native_hit(&contact.hit, |resources, member| {
-                    let bank = bank.context("Unison hit effect requires a scene effects bank")?;
-                    resources.prepared.effect_member(bank, member)
-                })?;
+                let hit = resources.prepared.native_hit(
+                    &contact.hit,
+                    resources.recoil,
+                    resources.sound,
+                    bank,
+                )?;
                 normal::contact_event(contact, Some(&model), hit)?
             }
             Event::Throw { .. } | Event::Projectile { .. } => {

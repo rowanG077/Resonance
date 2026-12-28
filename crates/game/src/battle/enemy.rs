@@ -507,15 +507,11 @@ impl super::encounter::resources::Resources<'_> {
                 // An authored empty visual slot keeps the current pose.
                 continue;
             }
-            let skill = || {
-                execution
-                    .event_skill(event)?
-                    .context("missing enemy event skill")
-            };
+            let skill = execution.event_skill(event)?;
             let event = match event {
                 EnemyEvent::SkillPresentation { event, .. } => self.skill_presentation(
                     None,
-                    self.arte_handle(skill()?)?,
+                    skill.map(|key| self.arte_handle(key)).transpose()?,
                     model,
                     event.clone(),
                 )?,
@@ -525,14 +521,14 @@ impl super::encounter::resources::Resources<'_> {
                         hit,
                         feedback,
                     } => {
-                        let local = self.enemy_skill_bank(skill()?)?;
+                        let local = skill.map(|key| self.enemy_skill_bank(key)).transpose()?;
                         Event::projectile(super::martial::projectile_with_local(
                             self,
                             definition,
                             hit,
                             *feedback,
                             self.recoil,
-                            Some(&local),
+                            local.as_ref(),
                         )?)
                     }
                     resonance_content::battle_normal::Event::Voice(sound) => {
@@ -715,13 +711,14 @@ impl super::encounter::resources::Resources<'_> {
                     }
                     let duration = contact.duration;
                     let definition = Arc::new(resonance_battle::MeleeDefinition {
-                        hit: self.native_hit(&contact.hit, |resources, member| {
-                            if let Some(bank) = &attack_bank {
-                                resources.prepared.effect_member(bank, member)
-                            } else {
-                                resources.enemy_effect(enemy, member)
-                            }
-                        })?,
+                        hit: self.prepared.native_hit(
+                            &contact.hit,
+                            self.recoil,
+                            self.sound,
+                            attack_bank
+                                .as_ref()
+                                .or_else(|| self.enemy_effects.get(&enemy)),
+                        )?,
                         volume,
                         trail: None,
                     });
@@ -939,7 +936,6 @@ impl super::encounter::resources::Resources<'_> {
         hit: &resonance_content::battle_action::ActionHit,
     ) -> Result<std::sync::Arc<resonance_battle::ProjectileDefinition>> {
         use resonance_content::battle_projectile::ProjectileOrigin;
-        use std::sync::Arc;
         let bones = [
             match definition.motion.origin {
                 ProjectileOrigin::Bone(bone) => Some(bone),
@@ -967,41 +963,20 @@ impl super::encounter::resources::Resources<'_> {
                 );
             }
         }
-        let rule = self.enemy_hit(enemy, hit)?;
-        const OWNER_EFFECT_BANK: u8 = 2;
-        let mut definition = definition.clone();
-        // Enemy projectile birth and trail artwork belongs to its owner.
-        definition.bindings.birth_effect.bank = OWNER_EFFECT_BANK;
-        definition.bindings.trail_effect.bank = OWNER_EFFECT_BANK;
-        let mut projectile = self.prepared.projectile(
+        let bank = self
+            .enemy_effects
+            .get(&enemy)
+            .context("missing enemy effect bank")?;
+        let rule = self
+            .prepared
+            .native_hit(hit, self.recoil, self.sound, Some(bank))?;
+        self.prepared.projectile(
             self.files,
-            &definition,
+            definition,
             rule,
-            &[
-                (0, &self.common),
-                (
-                    OWNER_EFFECT_BANK,
-                    self.enemy_effects
-                        .get(&enemy)
-                        .context("missing enemy effect bank")?,
-                ),
-            ],
-        )?;
-        Arc::make_mut(&mut projectile)
-            .contact
-            .as_mut()
-            .context("enemy projectile has no contact")?
-            .cooldown = hit.cooldown;
-        Ok(projectile)
-    }
-    fn enemy_hit(
-        &mut self,
-        enemy: u8,
-        source: &resonance_content::battle_action::ActionHit,
-    ) -> Result<resonance_battle::HitRule> {
-        self.native_hit(source, |resources, member| {
-            resources.enemy_effect(enemy, member)
-        })
+            hit.cooldown,
+            &[(0, &self.common), (1, &self.techniques), (2, bank)],
+        )
     }
 
     fn enemy_skill_bank(

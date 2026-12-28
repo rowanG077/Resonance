@@ -80,7 +80,8 @@ pub fn prepare(
                 if let Some(trail) = contact_trail(contact, false)? {
                     events.push((*at, trail));
                 }
-                let hit = prepare_hit(actor, &contact.hit, resources, sound)?;
+                let hit =
+                    resources.native_hit(&contact.hit, actor.recoil, sound, Some(actor.common))?;
                 contact_event(contact, actor.model, hit)?
             }
             Event::Projectile { .. } | Event::EmitProjectile { .. } => {
@@ -92,7 +93,7 @@ pub fn prepare(
                 radius,
                 hit,
             } => {
-                let mut hit = prepare_hit(actor, hit, resources, sound)?;
+                let mut hit = resources.native_hit(hit, actor.recoil, sound, Some(actor.common))?;
                 hit.overlimit_pause = false;
                 AttackEvent::Throw(Arc::new(flight(*slot, *profile, *radius, hit)))
             }
@@ -138,22 +139,6 @@ pub fn prepare(
         }),
         tp_cost: 0,
     })
-}
-
-fn prepare_hit(
-    actor: &Resources<'_>,
-    source: &resonance_content::battle_action::ActionHit,
-    resources: &mut super::ActionResources,
-    sound: &mut impl FnMut(Sound) -> Result<Option<resonance_battle::Sound>>,
-) -> Result<resonance_battle::HitRule> {
-    let mut hit = super::hit::authored(source, actor.recoil)?;
-    if let Some(cue) = hit.sound {
-        hit.sound = sound(cue)?;
-    }
-    if let Some(member) = source.effect {
-        hit.effect = Some(resources.effect_member(actor.common, member)?);
-    }
-    Ok(hit)
 }
 
 pub(super) fn contact_event<H>(

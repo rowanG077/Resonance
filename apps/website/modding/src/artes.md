@@ -223,7 +223,9 @@ The active profile supplies the sound, voice and effect when its
   before Ice.
 - On a steal, `track.steal.luck_divisor` controls how much luck improves
   the item roll. Edit `success_events` to change when protection starts
-  and how long it lasts. Remove `steal.bonus` to skip bonus projectiles,
+  and how long it lasts. Events on the attempt tick run before the roll.
+  Success events on that tick then run immediately. Shared callbacks
+  such as shockwaves play only once. Remove `steal.bonus` to skip bonus projectiles,
   or change `bonus.odds` to adjust the use threshold, chance and count.
 - Ice Hammer and Rising Phoenix have their own tracks. For a standalone
   move, point a new arte at either action and leave out

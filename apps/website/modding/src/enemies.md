@@ -133,10 +133,17 @@ action, edit `execution.track.attack` for a regular attack. Physical
 artes have their own `execution.track.physical.attack` timeline and
 `execution.track.physical.callbacks` for the arte key and extra hits.
 The model supplies the motion slots. The physical track uses the artwork
-of `callbacks.arte` even with no events. An event's optional `skill`
-overrides the artwork for that event alone. A regular attack needs an
-explicit key for skill artwork. Only party attacks can use
-`equip_skill_weapon`. A `release_spell` event names the
+of `callbacks.arte` when `skill_effects` is enabled. An event's optional
+`skill` overrides the artwork for that event alone. A regular attack needs
+an explicit `skill` for a cut-in, a skill effect or a projectile callback
+using an effect from bank 2. Notices, camera changes, stage tints and
+weapon visibility work without a skill scene. Only party attacks can use
+`equip_skill_weapon`. For projectile effects, bank 0 provides common
+artwork and bank 1 provides technique artwork. Bank 2 uses the enemy's
+own artwork for `projectile` and `ground_projectiles` events, or the
+linked skill's artwork for an authored projectile callback.
+
+A `release_spell` event names the
 arte to release. To have an enemy chant a spell, give the row an arte
 reference such as `"execution": {"spell": "battle/artes/fire-ball-genis"}`.
 The enemy follows the arte's current action, including mod overrides.

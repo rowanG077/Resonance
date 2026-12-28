@@ -70,10 +70,6 @@ pub(crate) fn append_poses<H, E, S, V, P, F>(
         events.push((at, Event::Pose(step.pose)));
         previous = Some((at, step.pose));
     }
-    if !blend_timing {
-        // A stable sort keeps explicit commands before sequence poses on ties.
-        events.sort_by_key(|(at, _)| *at);
-    }
     Ok(holds)
 }
 
@@ -102,7 +98,12 @@ fn bind_motions(attack: &mut Attack, motions: &std::collections::BTreeMap<u16, u
 }
 
 /// Imported recipes defer their native clock conversion until clip lengths are known.
-fn resolve_timing(attack: &mut Attack, motion_duration: impl Fn(u16) -> Option<f32>) -> Result<()> {
+fn resolve_timing(
+    attack: &mut Attack,
+    continuation: Option<u16>,
+    motion_duration: impl Fn(u16) -> Option<f32>,
+) -> Result<()> {
+    let explicit = attack.events.len();
     let blend_timing = std::mem::take(&mut attack.blend_timing);
     let holds = append_poses(
         std::mem::take(&mut attack.pose_sequence),
@@ -110,27 +111,36 @@ fn resolve_timing(attack: &mut Attack, motion_duration: impl Fn(u16) -> Option<f
         motion_duration,
         blend_timing,
     )?;
-    if !blend_timing {
-        return Ok(());
-    }
-    let elapsed = |at: u16| -> Result<u16> {
-        if at == 0 {
-            return Ok(0);
+    if blend_timing {
+        let elapsed = |at: u16| -> Result<u16> {
+            if at == 0 {
+                return Ok(0);
+            }
+            gameplay_tick(at, 0, &holds)
+        };
+        elapse_events(&mut attack.events, &holds)?;
+        attack.duration = elapsed(attack.duration)?
+            .checked_sub(1)
+            .context("empty martial action")?;
+        attack.chain_at = attack
+            .chain_at
+            .map(elapsed)
+            .transpose()?
+            .filter(|at| *at <= attack.duration);
+        for (at, _) in attack.presentation.iter_mut().flatten() {
+            *at = elapsed(*at)?;
         }
-        gameplay_tick(at, 0, &holds)
-    };
-    elapse_events(&mut attack.events, &holds)?;
-    attack.duration = elapsed(attack.duration)?
-        .checked_sub(1)
-        .context("empty martial action")?;
-    attack.chain_at = attack
-        .chain_at
-        .map(elapsed)
-        .transpose()?
-        .filter(|at| *at <= attack.duration);
-    for (at, _) in attack.presentation.iter_mut().flatten() {
-        *at = elapsed(*at)?;
     }
+    if let Some(attempt) = continuation {
+        // Explicit success events include the attempt tick. Sequence poses there
+        // have already run on the original track, before the attempt.
+        let poses = attack.events.split_off(explicit);
+        attack.events.retain(|(at, _)| *at >= attempt);
+        attack
+            .events
+            .extend(poses.into_iter().filter(|(at, _)| *at > attempt));
+    }
+    // A stable sort keeps explicit commands before sequence poses on ties.
     attack.events.sort_by_key(|(at, _)| *at);
     Ok(())
 }
@@ -198,9 +208,23 @@ impl Technique<'_> {
         model: Option<&resonance_battle::ModelDefinition>,
         mut attack: Attack,
     ) -> Result<PreparedAttack> {
+        let mut definition = self.prepare_track(resources, model, &mut attack, None)?;
+        self.append_callbacks(resources, model, attack, &mut definition.events)?;
+        super::default_notice(&mut definition.events);
+        definition.events.sort_by_key(|(at, _)| *at);
+        Ok(definition)
+    }
+
+    pub(super) fn prepare_track(
+        self,
+        resources: &mut Resources<'_>,
+        model: Option<&resonance_battle::ModelDefinition>,
+        attack: &mut Attack,
+        continuation: Option<u16>,
+    ) -> Result<PreparedAttack> {
         let model = model.context("missing martial action model")?;
-        bind_motions(&mut attack, self.motions);
-        resolve_timing(&mut attack, |clip| {
+        bind_motions(attack, self.motions);
+        resolve_timing(attack, continuation, |clip| {
             model
                 .motions
                 .get(&clip)
@@ -225,18 +249,21 @@ impl Technique<'_> {
         };
         // Grounded arte movement loses this speed each gameplay tick.
         const GROUND_BRAKING: f32 = 0.55;
-        let mut events = vec![(0, AttackEvent::Braking(GROUND_BRAKING))];
-        if let Some(delay) = &attack.chain_delay {
-            events.push((
-                0,
-                AttackEvent::DelayChainBelowProficiency {
-                    minimum: delay.minimum_proficiency,
-                    ticks: delay.ticks,
-                },
-            ));
-        }
-        if let Some(member) = attack.effect.filter(|_| !attack.skill_effects) {
-            events.push((0, resources.martial_effect(&effect_bank, member)?));
+        let mut events = Vec::new();
+        if continuation.is_none() {
+            events.push((0, AttackEvent::Braking(GROUND_BRAKING)));
+            if let Some(delay) = &attack.chain_delay {
+                events.push((
+                    0,
+                    AttackEvent::DelayChainBelowProficiency {
+                        minimum: delay.minimum_proficiency,
+                        ticks: delay.ticks,
+                    },
+                ));
+            }
+            if let Some(member) = attack.effect.filter(|_| !attack.skill_effects) {
+                events.push((0, resources.martial_effect(&effect_bank, member)?));
+            }
         }
         for (at, event) in &attack.events {
             let event = match event {
@@ -253,9 +280,12 @@ impl Technique<'_> {
                     AttackEvent::Pose(pose(*source)?)
                 }
                 Event::Contact(contact) => {
-                    let hit = resources.native_hit(&contact.hit, |resources, member| {
-                        resources.prepared.effect_member(&effect_bank, member)
-                    })?;
+                    let hit = resources.prepared.native_hit(
+                        &contact.hit,
+                        recoil,
+                        resources.sound,
+                        Some(&effect_bank),
+                    )?;
                     if let Some(trail) = normal::contact_trail(contact, attack.manual_trails)? {
                         events.push((*at, trail));
                     }
@@ -278,9 +308,12 @@ impl Technique<'_> {
                     radius,
                     hit,
                 } => {
-                    let hit = resources.native_hit(hit, |resources, member| {
-                        resources.prepared.effect_member(&effect_bank, member)
-                    })?;
+                    let hit = resources.prepared.native_hit(
+                        hit,
+                        recoil,
+                        resources.sound,
+                        Some(&effect_bank),
+                    )?;
                     AttackEvent::Throw(std::sync::Arc::new(normal::flight(
                         *slot, *flight, *radius, hit,
                     )))
@@ -340,7 +373,10 @@ impl Technique<'_> {
                 })?),
             ));
         }
-        if let Some(member) = attack.effect.filter(|_| attack.skill_effects) {
+        if let Some(member) = attack
+            .effect
+            .filter(|_| attack.skill_effects && continuation.is_none())
+        {
             events.push((
                 0,
                 AttackEvent::InitializedActionEffect {
@@ -349,8 +385,24 @@ impl Technique<'_> {
                 },
             ));
         }
+        Ok(PreparedAttack {
+            events,
+            rearm_on_blend: attack.rearm_on_blend,
+            chain_at: attack.chain_at,
+            recovery: attack.recovery,
+            ..PreparedAttack::new(attack.duration)
+        })
+    }
+
+    pub(super) fn append_callbacks(
+        self,
+        resources: &mut Resources<'_>,
+        model: Option<&resonance_battle::ModelDefinition>,
+        attack: Attack,
+        events: &mut Vec<(u16, AttackEvent)>,
+    ) -> Result<()> {
         if let Some(shots) = attack.shots {
-            resources.shot_events(&attack, shots, &mut events)?;
+            resources.shot_events(&attack, shots, events)?;
         }
         if let Some(burst) = &attack.contact_burst {
             let at = attack
@@ -366,7 +418,7 @@ impl Technique<'_> {
                 &attack.callback_hits,
                 seal,
                 |at| at,
-                &mut events,
+                events,
             )?;
         }
         for (at, event) in attack.presentation.into_iter().flatten() {
@@ -378,28 +430,42 @@ impl Technique<'_> {
                 at,
                 resources.skill_presentation(
                     Some(self.owner),
-                    self.catalogue,
-                    Some(model),
+                    Some(self.catalogue),
+                    model,
                     event,
                 )?,
             ));
         }
-        resources.shockwaves(&attack.shockwaves, &mut events)?;
-        super::default_notice(&mut events);
-        events.sort_by_key(|(at, _)| *at);
-        Ok(PreparedAttack {
-            events,
-            rearm_on_blend: attack.rearm_on_blend,
-            chain_at: attack.chain_at,
-            recovery: attack.recovery,
-            ..PreparedAttack::new(attack.duration)
-        })
+        resources.shockwaves(&attack.shockwaves, events)?;
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn success_events_replace_same_tick_sequence_poses() -> Result<()> {
+        let mut track: Attack = serde_json::from_value(serde_json::json!({
+            "duration":136, "recovery":8,
+            "events":[[64, {"reaction_armor":60}], [64, {"pose":{"clip":"slot-55"}}]],
+            "pose_sequence":[
+                {"start":{"at":64}, "pose":{"clip":"slot-53"}},
+                {"start":{"at":74}, "pose":{"clip":"slot-54"}}
+            ]
+        }))?;
+        resolve_timing(&mut track, Some(64), |_| None)?;
+        assert!(matches!(
+            track.events.as_slice(),
+            [
+                (64, Event::ReactionArmor(60)),
+                (64, Event::Pose(ActionPose { clip: 55, .. })),
+                (74, Event::Pose(ActionPose { clip: 54, .. })),
+            ]
+        ));
+        Ok(())
+    }
 
     #[test]
     fn elapsed_rate_controls_apply_on_the_authored_update() -> Result<()> {
@@ -451,7 +517,7 @@ mod tests {
         };
         let motions = [(34, 400)].into();
         bind_motions(&mut track, &motions);
-        resolve_timing(&mut track, |slot| (slot == 400).then_some(2.))?;
+        resolve_timing(&mut track, None, |slot| (slot == 400).then_some(2.))?;
         assert_eq!((track.duration, track.chain_at), (28, Some(22)));
         assert!(matches!(
             track.events.as_slice(),
@@ -519,7 +585,7 @@ mod tests {
             launches: Vec::new(),
             callback_hits: Default::default(),
         };
-        resolve_timing(&mut attack, |clip| match clip {
+        resolve_timing(&mut attack, None, |clip| match clip {
             34 => Some(12.),
             35 => Some(22.),
             _ => None,
@@ -548,7 +614,7 @@ mod tests {
         );
         assert!(attack.pose_sequence.is_empty());
         // Re-preparation must not count the same blend holds twice.
-        resolve_timing(&mut attack, |_| None)?;
+        resolve_timing(&mut attack, None, |_| None)?;
         assert_eq!(attack.duration, 81);
         Ok(())
     }

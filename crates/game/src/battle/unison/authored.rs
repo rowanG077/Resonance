@@ -458,29 +458,16 @@ fn projectile(
         .context("missing combination projectile")?;
     // Callback hit rules are independent of projectile template selectors.
     let rule = row.hit_variant(usize::from(rule))?;
-    let recoil = resources.recoil;
-    let mut hit = crate::battle::hit::authored(rule, recoil)?;
-    if let Some(sound) = rule.sound {
-        hit.sound = (resources.sound)(Sound::Cue(sound))?;
-    }
-    if let Some(member) = rule.effect {
-        let bank = bank.context("Unison projectile hit effect requires a scene effects bank")?;
-        hit.effect = Some(resources.prepared.effect_member(bank, member)?);
-    }
+    let hit = resources
+        .prepared
+        .native_hit(rule, resources.recoil, resources.sound, bank)?;
     let banks: &[(u8, &EffectResource)] = match bank {
         Some(bank) => &[(0, bank), (6, bank), (1, &resources.techniques)],
         None => &[(1, &resources.techniques)],
     };
-    let mut definition =
-        resources
-            .prepared
-            .projectile(resources.files, &row.projectile, hit, banks)?;
-    Arc::make_mut(&mut definition)
-        .contact
-        .as_mut()
-        .context("combination projectile has no contact")?
-        .cooldown = rule.cooldown;
-    Ok(definition)
+    resources
+        .prepared
+        .projectile(resources.files, &row.projectile, hit, rule.cooldown, banks)
 }
 
 #[cfg(test)]

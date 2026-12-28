@@ -8,7 +8,7 @@ impl Resources<'_> {
     pub(in crate::battle) fn skill_presentation(
         &mut self,
         owner: Option<&resonance_content::characters::Key>,
-        skill: u16,
+        skill: Option<u16>,
         model: Option<&ModelDefinition>,
         event: Presentation,
     ) -> Result<AttackEvent> {
@@ -18,6 +18,7 @@ impl Resources<'_> {
                 AttackEvent::EffectNotice { text, duration }
             }
             Presentation::SkillEffect { member, bone } => {
+                let skill = skill.context("skill effect requires an arte")?;
                 let bank = self
                     .arte_scenes
                     .get(&resonance_battle::ArteScene::Skill(skill))
@@ -65,6 +66,7 @@ impl Resources<'_> {
                 duration,
                 hold_ticks,
             } => {
+                let skill = skill.context("cut-in requires an arte")?;
                 let image = match owner {
                     Some(owner) => self
                         .costumes
@@ -96,7 +98,7 @@ impl Resources<'_> {
                         owner
                             .context("skill weapon requires a party owner")?
                             .clone(),
-                        skill,
+                        skill.context("skill weapon requires an arte")?,
                     ))
                     .context("authored presentation has no stored skill weapon")?
                     .clone(),

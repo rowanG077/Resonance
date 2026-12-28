@@ -51,9 +51,19 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     // Let Convict release Regal's borrowed spell mid-attack, without a chant.
     let path = "battle/artes/enemies/convict-0226/action-1/action.jsonc";
     let mut attack = read(path)?;
-    attack["execution"]["track"]["attack"]["events"][0] = serde_json::json!([
+    let events = attack["execution"]["track"]["attack"]["events"]
+        .as_array_mut()
+        .context("missing Convict attack")?;
+    events[0] = serde_json::json!([
         0, {"release_spell":{"slot":"secondary","technique":"battle/artes/fanged-finality"}}
     ]);
+    // The warning is on a regular attack and needs no skill scene.
+    events.insert(
+        0,
+        serde_json::json!([
+            0, {"skill_presentation":{"event":{"notice":{"text":"Incoming","duration":20}}}}
+        ]),
+    );
     write(path, attack)?;
     let path = "battle/scenes/indignation-judgment-0297/scene.jsonc";
     let mut scene = read(path)?;
@@ -155,13 +165,22 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     };
     let title = &menus.technique_text(&library.native_key(200)?)?.name;
     let mut battle = prepared.core;
+    let mut warned = false;
     for _ in 0..600 {
         let mut input = BattleInput::default();
         if battle.phase() == BattlePhase::Combat {
             input.actions.push(request);
         }
         let frame = battle.step(input)?;
+        warned |= frame.cues.iter().any(|cue| {
+            matches!(
+                cue,
+                Cue::EffectNotice { actor, text, duration: 20 }
+                    if *actor == request.actor && text == "Incoming"
+            )
+        });
         if frame.cues.iter().any(|cue| matches!(cue, Cue::Cutin { scene: ArteScene::Spell(id), .. } if *id == final_fury)) {
+            assert!(warned, "missing enemy attack warning");
             assert!(frame.cues.iter().any(|cue| matches!(cue, Cue::EffectNotice { text, duration: 120, .. } if text == title)));
             return Ok(());
         }

@@ -317,6 +317,10 @@ fn enemy_releases_check_the_arte_even_without_a_casting_row() -> Result<()> {
             json!({"skill_presentation":{"event":{"cutin":{"duration":2}}}}),
             "explicit skill",
         ),
+        (
+            json!({"skill_presentation":{"event":{"skill_effect":{"member":1}}}}),
+            "explicit skill",
+        ),
     ] {
         fixture.publish(
             "base",
@@ -338,6 +342,44 @@ fn enemy_releases_check_the_arte_even_without_a_casting_row() -> Result<()> {
 }
 
 #[test]
+fn enemy_events_only_require_the_skill_artwork_they_use() -> Result<()> {
+    let fixture = Fixture::new();
+    let shot = json!({
+        "velocity":[0,0,1],"motion":{},
+        "contact":{"shape":{"kind":"sphere"},"recoil_direction":"travel","radius":2,"height":2},
+        "birth_effect":{"bank":1,"member":5},"ground_effect":{"bank":0,"member":1},
+        "trail_effect":{"bank":2,"member":0},"trail_interval":2
+    });
+    let publish = |definition: &serde_json::Value| {
+        fixture.publish("base", ACTION, json!({"execution":{"kind":"enemy","track":{"attack":{
+            "duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
+            "events":[
+                [0,{"skill_presentation":{"event":{"notice":{"text":"Incoming","duration":5}}}}],
+                [0,{"skill_presentation":{"event":{"stage_tint":{"color":[60,50,40],"duration":4}}}}],
+                [0,{"skill_presentation":{"event":{"camera":{"bounds":{"minimum_distance":10,"minimum_elevation":1},"duration":5}}}}],
+                [0,{"skill_presentation":{"event":{"weapon_visibility":{"slot":0,"visible":false}}}}],
+                [1,{"authored_callback":{"event":{"emit_projectile":{
+                    "definition":definition,"hit":{"kind":"magic","power":"normal"}
+                }}}}]
+            ]
+        }}}}));
+    };
+    publish(&shot);
+    fixture.open(&[])?;
+    for field in ["birth_effect", "trail_effect", "ground_effect"] {
+        let mut edited = shot.clone();
+        edited[field] = json!({"bank":2,"member":1});
+        publish(&edited);
+        let error = format!("{:#}", fixture.open(&[]).unwrap_err());
+        assert!(
+            error.contains(r#"["attack"]["events"][4]"#) && error.contains("explicit skill"),
+            "{field}: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn enemy_skill_overrides_are_local_to_their_event() -> Result<()> {
     let track: super::EnemyExecution = serde_json::from_value(json!({"physical":{
         "callbacks":{"arte":"battle/artes/main","skill_effects":true,"effect":1},
@@ -345,7 +387,8 @@ fn enemy_skill_overrides_are_local_to_their_event() -> Result<()> {
             "events":[
                 [0,{"authored_callback":{"skill":"battle/artes/other","event":{"forward":1.0}}}],
                 [0,{"skill_presentation":{"skill":"battle/artes/other","event":{"cutin":{"duration":2}}}}],
-                [1,{"skill_presentation":{"event":{"skill_effect":{"member":2}}}}]
+                [1,{"skill_presentation":{"event":{"skill_effect":{"member":2}}}}],
+                [2,{"skill_presentation":{"event":{"notice":{"text":"Incoming","duration":5}}}}]
             ]}
     }}))?;
     let events = track.events();
@@ -356,5 +399,6 @@ fn enemy_skill_overrides_are_local_to_their_event() -> Result<()> {
         "battle/artes/other"
     );
     assert_eq!(track.event_skill(&events[2].1)?, track.effect_skill());
+    assert_eq!(track.event_skill(&events[3].1)?, None);
     Ok(())
 }

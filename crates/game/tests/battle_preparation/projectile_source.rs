@@ -21,9 +21,10 @@ fn preparation_binds_gameplay_and_distinct_effect_banks() -> Result<()> {
         ..local.clone()
     };
     let mut resources = ActionResources::default();
-    let definition = resources.projectile(&files, row, hit, &[(0, &common), (2, &local)])?;
+    let definition = resources.projectile(&files, row, hit, 7, &[(0, &common), (2, &local)])?;
     assert_eq!(definition.birth.unwrap().resource, local.resource);
     let contact = definition.contact.as_ref().unwrap();
+    assert_eq!(contact.cooldown, 7);
     assert!(contact.clashes);
     assert!(!contact.hit.guard.enabled);
     assert_eq!(definition.effects.clash.unwrap().resource, common.resource);
@@ -35,7 +36,7 @@ fn preparation_binds_gameplay_and_distinct_effect_banks() -> Result<()> {
     assert_eq!(reaction, expected_reaction);
 
     let error = ActionResources::default()
-        .projectile(&files, row, hit, &[])
+        .projectile(&files, row, hit, 7, &[])
         .err()
         .context("projectile accepted missing required artwork")?;
     assert!(
@@ -63,7 +64,7 @@ fn preparation_rejects_unsupported_gameplay() -> Result<()> {
         edit(&mut row);
         assert!(
             ActionResources::default()
-                .projectile(&files, &row, hit, &[(1, &bank)])
+                .projectile(&files, &row, hit, 7, &[(1, &bank)])
                 .is_err()
         );
     }
@@ -71,7 +72,7 @@ fn preparation_rejects_unsupported_gameplay() -> Result<()> {
     hit.reaction.recoil.impulse[0] = f32::NAN;
     assert!(
         ActionResources::default()
-            .projectile(&files, &table.records[0], hit, &[(1, &bank)])
+            .projectile(&files, &table.records[0], hit, 7, &[(1, &bank)])
             .is_err()
     );
     Ok(())

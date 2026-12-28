@@ -49,20 +49,11 @@ impl SpellResources<'_> {
         bank: &EffectResource,
         banks: &[(u8, &EffectResource)],
     ) -> Result<Arc<resonance_battle::ProjectileDefinition>> {
-        let mut hit = super::hit::authored(rule, self.recoil)?;
-        if let Some(cue) = hit.sound {
-            hit.sound = (self.sound)(cue)?;
-        }
-        if let Some(member) = rule.effect {
-            hit.effect = Some(self.effects.effect_member(bank, member)?);
-        }
-        let mut projectile = self.effects.projectile(self.files, source, hit, banks)?;
-        Arc::make_mut(&mut projectile)
-            .contact
-            .as_mut()
-            .context("scene projectile has no contact")?
-            .cooldown = rule.cooldown;
-        Ok(projectile)
+        let hit = self
+            .effects
+            .native_hit(rule, self.recoil, self.sound, Some(bank))?;
+        self.effects
+            .projectile(self.files, source, hit, rule.cooldown, banks)
     }
 }
 

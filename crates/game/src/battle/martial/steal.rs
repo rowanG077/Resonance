@@ -12,16 +12,24 @@ impl Technique<'_> {
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
         tp_cost: u16,
-        timeline: Attack,
+        mut timeline: Attack,
         recipe: Steal,
     ) -> Result<PreparedAttack> {
         let mut success = timeline.clone();
         success.duration = recipe.success_duration;
         success.chain_at = None;
         success.events = recipe.success_events;
-        let mut success = self.prepare_authored_attack(resources, model, success)?;
-        success.events.retain(|(at, _)| *at >= recipe.attempt_at);
-        let mut definition = self.prepare_authored_attack(resources, model, timeline)?;
+        let mut success =
+            self.prepare_track(resources, model, &mut success, Some(recipe.attempt_at))?;
+        let mut definition = self.prepare_track(resources, model, &mut timeline, None)?;
+        let shared_start = definition.events.len();
+        self.append_callbacks(resources, model, timeline, &mut definition.events)?;
+        append_remaining(
+            &mut success,
+            &definition.events[shared_start..],
+            recipe.attempt_at,
+        );
+        super::default_notice(&mut definition.events);
         if let Some(bonus) = recipe.bonus {
             let recoil = resources.recoil;
             let mut row = resources.projectiles.member(bonus.member)?.clone();
@@ -60,5 +68,42 @@ impl Technique<'_> {
         ));
         definition.events.sort_by_key(|(at, _)| *at);
         Ok(definition)
+    }
+}
+
+/// The attempt follows every main-track command on its tick. A successful
+/// steal resumes immediately, so only later shared callbacks are pending.
+fn append_remaining(success: &mut PreparedAttack, callbacks: &[(u16, AttackEvent)], attempt: u16) {
+    success
+        .events
+        .extend(callbacks.iter().filter(|(at, _)| *at > attempt).cloned());
+    success.events.sort_by_key(|(at, _)| *at);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steal_keeps_success_armor_without_replaying_the_attempt_shockwave() {
+        let shockwave = AttackEvent::projectile(Arc::new(Default::default()));
+        let mut success = PreparedAttack::new(136);
+        success.events = vec![
+            (64, AttackEvent::ReactionArmor(60)),
+            (83, AttackEvent::FaceTarget),
+        ];
+        append_remaining(
+            &mut success,
+            &[(64, shockwave.clone()), (72, shockwave)],
+            64,
+        );
+        assert!(matches!(
+            success.events.as_slice(),
+            [
+                (64, AttackEvent::ReactionArmor(60)),
+                (72, AttackEvent::Projectile(_)),
+                (83, AttackEvent::FaceTarget),
+            ]
+        ));
     }
 }

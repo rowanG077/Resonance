@@ -1,6 +1,7 @@
 //! Bind authored contact rules to prepared battle resources.
 
-use resonance_battle::{AttackEvent, HitRule, MeleeAnchor, MeleeDefinition, MeleeVolume};
+use anyhow::{Context, Result};
+use resonance_battle::{AttackEvent, HitRule, MeleeAnchor, MeleeDefinition, MeleeVolume, Sound};
 use resonance_content::battle_action::{ActionHit, ContactAttachments, MeleeContact};
 
 pub(super) fn volume<H>(
@@ -37,30 +38,25 @@ pub(super) fn contact(duration: u16, volume: MeleeVolume, hit: HitRule) -> Attac
     }
 }
 
-impl super::encounter::resources::Resources<'_> {
+impl super::ActionResources {
     pub(super) fn native_hit(
         &mut self,
         source: &ActionHit,
-        effect: impl FnOnce(&mut Self, u16) -> anyhow::Result<resonance_battle::EffectAppearance>,
-    ) -> anyhow::Result<HitRule> {
-        let mut hit = authored(source, self.recoil)?;
-        if let Some(sound) = hit.sound {
-            hit.sound = (self.sound)(sound)?;
+        recoil: &super::recoil::Parameters,
+        sound: &mut dyn FnMut(Sound) -> Result<Option<Sound>>,
+        bank: Option<&super::EffectResource>,
+    ) -> Result<HitRule> {
+        let mut hit = rules(source, recoil)?;
+        if let Some(cue) = source.sound {
+            hit.sound = sound(Sound::Cue(cue))?;
         }
         if let Some(member) = source.effect {
-            hit.effect = Some(effect(self, member)?);
+            hit.effect = Some(
+                self.effect_member(bank.context("hit effect requires an effect bank")?, member)?,
+            );
         }
         Ok(hit)
     }
-}
-
-pub(super) fn authored(
-    source: &resonance_content::battle_action::ActionHit,
-    recoil: &super::recoil::Parameters,
-) -> anyhow::Result<resonance_battle::HitRule> {
-    let mut hit = rules(source, recoil)?;
-    hit.sound = source.sound.map(resonance_battle::Sound::Cue);
-    Ok(hit)
 }
 
 pub(super) fn rules<E, S>(

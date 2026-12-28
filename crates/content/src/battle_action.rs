@@ -643,20 +643,36 @@ impl EnemyExecution {
         }
     }
 
-    /// Only projectiles and presentation use event artwork. An ordinary
-    /// attack has no physical arte to supply their default.
+    /// Resolve artwork only for a portrait, a skill effect or an active
+    /// projectile effect from the skill bank.
     pub fn event_skill<'a>(
         &'a self,
         event: &'a EnemyEvent,
     ) -> anyhow::Result<Option<&'a crate::arte::document::Key>> {
-        use crate::battle_normal::Event;
+        use crate::{battle_martial::Presentation, battle_normal::Event};
         let skill = match event {
-            EnemyEvent::AuthoredCallback { skill, event }
-                if matches!(event.as_ref(), Event::EmitProjectile { .. }) =>
-            {
+            EnemyEvent::AuthoredCallback { skill, event } => {
+                let Event::EmitProjectile { definition, .. } = event.as_ref() else {
+                    return Ok(None);
+                };
+                let bindings = &definition.bindings;
+                let effects = [
+                    bindings.birth_effect,
+                    bindings.trail_effect,
+                    bindings.ground_effect,
+                ];
+                if !effects
+                    .iter()
+                    .any(|effect| effect.bank == 2 && effect.member != 0)
+                {
+                    return Ok(None);
+                }
                 skill
             }
-            EnemyEvent::SkillPresentation { skill, .. } => skill,
+            EnemyEvent::SkillPresentation {
+                skill,
+                event: Presentation::SkillEffect { .. } | Presentation::Cutin { .. },
+            } => skill,
             _ => return Ok(None),
         };
         match (skill, self) {

@@ -352,6 +352,8 @@ impl Context<'_> {
             },
             false,
         )?;
+        // Preserve explicit commands before sequence poses on ties.
+        timeline.sort_by_key(|(at, _)| *at);
         let mut events = Vec::new();
         for (at, event) in &timeline {
             let event = match event {
