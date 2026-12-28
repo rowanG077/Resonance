@@ -50,14 +50,11 @@ impl Combos {
                     if *age >= TRAVEL + HOLD + FADE {
                         *displayed = None;
                     }
-                } else if frame.actors[summary.victim.index()].reaction.combo_hits == 0 {
-                    // A camera cut can reveal the victim just as the combo ends.
-                    if summary.origin.is_none() {
-                        summary.origin = victim_position(frame, summary.victim);
+                } else {
+                    summary.origin = victim_position(frame, summary.victim).or(summary.origin);
+                    if frame.actors[summary.victim.index()].reaction.combo_hits == 0 {
+                        summary.finish_age = Some(0);
                     }
-                    summary.finish_age = Some(0);
-                } else if let Some(origin) = victim_position(frame, summary.victim) {
-                    summary.origin = Some(origin);
                 }
             }
         }
@@ -238,13 +235,17 @@ mod tests {
         let actor = ActorId::from_index(0)?;
         let mut frame = fixtures::frame(fixtures::actor(Default::default()));
         frame.actors[0].position = [50., 0., 0.];
-        frame.camera_fov_degrees = Some(90.);
         frame.camera.as_mut().unwrap().eye = [0., 0., 500.];
         let visible = frame.camera.unwrap();
         let mut hidden = visible;
         hidden.focus[2] = 1000.;
-        for (start, end) in [(hidden, visible), (visible, hidden)] {
+        for (start, start_fov, end) in [
+            (hidden, 90., visible),
+            (visible, 90., hidden),
+            (visible, 60., visible),
+        ] {
             let mut combos = Combos::default();
+            frame.camera_fov_degrees = Some(start_fov);
             for (hits, camera) in [(2, start), (3, hidden)] {
                 frame.camera = Some(camera);
                 frame.actors[0].reaction.combo_hits = hits;
@@ -257,6 +258,7 @@ mod tests {
             }
             frame.cues.clear();
             frame.camera = Some(end);
+            frame.camera_fov_degrees = Some(90.);
             frame.actors[0].reaction.combo_hits = 0;
             combos.advance(&frame, 1)?;
             let summary = combos.displayed[0].as_ref().unwrap();
