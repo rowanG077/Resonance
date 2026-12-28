@@ -561,6 +561,7 @@ fn secondary_motion_keeps_history_and_leaves_terminal_guides_at_the_sampled_pose
 #[test]
 fn secondary_chains_follow_the_sampled_clip_through_pose_changes() -> Result<()> {
     let mut body = secondary_definition();
+    body.reactions.blend_from_current_pose = true;
     let chain = body.secondary_motion[0].clone();
     body.secondary_motion.push(chain.clone());
     let mut source = resonance_content::secondary_motion::Definition::from_chains(
@@ -630,7 +631,8 @@ fn secondary_chains_follow_the_sampled_clip_through_pose_changes() -> Result<()>
     crate::tests::assert_close(selected.animation.local[1].translation()[0], 9., 0.00001);
     assert!(control.animation.local[1].translation()[0] < 9. - 0.00001);
 
-    // Cut to the rest target, then blend from the last authored translation.
+    // Even when the body blends from its current pose, a chain resumes
+    // from the last authored translation after a cut to the rest target.
     for _ in 0..5 {
         selected.step(&actor, true)?;
     }
@@ -1589,6 +1591,145 @@ fn selected_clip_holds_its_start_frame_through_blending() -> Result<()> {
     model.step(&actor, true)?;
     assert!((model.shown.frame - 3.75).abs() < 0.000001);
     assert!(model.set_rate(f32::NAN).is_err());
+    Ok(())
+}
+
+fn with_linked_body(mut body: ModelDefinition) -> Result<Arc<ModelDefinition>> {
+    body.reactions.blend_from_current_pose = true;
+    body.weapons.push(Arc::new(WeaponDefinition::body(
+        None,
+        vec![WeaponLayerDefinition {
+            resource: ResourceId(8),
+            skeleton: body.skeleton.clone(),
+            motions: body.motions.clone(),
+            playback: WeaponPlayback::Body {
+                offset: 0,
+                initial: body.initial,
+            },
+            secondary_motion: body.secondary_motion.clone(),
+            texture_animation: Some(WeaponTextureAnimation::Scroll {
+                texture: 0,
+                initial: [0; 2],
+                step: [1, 0],
+            }),
+        }],
+    )?));
+    Ok(Arc::new(body))
+}
+
+#[test]
+fn linked_body_keeps_the_last_authored_chain_target_across_an_omitted_clip() -> Result<()> {
+    let actor = actor();
+    let mut body = secondary_definition();
+    body.initial.frame = 7.;
+    Arc::make_mut(body.motions.get_mut(&1).unwrap())
+        .tracks
+        .clear();
+    let binding = |clip| MotionBinding {
+        model: ResourceId(7),
+        clip,
+    };
+    let mut model = Model::new(with_linked_body(body)?, ActorId(0), &actor)?;
+    model.play(binding(1), 0., 0., false, 4)?;
+    for _ in 0..=4 {
+        model.step(&actor, true)?;
+    }
+    // The outgoing visit samples the omitted track at full weight.
+    model.advance_outgoing(&mut true)?;
+    model.play(binding(0), 2., 0., false, 4)?;
+    // The rest pose is visible first, then both targets blend from 9 toward 4.
+    for expected in [2., 8.] {
+        model.step(&actor, true)?;
+        let layer = model.weapons[0].body_poses().next().unwrap();
+        crate::tests::assert_close(layer.local[1].translation()[0], expected, 0.00001);
+        assert_eq!(layer.local[1].value(), model.animation.local[1].value());
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_body_follows_late_replacements_and_extra_action_visits() -> Result<()> {
+    use UpdatePhase::*;
+    let mut battle = crate::tests::prepared(vec![actor()], 1).finish()?;
+    let mut models = models(
+        battle.actors(),
+        [Some(with_linked_body((*definition()).clone())?)],
+    )?;
+    let mut frame = battle.publish(Vec::new());
+    let play = |frame| ModelRequest::Play {
+        actor: ActorId(0),
+        motion: MotionBinding {
+            model: ResourceId(7),
+            clip: 1,
+        },
+        pose: Pose {
+            frame,
+            rate: 0.,
+            ..Default::default()
+        },
+    };
+    // Each ordinary visit advances texture time once. A request between the
+    // two contact passes must use the geometry visit's outgoing sample.
+    let initial_tick = models.models[0].as_ref().unwrap().shown.texture_tick;
+    for (start, finish, early, late, expected, ticks) in [
+        (PoseOnly, FinishPose, Some(8.), None, 2., 1),
+        (PoseOnly, FinishPose, None, Some(1.), 3.6, 2),
+        (ActionPose, ActionFinish, None, None, 3.48, 2),
+        (PoseOnly, FinishPose, None, None, 3.36, 3),
+    ] {
+        if start == PoseOnly {
+            frame.update += 1;
+        }
+        for (phase, request) in [(start, early), (finish, late)] {
+            frame.model_requests.extend(request.map(play));
+            models.advance_for_contacts(
+                &mut frame,
+                crate::BattleClock::Running,
+                false,
+                phase,
+                &[],
+            )?;
+        }
+        let model = models.models[0].as_ref().unwrap();
+        let layer = &model.weapon_frames()[0];
+        crate::tests::assert_close(model.shown.bones[1][3][0], expected, 0.00001);
+        assert_eq!(layer.bones[1], model.shown.bones[1]);
+        let texture = layer.texture.unwrap().scroll_position.unwrap()[0];
+        assert_eq!(texture, initial_tick as i64 + ticks);
+    }
+    Ok(())
+}
+
+#[test]
+fn replacement_can_continue_from_an_interrupted_body_blend() -> Result<()> {
+    let actor = actor();
+    let binding = MotionBinding {
+        model: ResourceId(7),
+        clip: 1,
+    };
+    let body = with_linked_body((*definition()).clone())?;
+    // Include the last blended sample. The clock stops reporting a blend
+    // one update before the body reaches the destination pose.
+    for (elapsed, mut advance) in [(1, false), (3, true)] {
+        let mut model = Model::new(body.clone(), ActorId(0), &actor)?;
+        model.play(binding, 8., 0., false, 4)?;
+        for _ in 0..=elapsed {
+            model.step(&actor, true)?;
+        }
+        model.advance_outgoing(&mut advance)?;
+        let held = model.animation.local[1].translation()[0];
+        assert!(held > 2. && held < 10.);
+        model.play(binding, 1., 0., false, 4)?;
+        model.step(&actor, false)?;
+        assert_eq!(model.shown.bones[1][3][0], held);
+        assert_eq!(model.weapon_frames()[0].bones[1][3][0], held);
+        for tick in 1..=5 {
+            model.step(&actor, true)?;
+            let expected = held + (3. - held) * tick as f32 / 5.;
+            assert!((model.shown.bones[1][3][0] - expected).abs() < 0.00001);
+            assert_eq!(model.weapon_frames()[0].bones[1], model.shown.bones[1]);
+        }
+    }
     Ok(())
 }
 

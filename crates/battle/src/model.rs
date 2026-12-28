@@ -491,6 +491,8 @@ pub struct BodySphere {
 /// Common actor poses resolved by scene playback.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReactionMotions {
+    /// Start a replacement full-body blend from the currently sampled pose.
+    pub blend_from_current_pose: bool,
     pub walk: Option<u16>,
     pub run: Option<u16>,
     pub jump: Option<u16>,
@@ -1059,11 +1061,13 @@ enum SampledClips {
 #[derive(Debug, Clone)]
 struct AnimatedPose {
     clock: Clock,
+    /// Mapped body layers that sample alongside the main pose.
+    linked_body: bool,
     /// Joints whose simulation uses the rest pose when a clip omits its track.
     secondary_bones: Arc<[bool]>,
     /// An omitted body chain track displays its rest target but keeps its last authored blend source.
     resume_secondary: Vec<bool>,
-    /// Last unblended local pose; interrupted blends retain the same baseline.
+    /// Last unblended local pose unless the body opts into a new baseline.
     blend_from: Vec<pose::BonePose>,
     local: Vec<pose::BonePose>,
     pending_sample: bool,
@@ -1088,6 +1092,7 @@ impl AnimatedPose {
         }
         Ok(Self {
             clock,
+            linked_body: false,
             secondary_bones: secondary_bones.into(),
             resume_secondary: vec![false; local.len()],
             blend_from: local.clone(),
@@ -1207,7 +1212,10 @@ impl AnimatedPose {
             let blend_bone = blending && !self.uses_pose_target(bone, selected);
             let pose =
                 self.sampled_track(skeleton, track, bone, self.clock.frame, weight, blend_bone)?;
-            if selected.is_some() && self.secondary_bones[bone] && track.is_none() {
+            if (selected.is_some() || self.linked_body)
+                && self.secondary_bones[bone]
+                && track.is_none()
+            {
                 self.resume_secondary[bone] = true;
             } else if !blending {
                 self.blend_from[bone] = pose;
@@ -1546,7 +1554,8 @@ impl Model {
             .weapons
             .iter()
             .map(|definition| {
-                let mut component = weapon::Weapon::new(Arc::clone(definition), &model.shown)?;
+                let mut component = weapon::Weapon::new(Arc::clone(definition), &model.shown)?
+                    .with_body_link(model.definition.reactions.blend_from_current_pose);
                 if definition.is_body() {
                     component.step(
                         &model.shown,
@@ -1624,6 +1633,20 @@ impl Model {
             });
             self.parts.clear();
         }
+        if self.definition.reactions.blend_from_current_pose && prepared.clock.blending() {
+            // A guard or jump can be cancelled midway through its blend.
+            // Keep the outgoing sample, including the final blended tick.
+            // Simulated chains retain their own last authored targets.
+            for pose in std::iter::once(&mut self.animation)
+                .chain(self.weapons.iter_mut().flat_map(weapon::Weapon::body_poses))
+            {
+                for (bone, from) in pose.blend_from.iter_mut().enumerate() {
+                    if !pose.secondary_bones[bone] {
+                        *from = pose.local[bone];
+                    }
+                }
+            }
+        }
         self.clip = prepared.clip;
         self.bound_clip = prepared.bound_clip;
         self.animation.start(prepared.clock);
@@ -1677,6 +1700,7 @@ impl Model {
                 secondary_bones: self.animation.secondary_bones.clone(),
                 resume_secondary,
                 clock,
+                linked_body: false,
                 blend_from,
                 local,
                 pending_sample: true,
@@ -1972,13 +1996,14 @@ impl Model {
                 let previous = previous
                     .iter()
                     .find(|weapon| weapon.slot() == definition.slot);
-                weapon::Weapon::rebind(
+                let weapon = weapon::Weapon::rebind(
                     Arc::clone(definition),
                     &self.shown,
                     previous,
                     body,
                     duration,
-                )
+                )?;
+                Ok(weapon.with_body_link(self.definition.reactions.blend_from_current_pose))
             })
             .collect()
     }
@@ -2299,19 +2324,30 @@ impl Model {
             self.shown.texture_tick += 1;
         }
         self.sample_pose(advance_pose)?;
-        self.present(
+        self.present_body(
             actor,
-            advance_presentation,
-            carried_advance,
-            secondary_advance,
+            Some(secondary_advance),
             draw_offset,
             self.local_targets(true),
+        )?;
+        self.present_weapons(
+            advance_presentation,
+            carried_advance,
+            advance_pose,
+            draw_offset,
         )
     }
 
     fn sample_for_geometry(&mut self, actor: &Actor, advance: bool) -> Result<()> {
         // Secondary chains retain their history until final placement is known.
         self.sample_pose(advance)?;
+        // A late request may replace the pose before presentation. Haste
+        // also grants extra pose visits without ticking equipment or effects.
+        if self.definition.reactions.blend_from_current_pose {
+            for weapon in self.weapons.iter_mut().filter(|weapon| weapon.enabled) {
+                weapon.sample_body_pose(advance)?;
+            }
+        }
         self.present_body(actor, None, [0.; 3], self.local_targets(false))
     }
 
@@ -2358,18 +2394,21 @@ impl Model {
         }
     }
 
-    fn present(
+    fn present_weapons(
         &mut self,
-        actor: &Actor,
         advance: bool,
         carried_advance: bool,
-        secondary_advance: bool,
+        body_advance: bool,
         draw_offset: [f32; 3],
-        local: (Vec<pose::LocalPose>, Vec<usize>),
     ) -> Result<()> {
-        self.present_body(actor, Some(secondary_advance), draw_offset, local)?;
         for weapon in &mut self.weapons {
-            weapon.step_with_clocks(&self.shown, advance, carried_advance, draw_offset)?;
+            weapon.step_with_clocks(
+                &self.shown,
+                advance,
+                carried_advance,
+                body_advance,
+                draw_offset,
+            )?;
         }
         Ok(())
     }
@@ -2564,7 +2603,8 @@ impl ModelSampler {
         {
             *value = adjust(index as u16, bone, *value);
         }
-        model.present(actor, advance, advance, advance, [0.; 3], local)?;
+        model.present_body(actor, Some(advance), [0.; 3], local)?;
+        model.present_weapons(advance, advance, advance, [0.; 3])?;
         model.sample_shadow(actor);
         Ok((model.shown.clone(), model.weapon_frames()))
     }

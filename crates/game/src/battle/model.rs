@@ -166,10 +166,15 @@ pub(super) fn body(
     } else {
         None
     };
+    let blend_from_current_pose = profile.traits.blend_from_current_pose;
     let reactions = if profile.traits.body_motion_disabled {
-        ReactionMotions::default()
+        ReactionMotions {
+            blend_from_current_pose,
+            ..Default::default()
+        }
     } else {
         ReactionMotions {
+            blend_from_current_pose,
             walk: clip(MotionRole::Walk.id()),
             run: clip(MotionRole::Run.id()),
             chant: clip(MotionRole::Chant.id()).or_else(|| clip(MotionRole::Cast.id())),

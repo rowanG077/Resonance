@@ -367,9 +367,11 @@ fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
 fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Result<()> {
     let (files, monster, enemy) = snapshot()?;
     let mut source = rules(&files)?;
+    source.profile.traits.blend_from_current_pose = true;
     for disabled in [false, true] {
         source.profile.traits.body_motion_disabled = disabled;
         let (mut actor, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+        assert!(model.reactions.blend_from_current_pose);
         actor.position = [300., 0., 0.];
         let mut party = actor.clone();
         party.side = Side::Party;

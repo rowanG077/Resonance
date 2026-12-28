@@ -387,24 +387,31 @@ impl Weapon {
         self.layers.iter_mut().map(|layer| &mut layer.shown)
     }
 
-    pub(super) fn body_clocks(&mut self) -> impl Iterator<Item = &mut Clock> {
+    pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
         self.layers
             .iter_mut()
             .zip(&self.definition.layers)
             .filter(|(_, definition)| matches!(definition.playback, WeaponPlayback::Body { .. }))
-            .filter_map(|(layer, _)| {
-                layer
-                    .animation
-                    .as_mut()
-                    .map(|(_, animation)| &mut animation.clock)
-            })
+            .filter_map(|(layer, _)| layer.animation.as_mut().map(|(_, animation)| animation))
+    }
+
+    pub(super) fn body_clocks(&mut self) -> impl Iterator<Item = &mut Clock> {
+        self.body_poses().map(|pose| &mut pose.clock)
+    }
+
+    pub(super) fn with_body_link(mut self, enabled: bool) -> Self {
+        for pose in self.body_poses() {
+            pose.linked_body = enabled;
+        }
+        self
     }
 
     pub(super) fn advance_outgoing_owner_pose(&mut self) -> Result<()> {
         if self.enabled {
             for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-                if matches!(definition.playback, WeaponPlayback::Owner { .. })
-                    && let Some((clip, animation)) = &mut layer.animation
+                if let Some((clip, animation)) = &mut layer.animation
+                    && (animation.linked_body
+                        || matches!(definition.playback, WeaponPlayback::Owner { .. }))
                 {
                     animation.advance(&definition.skeleton, &definition.motions[clip], None)?;
                 }
@@ -413,12 +420,17 @@ impl Weapon {
         Ok(())
     }
 
-    pub(super) fn advance_body_pose(&mut self) -> Result<()> {
+    pub(super) fn sample_body_pose(&mut self, advance: bool) -> Result<()> {
         for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
             if matches!(definition.playback, WeaponPlayback::Body { .. })
                 && let Some((clip, animation)) = &mut layer.animation
             {
-                animation.advance(&definition.skeleton, &definition.motions[clip], None)?;
+                let motion = &definition.motions[clip];
+                if advance {
+                    animation.advance(&definition.skeleton, motion, None)?;
+                } else {
+                    animation.sample_pending(&definition.skeleton, motion, None)?;
+                }
             }
         }
         Ok(())
@@ -627,7 +639,7 @@ impl Weapon {
     }
 
     pub fn step(&mut self, owner: &ModelFrame, advance: bool) -> Result<()> {
-        self.step_with_clocks(owner, advance, advance, [0.; 3])
+        self.step_with_clocks(owner, advance, advance, advance, [0.; 3])
     }
 
     pub(super) fn step_with_clocks(
@@ -635,6 +647,7 @@ impl Weapon {
         owner: &ModelFrame,
         advance: bool,
         carried_advance: bool,
+        body_advance: bool,
         draw_offset: [f32; 3],
     ) -> Result<()> {
         if !self.enabled {
@@ -682,7 +695,9 @@ impl Weapon {
             };
             let mut bones = if let Some((clip, animation)) = &mut layer.animation {
                 let motion = &definition.motions[clip];
-                let advance_pose = if layer.action_pose {
+                let advance_pose = if animation.linked_body {
+                    body_advance
+                } else if layer.action_pose {
                     carried_advance
                 } else {
                     advance

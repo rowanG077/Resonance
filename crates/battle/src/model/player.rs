@@ -763,7 +763,7 @@ impl Models {
                 if cinematic && advance_pose && model.animation.pending_sample {
                     model.sample_main(false)?;
                     for weapon in &mut model.weapons {
-                        weapon.advance_body_pose()?;
+                        weapon.sample_body_pose(true)?;
                     }
                 }
                 if actor.activity != Activity::Idle {

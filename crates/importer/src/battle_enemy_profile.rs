@@ -106,6 +106,7 @@ pub fn traits(flags: u32, body: u16) -> ProfileTraits {
         launch_immune: flags & 0x2000000 != 0,
         immune_to_unison: flags & 0x4000000 != 0,
         body_motion_disabled: flags & 0x8000000 != 0,
+        blend_from_current_pose: false,
         push_immovable: flags & 0x10000000 != 0,
         unrestricted_arena: flags & 0x40000000 != 0,
         enemy_contact_recovery: flags & 0x80000000 != 0,

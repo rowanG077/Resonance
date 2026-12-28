@@ -409,6 +409,10 @@ pub struct ProfileTraits {
     pub immune_to_unison: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub body_motion_disabled: bool,
+    /// Blend a replacement body motion from the pose reached so far when
+    /// it interrupts an earlier transition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blend_from_current_pose: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub push_immovable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
