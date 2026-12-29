@@ -2,8 +2,8 @@
 use super::{ActionResources, EffectResource};
 use anyhow::{Context, Result};
 use resonance_battle::{
-    PreparedSpell, SpellBenefit, SpellEffect, SpellEffectPlacement, SpellOrigin, SpellPolicy,
-    SpellRecovery, conditions::Buff,
+    PreparedSpell, RecoveryBenefit, SpellBenefit, SpellEffect, SpellEffectPlacement, SpellOrigin,
+    SpellPolicy, SpellRecovery,
 };
 use resonance_content::{
     battle_effect::Tints,
@@ -49,7 +49,7 @@ pub fn prepare(
                 appearance: effect,
                 apex,
                 speed,
-                benefit: SpellBenefit::Tp(amount),
+                benefit: RecoveryBenefit::Tp { amount }.into(),
             };
             return Ok(prepared);
         }
@@ -58,9 +58,9 @@ pub fn prepare(
             tint = tints
                 .and_then(|tints| tints.effect(element as usize + 1))
                 .context("missing enchantment colors")?;
-            SpellBenefit::Buff(Buff::Enchant { element, duration })
+            SpellBenefit::Enchant { element, duration }
         }
-        SupportBenefit::Recovery(benefit) => super::stored_recovery::benefit(benefit),
+        SupportBenefit::Recovery(benefit) => benefit.into(),
     };
     prepared.aid_response = rule.aid_response;
     prepared.recovery.push(SpellRecovery {
@@ -101,8 +101,17 @@ fn changing_a_benefit_keeps_its_effect_and_aim() -> Result<()> {
         let pulse = &prepared.recovery[0];
         assert!(matches!(
             (benefit["kind"].as_str(), pulse.benefits.as_slice()),
-            (Some("resurrect"), [SpellBenefit::Resurrect(30)])
-                | (Some("revive"), [SpellBenefit::Revive { fallen_hp: 5 }])
+            (
+                Some("resurrect"),
+                [SpellBenefit::Recovery(RecoveryBenefit::Resurrect {
+                    percent: 30
+                })]
+            ) | (
+                Some("revive"),
+                [SpellBenefit::Recovery(RecoveryBenefit::Revive {
+                    fallen_hp: 5
+                })]
+            )
         ));
         assert_eq!(pulse.targets, RecoveryTargets::OpponentTarget);
         assert_eq!(pulse.effect.unwrap().0.resource, ResourceId(2));

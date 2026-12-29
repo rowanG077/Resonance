@@ -283,12 +283,13 @@ impl Selection<'_, '_> {
         need: Support,
         prefer_group: bool,
     ) -> Option<ActionRequest> {
-        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck, Restore, ReviveByDistance};
-
+        use crate::RecoveryBenefit::{Hp, HpByDistance, Restore, ReviveByDistance};
         let heals = |benefit: &crate::SpellBenefit| {
             matches!(
                 benefit,
-                Hp(_) | HpWithoutLuck(_) | HpByDistance { .. } | Restore(_) | ReviveByDistance(_)
+                crate::SpellBenefit::Recovery(
+                    Hp { .. } | HpByDistance { .. } | Restore { .. } | ReviveByDistance(_)
+                )
             )
         };
         let actors = &self.battle.actors;
@@ -589,39 +590,41 @@ fn condition_benefit_needed(
     category: Option<Cure>,
     benefit: crate::SpellBenefit,
 ) -> bool {
-    use crate::SpellBenefit;
-    benefit.accepts(actor)
-        && match (category, benefit) {
-            (Some(category), SpellBenefit::Cure(cure)) => {
-                let base = actor.conditions.base();
-                cure.eligible_base(base.intersection(category.eligible_conditions()))
-            }
-            (None, SpellBenefit::Stat { condition, .. }) => {
-                !crate::conditions::MAGICAL_AILMENTS.contains(condition)
-                    && !actor.conditions.rejects(condition)
-                    && !actor.conditions.effective().contains(condition)
-            }
-            (None, SpellBenefit::Revive { .. }) => {
-                actor.available() && actor.conditions.needs_buff(crate::conditions::Buff::Revive)
-            }
-            (None, SpellBenefit::Buff(buff)) => {
-                actor.conditions.needs_buff(buff)
-                    && match buff {
-                        Buff::Enchant { element, .. } | Buff::Quartz(element) => {
-                            actors.iter().any(|foe| {
-                                foe.side != actor.side
-                                    && foe.weakness_known
-                                    && foe.affinity(Some(element)) == crate::Affinity::Weak
-                            })
-                        }
-                        _ => true,
-                    }
-            }
-            (None, SpellBenefit::Haste { percent, .. }) => {
-                percent > 0 && actor.haste.remaining() == 0
-            }
-            _ => false,
+    use crate::{RecoveryBenefit as Benefit, SpellBenefit::Recovery};
+    if !benefit.accepts(actor) {
+        return false;
+    }
+    if let Some(category) = category {
+        let eligible = actor
+            .conditions
+            .base()
+            .intersection(category.eligible_conditions());
+        return benefit
+            .cure()
+            .is_some_and(|cure| cure.eligible_base(eligible));
+    }
+    match benefit {
+        Recovery(Benefit::Stat { condition, .. }) => {
+            !crate::conditions::MAGICAL_AILMENTS.contains(condition)
+                && !actor.conditions.rejects(condition)
+                && !actor.conditions.effective().contains(condition)
         }
+        Recovery(Benefit::Revive { .. }) => {
+            actor.available() && actor.conditions.needs_buff(Buff::Revive)
+        }
+        Recovery(Benefit::Haste { percent, .. }) => percent > 0 && actor.haste.remaining() == 0,
+        _ => benefit.buff().is_some_and(|buff| {
+            actor.conditions.needs_buff(buff)
+                && match buff {
+                    Buff::Enchant { element, .. } => actors.iter().any(|foe| {
+                        foe.side != actor.side
+                            && foe.weakness_known
+                            && foe.affinity(Some(element)) == crate::Affinity::Weak
+                    }),
+                    _ => true,
+                }
+        }),
+    }
 }
 
 /// Approach ticks inspect height first. Only the close-range throw rule needs

@@ -4,9 +4,8 @@ use anyhow::{Context, Result};
 use resonance_battle::{
     PreparedSpell, RecoveryTargets, SpellBenefit, SpellEffect, SpellEffectPlacement, SpellRecovery,
     SpellStartup,
-    conditions::{Buff, Cure},
 };
-use resonance_content::battle_scene::{RecipientEffect, Recovery, RecoveryBenefit, RecoveryOrigin};
+use resonance_content::battle_scene::{RecipientEffect, Recovery, RecoveryOrigin};
 
 const INITIALIZATION: u16 = stored_spells::TRANSITION_TICKS + 1;
 
@@ -31,85 +30,12 @@ pub(super) fn timeline(
             at,
             duration: 1,
             targets: recipient(aim),
-            benefits: vec![benefit(source)],
+            benefits: vec![source.into()],
             effect: None,
             effect_placement: Default::default(),
             flash: None,
         })
         .collect()
-}
-
-/// All release formats share the same benefit semantics.
-pub(super) fn benefit(source: RecoveryBenefit) -> SpellBenefit {
-    match source {
-        RecoveryBenefit::Tp { amount } => SpellBenefit::Tp(amount),
-        RecoveryBenefit::Stop { duration } => SpellBenefit::Stop(duration),
-        RecoveryBenefit::Haste { percent, updates } => SpellBenefit::Haste { percent, updates },
-        RecoveryBenefit::Invulnerable { duration } => {
-            SpellBenefit::Buff(Buff::Invulnerable { duration })
-        }
-        RecoveryBenefit::CureAll => SpellBenefit::Cure(Cure::All),
-        RecoveryBenefit::HpByDistance {
-            percent,
-            distance_step,
-            penalty_per_step,
-            maximum_penalty,
-        } => SpellBenefit::HpByDistance {
-            percent,
-            distance_step,
-            penalty_per_step,
-            maximum_penalty,
-        },
-        RecoveryBenefit::Hp {
-            percent,
-            lucky: true,
-        } => SpellBenefit::Hp(percent),
-        RecoveryBenefit::Hp {
-            percent,
-            lucky: false,
-        } => SpellBenefit::HpWithoutLuck(percent),
-        RecoveryBenefit::Revive { fallen_hp } => SpellBenefit::Revive { fallen_hp },
-        RecoveryBenefit::Resurrect { percent } => SpellBenefit::Resurrect(percent),
-        RecoveryBenefit::Restore { percent } => SpellBenefit::Restore(percent),
-        RecoveryBenefit::PhysicalBoost { percent, duration } => {
-            SpellBenefit::Buff(Buff::PhysicalBoost { percent, duration })
-        }
-        RecoveryBenefit::ReviveByDistance(healing) => SpellBenefit::ReviveByDistance(healing),
-        RecoveryBenefit::Cure { magical } => SpellBenefit::Cure(if magical {
-            Cure::AntiMagic
-        } else {
-            Cure::Physical
-        }),
-        RecoveryBenefit::Barrier { magical, duration } => {
-            let duration = Some(duration);
-            SpellBenefit::Buff(if magical {
-                Buff::MagicalBarrier { duration }
-            } else {
-                Buff::PhysicalBarrier { duration }
-            })
-        }
-        RecoveryBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        } => SpellBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        },
-        RecoveryBenefit::DefenseDown {
-            amount,
-            chance,
-            duration,
-            tint,
-        } => SpellBenefit::DefenseDown {
-            amount,
-            chance,
-            duration,
-            tint,
-        },
-        RecoveryBenefit::Cleanse => SpellBenefit::Cure(Cure::Ailments),
-    }
 }
 
 impl ActionResources {
@@ -184,7 +110,12 @@ pub(super) fn attach(
             .recipient
             .map(|source| resources.recipient_effect(source, techniques, common, Some(bank)))
             .transpose()?;
-        let benefits: Vec<_> = rule.benefits.iter().copied().map(benefit).collect();
+        let benefits: Vec<_> = rule
+            .benefits
+            .iter()
+            .copied()
+            .map(SpellBenefit::Recovery)
+            .collect();
         for &tick in &rule.ticks {
             let at = INITIALIZATION
                 .checked_add(tick)
@@ -212,6 +143,7 @@ pub(super) fn attach(
 mod tests {
     use super::*;
     use crate::battle::pattern_spells::tests::{cooked_scene, prepare_cooked};
+    use resonance_content::battle_scene::RecoveryBenefit;
     const SCENE: u16 = 279;
 
     #[test]
@@ -236,15 +168,7 @@ mod tests {
             assert_eq!(pulses.len(), 1);
             let pulse = &pulses[0];
             assert_eq!((pulse.at, pulse.duration, pulse.targets), (4, 1, targets));
-            assert!(matches!(
-                pulse.benefits.as_slice(),
-                [SpellBenefit::DefenseDown {
-                    amount: -20,
-                    chance: 100,
-                    duration: None,
-                    tint: [1, 2, 3]
-                }]
-            ));
+            assert_eq!(pulse.benefits, [SpellBenefit::Recovery(shared)]);
         }
         Ok(())
     }
@@ -291,7 +215,9 @@ mod tests {
         }
         assert!(matches!(
             spell.recovery[1].benefits.as_slice(),
-            [SpellBenefit::Stop(300)]
+            [SpellBenefit::Recovery(RecoveryBenefit::Stop {
+                duration: 300
+            })]
         ));
         let area = [Recovery {
             targets: RecoveryTargets::Area {
@@ -320,15 +246,27 @@ mod tests {
                 .iter()
                 .all(|path| path.at == 61 && path.positions.len() == 361)
         );
+        use RecoveryBenefit::{Cleanse, Hp, Stat};
+        use SpellBenefit::Recovery as Op;
+        let [pulse] = spell.recovery.as_slice() else {
+            panic!("expected one Fairy Circle pulse")
+        };
+        assert_eq!(
+            (pulse.at, pulse.targets),
+            (242, RecoveryTargets::LivingAllies)
+        );
         assert!(matches!(
-            spell.recovery.as_slice(),
-            [SpellRecovery {
-                at: 242,
-                targets: RecoveryTargets::LivingAllies,
-                benefits,
-                ..
-            }] if matches!(benefits.as_slice(), [SpellBenefit::Hp(75), SpellBenefit::Cure(Cure::Ailments),
-            SpellBenefit::Stat{..}, SpellBenefit::Stat{..}, SpellBenefit::Stat{..}])
+            pulse.benefits.as_slice(),
+            [
+                Op(Hp {
+                    percent: 75,
+                    lucky: true
+                }),
+                Op(Cleanse),
+                Op(Stat { .. }),
+                Op(Stat { .. }),
+                Op(Stat { .. })
+            ]
         ));
         assert_eq!(spell.projectiles.len(), 1);
         assert_eq!(spell.projectiles[0].at, 253);

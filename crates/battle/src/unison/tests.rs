@@ -339,7 +339,7 @@ fn combination_skips_a_caster_defeated_by_their_own_spell() {
     release.recovery = vec![crate::tests::recovery(
         1,
         crate::RecoveryTargets::OtherAllies,
-        crate::SpellBenefit::Tp(1),
+        crate::RecoveryBenefit::Tp { amount: 1 },
     )];
     let action = battle.prepared.actions.insert(spell);
     let technique = &mut battle.prepared.actor_setup[0].techniques[0];

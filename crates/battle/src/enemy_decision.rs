@@ -899,7 +899,7 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActionDefinition, Control, Side};
+    use crate::{ActionDefinition, Control, RecoveryBenefit, Side};
 
     fn choice(action: crate::ActionKey, weight: u8) -> EnemyChoice {
         EnemyChoice {
@@ -955,24 +955,15 @@ mod tests {
 
     #[test]
     fn allied_recipient_is_distinct_from_the_opponent_used_for_approach() -> Result<()> {
+        let heal = crate::tests::heal(30);
         for (policy, target_allies, recipient, benefit) in [
-            (
-                TargetPolicy::LowestHp,
-                true,
-                ActorId(2),
-                Some(crate::SpellBenefit::Hp(30)),
-            ),
-            (
-                TargetPolicy::SelfTarget,
-                false,
-                ActorId(1),
-                Some(crate::SpellBenefit::Hp(30)),
-            ),
+            (TargetPolicy::LowestHp, true, ActorId(2), Some(heal)),
+            (TargetPolicy::SelfTarget, false, ActorId(1), Some(heal)),
             (
                 TargetPolicy::NearestIncapacitated,
                 true,
                 ActorId(2),
-                Some(crate::SpellBenefit::Resurrect(30)),
+                Some(RecoveryBenefit::Resurrect { percent: 30 }),
             ),
             (TargetPolicy::SelfTarget, true, ActorId(1), None),
             (TargetPolicy::LowestHp, true, ActorId(2), None),
@@ -994,7 +985,7 @@ mod tests {
             release.recovery.push(crate::tests::recovery(
                 1,
                 crate::RecoveryTargets::Target,
-                benefit.unwrap_or(crate::SpellBenefit::Hp(20)),
+                benefit.unwrap_or(crate::tests::heal(20)),
             ));
             prepared.resources.actions.entries[0] = std::sync::Arc::new(action);
             prepared.resources.actor_setup[2].enemy_decision = None;

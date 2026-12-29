@@ -5,6 +5,7 @@ use crate::{
     ActionId, ActorId, Battle, Cue, EffectAppearance, ProjectileDefinition, Sound, SpellSlot,
 };
 use anyhow::{Result, ensure};
+#[cfg(test)]
 use resonance_content::battle_scene::DistanceRecovery;
 use std::sync::Arc;
 
@@ -195,7 +196,11 @@ pub enum SpellStartup {
     },
 }
 
-pub use resonance_content::battle_scene::{RecoveryEffectPlacement, RecoveryTargets};
+use RecoveryBenefit as Benefit;
+use SpellBenefit::Recovery;
+pub use resonance_content::battle_scene::{
+    RecoveryBenefit, RecoveryEffectPlacement, RecoveryTargets,
+};
 
 #[derive(Debug, Clone)]
 pub struct SpellRecovery {
@@ -209,50 +214,24 @@ pub struct SpellRecovery {
     pub flash: Option<[u8; 3]>,
 }
 
-/// A timed benefit uses the same recipient and release clock as healing spells.
-#[derive(Debug, Clone, Copy)]
+/// Most pulses play the authored operation directly. Inspection and enchantment
+/// additionally bind information from the casting arte.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpellBenefit {
-    Stop(u16),
+    Recovery(RecoveryBenefit),
     Scan {
         location: bool,
     },
-    Hp(u8),
-    /// Recover with normal EX Boost scaling but without rolling Lucky.
-    HpWithoutLuck(u8),
-    /// Each full horizontal distance step reduces the recovery percentage.
-    HpByDistance {
-        percent: u8,
-        distance_step: u16,
-        penalty_per_step: u8,
-        maximum_penalty: u8,
+    Enchant {
+        element: crate::Element,
+        duration: resonance_content::battle_conditions::Duration,
     },
-    Tp(u16),
-    Haste {
-        percent: u8,
-        updates: u16,
-    },
-    Cure(crate::conditions::Cure),
-    Buff(crate::conditions::Buff),
-    Resurrect(u8),
-    Restore(u8),
-    Revive {
-        fallen_hp: u8,
-    },
-    ReviveByDistance(DistanceRecovery),
-    Stat {
-        condition: crate::conditions::Condition,
-        percent: u8,
-        /// None persists until explicitly removed or the battle ends.
-        duration: Option<u16>,
-    },
-    DefenseDown {
-        /// Retain an existing stronger reduction; positive input cannot raise defense.
-        amount: i16,
-        chance: u8,
-        /// None persists until explicitly removed or the battle ends.
-        duration: Option<u16>,
-        tint: [u8; 3],
-    },
+}
+
+impl From<RecoveryBenefit> for SpellBenefit {
+    fn from(value: RecoveryBenefit) -> Self {
+        Self::Recovery(value)
+    }
 }
 
 pub(crate) fn in_recovery_area(
@@ -305,7 +284,7 @@ impl SpellRecovery {
 
     fn resurrection(&self) -> Option<u8> {
         self.benefits.iter().find_map(|benefit| match benefit {
-            SpellBenefit::Resurrect(percent) => Some(*percent),
+            Recovery(Benefit::Resurrect { percent }) => Some(*percent),
             _ => None,
         })
     }
@@ -313,7 +292,7 @@ impl SpellRecovery {
     pub(crate) fn accepts(&self, actor: &crate::Actor) -> bool {
         // Adding a buff must not redirect a resurrection to a living ally.
         if let Some(percent) = self.resurrection() {
-            return SpellBenefit::Resurrect(percent).accepts(actor);
+            return Recovery(Benefit::Resurrect { percent }).accepts(actor);
         }
         self.benefits.iter().any(|benefit| benefit.accepts(actor))
     }
@@ -322,9 +301,9 @@ impl SpellRecovery {
         match (self.targets, self.benefits.as_slice()) {
             // A cure seeks an afflicted ally. Healing areas remain centered
             // on the selected position even when that ally has fallen.
-            (RecoveryTargets::Area { .. }, [SpellBenefit::Cure(cure)]) => {
+            (RecoveryTargets::Area { .. }, [benefit]) => benefit.cure().is_none_or(|cure| {
                 self.accepts(actor) && cure.eligible_base(actor.conditions.effective())
-            }
+            }),
             (RecoveryTargets::Area { .. } | RecoveryTargets::OpponentArea { .. }, _) => true,
             _ => self.accepts(actor),
         }
@@ -333,76 +312,59 @@ impl SpellRecovery {
 
 impl SpellBenefit {
     fn valid(self) -> bool {
+        !matches!(self, Recovery(op) if op.invalid_reason().is_some())
+    }
+
+    pub(crate) fn cure(self) -> Option<crate::conditions::Cure> {
+        use crate::conditions::Cure;
+        Some(match self {
+            Recovery(Benefit::Cleanse) => Cure::Ailments,
+            Recovery(Benefit::CureAll) => Cure::All,
+            Recovery(Benefit::Cure { magical: true }) => Cure::AntiMagic,
+            Recovery(Benefit::Cure { magical: false }) => Cure::Physical,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn buff(self) -> Option<crate::conditions::Buff> {
         use crate::conditions::Buff;
-        use resonance_content::battle_scene::RecoveryBenefit as Benefit;
-        let benefit = match self {
-            Self::Stop(duration) => Benefit::Stop { duration },
-            Self::Buff(Buff::Invulnerable { duration }) => Benefit::Invulnerable { duration },
-            Self::Buff(Buff::PhysicalBoost { percent, duration }) => {
-                Benefit::PhysicalBoost { percent, duration }
+        Some(match self {
+            Self::Enchant { element, duration } => Buff::Enchant { element, duration },
+            Recovery(Benefit::PhysicalBoost { percent, duration }) => {
+                Buff::PhysicalBoost { percent, duration }
             }
-            Self::ReviveByDistance(rule) => Benefit::ReviveByDistance(rule),
-            Self::HpByDistance {
-                percent,
-                distance_step,
-                penalty_per_step,
-                maximum_penalty,
-            } => Benefit::HpByDistance {
-                percent,
-                distance_step,
-                penalty_per_step,
-                maximum_penalty,
-            },
-            Self::DefenseDown {
-                amount,
-                chance,
-                duration,
-                tint,
-            } => Benefit::DefenseDown {
-                amount,
-                chance,
-                duration,
-                tint,
-            },
-            Self::Resurrect(percent) => Benefit::Resurrect { percent },
-            Self::Revive { fallen_hp } => Benefit::Revive { fallen_hp },
-            Self::Restore(percent) => Benefit::Restore { percent },
-            Self::Stat {
-                condition,
-                percent,
-                duration,
-            } => Benefit::Stat {
-                condition,
-                percent,
-                duration,
-            },
-            Self::Hp(_)
-            | Self::HpWithoutLuck(_)
-            | Self::Tp(_)
-            | Self::Haste { .. }
-            | Self::Scan { .. }
-            | Self::Cure(_)
-            | Self::Buff(_) => return true,
-        };
-        benefit.invalid_reason().is_none()
+            Recovery(Benefit::Invulnerable { duration }) => Buff::Invulnerable { duration },
+            Recovery(Benefit::Barrier { magical, duration }) => {
+                let duration = Some(duration);
+                if magical {
+                    Buff::MagicalBarrier { duration }
+                } else {
+                    Buff::PhysicalBarrier { duration }
+                }
+            }
+            _ => return None,
+        })
     }
 
     pub(crate) fn accepts(self, actor: &crate::Actor) -> bool {
         let fallen = actor.hp <= 0 && actor.availability == crate::ActorAvailability::Dead;
-        if matches!(self, Self::Resurrect(_)) {
+        if matches!(self, Recovery(Benefit::Resurrect { .. })) {
             return fallen;
         }
-        if matches!(
-            self,
-            Self::Restore(_) | Self::Revive { .. } | Self::ReviveByDistance(_)
-        ) && fallen
+        if fallen
+            && matches!(
+                self,
+                Recovery(
+                    Benefit::Restore { .. } | Benefit::Revive { .. } | Benefit::ReviveByDistance(_)
+                )
+            )
         {
             return true;
         }
         actor.available()
             || (actor.hp > 0
                 && actor.is_petrified()
-                && matches!(self, Self::Cure(cure) if cure.thaws_petrify()))
+                && self.cure().is_some_and(|cure| cure.thaws_petrify()))
     }
 
     /// Choose the recipient once. A heal can precede a cure of Weak or Petrify.
@@ -416,7 +378,7 @@ impl SpellBenefit {
         let mut group_label = false;
         for &benefit in benefits {
             match benefit {
-                Self::Stop(ticks) => {
+                Recovery(Benefit::Stop { duration: ticks }) => {
                     let actor = &mut battle.actors[target.index()];
                     actor.time_stop = actor.time_stop.max(ticks);
                 }
@@ -428,19 +390,18 @@ impl SpellBenefit {
                         }
                     }
                 }
-                Self::Hp(percent) => battle.recover(target, i16::from(percent), true, cues)?,
-                Self::HpWithoutLuck(percent) => {
-                    battle.recover(target, i16::from(percent), false, cues)?
+                Recovery(Benefit::Hp { percent, lucky }) => {
+                    battle.recover(target, i16::from(percent), lucky, cues)?
                 }
-                Self::Haste { percent, updates } => {
+                Recovery(Benefit::Haste { percent, updates }) => {
                     battle.set_haste(target, crate::ActionRate::new(percent, updates))
                 }
-                Self::HpByDistance {
+                Recovery(Benefit::HpByDistance {
                     percent,
                     distance_step,
                     penalty_per_step,
                     maximum_penalty,
-                } => {
+                }) => {
                     let origin = battle.actors[caster.index()].position;
                     let point = battle.actors[target.index()].position;
                     let distance = (point[0] - origin[0]).hypot(point[2] - origin[2]);
@@ -455,7 +416,7 @@ impl SpellBenefit {
                         cues,
                     )?;
                 }
-                Self::Tp(amount) => {
+                Recovery(Benefit::Tp { amount }) => {
                     let actor = &mut battle.actors[target.index()];
                     let previous = actor.tp;
                     actor.recover_flat_tp(i32::from(amount));
@@ -467,9 +428,8 @@ impl SpellBenefit {
                         applied: i32::from(actor.tp) - i32::from(previous),
                     });
                 }
-                Self::Cure(cure) => battle.apply_cure(target, cure, cues),
-                Self::Buff(buff) => apply_buff(battle, caster, target, buff, cues),
-                Self::Revive { .. } if battle.actors[target.index()].available() => {
+
+                Recovery(Benefit::Revive { .. }) if battle.actors[target.index()].available() => {
                     apply_buff(
                         battle,
                         caster,
@@ -478,9 +438,11 @@ impl SpellBenefit {
                         cues,
                     );
                 }
-                Self::Resurrect(percent)
-                | Self::Restore(percent)
-                | Self::Revive { fallen_hp: percent } => {
+                Recovery(
+                    Benefit::Resurrect { percent }
+                    | Benefit::Restore { percent }
+                    | Benefit::Revive { fallen_hp: percent },
+                ) => {
                     // A captured recipient can stand up before the delayed HP pulse.
                     if battle.actors[target.index()].availability == crate::ActorAvailability::Dead
                     {
@@ -490,7 +452,7 @@ impl SpellBenefit {
                         battle.recover_vitals(target, i16::from(percent), false, true, cues)?;
                     }
                 }
-                Self::ReviveByDistance(rule) => {
+                Recovery(Benefit::ReviveByDistance(rule)) => {
                     let origin = battle.actors[caster.index()].position;
                     let point = battle.actors[target.index()].position;
                     let distance = (point[0] - origin[0]).hypot(point[2] - origin[2]);
@@ -505,11 +467,11 @@ impl SpellBenefit {
                     }
                     battle.recover_vitals(target, percent as i16, false, true, cues)?;
                 }
-                Self::Stat {
+                Recovery(Benefit::Stat {
                     condition,
                     percent,
                     duration,
-                } => {
+                }) => {
                     let actor = &mut battle.actors[target.index()];
                     if benefits.len() == 1 && actor.conditions.rejects(condition) {
                         continue;
@@ -538,12 +500,12 @@ impl SpellBenefit {
                         });
                     }
                 }
-                Self::DefenseDown {
+                Recovery(Benefit::DefenseDown {
                     amount,
                     chance,
                     duration,
                     tint,
-                } => {
+                }) => {
                     use crate::conditions::{AilmentRoll, Condition, ConditionLabel};
                     match battle.roll_direct_ailment(target, Condition::DefenseDown, chance) {
                         AilmentRoll::Apply => {}
@@ -585,6 +547,15 @@ impl SpellBenefit {
                         actor: target,
                         color: tint,
                     });
+                }
+                _ => {
+                    if let Some(cure) = benefit.cure() {
+                        battle.apply_cure(target, cure, cues);
+                    } else if let Some(buff) = benefit.buff() {
+                        apply_buff(battle, caster, target, buff, cues);
+                    } else {
+                        anyhow::bail!("unsupported spell benefit {benefit:?}");
+                    }
                 }
             }
         }
@@ -1768,7 +1739,7 @@ impl Volley {
                 let flash = recovery
                     .flash
                     .filter(|_| match recovery.benefits.as_slice() {
-                        [SpellBenefit::Stat { condition, .. }] => {
+                        [Recovery(Benefit::Stat { condition, .. })] => {
                             !battle.actors[target.index()].conditions.rejects(*condition)
                         }
                         _ => true,
@@ -1781,7 +1752,10 @@ impl Volley {
                 if self.definition.aid_response
                     && side == crate::Side::Party
                     && (target != self.actor
-                        || matches!(recovery.benefits.first(), Some(SpellBenefit::Cure(_))))
+                        || recovery
+                            .benefits
+                            .first()
+                            .is_some_and(|benefit| benefit.cure().is_some()))
                 {
                     cues.push(Cue::AidReceived { actor: target });
                 }
@@ -1919,11 +1893,11 @@ mod advanced_tests {
             let (mut battle, _) = fixture(SpellPolicy::Static);
             let target = ActorId(0);
             for (percent, duration) in [(15, None), (10, Some(1800))] {
-                let buff = SpellBenefit::Stat {
+                let buff = Recovery(Benefit::Stat {
                     condition: up,
                     percent,
                     duration,
-                };
+                });
                 assert!(buff.valid());
                 SpellBenefit::apply_all(&[buff], &mut battle, target, target, &mut Vec::new())?;
                 let actor = &mut battle.actors[0];
@@ -1991,12 +1965,12 @@ mod advanced_tests {
             definition.recovery = vec![recovery(
                 3,
                 RecoveryTargets::LivingOpponents,
-                SpellBenefit::DefenseDown {
+                Recovery(Benefit::DefenseDown {
                     chance: 100,
                     amount: 15,
                     duration: None,
                     tint: [32; 3],
-                },
+                }),
             )];
             definition.validate().unwrap();
             let mut cues = Vec::new();
@@ -2077,12 +2051,12 @@ mod advanced_tests {
             at: 3,
             duration: 2,
             benefits: vec![
-                SpellBenefit::Resurrect(30),
-                SpellBenefit::Stat {
+                Recovery(Benefit::Resurrect { percent: 30 }),
+                Recovery(Benefit::Stat {
                     condition: crate::conditions::Condition::AttackUp,
                     percent: 5,
                     duration: None,
-                },
+                }),
             ],
             targets: RecoveryTargets::SceneTarget,
             effect: None,
@@ -2165,13 +2139,13 @@ mod advanced_tests {
                 effect_placement: Default::default(),
                 flash: None,
                 benefits: vec![
-                    SpellBenefit::Cure(crate::conditions::Cure::All),
-                    SpellBenefit::ReviveByDistance(DistanceRecovery {
+                    Recovery(Benefit::CureAll),
+                    Recovery(Benefit::ReviveByDistance(DistanceRecovery {
                         percent: 50,
                         distance_step: 36,
                         threshold: 25,
                         far_percent: 30,
-                    }),
+                    })),
                 ],
                 targets: RecoveryTargets::OtherAllies,
                 effect: None,
@@ -2446,9 +2420,9 @@ mod advanced_tests {
 
     #[test]
     fn recovery_order_and_optional_cure_change_the_healing_cap() -> Result<()> {
-        use crate::conditions::{Condition::Weak, Conditions, Cure, Layers};
-        let heal = SpellBenefit::Hp(75);
-        let cleanse = SpellBenefit::Cure(Cure::Ailments);
+        use crate::conditions::{Condition::Weak, Conditions, Layers};
+        let heal = Recovery(crate::tests::heal(75));
+        let cleanse = Recovery(Benefit::Cleanse);
         for (benefits, hp, weak) in [
             (vec![heal], 50, true),
             (vec![heal, cleanse], 50, false),
@@ -2495,23 +2469,23 @@ mod advanced_tests {
             at: 3,
             duration: 1,
             benefits: vec![
-                SpellBenefit::Hp(75),
-                SpellBenefit::Cure(crate::conditions::Cure::Ailments),
-                SpellBenefit::Stat {
+                Recovery(crate::tests::heal(75)),
+                Recovery(Benefit::Cleanse),
+                Recovery(Benefit::Stat {
                     condition: AttackUp,
                     percent: 10,
                     duration: Some(1800),
-                },
-                SpellBenefit::Stat {
+                }),
+                Recovery(Benefit::Stat {
                     condition: DefenseUp,
                     percent: 15,
                     duration: Some(1800),
-                },
-                SpellBenefit::Stat {
+                }),
+                Recovery(Benefit::Stat {
                     condition: MagicAttackUp,
                     percent: 10,
                     duration: Some(1800),
-                },
+                }),
             ],
             targets: RecoveryTargets::LivingAllies,
             effect: None,
@@ -2589,7 +2563,7 @@ mod advanced_tests {
         definition.recovery = vec![recovery(
             0,
             RecoveryTargets::LivingOpponents,
-            SpellBenefit::Stop(3),
+            Benefit::Stop { duration: 3 },
         )];
         definition.validate().unwrap();
         assert!(!definition.provides_support());
@@ -2628,7 +2602,7 @@ mod advanced_tests {
         definition.recovery = vec![recovery(
             5,
             RecoveryTargets::SceneTarget,
-            SpellBenefit::Hp(15),
+            Recovery(crate::tests::heal(15)),
         )];
         definition.validate()?;
         for _ in 0..6 {
@@ -2707,8 +2681,12 @@ mod advanced_tests {
         battle.actors[1].position = [10., 0., 0.];
         battle.actors[2].position = [11., 0., 0.];
         Arc::make_mut(&mut volley.definition).recovery = vec![
-            recovery(4, RecoveryTargets::OpponentTarget, SpellBenefit::Stop(30)),
-            recovery(4, RecoveryTargets::Caster, SpellBenefit::Hp(10)),
+            recovery(
+                4,
+                RecoveryTargets::OpponentTarget,
+                Benefit::Stop { duration: 30 },
+            ),
+            recovery(4, RecoveryTargets::Caster, Recovery(crate::tests::heal(10))),
         ];
         for _ in 0..6 {
             volley
@@ -2726,10 +2704,12 @@ mod advanced_tests {
         let (mut battle, mut volley) = fixture(SpellPolicy::Static);
         let definition = Arc::make_mut(&mut volley.definition);
         definition.projectiles.clear();
-        let chant = |condition| SpellBenefit::Stat {
-            condition,
-            percent: 20,
-            duration: Some(60),
+        let chant = |condition| {
+            Recovery(Benefit::Stat {
+                condition,
+                percent: 20,
+                duration: Some(60),
+            })
         };
         definition.recovery = vec![
             recovery(
@@ -2766,14 +2746,20 @@ mod advanced_tests {
     #[test]
     fn restore_heals_and_revives_without_granting_auto_revival() -> Result<()> {
         let (mut battle, _) = fixture(SpellPolicy::Static);
-        let restore = SpellBenefit::Restore(50);
+        let restore = Recovery(Benefit::Restore { percent: 50 });
         battle.actors[0].hp = 10;
         battle.actors[1].hp = 0;
         battle.actors[1].availability = crate::ActorAvailability::Dead;
         for index in [0, 1] {
             assert!(restore.accepts(&battle.actors[index]));
             SpellBenefit::apply_all(
-                &[SpellBenefit::HpWithoutLuck(10), restore],
+                &[
+                    Recovery(Benefit::Hp {
+                        percent: 10,
+                        lucky: false,
+                    }),
+                    restore,
+                ],
                 &mut battle,
                 ActorId(0),
                 ActorId(index as u8),
@@ -2801,7 +2787,7 @@ mod advanced_tests {
         };
         definition.recovery = [3, 5]
             .into_iter()
-            .map(|at| recovery(at, area, SpellBenefit::Hp(15)))
+            .map(|at| recovery(at, area, Recovery(crate::tests::heal(15))))
             .collect();
         definition.validate().unwrap();
         battle.actors[0].hp = 10;
@@ -2824,14 +2810,14 @@ mod advanced_tests {
 
     #[test]
     fn cure_area_ignores_healthy_allies_and_cures_later_arrivals_until_it_ends() {
-        use crate::conditions::{Condition, Conditions, Cure, Layers};
+        use crate::conditions::{Condition, Conditions, Layers};
         let (mut battle, mut volley) = fixture(SpellPolicy::Static);
         let definition = Arc::make_mut(&mut volley.definition);
         definition.projectiles.clear();
         definition.recovery = vec![SpellRecovery {
             at: 3,
             duration: 3,
-            benefits: vec![SpellBenefit::Cure(Cure::Physical)],
+            benefits: vec![Recovery(Benefit::Cure { magical: false })],
             targets: RecoveryTargets::Area {
                 radius: 10.,
                 inclusive: true,
@@ -2903,12 +2889,12 @@ mod advanced_tests {
             battle.actors[1].position =
                 std::array::from_fn(|axis| battle.actors[0].position[axis] + offset[axis]);
             battle.actors[1].hp = 1;
-            let benefit = SpellBenefit::HpByDistance {
+            let benefit = Recovery(Benefit::HpByDistance {
                 percent,
                 distance_step: 200,
                 penalty_per_step: 5,
                 maximum_penalty: 25,
-            };
+            });
             assert!(benefit.valid());
             SpellBenefit::apply_all(
                 &[benefit],
@@ -2924,16 +2910,16 @@ mod advanced_tests {
 
     #[test]
     fn enchantment_uses_caster_prolong_before_recipient_duration_bonus() {
-        use crate::conditions::{Buff, Condition, Traits};
+        use crate::conditions::{Condition, Traits};
 
         let (mut battle, _) = fixture(SpellPolicy::Static);
-        let seal = SpellBenefit::Buff(Buff::Enchant {
+        let seal = SpellBenefit::Enchant {
             element: crate::Element::Ice,
             duration: resonance_content::battle_conditions::Duration {
                 ticks: 400,
                 prolonged: 900,
             },
-        });
+        };
         for (prolong, expected) in [(false, 500), (true, 1125)] {
             battle.actors[0].equipment.contact.prolong = prolong;
             let recipient = &mut battle.actors[1];
@@ -2973,7 +2959,7 @@ mod advanced_tests {
             definition.recovery = vec![recovery(
                 2,
                 RecoveryTargets::SceneTarget,
-                SpellBenefit::Revive { fallen_hp: 75 },
+                Recovery(Benefit::Revive { fallen_hp: 75 }),
             )];
             let mut cues = Vec::new();
             volley.step(&mut battle, ActionId(402), &mut cues).unwrap();
@@ -3019,9 +3005,9 @@ mod advanced_tests {
             ticks,
         ));
         let mut cues = Vec::new();
-        assert!(SpellBenefit::Resurrect(0).accepts(&battle.actors[1]));
+        assert!(Recovery(Benefit::Resurrect { percent: 0 }).accepts(&battle.actors[1]));
         SpellBenefit::apply_all(
-            &[SpellBenefit::Resurrect(0)],
+            &[Recovery(Benefit::Resurrect { percent: 0 })],
             &mut battle,
             ActorId(0),
             target,
@@ -3031,9 +3017,9 @@ mod advanced_tests {
         assert!(battle.actors[1].available());
         assert_eq!(battle.actors[1].hp, 0);
         assert!(!cues.iter().any(|cue| matches!(cue, Cue::Recovered { .. })));
-        assert!(SpellBenefit::Hp(15).accepts(&battle.actors[1]));
+        assert!(Recovery(crate::tests::heal(15)).accepts(&battle.actors[1]));
         SpellBenefit::apply_all(
-            &[SpellBenefit::Hp(15)],
+            &[Recovery(crate::tests::heal(15))],
             &mut battle,
             ActorId(0),
             target,

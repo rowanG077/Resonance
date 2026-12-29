@@ -96,9 +96,9 @@ mod prepare;
 mod projectile;
 mod release;
 pub use release::{
-    PreparedSpell, RecoveryEffectPlacement, RecoveryTargets, SpellBenefit, SpellCamera, SpellCutin,
-    SpellEffect, SpellEffectPath, SpellEffectPlacement, SpellLaunch, SpellLift, SpellOrigin,
-    SpellPolicy, SpellProjectile, SpellRecovery, SpellStartup, StageTint,
+    PreparedSpell, RecoveryBenefit, RecoveryEffectPlacement, RecoveryTargets, SpellBenefit,
+    SpellCamera, SpellCutin, SpellEffect, SpellEffectPath, SpellEffectPlacement, SpellLaunch,
+    SpellLift, SpellOrigin, SpellPolicy, SpellProjectile, SpellRecovery, SpellStartup, StageTint,
 };
 mod action;
 #[cfg(any(test, feature = "test-support"))]

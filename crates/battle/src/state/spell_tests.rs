@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Activity, ResourceId, SpellSlot,
+    Activity, RecoveryBenefit, ResourceId, SpellSlot,
     tests::{actor, prepared, recovery},
 };
 use std::sync::Arc;
@@ -483,11 +483,7 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
             ],
             recovery: vec![crate::SpellRecovery {
                 effect: Some((effect, Default::default())),
-                ..recovery(
-                    10,
-                    crate::RecoveryTargets::Target,
-                    crate::SpellBenefit::Hp(30),
-                )
+                ..recovery(10, crate::RecoveryTargets::Target, crate::tests::heal(30))
             }],
             ..crate::PreparedSpell::new(crate::SpellOrigin::Target, 90)
         };
@@ -1130,7 +1126,7 @@ fn nurse() -> crate::PreparedSpell {
             ..recovery(
                 182,
                 crate::RecoveryTargets::LivingAllies,
-                crate::SpellBenefit::Hp(40),
+                crate::tests::heal(40),
             )
         }],
         transition_ticks: 60,
@@ -1277,14 +1273,14 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
 #[test]
 fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
     use crate::RecoveryEffectPlacement;
-    use crate::conditions::{Condition, ConditionLabel, Conditions, Cure, Layers};
+    use crate::conditions::{Condition, ConditionLabel, Conditions, Layers};
     let effect = crate::EffectAppearance {
         resource: ResourceId(0),
         member: 1,
     };
     for (benefit, placement, owner, follow, height, heading, scale) in [
         (
-            crate::SpellBenefit::Tp(15),
+            RecoveryBenefit::Tp { amount: 15 },
             RecoveryEffectPlacement::RecipientCenter,
             ActorId(2),
             crate::EffectFollow::Center(ActorId(2)),
@@ -1293,7 +1289,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             1.25,
         ),
         (
-            crate::SpellBenefit::Stat {
+            RecoveryBenefit::Stat {
                 condition: Condition::DefenseUp,
                 percent: 10,
                 duration: Some(1800),
@@ -1306,7 +1302,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             1.25,
         ),
         (
-            crate::SpellBenefit::Tp(15),
+            RecoveryBenefit::Tp { amount: 15 },
             RecoveryEffectPlacement::RecipientFacingCenterUnscaled,
             ActorId(0),
             crate::EffectFollow::Center(ActorId(2)),
@@ -1315,7 +1311,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             1.,
         ),
         (
-            crate::SpellBenefit::Cure(Cure::Physical),
+            RecoveryBenefit::Cure { magical: false },
             RecoveryEffectPlacement::RecipientRoot,
             ActorId(2),
             crate::EffectFollow::Actor(ActorId(2)),
@@ -1324,7 +1320,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             1.,
         ),
         (
-            crate::SpellBenefit::Tp(15),
+            RecoveryBenefit::Tp { amount: 15 },
             RecoveryEffectPlacement::CasterFacingCenter,
             ActorId(0),
             crate::EffectFollow::Center(ActorId(2)),
@@ -1347,7 +1343,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
         target.effect_scale = 1.25;
         target.equipment.max_tp = 200;
         target.tp = 195;
-        if matches!(benefit, crate::SpellBenefit::Cure(_)) {
+        if matches!(benefit, RecoveryBenefit::Cure { .. }) {
             target.availability = crate::ActorAvailability::Petrified;
             target.conditions = Conditions::new(Layers {
                 base: [
@@ -1393,7 +1389,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             }
             let target = &battle.actors[2];
             match benefit {
-                crate::SpellBenefit::Tp(_) => {
+                RecoveryBenefit::Tp { .. } => {
                     assert_eq!(target.tp, if tick < 3 { 195 } else { 200 });
                     benefits += frame
                         .cues
@@ -1412,7 +1408,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
                         })
                         .count();
                 }
-                crate::SpellBenefit::Stat { .. } => {
+                RecoveryBenefit::Stat { .. } => {
                     assert_eq!(
                         target.conditions.magnitude(Condition::DefenseUp),
                         if tick < 3 { 0 } else { 10 }
@@ -1438,7 +1434,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
                         })
                         .count();
                 }
-                crate::SpellBenefit::Cure(_) => {
+                RecoveryBenefit::Cure { .. } => {
                     assert_eq!(target.is_petrified(), tick < 3);
                     assert_eq!(
                         target.conditions.base().contains(Condition::PoisonMild),
@@ -1449,7 +1445,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
                 _ => unreachable!(),
             }
         }
-        if !matches!(benefit, crate::SpellBenefit::Cure(_)) {
+        if !matches!(benefit, RecoveryBenefit::Cure { .. }) {
             assert_eq!(benefits, 1);
         }
         assert!(!battle.spell_active(ActorId(0), SpellSlot::Primary));
@@ -1468,7 +1464,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
         appearance: effect,
         apex: 120.,
         speed: 20.,
-        benefit: crate::SpellBenefit::Tp(15),
+        benefit: RecoveryBenefit::Tp { amount: 15 }.into(),
     };
     release.origin = crate::SpellOrigin::Caster;
     release.duration = 14;

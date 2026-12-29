@@ -1,6 +1,6 @@
 use super::*;
 use crate::tests::{cast_mut, recovery};
-use crate::{Control, DecisionDefinition, Side};
+use crate::{Control, DecisionDefinition, RecoveryBenefit, Side, SpellBenefit};
 use crate::{NormalAttack, PreparedBattle, TechniqueId};
 use std::sync::Arc;
 
@@ -105,7 +105,7 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
     let mut prepared =
         PreparedBattle::new((actors).into_iter().zip(setup).collect(), actions, 0x3456)?;
     prepared.resources.actions.insert(recovery_cast(
-        crate::SpellBenefit::Hp(30),
+        crate::tests::heal(30),
         crate::RecoveryTargets::Target,
         0,
     ));
@@ -113,7 +113,7 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
 }
 
 fn recovery_cast(
-    benefit: crate::SpellBenefit,
+    benefit: impl Into<SpellBenefit>,
     targets: crate::RecoveryTargets,
     cost: u16,
 ) -> crate::ActionDefinition {
@@ -243,7 +243,7 @@ fn revival_prefers_the_player_controlled_fallen_ally_then_the_formation_leader()
             ..Default::default()
         })?;
         prepared.resources.actions.entries[7] = Arc::new(recovery_cast(
-            crate::SpellBenefit::Resurrect(30),
+            RecoveryBenefit::Resurrect { percent: 30 },
             crate::RecoveryTargets::Target,
             48,
         ));
@@ -278,26 +278,33 @@ fn revival_prefers_the_player_controlled_fallen_ally_then_the_formation_leader()
 
 #[test]
 fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
-    use crate::SpellBenefit::{Hp, Restore, Resurrect};
+    use crate::RecoveryBenefit::{Restore, Resurrect};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
+    let resurrect = Resurrect { percent: 30 };
+    let heal = crate::tests::heal(30);
     for (benefit, scope, positions, expected) in [
-        (Some(Resurrect(30)), Single, [10., 5.], Some(ActorId(0))),
-        (Some(Resurrect(30)), Single, [11., 5.], Some(ActorId(1))),
-        (Some(Resurrect(30)), Single, [11., 12.], None),
-        (Some(Hp(30)), Single, [10., 5.], None),
+        (Some(resurrect), Single, [10., 5.], Some(ActorId(0))),
+        (Some(resurrect), Single, [11., 5.], Some(ActorId(1))),
+        (Some(resurrect), Single, [11., 12.], None),
+        (Some(heal), Single, [10., 5.], None),
         (None, Single, [10., 5.], None),
-        (Some(Restore(30)), Single, [10., 5.], Some(ActorId(0))),
-        (Some(Resurrect(30)), Group, [10., 5.], Some(ActorId(0))),
+        (
+            Some(Restore { percent: 30 }),
+            Single,
+            [10., 5.],
+            Some(ActorId(0)),
+        ),
+        (Some(resurrect), Group, [10., 5.], Some(ActorId(0))),
     ] {
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
-            revives: !matches!(benefit, Some(Restore(_))),
+            revives: !matches!(benefit, Some(Restore { .. })),
             ai_target_scope: scope,
             ..spell_capabilities(true)
         })?;
         if let Some(benefit) = benefit {
             set_area(&mut prepared, crate::SpellOrigin::SceneCasterRoot, true);
-            support_spell(&mut prepared).recovery[0].benefits = vec![benefit];
+            support_spell(&mut prepared).recovery[0].benefits = vec![benefit.into()];
         } else {
             prepared.resources.actor_setup[2].techniques.clear();
         }
@@ -402,7 +409,7 @@ fn companion_uses_elemental_heal_scope_and_coverage_for_the_base_command() -> Re
         prepared.actors[2].equipment.base_element = Some(element);
         // Only the base spell is affordable. Its group variant excludes the caster.
         let action = prepared.resources.actions.insert(recovery_cast(
-            crate::SpellBenefit::Hp(40),
+            crate::tests::heal(40),
             crate::RecoveryTargets::OtherAllies,
             50,
         ));
@@ -426,18 +433,14 @@ fn autonomous_heal_reconsiders_a_changed_spell_but_player_orders_still_cast() ->
     let ice = crate::Element::Ice;
     for (benefit, targets, healing) in [
         (
-            crate::SpellBenefit::Haste {
+            RecoveryBenefit::Haste {
                 percent: 20,
                 updates: 1800,
             },
             crate::RecoveryTargets::Target,
             false,
         ),
-        (
-            crate::SpellBenefit::Hp(40),
-            crate::RecoveryTargets::Caster,
-            true,
-        ),
+        (crate::tests::heal(40), crate::RecoveryTargets::Caster, true),
     ] {
         let mut prepared = prepared_with_spell(spell_capabilities(true))?;
         prepared.actors[0].hp = 1;
@@ -513,7 +516,7 @@ fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
 
 #[test]
 fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Result<()> {
-    use crate::conditions::{Condition::*, Conditions, Cure, Layers};
+    use crate::conditions::{Condition::*, Conditions, Layers};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
     for (condition, scope, count, should_cast) in [
@@ -530,7 +533,7 @@ fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Res
             ..Default::default()
         })?;
         let pulse = &mut support_spell(&mut prepared).recovery[0];
-        pulse.benefits = vec![crate::SpellBenefit::Cure(Cure::Ailments)];
+        pulse.benefits = vec![RecoveryBenefit::Cleanse.into()];
         if scope == Group {
             pulse.targets = crate::RecoveryTargets::LivingAllies;
         }
@@ -555,7 +558,7 @@ fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Res
 
 #[test]
 fn companions_seek_beneficial_heals_and_buffs_for_living_allies() -> Result<()> {
-    use crate::SpellBenefit::{Hp, Restore, Resurrect, Revive, ReviveByDistance, Stat};
+    use crate::RecoveryBenefit::{Hp, Restore, Resurrect, Revive, ReviveByDistance, Stat};
     use crate::conditions::Condition::{AttackUp, LongChant};
 
     let stat = |condition| Stat {
@@ -564,6 +567,8 @@ fn companions_seek_beneficial_heals_and_buffs_for_living_allies() -> Result<()> 
         duration: Some(600),
     };
     let boost = stat(AttackUp);
+    let resurrect = Resurrect { percent: 30 };
+    let heal = crate::tests::heal(20);
     let distance_heal = ReviveByDistance(resonance_content::battle_scene::DistanceRecovery {
         percent: 50,
         distance_step: 36,
@@ -571,16 +576,16 @@ fn companions_seek_beneficial_heals_and_buffs_for_living_allies() -> Result<()> 
         far_percent: 30,
     });
     for (revives, benefits, should_cast) in [
-        (true, vec![Resurrect(30), boost], false),
-        (false, vec![Resurrect(30), boost], false),
-        (false, vec![Resurrect(30), Hp(20)], false),
+        (true, vec![resurrect, boost], false),
+        (false, vec![resurrect, boost], false),
+        (false, vec![resurrect, heal], false),
         (true, vec![boost], false),
-        (true, vec![Hp(20)], false),
+        (true, vec![heal], false),
         (true, vec![distance_heal], false),
         (false, vec![boost], true),
         (false, vec![stat(LongChant)], false),
-        (false, vec![Hp(20)], true),
-        (false, vec![Restore(30)], true),
+        (false, vec![heal], true),
+        (false, vec![Restore { percent: 30 }], true),
         (false, vec![distance_heal], true),
         (false, vec![Revive { fallen_hp: 75 }], true),
     ] {
@@ -588,10 +593,11 @@ fn companions_seek_beneficial_heals_and_buffs_for_living_allies() -> Result<()> 
             revives,
             healing: benefits
                 .iter()
-                .any(|benefit| matches!(benefit, Hp(_) | Restore(_) | ReviveByDistance(_))),
+                .any(|benefit| matches!(benefit, Hp { .. } | Restore { .. } | ReviveByDistance(_))),
             ..spell_capabilities(true)
         })?;
-        support_spell(&mut prepared).recovery[0].benefits = benefits.clone();
+        support_spell(&mut prepared).recovery[0].benefits =
+            benefits.iter().copied().map(Into::into).collect();
         prepared.actors[0].hp = 1;
         assert_eq!(
             support_opening(prepared)?.is_some(),
@@ -758,22 +764,22 @@ fn idle_charge_accumulates_once_per_visit_including_action_admission() -> Result
 #[test]
 fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result<()> {
     use crate::Element::{Fire, Water};
-    use crate::SpellBenefit::{Buff, Haste};
-    use crate::conditions::Buff::{Enchant, PhysicalBoost};
+    use crate::RecoveryBenefit::{Haste, PhysicalBoost};
+    use crate::SpellBenefit::{Enchant, Recovery};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
-    let haste = Haste {
+    let haste = Recovery(Haste {
         percent: 20,
         updates: 1800,
-    };
-    let water = Buff(Enchant {
+    });
+    let water = Enchant {
         element: Water,
         duration: resonance_content::battle_conditions::Duration {
             ticks: 1200,
             prolonged: 1800,
         },
-    });
-    let boost = Buff(PhysicalBoost {
+    };
+    let boost = Recovery(PhysicalBoost {
         percent: 10,
         duration: 1800,
     });
@@ -786,7 +792,7 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         (haste, 20, false, true, false),
     ] {
         let (scope, targets, cost) = match benefit {
-            Buff(PhysicalBoost { .. }) => (Group, crate::RecoveryTargets::LivingAllies, 35),
+            Recovery(PhysicalBoost { .. }) => (Group, crate::RecoveryTargets::LivingAllies, 35),
             _ => (Single, crate::RecoveryTargets::Target, 14),
         };
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
@@ -817,7 +823,7 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         prepared.actors[owner.index()].equipment.max_tp = 100;
         prepared.actors[owner.index()].tp = 74;
         // Only the farther enemy is weak to water.
-        prepared.actors[3].weakness_known = matches!(benefit, Buff(Enchant { .. }));
+        prepared.actors[3].weakness_known = matches!(benefit, Enchant { .. });
         prepared.actors[3].equipment.affinities[Fire as usize + 1] = crate::Affinity::Weak;
         prepared.actors[4].weakness_known = known_water;
         prepared.actors[4].equipment.affinities[Water as usize + 1] = crate::Affinity::Weak;

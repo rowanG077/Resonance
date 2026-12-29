@@ -175,11 +175,8 @@ fn elemental_cure_can_target_a_petrified_ally_before_it_is_learned() -> Result<(
         row.capabilities.healing = true;
     }
     for (key, benefit) in [
-        (CAST, SpellBenefit::Hp(20)),
-        (
-            ALTERNATE,
-            SpellBenefit::Cure(crate::conditions::Cure::Ailments),
-        ),
+        (CAST, crate::tests::heal(20)),
+        (ALTERNATE, RecoveryBenefit::Cleanse),
     ] {
         let cast = cast_mut(Arc::make_mut(
             &mut prepared.resources.actions.entries[key.0],

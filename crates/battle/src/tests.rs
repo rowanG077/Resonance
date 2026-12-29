@@ -677,12 +677,23 @@ fn projectile_definition() -> ProjectileDefinition {
     }
 }
 
-pub(crate) fn recovery(at: u16, targets: RecoveryTargets, benefit: SpellBenefit) -> SpellRecovery {
+pub(crate) fn heal(percent: u8) -> RecoveryBenefit {
+    RecoveryBenefit::Hp {
+        percent,
+        lucky: true,
+    }
+}
+
+pub(crate) fn recovery(
+    at: u16,
+    targets: RecoveryTargets,
+    benefit: impl Into<SpellBenefit>,
+) -> SpellRecovery {
     SpellRecovery {
         at,
         duration: 1,
         targets,
-        benefits: vec![benefit],
+        benefits: vec![benefit.into()],
         effect: None,
         effect_placement: Default::default(),
         flash: None,

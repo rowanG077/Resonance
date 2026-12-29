@@ -4,7 +4,7 @@ use crate::WeaponSlot;
 use crate::tests::{cast_mut, recovery};
 use crate::{
     ActionId, ActionKey, ActionRequest, Battle, BattleInput, Control, Cue, PreparedBattle,
-    RecoveryTargets, ResourceId, Side, SpellBenefit,
+    RecoveryBenefit, RecoveryTargets, ResourceId, Side,
 };
 
 mod clocks;
@@ -126,7 +126,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
             spell.recovery = vec![recovery(
                 0,
                 RecoveryTargets::Target,
-                SpellBenefit::Stat {
+                RecoveryBenefit::Stat {
                     condition: crate::conditions::Condition::AttackUp,
                     percent: 15,
                     duration: Some(30),
@@ -732,7 +732,7 @@ fn zero_hp_revival_waits_for_cast_pose_completion() -> anyhow::Result<()> {
     spell.recovery = vec![recovery(
         1,
         RecoveryTargets::Target,
-        SpellBenefit::Resurrect(0),
+        RecoveryBenefit::Resurrect { percent: 0 },
     )];
     prepared.resources.actor_setup[0].techniques[0]
         .capabilities

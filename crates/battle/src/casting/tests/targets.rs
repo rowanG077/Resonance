@@ -28,7 +28,7 @@ fn support_cast() -> Result<PreparedBattle> {
     let release = Arc::make_mut(&mut cast.release);
     release.projectiles.clear();
     release.aid_response = true;
-    release.recovery = vec![recovery(5, RecoveryTargets::Target, SpellBenefit::Hp(30))];
+    release.recovery = vec![recovery(5, RecoveryTargets::Target, crate::tests::heal(30))];
     // The first ally, caster and fallen ally occupy consecutive HUD slots, in a
     // different order from the simulation's actor IDs.
     prepared.actors[0].control_slot = crate::ControllerPort::Two;
@@ -198,7 +198,7 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
     spell.recovery.push(recovery(
         5,
         RecoveryTargets::SceneTarget,
-        SpellBenefit::Resurrect(30),
+        RecoveryBenefit::Resurrect { percent: 30 },
     ));
     let mut battle = prepared.finish()?;
     battle.enter_petrified(selected, &mut Vec::new());
@@ -245,7 +245,7 @@ fn only_recovery_aimed_at_the_selected_actor_can_enable_a_fallen_target() -> Res
             .capabilities
             .target = aim;
         let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
-        spell.recovery[0] = recovery(5, pulse, SpellBenefit::Revive { fallen_hp: 30 });
+        spell.recovery[0] = recovery(5, pulse, RecoveryBenefit::Revive { fallen_hp: 30 });
         let mut battle = prepared.finish()?;
         let target = if aim == Enemy { ActorId(1) } else { ActorId(0) };
         assert!(battle.technique_target_eligible(caster, CAST, target));
@@ -277,7 +277,7 @@ fn explicit_opponent_revival_survives_selection_and_approach() -> Result<()> {
     Arc::make_mut(&mut cast.release).recovery[0] = recovery(
         5,
         RecoveryTargets::OpponentTarget,
-        SpellBenefit::Revive { fallen_hp: 30 },
+        RecoveryBenefit::Revive { fallen_hp: 30 },
     );
     let mut actors: Vec<_> = prepared
         .actors
@@ -314,7 +314,7 @@ fn a_later_cure_keeps_a_petrified_ally_selected_through_release() -> Result<()> 
     spell.recovery.push(recovery(
         8,
         RecoveryTargets::Target,
-        SpellBenefit::Cure(crate::conditions::Cure::Ailments),
+        RecoveryBenefit::Cleanse,
     ));
     let mut battle = prepared.finish()?;
     battle.enter_petrified(ally, &mut Vec::new());
@@ -345,7 +345,7 @@ fn caster_recovery_does_not_redirect_the_arte() -> Result<()> {
         spell.origin = crate::SpellOrigin::GroundAtRelease { toward_caster: 0. };
         spell
             .recovery
-            .push(recovery(1, RecoveryTargets::Caster, SpellBenefit::Hp(20)));
+            .push(recovery(1, RecoveryTargets::Caster, crate::tests::heal(20)));
         let mut battle = prepared.finish()?;
         battle.step(action_input(caster, CAST, target))?;
         crate::tests::step_idle(&mut battle, 3)?;
@@ -377,7 +377,7 @@ fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying(
                 },
                 apex: 120.,
                 speed: 40.,
-                benefit: crate::SpellBenefit::Tp(15),
+                benefit: RecoveryBenefit::Tp { amount: 15 }.into(),
             };
             prepared.actors[2].tp = 0;
             prepared.resources.actor_setup[0].techniques[0]

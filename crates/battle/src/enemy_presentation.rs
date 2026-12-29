@@ -1141,7 +1141,7 @@ mod tests {
             spell.recovery.push(crate::tests::recovery(
                 at,
                 crate::RecoveryTargets::SceneTarget,
-                crate::SpellBenefit::Resurrect(30),
+                crate::RecoveryBenefit::Resurrect { percent: 30 },
             ));
             battle.release_volley(
                 spell.into(),
