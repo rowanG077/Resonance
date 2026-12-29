@@ -51,10 +51,10 @@ impl Models {
         Ok(())
     }
 
-    /// A combined Unison attack shows its initial placement before the body spacing adjustment.
-    pub(crate) fn set_next_draw_origin(&mut self, actor: ActorId, position: [f32; 3]) {
+    /// Secondary motion drives contact anchors, so it always uses the unadjusted mark.
+    pub(crate) fn set_unison_start(&mut self, actor: ActorId, mark: [f32; 3], draw_resolved: bool) {
         if let Some(model) = &mut self.models[actor.index()] {
-            model.next_draw_origin = Some(position);
+            model.next_draw_origin = Some((mark, draw_resolved));
         }
     }
 
@@ -64,8 +64,15 @@ impl Models {
         for (slot, actor) in self.models.iter_mut().zip(actors) {
             if let Some(model) = slot {
                 let shake = actor.reaction.hit_shake_offset();
-                let start = model.next_draw_origin.take().unwrap_or(actor.position);
-                let origin = std::array::from_fn(|axis| start[axis] + shake[axis]);
+                let with_shake =
+                    |position: [f32; 3]| std::array::from_fn(|axis| position[axis] + shake[axis]);
+                let (start, contact_mark) = match model.next_draw_origin.take() {
+                    Some((mark, true)) => (actor.position, Some(with_shake(mark))),
+                    Some((mark, false)) => (mark, None),
+                    None => (actor.position, None),
+                };
+                model.secondary_origin = contact_mark;
+                let origin = with_shake(start);
                 model.draw_movement = Some((origin, actor.position));
                 for weapon in &mut model.weapons {
                     weapon.normal_draw_hidden = actor
@@ -90,6 +97,7 @@ impl Models {
         self.draw_update = None;
         for model in self.models.iter_mut().flatten() {
             model.draw_movement = None;
+            model.secondary_origin = None;
             model.next_draw_origin = None;
         }
     }
@@ -1346,7 +1354,8 @@ pub(crate) struct Model {
     preserve_pose_update: Option<u64>,
     world_override: Option<Matrix>,
     draw_movement: Option<([f32; 3], [f32; 3])>,
-    next_draw_origin: Option<[f32; 3]>,
+    secondary_origin: Option<[f32; 3]>,
+    next_draw_origin: Option<([f32; 3], bool)>,
     released_hurt: Option<[Option<u16>; 2]>,
     idle_pose_delay: Option<u8>,
     /// The last composed body palette and the local values it came from. An
@@ -1485,6 +1494,7 @@ impl Model {
             preserve_pose_update: None,
             world_override: None,
             draw_movement: None,
+            secondary_origin: None,
             next_draw_origin: None,
             palette: None,
             released_hurt: None,

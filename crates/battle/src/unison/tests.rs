@@ -137,6 +137,7 @@ fn configure<const N: usize>(
                         duration: 24,
                         distance: 10.,
                         altitude: 0.,
+                        draw_resolved_start: false,
                     }],
                     short_weapon: false,
                 })
@@ -1634,22 +1635,63 @@ fn combined_attack_stops_ingredient_recoil_and_keeps_its_last_stride() {
     assert!(target.available() && target.position[1] > 0.);
 }
 
+fn unison_models(battle: &Battle) -> crate::Models {
+    let mut model = crate::tests::model_definition(1, [(0, 100.), (1, 3.)]);
+    model.idle_motions = [Some(0); 2];
+    model.body_spheres.push(crate::BodySphere {
+        bone: 0,
+        radius: 2.,
+    });
+    crate::tests::models(
+        battle.actors(),
+        vec![Some(Arc::new(model)); battle.actors().len()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn either_ingredient_can_adjust_both_opening_draws_without_moving_contact() -> Result<()> {
+    for opt_in in [None, Some(0_usize), Some(1)] {
+        let mut battle = fixture(true);
+        let definition = definition_mut(&mut battle);
+        if let Some(index) = opt_in {
+            definition.members[index].artes[0].draw_resolved_start = true;
+        }
+        let execution = definition.recipes[0].execution.as_mut().unwrap();
+        for (roles, side) in execution.roles.iter_mut().zip([-1., 1.]) {
+            roles[0].visible = true;
+            roles[0].placement = Some(UnisonPlacement {
+                direction: [side, 0., 0.],
+                distance: 10.,
+            });
+        }
+        attack_mut(&mut battle, ActionKey(0)).events.clear();
+        reach_selection(&mut battle);
+        battle.set_models(unison_models(&battle));
+        battle.step(select(1))?;
+        battle.step(select(2))?;
+        advance_to_phase(&mut battle, UnisonPhase::Combined, 100);
+        let mut frame = battle.snapshot();
+        let clock = frame.clock;
+        battle.advance_models(&mut frame, clock, true)?;
+        for (model, side) in frame.models[..2].iter().zip([-1., 1.]) {
+            let mark = [side * 10., 0., 0.];
+            let resolved = [side * 14., 0., 0.];
+            let body = battle.unison.entry_body(model.actor).unwrap();
+            assert_eq!(body.position, mark);
+            assert_eq!(frame.actors[model.actor.index()].position, resolved);
+            let shown = if opt_in.is_some() { resolved } else { mark };
+            assert_eq!(model.world[3][..3], shown);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
     for combination in [false, true] {
         let mut battle = fixture(combination);
-        let mut model = crate::tests::model_definition(1, [(0, 100.), (1, 3.)]);
-        model.idle_motions = [Some(0); 2];
-        model.body_spheres.push(crate::BodySphere {
-            bone: 0,
-            radius: 2.,
-        });
-        let model = Arc::new(model);
-        let models = crate::tests::models(
-            battle.actors(),
-            [Some(model.clone()), Some(model.clone()), Some(model)],
-        )
-        .unwrap();
+        let models = unison_models(&battle);
         attack_mut(&mut battle, ActionKey(0)).events.push((
             4,
             AttackEvent::Move {

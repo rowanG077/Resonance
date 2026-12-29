@@ -69,6 +69,7 @@ pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result
                 altitude: u32::from(row[0x53]),
                 distance: pe::half(row, 0x54)?,
                 duration: pe::half(row, 0x56)?,
+                draw_resolved_start: false,
             },
         );
     }

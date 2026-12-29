@@ -36,6 +36,8 @@ pub struct UnisonArte {
     /// Distance between the participants' contact bodies.
     pub distance: f32,
     pub altitude: f32,
+    /// Apply the spacing correction to both partners' first combined draw.
+    pub draw_resolved_start: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -297,6 +299,7 @@ struct Combined {
     recipe: usize,
     actors: [ActorId; 2],
     roles: [UnisonRole; 2],
+    draw_resolved_start: bool,
     entry_bodies: [Option<EntryBody>; 2],
 }
 
@@ -1296,6 +1299,9 @@ impl Run {
                         recipe: recipe_index,
                         actors,
                         roles: roles.map(Clone::clone),
+                        draw_resolved_start: self.selections.iter().any(|entry| {
+                            actors.contains(&entry.actor) && entry.arte.draw_resolved_start
+                        }),
                         entry_bodies: [None; 2],
                     });
                     self.combination_pose(battle, definition, recipe.prelude_x, cues);
@@ -1382,7 +1388,7 @@ impl Run {
                     position: start,
                 });
                 if let Some(models) = &mut battle.models {
-                    models.set_next_draw_origin(role.actor, start);
+                    models.set_unison_start(role.actor, start, combined.draw_resolved_start);
                 }
             }
             battle.start_unison_combination(

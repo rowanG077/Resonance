@@ -615,7 +615,7 @@ impl Models {
         let mut hosted_offsets = if hosted.is_empty() {
             Vec::new()
         } else {
-            vec![[0.; 3]; self.models.len()]
+            vec![[[0.; 3]; 2]; self.models.len()]
         };
         for (index, actor) in frame.actors.iter().enumerate().take(self.models.len()) {
             let ticking = !already_advanced
@@ -687,22 +687,24 @@ impl Models {
                 model.fixture_defeated_hidden = false;
                 model.shown.visible = true;
             }
-            let draw_offset = if frame.combat_active {
+            let [draw_offset, secondary_offset] = if frame.combat_active {
                 inherited_world
                     .map(|(_, offset)| offset)
                     .or_else(|| {
                         let (start, end) = model.draw_movement?;
+                        let origins = [start, model.secondary_origin.unwrap_or(start)];
                         (end == actor.position).then(|| {
                             let shake = actor.reaction.hit_shake_offset();
-                            std::array::from_fn(|axis| start[axis] - (end[axis] + shake[axis]))
+                            let root = Vec3::from_array(end) + Vec3::from_array(shake);
+                            origins.map(|origin| (Vec3::from_array(origin) - root).to_array())
                         })
                     })
-                    .unwrap_or([0.; 3])
+                    .unwrap_or_default()
             } else {
-                [0.; 3]
+                Default::default()
             };
             if let Some(offset) = hosted_offsets.get_mut(index) {
-                *offset = draw_offset;
+                *offset = [draw_offset, secondary_offset];
             }
             let result = (|| {
                 // A staged Unison target keeps its last hit pose until another hit or release.
@@ -783,7 +785,7 @@ impl Models {
                     advance && !action_phase,
                     ticking,
                     (advance && !action_phase) || releasing,
-                    draw_offset,
+                    secondary_offset,
                 )?;
                 let mut tint = model.definition.tint;
                 if let Some(flash) = &mut model.tint_flash {

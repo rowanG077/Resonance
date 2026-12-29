@@ -416,6 +416,10 @@ uses the base arte's recipe and counts the use toward the base alone.
 A spell variant's longer placement extends the attack even when the
 form lists only the base. A lucky alternate can also extend the attack.
 
+Set `draw_resolved_start` to `true` on a placement to draw both partners
+at their final starting marks from the first frame of a combination.
+This keeps contact timing and hit positions unchanged.
+
 Preserve recipe order and repeated ingredients. For example, Cross Thrust
 accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
 disables it. Supply two arte keys per recipe, even in a larger party.

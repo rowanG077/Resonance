@@ -72,7 +72,7 @@ fn document() -> Result<Unison> {
             "characters/third":{"opener":"battle/artes/late-strike","contact_ticks":45,"voice":"audio/sounds/voice"}},
         "placements":{
             "battle/artes/thrust":{"distance":350,"duration":65},
-            "battle/artes/other-thrust":{"matches":"battle/artes/thrust","distance":350,"duration":65},
+            "battle/artes/other-thrust":{"matches":"battle/artes/thrust","distance":350,"duration":65,"draw_resolved_start":true},
             "battle/artes/lightning":{"altitude":200,"distance":400,"duration":0}},
         "combinations":[
             {"name":"Duet","scene":"battle/scenes/duet","recipes":[["battle/artes/thrust","battle/artes/lightning"]],"duration":100,
@@ -138,6 +138,7 @@ fn named_groups_preserve_shared_matching_and_order_without_native_table_sizes() 
     for key in [&thrust, &Key::new("battle/artes/other-thrust")?] {
         let (ingredient, placement) = doc.ingredient(key).unwrap();
         assert_eq!(ingredient, &thrust);
+        assert_eq!(placement.draw_resolved_start, key != &thrust);
         assert_eq!(
             (placement.altitude, placement.distance, placement.duration),
             (0, 350, 65)

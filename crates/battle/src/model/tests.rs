@@ -448,6 +448,60 @@ fn secondary_definition() -> ModelDefinition {
 }
 
 #[test]
+fn resolved_unison_draw_keeps_body_and_weapon_contact_anchors() -> Result<()> {
+    let mut definition = secondary_definition();
+    definition.weapons.push(Arc::new(WeaponDefinition::new(
+        WeaponSlot(0),
+        1,
+        vec![WeaponLayerDefinition {
+            resource: ResourceId(8),
+            skeleton: definition.skeleton.clone(),
+            motions: Default::default(),
+            playback: WeaponPlayback::Rigid,
+            secondary_motion: definition.secondary_motion.clone(),
+            texture_animation: None,
+        }],
+        vec![],
+    )?));
+    let mut owner = actor();
+    owner.position = [10., 50., 0.];
+    let battle = prepare_actors(vec![owner], 1).finish()?;
+    let initial = models(battle.actors(), [Some(Arc::new(definition))])?;
+    let placement = initial.body_placements()[0];
+    let sample = |resolved| -> Result<_> {
+        let mut models = initial.clone();
+        let mut frame = battle.snapshot();
+        frame.combat_active = true;
+        let actor = &mut frame.actors[0].state;
+        // Spacing adds four units before the action takes its first stride.
+        models.set_unison_start(ActorId(0), actor.position, resolved);
+        actor.position[0] += 4.;
+        models.begin_draw_movement(std::slice::from_ref(actor), frame.update);
+        actor.position[0] += 3.;
+        models.finish_draw_movement(std::slice::from_ref(actor));
+        let clock = crate::BattleClock::Running;
+        models.advance_for_contacts(&mut frame, clock, false, UpdatePhase::FinishPose, &[])?;
+        let anchor = |resource| {
+            let joint = MeleeAnchor {
+                resource: ResourceId(resource),
+                bone: 1,
+                group: None,
+            };
+            models.anchor_at(ActorId(0), joint, placement)
+        };
+        let hits = [anchor(7)?, anchor(8)?];
+        models.advance(&mut frame, clock, false)?;
+        let body = &frame.models[0];
+        assert_eq!(body.world[3][0], if resolved { 14. } else { 10. });
+        let weapon = &frame.weapons[0];
+        assert_eq!(weapon.world, WeaponAttachment::Bone(1).world(body));
+        Ok(hits)
+    };
+    assert_eq!(sample(false)?, sample(true)?);
+    Ok(())
+}
+
+#[test]
 fn secondary_motion_keeps_history_and_leaves_terminal_guides_at_the_sampled_pose() {
     use resonance_content::animation::transform_point;
     let position = |model: &Model, bone: usize| {

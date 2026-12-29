@@ -42,6 +42,9 @@ pub struct Placement {
     pub altitude: u32,
     pub distance: u16,
     pub duration: u16,
+    /// Draw both partners at their adjusted spacing on the first frame of a combination.
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub draw_resolved_start: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
