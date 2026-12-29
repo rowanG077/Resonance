@@ -319,6 +319,17 @@ impl Assets {
             let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
             let combat_member = &mut combat_party.members[index];
             let form = member.battle_form();
+            let action_profile = match form {
+                Some(form) => &form.profile,
+                None => snapshot
+                    .library()
+                    .catalogue::<resonance_content::characters::Entry>()?
+                    .get(owner)?
+                    .battle
+                    .as_ref()
+                    .context("missing battle profile")?,
+            }
+            .clone();
             let body = common
                 .filter(|_| form.is_none())
                 .and_then(|common| common.body(owner, &member.costume));
@@ -417,6 +428,7 @@ impl Assets {
             let learned = learned_actions(snapshot.library(), &rules.techniques, [owner])?;
             selected.scenes.extend(learned.scenes);
             party_actors.push(PartyInput {
+                action_profile,
                 actions: learned.actions,
                 weapon_models: learned.weapon_models,
                 character: owner.clone(),

@@ -222,7 +222,7 @@ fn copied_artes_run_their_own_recovery_and_projectile_schedules() -> Result<()> 
         // Only Rook gets the slower variant. Falling back to the default track must fail.
         let mut slow = track.as_ref().clone();
         slow.recovery += EXTRA_RECOVERY;
-        variants.insert(rook.clone(), slow);
+        variants.insert(battle_rules::ProfileKey::new("battle/profiles/rook")?, slow);
         Ok(())
     })?;
     let [fire_ball, burst] = copy_arte(root, &genis, &genis, 66, "fire-burst", |execution| {
@@ -385,10 +385,17 @@ fn ordinary_artes_execute_edited_elemental_actions_without_menu_links() -> Resul
         let action = base.capture_resource(&entry.action)?;
         let [_, key] = copy_arte(edits.path(), &owner, &owner, ordinary, name, |execution| {
             *execution = action.execution;
-            let Execution::Technique { track, .. } = execution else {
+            let Execution::Technique {
+                track, variants, ..
+            } = execution
+            else {
                 bail!("expected a technique for {name}");
             };
             if elemental == 257 {
+                // Only the active profile's track uses the two mod-defined sounds.
+                let track = variants
+                    .entry(battle_rules::ProfileKey::new("battle/profiles/colette")?)
+                    .or_insert_with(|| track.as_ref().clone());
                 let (at, _) = track
                     .events
                     .iter_mut()
@@ -663,6 +670,13 @@ fn two_dolls_share_an_attack_and_profile_but_keep_their_own_cutins() -> Result<(
         &profile,
     )?;
     let attack = "battle/artes/demon-fang-lloyd";
+    // Both wearers need the doll's longer track to reach the cut-in at tick 5.
+    let path = format!("{attack}/action.jsonc");
+    let mut fang: Value = common::cooked(&path);
+    let execution = &mut fang["execution"];
+    execution["variants"] = json!({"battle/profiles/duelist": execution["track"]});
+    execution["track"] = json!({"duration":3,"recovery":1,"events":[]});
+    common::write_mod(layer.path(), &path, &fang)?;
     let dive = "battle/artes/rising-falcon";
     let spell = "battle/artes/fire-ball-genis";
     // The doll can learn Rising Phoenix even when it costs more than Rising Falcon.

@@ -5,6 +5,7 @@ use resonance_content::{
     action::{self as source, TechniqueTrack as Attack},
     battle_action::ActionPose,
     battle_normal::Event,
+    battle_rules::ProfileKey,
     prepared::Files,
     sound,
 };
@@ -28,7 +29,7 @@ fn local_motion_slots_preserve_empty_model_slots() -> Result<()> {
 /// Motion loading and battle preparation must select the same owner's tracks.
 pub(super) fn technique_tracks<'a>(
     action: &'a source::Definition,
-    owner: &super::model::ModelSource,
+    profile: &ProfileKey,
 ) -> Option<(&'a Attack, Option<&'a Attack>)> {
     use resonance_content::battle_martial::LandingKind;
     let source::Execution::Technique {
@@ -40,10 +41,7 @@ pub(super) fn technique_tracks<'a>(
     else {
         return None;
     };
-    let super::model::ModelSource::Party(owner) = owner else {
-        return None;
-    };
-    let track = variants.get(owner).unwrap_or(track);
+    let track = variants.get(profile).unwrap_or(track);
     let alternate = match track.landing.map(|landing| landing.kind) {
         Some(LandingKind::Dive { airborne, .. }) => Some(airborne),
         _ => track.lucky_alternate.map(|choice| choice.alternate),
@@ -52,12 +50,9 @@ pub(super) fn technique_tracks<'a>(
 }
 
 /// A fighter can borrow a skill's portrait or effects without its weapon rig.
-pub(super) fn equips_skill_weapon(
-    action: &source::Definition,
-    owner: &super::model::ModelSource,
-) -> bool {
+pub(super) fn equips_skill_weapon(action: &source::Definition, profile: &ProfileKey) -> bool {
     use resonance_content::battle_martial::Presentation;
-    let Some((track, alternate)) = technique_tracks(action, owner) else {
+    let Some((track, alternate)) = technique_tracks(action, profile) else {
         return false;
     };
     std::iter::once(track)
@@ -69,9 +64,9 @@ pub(super) fn equips_skill_weapon(
 /// A shared action can carry clips for several incompatible skeletons.
 fn technique_slots(
     action: &source::Definition,
-    owner: &super::model::ModelSource,
+    profile: &ProfileKey,
 ) -> Option<std::collections::BTreeSet<u16>> {
-    let (track, alternate) = technique_tracks(action, owner)?;
+    let (track, alternate) = technique_tracks(action, profile)?;
     let mut slots = std::collections::BTreeSet::new();
     for row in std::iter::once(track).chain(alternate) {
         slots.extend(row.pose_sequence.iter().map(|step| step.pose.clip));
@@ -92,12 +87,10 @@ fn technique_slots(
 
 #[test]
 fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
-    use super::model::ModelSource;
-    use resonance_content::characters::Key;
     let action: source::Definition = serde_json::from_value(serde_json::json!({
         "execution":{"kind":"technique",
             "track":{"duration":20,"recovery":3,"events":[[0,{"pose":{"clip":"slot-34"}}]]},
-            "variants":{"characters/lloyd":{
+            "variants":{"battle/profiles/lloyd":{
                 "duration":20,"recovery":3,"events":[[0,{"pose":{"clip":"slot-35"}}]],
                 "landing":{"pose":{"clip":"slot-36"},"settle":3,"kind":{"dive":{"sound":2,"airborne":1}}}
             }},
@@ -105,15 +98,18 @@ fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
                 "presentation":[[0,"equip_skill_weapon"]]}}
         }
     }))?;
-    let selected = |key| technique_slots(&action, &ModelSource::Party(key));
+    let selected = |key| technique_slots(&action, &key);
     assert_eq!(
-        selected(Key::new("characters/lloyd")?),
+        selected(ProfileKey::new("battle/profiles/lloyd")?),
         Some([35, 36, 37].into())
     );
-    assert_eq!(selected(Key::new("characters/zelos")?), Some([34].into()));
-    let equips = |key| equips_skill_weapon(&action, &ModelSource::Party(key));
-    assert!(equips(Key::new("characters/lloyd")?));
-    assert!(!equips(Key::new("characters/zelos")?));
+    assert_eq!(
+        selected(ProfileKey::new("battle/profiles/zelos")?),
+        Some([34].into())
+    );
+    let equips = |key| equips_skill_weapon(&action, &key);
+    assert!(equips(ProfileKey::new("battle/profiles/lloyd")?));
+    assert!(!equips(ProfileKey::new("battle/profiles/zelos")?));
     Ok(())
 }
 
@@ -131,14 +127,14 @@ impl MotionBindings {
         files: &Files,
         owner: &source::Key,
         action: &source::Definition,
-        actor: &super::model::ModelSource,
+        profile: Option<&ProfileKey>,
         null_motions: &std::collections::BTreeSet<u16>,
         model: &mut Arc<engine::ModelDefinition>,
     ) -> Result<()> {
         if action.motions.is_empty() {
             return Ok(());
         }
-        let used = technique_slots(action, actor);
+        let used = profile.and_then(|key| technique_slots(action, key));
         let model = Arc::make_mut(model);
         let bones = model
             .skeleton

@@ -60,11 +60,11 @@ pub enum Execution {
     Cast {
         release: Box<Release>,
     },
-    /// A complete model-slot track, with an optional replacement per character.
+    /// A complete model-slot track, with an optional replacement per battle profile.
     Technique {
         track: Box<TechniqueTrack>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        variants: BTreeMap<crate::characters::Key, TechniqueTrack>,
+        variants: BTreeMap<crate::battle_rules::ProfileKey, TechniqueTrack>,
         #[asset_schema(as = "BTreeMap<u8, TechniqueTrack>")]
         #[serde(
             default,

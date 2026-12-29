@@ -1641,7 +1641,7 @@ impl Assets {
             for (slot, input) in self.party_actors.iter().enumerate() {
                 if !self.catalogue.learned_by(&input.character)?.contains(key)
                     || !self.actions.get(&arte.action).is_some_and(|action| {
-                        battle::authored::equips_skill_weapon(action, &rows[slot].source)
+                        battle::authored::equips_skill_weapon(action, &input.action_profile)
                     })
                 {
                     continue;
@@ -2070,10 +2070,14 @@ impl Assets {
         let mut authored_motions = battle::authored::MotionBindings::default();
         for (slot, row) in rows.iter_mut().enumerate() {
             let enemy_keys;
-            let (keys, null_motions) = match &row.source {
+            let (keys, null_motions, profile) = match &row.source {
                 model::ModelSource::Party(_) => {
                     let actor = &self.party_actors[slot];
-                    (&actor.actions, &actor.source.null_motions)
+                    (
+                        &actor.actions,
+                        &actor.source.null_motions,
+                        Some(&actor.action_profile),
+                    )
                 }
                 model::ModelSource::Enemy(enemy) => {
                     let actor = &self.enemy_definitions[enemy];
@@ -2084,7 +2088,7 @@ impl Assets {
                         .filter_map(|row| row.execution.as_ref())
                         .map(|execution| execution.resolve(&self.catalogue).cloned())
                         .collect::<Result<_>>()?;
-                    (&enemy_keys, &actor.null_motions)
+                    (&enemy_keys, &actor.null_motions, None)
                 }
                 _ => unreachable!(),
             };
@@ -2098,7 +2102,7 @@ impl Assets {
                         &self.files,
                         key,
                         selected,
-                        &row.source,
+                        profile,
                         null_motions,
                         model,
                     )?,
@@ -2163,12 +2167,11 @@ impl Assets {
         for (row_index, row) in rows.iter_mut().enumerate() {
             match row.source.clone() {
                 model::ModelSource::Party(character) => {
-                    let null_motions = &self.party_actors[row_index].source.null_motions;
                     let member = party.member(&character).context("missing party member")?;
                     let actions = resources.party(
                         member,
                         row.model.as_deref(),
-                        null_motions,
+                        &self.party_actors[row_index],
                         &mut bindings,
                     )?;
                     for technique in member.techniques.iter().filter(|key| {

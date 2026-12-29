@@ -171,9 +171,9 @@ can now have different timings. Try increasing `execution.track.recovery`
 by 17 ticks on the copy.
 
 A `technique` uses motion slots on the acting model. The default `track`
-works for any compatible skeleton. An entry in `variants` replaces that
-track for a named character. Check those overrides when editing a shared
-move.
+works for any compatible skeleton. Keys in `variants` name battle profiles,
+such as `battle/profiles/kratos`. A Narikiri Doll uses its own profile
+to select the track, so the move stays the same when the wearer changes.
 
 To use a GLB on a copied technique, find the pose's `clip` and add it to
 the action's top-level `motions` map under that same name. For example,

@@ -574,21 +574,12 @@ fn enemy_skill_overrides_are_local_to_their_event() -> Result<()> {
 }
 
 #[test]
-fn technique_audio_is_captured_and_cues_require_effects_on_every_branch() -> Result<()> {
+fn technique_audio_is_captured_and_cues_require_effects_on_alternates_and_steal() -> Result<()> {
     let fixture = Fixture::new();
-    fixture.publish(
-        "base",
-        "characters/thief/character.jsonc",
-        json!({"name":"Thief"}),
-    );
     let cues = [
         ("start", r#"["track"]["events"]"#),
-        ("swap", r#"["variants"]["characters/thief"]["events"]"#),
         ("lucky", r#"["alternates"]["2"]["events"]"#),
-        (
-            "loot",
-            r#"["variants"]["characters/thief"]["steal"]["success_events"]"#,
-        ),
+        ("loot", r#"["track"]["steal"]["success_events"]"#),
     ];
     let voices = ["call", "take", "short", "chance", "success", "failure"];
     let voice =
@@ -614,15 +605,12 @@ fn technique_audio_is_captured_and_cues_require_effects_on_every_branch() -> Res
             "kind":"technique",
             "track":{"duration":10,"recovery":2,"events":[
                 [0,{"sound":{"cue":"audio/sounds/start","priority":1}}],
-                [1,{"voice":"audio/sounds/call"}],[2,{"voice":null}]
-            ]},
-            "variants":{"characters/thief":{"duration":10,"recovery":2,"events":[
-                [0,{"sound":{"cue":"audio/sounds/swap","priority":2}}],
+                [1,{"voice":"audio/sounds/call"}],[1,{"voice":null}],
                 [1,{"voice_choice":{"options":["audio/sounds/take","audio/sounds/start"],
                     "short_if_delayed":"audio/sounds/short"}}]
             ],"steal":{"attempt_at":2,"luck_divisor":4,"success_duration":10,
                 "success_voice":"audio/sounds/success","failure_voice":"audio/sounds/failure",
-                "success_events":[[3,{"sound":{"cue":"audio/sounds/loot","priority":1}}]]}}},
+                "success_events":[[3,{"sound":{"cue":"audio/sounds/loot","priority":1}}]]}},
             "alternates":{"2":{"duration":10,"recovery":2,"events":[
                 [0,{"sound":{"cue":"audio/sounds/lucky","priority":1}}],
                 [1,{"weighted_voice":{"sounds":[null,"audio/sounds/chance"],"first_chance":25}}]

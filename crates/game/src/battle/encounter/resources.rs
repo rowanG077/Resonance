@@ -111,10 +111,11 @@ impl Resources<'_> {
         &mut self,
         owner: &resonance_events::party::Member,
         model: Option<&ModelDefinition>,
-        null_motions: &BTreeSet<u16>,
+        input: &super::assets::PartyInput,
         bindings: &mut battle::ActionDefinitions,
     ) -> Result<PartyActions> {
         use resonance_content::{action::Execution, battle_normal::document::Role};
+        let null_motions = &input.source.null_motions;
         let character = &owner.character;
         let form = owner.battle_form();
         let source = ModelSource::Party(character.clone());
@@ -244,8 +245,9 @@ impl Resources<'_> {
                     }
                 }
                 Execution::Technique { .. } => {
-                    let (track, alternate) = battle::authored::technique_tracks(selected, &source)
-                        .context("missing party technique")?;
+                    let (track, alternate) =
+                        battle::authored::technique_tracks(selected, &input.action_profile)
+                            .context("missing party technique")?;
                     let motions = self.authored_motions.overrides(
                         model.context("missing martial action model")?,
                         &entry.action,

@@ -1,5 +1,5 @@
 //! Read Steam martial action members and bind the party techniques that select them.
-use crate::{audio_effects, characters, package::Package, pe, source::Source, techniques};
+use crate::{audio_effects, package::Package, pe, source::Source, techniques};
 use anyhow::{Context, Result};
 use resonance_content::{
     action::{Execution, TechniqueTrack, WeaponModel},
@@ -84,7 +84,10 @@ pub(crate) fn execution(
     let mut variants = BTreeMap::new();
     for (&owner, &other) in owners {
         if other != binding {
-            variants.insert(characters::source_key(owner.into())?, publish(other)?);
+            variants.insert(
+                resonance_importer::authoring::source_key(PartyCharacterId::try_from(owner)?)?,
+                publish(other)?,
+            );
         }
     }
 

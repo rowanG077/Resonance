@@ -41,7 +41,7 @@ fn variants(contact_power: Value, projectile_override: bool) -> Result<Variants>
 fn action(tracks: &Variants) -> Result<crate::action::Definition> {
     Ok(serde_json::from_value(json!({"execution":{
         "kind":"technique", "track":tracks[&0],
-        "variants":{"characters/thief":tracks[&1]},
+        "variants":{"battle/profiles/thief":tracks[&1]},
         "alternates":{"2":tracks[&2]}
     }}))?)
 }
@@ -114,10 +114,10 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
     let mut edited = original.clone();
     edited["execution"]["alternates"] = json!({});
     let mut conflict = original.clone();
-    let thief = &original["execution"]["variants"]["characters/thief"];
+    let thief = &original["execution"]["variants"]["battle/profiles/thief"];
     conflict["execution"]["track"]["steal"] = thief["steal"].clone();
     let mut theft = original.clone();
-    theft["execution"]["variants"]["characters/thief"]["steal"]["success_events"][0][1] =
+    theft["execution"]["variants"]["battle/profiles/thief"]["steal"]["success_events"][0][1] =
         json!({"voice_choice":{"options":[]}});
     let mut toss = original.clone();
     toss["execution"]["alternates"]["2"]["events"][0][1] = json!({"projectile":{"member":3}});
@@ -133,7 +133,7 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
         (burst, "execution.track.launches[0].offset"),
         (
             theft,
-            "execution.variants[characters/thief].steal.success_events[0]",
+            "execution.variants[battle/profiles/thief].steal.success_events[0]",
         ),
         (toss, "execution.alternates[2].events[0]"),
     ] {
@@ -188,7 +188,7 @@ fn launch_fields_follow_the_selected_projectile_pattern() -> Result<()> {
         "kind":"technique",
         "track":{"duration":12,"recovery":3,"events":[],"launches":[{"at":1},{"at":3}],
             "hammer":hammer_volley()},
-        "variants":{"characters/thief":{"duration":12,"recovery":3,"events":[],
+        "variants":{"battle/profiles/thief":{"duration":12,"recovery":3,"events":[],
             "callback_hits":{"0":hit},
             "shots":{"kind":"sweep","member":1,"forward":2,"ground":true},
             "launches":[{"at":2}]}},
@@ -219,11 +219,12 @@ fn launch_fields_follow_the_selected_projectile_pattern() -> Result<()> {
         );
 
         let mut sweep = original.clone();
-        sweep["execution"]["variants"]["characters/thief"]["launches"][0][field] = value.clone();
+        sweep["execution"]["variants"]["battle/profiles/thief"]["launches"][0][field] =
+            value.clone();
         let error = validate(sweep).unwrap_err().to_string();
         assert!(
             error.contains(&format!(
-                "execution.variants[characters/thief].launches[0].{field}"
+                "execution.variants[battle/profiles/thief].launches[0].{field}"
             )),
             "{error}"
         );

@@ -862,9 +862,10 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                         variants
                             .keys()
                             .map(|key| key.as_str())
-                            .eq(["characters/kratos"])
+                            .eq(["battle/profiles/kratos"])
                     );
-                    let kratos = characters::source_key(PartyCharacterId::Kratos.into())?;
+                    let kratos =
+                        resonance_importer::authoring::source_key(PartyCharacterId::Kratos)?;
                     for (row, line) in [(track.as_ref(), 505), (&variants[&kratos], 749)] {
                         assert!(row.events.contains(&(
                             0,

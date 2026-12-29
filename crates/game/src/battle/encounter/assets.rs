@@ -130,6 +130,7 @@ pub(super) struct PartyInput {
         )>,
     >,
     pub character: resonance_content::characters::Key,
+    pub(super) action_profile: resonance_content::battle_rules::ProfileKey,
     pub(super) actions: BTreeSet<resonance_content::action::Key>,
     pub(super) weapon_models: BTreeSet<(Option<u16>, u8)>,
     pub position: [f32; 3],
