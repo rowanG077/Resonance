@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Activity, ResourceId, SpellSlot,
-    tests::{actor, prepared},
+    tests::{actor, prepared, recovery},
 };
 use std::sync::Arc;
 
@@ -22,25 +22,13 @@ fn request() -> BattleInput {
 }
 
 fn volley(definition: crate::PreparedSpell, battle: &Battle) -> crate::release::Volley {
-    crate::release::Volley {
-        definition: Arc::new(definition),
-        actor: ActorId(0),
-        target: ActorId(1),
-        recovery_target: ActorId(0),
-        projectile_target: battle.actors[1].effect_origin(),
-        slot: SpellSlot::Primary,
-        age: 0,
-        origin: None,
-        effect_origin: None,
-        effect_positions: Vec::new(),
-        heading: 0.,
-        emitted: 0,
-        summon: None,
-        recipient: None,
-        cast_pose: None,
-        scene_action: None,
-        transfer_phase: Default::default(),
-    }
+    crate::release::Volley::new(
+        battle,
+        definition.into(),
+        ActorId(0),
+        ActorId(1),
+        SpellSlot::Primary,
+    )
 }
 
 fn release_primary(
@@ -68,10 +56,7 @@ fn casting_action(
     release: Arc<crate::PreparedSpell>,
 ) -> Arc<crate::ActionDefinition> {
     let mut action = crate::tests::cast(duration, cost);
-    let crate::ActionExecution::Casting(definition) = &mut action.execution else {
-        unreachable!()
-    };
-    let definition = Arc::make_mut(definition);
+    let definition = crate::tests::cast_mut(&mut action);
     definition.recovery = 90;
     definition.release = release;
     Arc::new(action)
@@ -497,13 +482,12 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
                 (89, crate::Sound::Cue(8)),
             ],
             recovery: vec![crate::SpellRecovery {
-                duration: 1,
-                effect_placement: Default::default(),
-                flash: None,
-                at: 10,
-                benefits: vec![crate::SpellBenefit::Hp(30)],
-                targets: crate::RecoveryTargets::Target,
                 effect: Some((effect, Default::default())),
+                ..recovery(
+                    10,
+                    crate::RecoveryTargets::Target,
+                    crate::SpellBenefit::Hp(30),
+                )
             }],
             ..crate::PreparedSpell::new(crate::SpellOrigin::Target, 90)
         };
@@ -1142,13 +1126,12 @@ fn nurse_effect(member: u16) -> crate::EffectAppearance {
 fn nurse() -> crate::PreparedSpell {
     let definition = crate::PreparedSpell {
         recovery: vec![crate::SpellRecovery {
-            duration: 1,
-            effect_placement: Default::default(),
-            flash: None,
-            at: 182,
-            benefits: vec![crate::SpellBenefit::Hp(40)],
-            targets: crate::RecoveryTargets::LivingAllies,
             effect: Some((nurse_effect(6), Default::default())),
+            ..recovery(
+                182,
+                crate::RecoveryTargets::LivingAllies,
+                crate::SpellBenefit::Hp(40),
+            )
         }],
         transition_ticks: 60,
         startup: vec![
@@ -1379,13 +1362,9 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
         }
         let release = crate::PreparedSpell {
             recovery: vec![crate::SpellRecovery {
-                duration: 1,
                 effect_placement: placement,
-                flash: None,
-                at: 3,
-                benefits: vec![benefit],
-                targets: crate::RecoveryTargets::Target,
                 effect: Some((effect, Default::default())),
+                ..recovery(3, crate::RecoveryTargets::Target, benefit)
             }],
             ..crate::PreparedSpell::new(crate::SpellOrigin::Caster, 6)
         };

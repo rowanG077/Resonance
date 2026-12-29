@@ -25,14 +25,11 @@ impl Battle {
         match aim {
             TechniqueTarget::Ally => self.runtime[actor.index()].support_target,
             TechniqueTarget::SelfTarget => actor,
-            TechniqueTarget::Enemy | TechniqueTarget::Unavailable => {
-                // An allied action can still release a spell at its owner's opponent.
-                if self.actors[target.index()].side == self.actors[actor.index()].side {
-                    self.runtime[actor.index()].target
-                } else {
-                    target
-                }
+            // An allied action can still release a spell at its owner's opponent.
+            _ if self.actors[target.index()].side == self.actors[actor.index()].side => {
+                self.runtime[actor.index()].target
             }
+            _ => target,
         }
     }
 
@@ -119,16 +116,13 @@ impl Battle {
         let Some(action) = self.actors[index].stored_spell else {
             return Ok(());
         };
-        if self.phase() != crate::BattlePhase::Combat
-            || self.spell_active(actor, SpellSlot::Primary)
+        if self.phase() == crate::BattlePhase::Combat
+            && !self.spell_active(actor, SpellSlot::Primary)
+            && self.dispatch_spell(actor, action, SpellSlot::Primary, Some(parent), cues)?
         {
-            return Ok(());
+            self.actors[index].casting_state.power_percent = 100;
+            self.actors[index].stored_spell = None;
         }
-        if !self.dispatch_spell(actor, action, SpellSlot::Primary, Some(parent), cues)? {
-            return Ok(());
-        }
-        self.actors[index].casting_state.power_percent = 100;
-        self.actors[index].stored_spell = None;
         Ok(())
     }
 
@@ -167,23 +161,18 @@ impl Battle {
         let release_pose = casting.release_pose;
         let release_voice = casting.release_voice;
         let target = self.spell_target(actor, action);
-        let started = if let Some(summon) = &release.summon {
-            slot == SpellSlot::Primary
-                && self.begin_summon_entry(summon.entry, release, actor, target, parent, cues)?
-        } else {
-            let resident = self.release_volley(release, actor, target, slot, parent, cues)?;
-            if let Some(resident) = resident
-                && phase == crate::CastPhase::SceneOpening
+        if let Some(summon) = &release.summon {
+            if slot != SpellSlot::Primary
+                || !self.begin_summon_entry(summon.entry, release, actor, target, parent, cues)?
             {
-                self.volleys.get_mut(&resident).unwrap().scene_action =
-                    Some(crate::release::SceneAction {
-                        key: action,
-                        emit_release: !(parent.is_some()
-                            && matches!(release_pose, crate::CastReleasePose::Scene { .. })),
-                    });
+                return Ok(false);
             }
+        } else {
+            let Some(id) = self.release_volley(release, actor, target, slot, parent, cues)? else {
+                return Ok(false);
+            };
+            let volley = self.volleys.get_mut(&id).unwrap();
             if let (
-                Some(resident),
                 Some(parent),
                 crate::CastReleasePose::Scene {
                     opening,
@@ -191,22 +180,23 @@ impl Battle {
                     release_loop_start,
                     at,
                 },
-            ) = (resident, parent, release_pose)
+            ) = (parent, release_pose)
             {
-                self.volleys.get_mut(&resident).unwrap().cast_pose =
-                    Some(crate::release::CastPoseTransition {
-                        parent,
-                        action,
-                        opening: opening.map(|pose| pose.motion),
-                        release,
-                        release_loop_start,
-                        at,
-                    });
+                volley.cast_pose = Some(crate::release::CastPoseTransition {
+                    parent,
+                    action,
+                    opening: opening.map(|pose| pose.motion),
+                    release,
+                    release_loop_start,
+                    at,
+                });
             }
-            resident.is_some()
-        };
-        if !started {
-            return Ok(false);
+            if phase == crate::CastPhase::SceneOpening {
+                volley.scene_action = Some(crate::release::SceneAction {
+                    key: action,
+                    emit_release: volley.cast_pose.is_none(),
+                });
+            }
         }
         if slot == SpellSlot::Secondary {
             self.spend_cast_overlimit(actor, action)?;
@@ -245,15 +235,12 @@ impl Battle {
         {
             return Ok(());
         }
-        let Some(action) = inputs
+        let Some(command) = inputs
             .iter()
             .find(|input| input.actor == actor)
             .and_then(|input| input.assigned_arte)
-            .and_then(|id| self.assigned_action(actor, id))
+            .and_then(|id| self.prepared_technique(actor, id))
         else {
-            return Ok(());
-        };
-        let Some(command) = self.prepared.technique(actor, action) else {
             return Ok(());
         };
         let action = command.action;

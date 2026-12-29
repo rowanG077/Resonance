@@ -160,6 +160,30 @@ fn aerial_spell_checks_activation_at_the_link_before_payment() -> Result<()> {
 }
 
 #[test]
+fn aerial_spell_cannot_substitute_an_arcane_attack_for_a_basic_cast() -> Result<()> {
+    let mut prepared = prepared_fixture(Control::Manual, true);
+    let setup = &mut prepared.resources.actor_setup[0];
+    setup.battle_form = true;
+    let variant = setup
+        .techniques
+        .iter_mut()
+        .find(|row| row.catalogue == TechniqueId(34))
+        .unwrap();
+    variant.element = Some(crate::Element::Fire);
+    prepared.actors[0].equipment.base_element = Some(crate::Element::Fire);
+    // A cast cannot become a martial attack.
+    let invalid = prepared.with_elemental_variants([(
+        TechniqueId(213),
+        crate::Element::Fire,
+        TechniqueId(34),
+        50,
+    )])?;
+    let error = invalid.finish().err().expect("spell substitution");
+    assert!(format!("{error:#}").contains("two martial artes or two spells"));
+    Ok(())
+}
+
+#[test]
 fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Result<()> {
     for buffered in [true, false] {
         let mut battle = fixture(Control::Manual, true);

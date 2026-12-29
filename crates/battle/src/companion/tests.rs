@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::{cast_mut, recovery};
 use crate::{Control, DecisionDefinition, Side};
 use crate::{NormalAttack, PreparedBattle, TechniqueId};
 use std::sync::Arc;
@@ -117,43 +118,26 @@ fn recovery_cast(
     cost: u16,
 ) -> crate::ActionDefinition {
     let mut action = crate::tests::cast(30, cost);
-    let crate::ActionExecution::Casting(cast) = &mut action.execution else {
-        unreachable!()
-    };
-    let release = Arc::make_mut(&mut Arc::make_mut(cast).release);
+    let release = Arc::make_mut(&mut cast_mut(&mut action).release);
     release.projectiles.clear();
-    release.recovery = vec![crate::SpellRecovery {
-        at: 0,
-        duration: 1,
-        benefits: vec![benefit],
-        targets,
-        effect: None,
-        effect_placement: Default::default(),
-        flash: None,
-    }];
+    release.recovery = vec![recovery(0, targets, benefit)];
     action
 }
 
-fn area_cast(
-    benefit: crate::SpellBenefit,
-    origin: crate::SpellOrigin,
-    inclusive: bool,
-) -> crate::ActionDefinition {
-    let mut action = recovery_cast(
-        benefit,
-        crate::RecoveryTargets::Area {
-            radius: 10.,
-            inclusive,
-        },
-        0,
-    );
-    let crate::ActionExecution::Casting(cast) = &mut action.execution else {
-        unreachable!()
+fn support_spell(prepared: &mut PreparedBattle) -> &mut crate::PreparedSpell {
+    let spell = prepared.resources.actor_setup[2].techniques[0].action;
+    let action = Arc::make_mut(&mut prepared.resources.actions.entries[spell.0]);
+    Arc::make_mut(&mut cast_mut(action).release)
+}
+
+fn set_area(prepared: &mut PreparedBattle, origin: crate::SpellOrigin, inclusive: bool) {
+    let spell = support_spell(prepared);
+    spell.origin = origin;
+    spell.recovery[0].at = spell.transition_ticks + 1;
+    spell.recovery[0].targets = crate::RecoveryTargets::Area {
+        radius: 10.,
+        inclusive,
     };
-    let release = Arc::make_mut(&mut Arc::make_mut(cast).release);
-    release.origin = origin;
-    release.recovery[0].at = release.transition_ticks + 1;
-    action
 }
 
 fn rows(battle: &Battle, choices: [u8; 3]) -> Vec<StrategyRefresh> {
@@ -308,11 +292,8 @@ fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
             ..spell_capabilities(true)
         })?;
         if let Some(benefit) = benefit {
-            prepared.resources.actions.entries[7] = Arc::new(area_cast(
-                benefit,
-                crate::SpellOrigin::SceneCasterRoot,
-                true,
-            ));
+            set_area(&mut prepared, crate::SpellOrigin::SceneCasterRoot, true);
+            support_spell(&mut prepared).recovery[0].benefits = vec![benefit];
         } else {
             prepared.resources.actor_setup[2].techniques.clear();
         }
@@ -335,7 +316,7 @@ fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
     Ok(())
 }
 
-fn support_opening(prepared: PreparedBattle) -> Result<crate::ActionRequest> {
+fn support_opening(prepared: PreparedBattle) -> Result<Option<ActorId>> {
     let mut battle = prepared.finish()?;
     battle.refresh_strategy(&rows(&battle, [1, 8, 2]))?;
     let mut random = battle.random;
@@ -343,11 +324,21 @@ fn support_opening(prepared: PreparedBattle) -> Result<crate::ActionRequest> {
     let OpeningAction::Action { request, .. } = opening.action else {
         panic!("expected support or a normal attack");
     };
-    Ok(request)
+    let spell = &battle.prepared.actor_setup[2].techniques[0];
+    if request.action != spell.action {
+        return Ok(None);
+    }
+    // HP recovery samples the spell once, even if a weaker ally was out of reach.
+    if spell.capabilities.healing {
+        let mut one_draw = battle.random;
+        one_draw.next_u16();
+        assert_eq!(random.state(), one_draw.state());
+    }
+    Ok(Some(request.target))
 }
 
 #[test]
-fn companion_healing_checks_who_receives_the_hp_pulse() -> Result<()> {
+fn companion_heals_the_weakest_reachable_ally_with_one_draw() -> Result<()> {
     use crate::RecoveryTargets::{
         Caster, LivingAllies, OpponentTarget, OtherAllies, SceneTarget, Target,
     };
@@ -356,17 +347,20 @@ fn companion_healing_checks_who_receives_the_hp_pulse() -> Result<()> {
 
     let ally = ActorId(0);
     let owner = ActorId(2);
-    for (target, targets, wounded, expected) in [
-        (Ally, Caster, ally, None),
-        (Ally, Caster, owner, Some(owner)),
-        (SelfTarget, Target, ally, None),
-        (SelfTarget, SceneTarget, owner, Some(owner)),
-        (SelfTarget, LivingAllies, ally, Some(owner)),
-        (Ally, LivingAllies, ally, Some(ally)),
-        (SelfTarget, OtherAllies, ally, Some(owner)),
-        (Ally, OtherAllies, owner, None),
-        (Ally, OpponentTarget, ally, None),
-        (Enemy, Target, ally, None),
+    for (target, targets, ally_hp, owner_hp, expected) in [
+        (Ally, Caster, 1, 100, None),
+        (Ally, Caster, 50, 1, Some(owner)),
+        (SelfTarget, Target, 1, 100, None),
+        (SelfTarget, SceneTarget, 50, 1, Some(owner)),
+        (SelfTarget, LivingAllies, 1, 100, Some(owner)),
+        (Ally, LivingAllies, 1, 100, Some(ally)),
+        (SelfTarget, OtherAllies, 1, 100, Some(owner)),
+        (Ally, OtherAllies, 50, 1, None),
+        (Ally, OpponentTarget, 1, 100, None),
+        (Enemy, Target, 1, 100, None),
+        (SelfTarget, Caster, 1, 2, Some(owner)),
+        (Ally, Target, 1, 2, Some(ally)),
+        (Ally, Target, 1, 1, Some(owner)),
     ] {
         let group = targets == LivingAllies;
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
@@ -374,55 +368,45 @@ fn companion_healing_checks_who_receives_the_hp_pulse() -> Result<()> {
             ai_target_scope: if group { Group } else { Single },
             ..spell_capabilities(true)
         })?;
-        let spell = prepared.resources.actor_setup[owner.index()].techniques[0].action;
-        prepared.resources.actions.entries[spell.0] =
-            Arc::new(recovery_cast(crate::SpellBenefit::Hp(30), targets, 0));
-        prepared.actors[owner.index()].hp = 100;
-        prepared.actors[wounded.index()].hp = 1;
+        support_spell(&mut prepared).recovery[0].targets = targets;
+        prepared.actors[0].hp = ally_hp;
+        prepared.actors[2].hp = owner_hp;
         if group {
             prepared.actors[1].hp = 2;
         }
-        let request = support_opening(prepared)?;
         assert_eq!(
-            (request.action == spell).then_some(request.target),
+            support_opening(prepared)?,
             expected,
-            "{target:?} {targets:?} wounded={wounded:?}"
+            "{target:?} {targets:?} ally={ally_hp} owner={owner_hp}"
         );
     }
     Ok(())
 }
 
 #[test]
-fn companion_heals_the_weakest_reachable_ally_with_one_draw() -> Result<()> {
-    use crate::RecoveryTargets::{Caster, Target};
-    use crate::TechniqueTarget::{Ally, SelfTarget};
-
-    let owner = ActorId(2);
-    for (aim, targets, owner_hp, expected) in [
-        (SelfTarget, Caster, 2, owner),
-        (Ally, Target, 2, ActorId(0)),
-        (Ally, Target, 1, owner),
-    ] {
-        let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
-            target: aim,
-            ..spell_capabilities(true)
-        })?;
-        let spell = prepared.resources.actor_setup[owner.index()].techniques[0].action;
-        prepared.resources.actions.entries[spell.0] =
-            Arc::new(recovery_cast(crate::SpellBenefit::Hp(30), targets, 0));
-        prepared.actors[0].hp = 1;
-        prepared.actors[owner.index()].hp = owner_hp;
-        let mut battle = prepared.finish()?;
-        battle.refresh_strategy(&rows(&battle, [1, 8, 2]))?;
-        let mut random = battle.random;
-        let opening = selector(&battle, owner, &mut random, None).opening()?;
-        let OpeningAction::Action { request, .. } = opening.action else {
-            panic!("expected a heal");
-        };
-        assert_eq!((request.action, request.target), (spell, expected));
-        let mut one_draw = battle.random;
-        one_draw.next_u16();
-        assert_eq!(random.state(), one_draw.state());
+fn companion_uses_elemental_heal_scope_and_coverage_for_the_base_command() -> Result<()> {
+    let element = crate::Element::Ice;
+    for (caster_hp, expected) in [(100, None), (1, Some(ActorId(0)))] {
+        let mut prepared = prepared_with_spell(spell_capabilities(true))?;
+        prepared.actors[0].hp = 2;
+        prepared.actors[1].hp = 100;
+        prepared.actors[2].hp = caster_hp;
+        prepared.actors[2].equipment.base_element = Some(element);
+        // Only the base spell is affordable. Its group variant excludes the caster.
+        let action = prepared.resources.actions.insert(recovery_cast(
+            crate::SpellBenefit::Hp(40),
+            crate::RecoveryTargets::OtherAllies,
+            50,
+        ));
+        let mut variant = technique(action, 67, spell_capabilities(true));
+        variant.capabilities.ai_target_scope = resonance_content::arte::AiTargetScope::Group;
+        variant.element = Some(element);
+        let setup = &mut prepared.resources.actor_setup[2];
+        setup.battle_form = true;
+        setup.techniques.push(variant);
+        let prepared =
+            prepared.with_elemental_variants([(TechniqueId(66), element, variant.catalogue, 1)])?;
+        assert_eq!(support_opening(prepared)?, expected);
     }
     Ok(())
 }
@@ -441,15 +425,13 @@ fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
             target: crate::TechniqueTarget::SelfTarget,
             ..spell_capabilities(true)
         })?;
-        prepared.resources.actions.entries[7] =
-            Arc::new(area_cast(crate::SpellBenefit::Hp(30), origin, inclusive));
+        set_area(&mut prepared, origin, inclusive);
         prepared.actors[2].hp = 100;
         prepared.actors[2].position = [100., 0., 0.];
         prepared.actors[0].hp = 1;
         prepared.actors[0].position = [x, 0., 0.];
-        let request = support_opening(prepared)?;
         assert_eq!(
-            request.action == crate::ActionKey(7),
+            support_opening(prepared)?.is_some(),
             expected,
             "{origin:?} at {x}"
         );
@@ -467,19 +449,14 @@ fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Res
             target: crate::TechniqueTarget::Ally,
             ..Default::default()
         })?;
-        let spell = prepared.resources.actor_setup[2].techniques[0].action;
-        prepared.resources.actions.entries[spell.0] = Arc::new(recovery_cast(
-            crate::SpellBenefit::Cure(Cure::Ailments),
-            crate::RecoveryTargets::Target,
-            0,
-        ));
+        let pulse = &mut support_spell(&mut prepared).recovery[0];
+        pulse.benefits = vec![crate::SpellBenefit::Cure(Cure::Ailments)];
         prepared.actors[0].conditions = Conditions::new(Layers {
             base: condition.into(),
             ..Default::default()
         });
-        let request = support_opening(prepared)?;
         assert_eq!(
-            (request.action == spell).then_some(request.target),
+            support_opening(prepared)?,
             should_cast.then_some(ActorId(0)),
             "{condition:?}"
         );
@@ -491,7 +468,6 @@ fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Res
 fn companions_skip_resurrection_heals_and_buffs_for_living_allies() -> Result<()> {
     use crate::SpellBenefit::{Hp, Resurrect, Revive, Stat};
 
-    let caster = ActorId(2);
     let boost = Stat {
         condition: crate::conditions::Condition::AttackUp,
         percent: 10,
@@ -512,17 +488,10 @@ fn companions_skip_resurrection_heals_and_buffs_for_living_allies() -> Result<()
             healing: benefits.iter().any(|benefit| matches!(benefit, Hp(_))),
             ..spell_capabilities(true)
         })?;
-        let spell = prepared.resources.actor_setup[caster.index()].techniques[0].action;
-        let action = Arc::make_mut(&mut prepared.resources.actions.entries[spell.0]);
-        let crate::ActionExecution::Casting(cast) = &mut action.execution else {
-            unreachable!()
-        };
-        let release = Arc::make_mut(&mut Arc::make_mut(cast).release);
-        release.recovery[0].benefits = benefits.clone();
+        support_spell(&mut prepared).recovery[0].benefits = benefits.clone();
         prepared.actors[0].hp = 1;
-        let request = support_opening(prepared)?;
         assert_eq!(
-            request.action == spell,
+            support_opening(prepared)?.is_some(),
             should_cast,
             "revives={revives} {benefits:?}"
         );
@@ -701,29 +670,15 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
             prolonged: 1800,
         },
     });
+    let boost = Buff(PhysicalBoost {
+        percent: 10,
+        duration: 1800,
+    });
     for (benefit, party_level, known_water, hasted, should_cast) in [
         (water, 20, false, false, false),
         (water, 20, true, false, true),
-        (
-            Buff(PhysicalBoost {
-                percent: 10,
-                duration: 1800,
-            }),
-            20,
-            false,
-            false,
-            true,
-        ),
-        (
-            Buff(PhysicalBoost {
-                percent: 10,
-                duration: 1800,
-            }),
-            21,
-            false,
-            false,
-            false,
-        ),
+        (boost, 20, false, false, true),
+        (boost, 21, false, false, false),
         (haste, 20, false, false, true),
         (haste, 20, false, true, false),
     ] {

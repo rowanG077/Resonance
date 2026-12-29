@@ -426,12 +426,7 @@ impl crate::Battle {
             .prepared
             .actor_setup
             .get(actor.index())
-            .and_then(|setup| {
-                setup
-                    .techniques
-                    .iter()
-                    .find(|row| row.catalogue == catalogue)
-            })
+            .and_then(|setup| setup.technique_by_id(catalogue))
             .map(|row| row.action)
             .with_context(|| {
                 format!(

@@ -121,21 +121,18 @@ impl Battle {
             current: current_catalogue,
             airborne: owner.airborne(),
         };
-        let random = &mut self.random;
-        let setup = &self.prepared.actor_setup[actor.index()];
+        let resources = &self.prepared;
+        let setup = &resources.actor_setup[actor.index()];
         let selected = row.member.select_after_count(
             attempt,
             |id| {
                 // A form already knows its base artes. Only variants can be learned by use.
-                (!setup.battle_form || self.prepared.elemental_base(id).is_some())
-                    && setup.techniques.iter().any(|&technique| {
-                        technique.catalogue == id
-                            && self
-                                .prepared
-                                .meets_activation_requirements(owner, technique)
-                    })
+                (!setup.battle_form || resources.elemental_base(id).is_some())
+                    && setup
+                        .technique_by_id(id)
+                        .is_some_and(|&row| resources.meets_activation_requirements(owner, row))
             },
-            || u32::from(random.next_u16()),
+            || u32::from(self.random.next_u16()),
         )?;
         selected
             .map(|selected| {
@@ -160,11 +157,16 @@ impl Battle {
     /// Return only the acquisition selected by this completed chant.
     pub(crate) fn commit_cast_use(
         &mut self,
-        actor: ActorId,
-        action: crate::ActionKey,
+        sequence: &crate::action::Sequence,
         cues: &mut Vec<crate::Cue>,
     ) -> Result<Option<crate::ActionKey>> {
-        let current = self.record_technique_use(actor, action, true);
+        let actor = sequence.actor;
+        // Both uses commit together. Only the spell actually cast gets a learning roll.
+        if sequence.elemental_change {
+            self.record_technique_use(actor, sequence.tp_action, true);
+            self.snapshot_technique_proficiency(actor, sequence.action);
+        }
+        let current = self.record_technique_use(actor, sequence.action, true);
         self.learn_after_use(actor, current, crate::learning::LearningMode::Casting, cues)
     }
 

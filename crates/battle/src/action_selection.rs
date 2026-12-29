@@ -186,6 +186,27 @@ impl Battle {
         let Some(row) = self.prepared.technique(actor, action) else {
             return true;
         };
+        self.technique_family_available(actor, self.combo_descriptor(actor, *row))
+    }
+
+    fn combo_descriptor(&self, actor: ActorId, command: PreparedTechnique) -> PreparedTechnique {
+        let selected = self.selection_technique(actor, command);
+        if command.capabilities.spell {
+            selected
+        } else {
+            // Martial combos check the command's family but compare the selected attack for repeats.
+            PreparedTechnique {
+                action: selected.action,
+                ..command
+            }
+        }
+    }
+
+    pub(crate) fn technique_family_available(
+        &self,
+        actor: ActorId,
+        row: PreparedTechnique,
+    ) -> bool {
         let owner = &self.actors[actor.index()];
         let selection = self.runtime[actor.index()].combo;
         let history = selection.history;
@@ -198,8 +219,7 @@ impl Battle {
         } else {
             match row.capabilities.family {
                 Some(ArteFamily::Basic) => {
-                    let next = self.selection_technique(actor, *row);
-                    selection.basic_family_available(next.action, owner.equipment.combo_traits)
+                    selection.basic_family_available(row.action, owner.equipment.combo_traits)
                 }
                 Some(ArteFamily::Advanced) => {
                     !history.advanced
@@ -257,8 +277,9 @@ impl Battle {
         let Some(next) = self.prepared.technique(actor, action) else {
             return true;
         };
+        let next = self.combo_descriptor(actor, *next);
         if !self.aerial_arte_available(actor, next.capabilities)
-            || !self.action_family_available(actor, action)
+            || !self.technique_family_available(actor, next)
         {
             return false;
         }

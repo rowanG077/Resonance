@@ -248,12 +248,12 @@ impl TechniqueCapabilities {
         self.requires_overlimit || self.hp_below_percent.is_some()
     }
 
-    /// Admission uses the base's target and posture. A variant may change the
-    /// combo family on execution. Only martial actions count both uses.
+    /// Keep the command's target and posture compatible with its replacement.
+    /// The variant can change combo family, effect area and AI target scope.
     pub fn validate_elemental_variant(self, base: Self) -> Result<()> {
         ensure!(
-            !self.spell && !base.spell && !self.summon && !base.summon,
-            "elemental substitution requires two martial artes without summons"
+            self.spell == base.spell && !self.summon && !base.summon,
+            "elemental substitution requires two martial artes or two spells without summons"
         );
         ensure!(
             !self.has_activation_gate() && !base.has_activation_gate(),

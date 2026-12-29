@@ -25,9 +25,13 @@ pub struct HammerRing {
 }
 
 impl HammerProjectile {
+    pub(super) fn projectiles(&self) -> impl Iterator<Item = &Arc<ProjectileDefinition>> {
+        std::iter::once(&self.fallback)
+            .chain(self.variants.iter().map(|variant| &variant.projectile))
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
-        let variants = self.variants.iter().map(|variant| &variant.projectile);
-        for projectile in std::iter::once(&self.fallback).chain(variants) {
+        for projectile in self.projectiles() {
             projectile.validate_independent_launch()?;
             if self.ring.is_some() {
                 ensure!(

@@ -982,10 +982,7 @@ mod tests {
             row.target_policy = Some(policy);
             let mut prepared = prepared(vec![row], 2)?;
             let mut action = crate::tests::cast(1, 0);
-            let crate::ActionExecution::Casting(cast) = &mut action.execution else {
-                unreachable!()
-            };
-            let cast = std::sync::Arc::make_mut(cast);
+            let cast = crate::tests::cast_mut(&mut action);
             cast.recovery = 1;
             let release = std::sync::Arc::make_mut(&mut cast.release);
             if benefit.is_some() {
@@ -994,15 +991,11 @@ mod tests {
             }
             // An offensive spell can also heal an ally. Its primary aim stays
             // on the opponent even though the row selected a support recipient.
-            release.recovery.push(crate::SpellRecovery {
-                duration: 1,
-                effect_placement: Default::default(),
-                flash: None,
-                at: 1,
-                benefits: vec![benefit.unwrap_or(crate::SpellBenefit::Hp(20))],
-                targets: crate::RecoveryTargets::Target,
-                effect: None,
-            });
+            release.recovery.push(crate::tests::recovery(
+                1,
+                crate::RecoveryTargets::Target,
+                benefit.unwrap_or(crate::SpellBenefit::Hp(20)),
+            ));
             prepared.resources.actions.entries[0] = std::sync::Arc::new(action);
             prepared.resources.actor_setup[2].enemy_decision = None;
             let mut battle = prepared.finish()?;
@@ -1194,10 +1187,7 @@ mod tests {
         let mut prepared = prepared(vec![choice(crate::ActionKey(0), 1)], 1)?;
         // Botta's Ground Dasher has its own duration, independent of his profile.
         let mut action = crate::tests::cast(150, 0);
-        let crate::ActionExecution::Casting(cast) = &mut action.execution else {
-            unreachable!()
-        };
-        let cast = std::sync::Arc::make_mut(cast);
+        let cast = crate::tests::cast_mut(&mut action);
         cast.profile_ticks = 60;
         cast.spell_ticks = 260;
         prepared.resources.actions.entries[0] = std::sync::Arc::new(action);

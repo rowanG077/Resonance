@@ -1,46 +1,25 @@
 use super::*;
-use crate::TechniqueId;
 use crate::{ActionDefinition, ActionRequest, BattleInput, Control, Cue, PreparedBattle, Side};
 use std::{collections::BTreeMap, sync::Arc};
 
 fn prepared(initial: u16) -> PreparedBattle {
-    let action = ActionDefinition {
-        normal: None,
-        execution: crate::ActionExecution::Attack(crate::tests::attack(20)),
-        tp_cost: 7,
-    };
-    let mut actors = vec![
-        crate::tests::actor(Side::Party),
-        crate::tests::actor(Side::Enemy),
-    ];
-    actors[0].control = Control::Auto;
-    actors[0].movement.target_direction = [1., 0., 0.];
-    actors[1].position[0] = 100.;
-
-    for actor in &mut actors {
+    let mut owner = crate::tests::actor(Side::Party);
+    owner.control = Control::Auto;
+    owner.movement.target_direction = [1., 0., 0.];
+    let mut target = crate::tests::actor(Side::Enemy);
+    target.position[0] = 100.;
+    for actor in [&mut owner, &mut target] {
         actor.body.collider = Some(crate::Collider::sphere(10.));
     }
-    PreparedBattle::new(
-        (actors)
-            .into_iter()
-            .zip(vec![
-                crate::ActorSetup {
-                    techniques: vec![crate::tests::technique(crate::ActionKey(0), 1)],
-                    ..Default::default()
-                },
-                crate::ActorSetup::default(),
-            ])
-            .collect(),
-        (vec![action]).into(),
-        1,
-    )
-    .unwrap()
-    .with_technique_learning_members(vec![crate::tests::counted_techniques(
-        ActorId(0),
-        &[1],
-        &[(1, initial)],
-    )])
-    .unwrap()
+    let mut setup = crate::tests::prepared(vec![owner, target], 20);
+    Arc::make_mut(&mut setup.resources.actions.entries[0]).tp_cost = 7;
+    setup
+        .with_technique_learning_members(vec![crate::tests::counted_techniques(
+            ActorId(0),
+            &[1],
+            &[(1, initial)],
+        )])
+        .unwrap()
 }
 
 #[test]
@@ -308,6 +287,31 @@ fn usage_totals_and_proficiency_are_bounded() -> Result<()> {
     Ok(())
 }
 
+fn hammer(prior: u16, luck: u16) -> Result<(PreparedBattle, Arc<ActionDefinition>)> {
+    let mut setup = prepared(prior);
+    setup.actors[0].equipment.luck = luck;
+    let mut toss = crate::tests::action(40);
+    let attack = crate::tests::attack_mut(&mut toss);
+    attack.chain_at = Some(8);
+    attack.events.push((
+        0,
+        crate::AttackEvent::EffectNotice {
+            text: "Lucky Toss".into(),
+            duration: 60,
+        },
+    ));
+    let alternate = Arc::new(toss);
+    let primary = Arc::make_mut(&mut setup.resources.actions.entries[0]);
+    crate::tests::attack_mut(primary).entry = Some(crate::AttackEntry {
+        alternate: Arc::clone(&alternate),
+        condition: crate::EntryCondition::Lucky {
+            minimum_uses: 17,
+            luck_divisor: 8u16.try_into()?,
+        },
+    });
+    Ok((setup, alternate))
+}
+
 #[test]
 fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result<()> {
     for (prior, luck, toss, stop) in [
@@ -316,26 +320,7 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
         (16, 0, false, 0),
         (16, 0, false, 2),
     ] {
-        let mut setup = prepared(prior);
-        setup.actors[0].equipment.luck = luck;
-        let mut alternate = crate::tests::action(40);
-        crate::tests::attack_mut(&mut alternate).events.push((
-            0,
-            crate::AttackEvent::EffectNotice {
-                text: "Lucky Toss".into(),
-                duration: 60,
-            },
-        ));
-        let alternate = Arc::new(alternate);
-        let primary = &mut setup.resources.actions.entries[0];
-        crate::tests::attack_mut(Arc::make_mut(primary)).entry = Some(crate::AttackEntry {
-            alternate: Arc::clone(&alternate),
-            condition: crate::EntryCondition::Lucky {
-                minimum_uses: 17,
-                luck_divisor: 8u16.try_into()?,
-            },
-        });
-        let expected = if toss { alternate } else { Arc::clone(primary) };
+        let (setup, alternate) = hammer(prior, luck)?;
         let mut battle = setup.finish()?;
         battle.start(request(), &mut vec![])?;
         battle.actors[0].hit_stop = stop;
@@ -351,7 +336,9 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
         let frame = battle.step(BattleInput::default())?;
         assert_eq!(battle.random, expected_random);
         let sequence = battle.sequences().next().unwrap().1;
-        assert!(Arc::ptr_eq(&sequence.definition, &expected));
+        let primary = &battle.prepared.actions[request().action];
+        let expected = if toss { &alternate } else { primary };
+        assert!(Arc::ptr_eq(&sequence.definition, expected));
         assert_eq!(
             frame.cues.iter().any(|cue| matches!(
                 cue,
@@ -366,32 +353,17 @@ fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result
 #[test]
 fn toss_hammer_uses_its_own_combo_window_unless_unison_owns_the_action() -> Result<()> {
     for preselected in [false, true] {
-        let mut setup = prepared(16);
-        setup.actors[0].equipment.luck = 800;
+        let (mut setup, _) = hammer(16, 800)?;
         if preselected {
             // An elemental alternative makes the luck roll happen at admission.
-            setup.actors[0].equipment.base_element = Some(crate::Element::Ice);
-            let ice = setup.resources.actions.insert(crate::tests::action(30));
-            let mut row = crate::tests::technique(ice, 2);
-            row.element = Some(crate::Element::Ice);
+            let ice = crate::Element::Ice;
+            setup.actors[0].equipment.base_element = Some(ice);
+            let action = setup.resources.actions.insert(crate::tests::action(30));
+            let mut row = crate::tests::technique(action, 2);
+            row.element = Some(ice);
             setup.resources.actor_setup[0].techniques.push(row);
-            setup = setup.with_elemental_variants([(
-                TechniqueId(1),
-                crate::Element::Ice,
-                TechniqueId(2),
-                17,
-            )])?;
+            setup = setup.with_elemental_variants([(TechniqueId(1), ice, row.catalogue, 17)])?;
         }
-        let mut toss = crate::tests::action(40);
-        crate::tests::attack_mut(&mut toss).chain_at = Some(8);
-        let action = Arc::make_mut(&mut setup.resources.actions.entries[0]);
-        crate::tests::attack_mut(action).entry = Some(crate::AttackEntry {
-            alternate: Arc::new(toss),
-            condition: crate::EntryCondition::Lucky {
-                minimum_uses: 17,
-                luck_divisor: 8u16.try_into()?,
-            },
-        });
         let mut battle = setup.finish()?;
         let mut unison = battle.clone();
         battle.start(request(), &mut vec![])?;
@@ -568,8 +540,6 @@ fn dormant_martial() -> Result<PreparedBattle> {
         turn_ticks: 1,
         motions: None,
     }));
-    prepared.resources.actor_setup[0].techniques =
-        vec![crate::tests::technique(crate::ActionKey(0), 1)];
     prepared.with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
         actor: ActorId(0),
         member,

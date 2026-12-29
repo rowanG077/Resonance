@@ -1,9 +1,9 @@
 use super::*;
-use crate::TechniqueId;
 use crate::{
     ActorSetup, AttackEntry, AttackEvent, BattleInput, Control, EntryCondition, MeleeDefinition,
     MeleeVolume, ResourceId,
 };
+use resonance_content::arte::elemental;
 
 #[test]
 fn formation_rotation_keeps_each_unison_opener_with_its_character() {
@@ -34,6 +34,13 @@ fn hit(power: u16, finisher_grade: bool) -> Arc<MeleeDefinition> {
     })
 }
 
+fn strike(definition: Arc<MeleeDefinition>, duration: u16) -> AttackEvent {
+    AttackEvent::Contact {
+        definition,
+        duration,
+    }
+}
+
 fn offensive(action: ActionKey, catalogue: u16) -> crate::PreparedTechnique {
     let mut row = crate::tests::technique(action, catalogue);
     row.capabilities.offensive = true;
@@ -47,20 +54,8 @@ fn fixture(combination: bool) -> Battle {
 fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Battle {
     let mut attack = crate::tests::attack(12);
     attack.events = vec![
-        (
-            0,
-            AttackEvent::Contact {
-                definition: hit(50, false),
-                duration: 1,
-            },
-        ),
-        (
-            2,
-            AttackEvent::Contact {
-                definition: hit(50, true),
-                duration: 1,
-            },
-        ),
+        (0, strike(hit(50, false), 1)),
+        (2, strike(hit(50, true), 1)),
     ];
     let mut actions: crate::ActionDefinitions = vec![ActionDefinition {
         normal: None,
@@ -75,9 +70,6 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
         .enumerate()
         .map(|(index, side)| {
             let mut actor = crate::tests::actor(side);
-            if side == Side::Party {
-                actor.control_slot = crate::ControllerPort::from_index(index).unwrap();
-            }
             actor.control = if index == 0 {
                 Control::Manual
             } else {
@@ -86,23 +78,18 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
             actor.position = [index as f32 * 30., 0., 0.];
             actor.tp = 0;
             actor.body.collider = Some(crate::Collider::sphere(2.));
-            let setup = ActorSetup {
-                control: (side == Side::Party).then(|| {
-                    Arc::new(crate::ControlDefinition {
-                        normals,
-                        walk_speed: 1.,
-                        run_speed: 2.,
-                        turn_ticks: 1,
-                        motions: None,
-                    })
-                }),
-                techniques: if side == Side::Party {
-                    vec![offensive(ActionKey(0), 1)]
-                } else {
-                    vec![]
-                },
-                ..Default::default()
-            };
+            let mut setup = ActorSetup::default();
+            if side == Side::Party {
+                actor.control_slot = crate::ControllerPort::from_index(index).unwrap();
+                setup.control = Some(Arc::new(crate::ControlDefinition {
+                    normals,
+                    walk_speed: 1.,
+                    run_speed: 2.,
+                    turn_ticks: 1,
+                    motions: None,
+                }));
+                setup.techniques.push(offensive(ActionKey(0), 1));
+            }
             (actor, setup)
         })
         .collect();
@@ -118,6 +105,10 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
         .unwrap()
         .finish()
         .unwrap();
+    let effect = EffectAppearance {
+        resource: ResourceId(1),
+        member: 1,
+    };
     battle
         .configure_unison(UnisonDefinition {
             members: participants
@@ -149,10 +140,7 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
             restore_height: 0.,
             immune_targets: Default::default(),
             retain_gauge: false,
-            windup_effect: EffectAppearance {
-                resource: ResourceId(1),
-                member: 1,
-            },
+            windup_effect: effect,
             windup_sound: Sound::Stream(1),
             windup_color: Some([1, 2, 3]),
             entry_recovery: 0,
@@ -190,10 +178,7 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
                     radius: 100.,
                 },
                 color: Some([64; 3]),
-                effect: EffectAppearance {
-                    resource: ResourceId(1),
-                    member: 1,
-                },
+                effect,
                 sound: Sound::Stream(1),
                 voices: vec![],
             },
@@ -203,14 +188,19 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
     battle
 }
 
+fn attack_mut(battle: &mut Battle, action: ActionKey) -> &mut PreparedAttack {
+    crate::tests::attack_mut(Arc::make_mut(
+        &mut battle.prepared.actions.entries[action.0],
+    ))
+}
+
+fn definition_mut(battle: &mut Battle) -> &mut UnisonDefinition {
+    Arc::make_mut(battle.unison.definition.as_mut().unwrap())
+}
+
 fn opening(battle: &mut Battle) -> ActionId {
     let starts = battle.ledger.achievements[0].unison_starts;
-    let frame = battle
-        .step(BattleInput {
-            unison: Some(UnisonInput::Activate(ActorId(0))),
-            ..Default::default()
-        })
-        .unwrap();
+    let frame = battle.step(activate(ActorId(0))).unwrap();
     assert_eq!(frame.unison.unwrap().phase, UnisonPhase::Windup);
     assert_eq!(battle.ledger.achievements[0].unison_starts, starts + 1);
     assert_eq!(battle.unison_gauge(), 0);
@@ -228,6 +218,21 @@ fn advance_to_phase(battle: &mut Battle, phase: UnisonPhase, max_ticks: u32) {
     panic!("unison did not reach {phase:?}");
 }
 
+fn arte_request(actor: ActorId) -> ActionRequest {
+    ActionRequest {
+        actor,
+        action: ActionKey(0),
+        target: ActorId(2),
+    }
+}
+
+fn activate(actor: ActorId) -> BattleInput {
+    BattleInput {
+        unison: Some(UnisonInput::Activate(actor)),
+        ..Default::default()
+    }
+}
+
 fn select(pressed_slots: u8) -> BattleInput {
     BattleInput {
         unison: Some(UnisonInput::Select { pressed_slots }),
@@ -243,13 +248,21 @@ fn contact(battle: &mut Battle, action: ActionId) {
     contacts.resolve(battle, &mut vec![], &[]).unwrap();
 }
 
-fn complete_unison(mut battle: Battle, slots: &[u8]) -> UnisonCompletion {
-    let opener = opening(&mut battle);
-    contact(&mut battle, opener);
-    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+fn reach_selection(battle: &mut Battle) {
+    let opener = opening(battle);
+    contact(battle, opener);
+    advance_to_phase(battle, UnisonPhase::Selecting, 4);
+}
+
+fn select_members(battle: &mut Battle, slots: &[u8]) {
+    reach_selection(battle);
     for &slot in slots {
         battle.step(select(1 << slot)).unwrap();
     }
+}
+
+fn complete_unison(mut battle: Battle, slots: &[u8]) -> UnisonCompletion {
+    select_members(&mut battle, slots);
     advance_to_phase(&mut battle, UnisonPhase::Restoring, 140);
     battle.step(Default::default()).unwrap();
     battle.last_unison_completion().unwrap().clone()
@@ -258,14 +271,11 @@ fn complete_unison(mut battle: Battle, slots: &[u8]) -> UnisonCompletion {
 #[test]
 fn unison_advances_past_maximum_and_extended_deadlines() -> Result<()> {
     let mut battle = fixture(true);
-    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+    let definition = definition_mut(&mut battle);
     definition.entry_recovery = u16::MAX - definition.members[0].artes[0].duration;
     definition.combination_prelude.duration = u16::MAX;
     definition.recipes[0].duration = u16::MAX;
-    let opener = opening(&mut battle);
-    contact(&mut battle, opener);
-    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
-    battle.step(select(1))?;
+    select_members(&mut battle, &[0]);
     advance_to_phase(&mut battle, UnisonPhase::Executing, 1);
 
     // The second participant joins on the last tick of the first recovery.
@@ -294,16 +304,20 @@ fn unison_advances_past_maximum_and_extended_deadlines() -> Result<()> {
     Ok(())
 }
 
+fn executed(recipe: u8, actors: [u8; 2]) -> UnisonCompletion {
+    UnisonCompletion::CombinationExecuted {
+        id: UnisonRecipeId(recipe),
+        actors: actors.map(ActorId),
+    }
+}
+
 #[test]
 fn shared_ingredient_skips_unbound_actors_and_respects_role_order() {
     // All three selected the same arte, but only 0 and 1 have combination tracks.
     for slots in [[2, 0, 1], [1, 2, 0]] {
         assert_eq!(
             complete_unison(party_fixture(true, [0, 1, 2]), &slots),
-            UnisonCompletion::CombinationExecuted {
-                id: UnisonRecipeId(1),
-                actors: [ActorId(0), ActorId(1)],
-            }
+            executed(1, [0, 1])
         );
     }
 }
@@ -311,37 +325,24 @@ fn shared_ingredient_skips_unbound_actors_and_respects_role_order() {
 #[test]
 fn canonical_ingredient_selects_the_matching_recipe_in_role_order() {
     let mut battle = fixture(true);
-    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+    let definition = definition_mut(&mut battle);
     // The first actor's selected technique is still 1, but matches ingredient 7.
     definition.members[0].artes[0].ingredient = TechniqueId(7);
     let mut recipe = definition.recipes[0].clone();
     recipe.id = UnisonRecipeId(2);
     recipe.ingredients = vec![[TechniqueId(7), TechniqueId(1)]];
     definition.recipes.push(recipe);
-    assert_eq!(
-        complete_unison(battle, &[1, 0]),
-        UnisonCompletion::CombinationExecuted {
-            id: UnisonRecipeId(2),
-            actors: [ActorId(0), ActorId(1)],
-        }
-    );
+    assert_eq!(complete_unison(battle, &[1, 0]), executed(2, [0, 1]));
 }
 
 #[test]
 fn interchangeable_roles_use_distinct_actors_in_input_order() {
     let mut battle = fixture(true);
-    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-    let recipe = &mut definition.recipes[0];
+    let recipe = &mut definition_mut(&mut battle).recipes[0];
     let [first, second] = &mut recipe.execution.as_mut().unwrap().roles;
     first.push(second[0].clone());
     second.push(first[0].clone());
-    assert_eq!(
-        complete_unison(battle, &[1, 0]),
-        UnisonCompletion::CombinationExecuted {
-            id: UnisonRecipeId(1),
-            actors: [ActorId(1), ActorId(0)],
-        }
-    );
+    assert_eq!(complete_unison(battle, &[1, 0]), executed(1, [1, 0]));
 }
 
 #[test]
@@ -352,8 +353,7 @@ fn pending_combination_requires_two_ingredients_and_keeps_the_first_match() {
         actors: [ActorId(2), ActorId(1)],
     };
     assert_eq!(complete_unison(battle.clone(), &[2, 1]), pending);
-    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-    definition.recipes[0].execution = None;
+    definition_mut(&mut battle).recipes[0].execution = None;
     assert_eq!(complete_unison(battle, &[2, 1, 0]), pending);
     assert_eq!(
         complete_unison(fixture(true), &[1]),
@@ -364,9 +364,7 @@ fn pending_combination_requires_two_ingredients_and_keeps_the_first_match() {
 #[test]
 fn unison_uses_party_slots_across_a_nonparticipant() -> Result<()> {
     let mut battle = party_fixture(false, [0, 2]);
-    let opener = opening(&mut battle);
-    contact(&mut battle, opener);
-    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+    reach_selection(&mut battle);
     let skipped = battle.step(select(0b010))?.unison.unwrap();
     assert_eq!(skipped.blocked_slots, !0b101);
     assert!(skipped.selected.is_empty());
@@ -397,9 +395,7 @@ fn unison_cannot_bypass_activation_requirements() {
 #[test]
 fn partial_unison_support_keeps_normal_artes_and_allows_clearing() -> Result<()> {
     let mut battle = party_fixture(false, [0, 2]);
-    Arc::make_mut(battle.unison.definition.as_mut().unwrap()).members[1]
-        .artes
-        .clear();
+    definition_mut(&mut battle).members[1].artes.clear();
     for actor in [ActorId(1), ActorId(2)] {
         assert!(!battle.can_assign_unison_arte(actor, TechniqueId(1)));
         battle.prepare_unison_arte(actor, None)?.commit();
@@ -422,7 +418,7 @@ fn partial_unison_support_keeps_normal_artes_and_allows_clearing() -> Result<()>
 fn windup_frames_the_initiator_then_returns_to_the_fight() -> Result<()> {
     let mut battle = fixture(false);
     let initiator = ActorId(1);
-    Arc::make_mut(battle.unison.definition.as_mut().unwrap()).members[1].opener_contact_ticks = 8;
+    definition_mut(&mut battle).members[1].opener_contact_ticks = 8;
     battle.actors[1].control = Control::Manual;
     battle.actors[0].position = [-286., 0., 0.];
     battle.actors[1].position = [-32.5, 0., 0.];
@@ -440,10 +436,7 @@ fn windup_frames_the_initiator_then_returns_to_the_fight() -> Result<()> {
     battle.camera = Some(camera);
     crate::tests::step_idle(&mut battle, 30)?;
     let wide = battle.camera.as_ref().unwrap().frame();
-    let start = battle.step(BattleInput {
-        unison: Some(UnisonInput::Activate(initiator)),
-        ..Default::default()
-    })?;
+    let start = battle.step(activate(initiator))?;
     assert!(start.camera.unwrap().focus[0] < wide.focus[0]);
     crate::tests::step_idle(&mut battle, u32::from(WINDUP_TICKS - 1))?;
     let close = battle.step(Default::default())?.camera.unwrap();
@@ -493,6 +486,64 @@ fn windup_frames_the_initiator_then_returns_to_the_fight() -> Result<()> {
 }
 
 #[test]
+fn elemental_spell_keeps_the_base_recipe_and_finishes_its_longer_volley() -> Result<()> {
+    let mut battle = fixture(true);
+    attack_mut(&mut battle, ActionKey(0)).events.clear();
+    let mut shot = crate::tests::contact_projectile(false, false);
+    shot.motion.origin = crate::ProjectileOrigin::TargetFloor;
+    shot.contact.as_mut().unwrap().hit.kind = crate::DamageKind::Magic;
+    let mut spell = crate::tests::cast(1, 9);
+    Arc::make_mut(&mut crate::tests::cast_mut(&mut spell).release).projectiles =
+        vec![crate::SpellProjectile::new(0, Arc::new(shot))];
+    let action = battle.prepared.actions.insert(spell);
+    let technique = &mut battle.prepared.actor_setup[1].techniques[0];
+    technique.action = action;
+    technique.capabilities.spell = true;
+    battle.actors[1].equipment.stats.intelligence = 20;
+    let starter = &mut definition_mut(&mut battle).members[1].artes[0];
+    starter.action = action;
+    starter.duration = 60;
+    let caster = ActorId(1);
+    let base = battle.prepared.actor_setup[1].techniques[0];
+    let mut spell = (*battle.prepared.actions[base.action]).clone();
+    let release = Arc::make_mut(&mut crate::tests::cast_mut(&mut spell).release);
+    release.duration = 70;
+    release.projectiles[0].at = 60;
+    let variant = crate::PreparedTechnique {
+        action: battle.prepared.actions.insert(spell),
+        catalogue: TechniqueId(2),
+        element: Some(crate::Element::Ice),
+        ..base
+    };
+    battle.prepared.actor_setup[1].techniques.push(variant);
+    battle
+        .prepared
+        .elemental_variants
+        .insert(variant.catalogue, (base.catalogue, crate::Element::Ice, 1));
+    battle.actors[1].equipment.base_element = variant.element;
+    battle.learning_members[1] = crate::tests::counted_techniques(caster, &[1], &[(2, 49)]);
+    let artes = &mut definition_mut(&mut battle).members[1].artes;
+    artes.push(UnisonArte {
+        action: variant.action,
+        ingredient: variant.catalogue,
+        duration: 100,
+        ..artes[0]
+    });
+
+    reach_selection(&mut battle);
+    let hp = battle.actors[2].hp;
+    battle.step(select(1))?;
+    battle.step(select(2))?;
+    let run = battle.unison.run.as_ref().unwrap();
+    assert_eq!(run.deadline, 100);
+    assert_eq!(battle.technique_uses(caster, base.catalogue), Some(1));
+    assert_eq!(battle.technique_uses(caster, variant.catalogue), Some(49));
+    advance_to_phase(&mut battle, UnisonPhase::CombinationPose, 110);
+    assert!(battle.actors[2].hp < hp, "late projectile did not hit");
+    Ok(())
+}
+
+#[test]
 fn opener_avoids_spell_damage_but_can_be_interrupted_by_a_forced_reaction() -> Result<()> {
     let ally = ActorId(0);
     let initiator = ActorId(1);
@@ -523,10 +574,7 @@ fn opener_avoids_spell_damage_but_can_be_interrupted_by_a_forced_reaction() -> R
         battle.step(Default::default())?;
         let hp = battle.actor(initiator)?.hp;
         let ally_hp = battle.actor(ally)?.hp;
-        battle.step(BattleInput {
-            unison: Some(UnisonInput::Activate(initiator)),
-            ..Default::default()
-        })?;
+        battle.step(activate(initiator))?;
         advance_to_phase(&mut battle, UnisonPhase::Opening, 70);
         assert_eq!(battle.actor(initiator)?.hp, hp);
         assert!(battle.actor(ally)?.hp < ally_hp);
@@ -574,18 +622,10 @@ fn companion_kill_during_unison_leaves_the_hud_with_the_opener_until_it_returns(
     );
     for (opener_ticks, expected_hold_ticks) in [(3, 4), (30, 0)] {
         let mut battle = encounter.clone();
-        Arc::make_mut(battle.unison.definition.as_mut().unwrap()).members[0].opener_contact_ticks =
-            opener_ticks;
+        definition_mut(&mut battle).members[0].opener_contact_ticks = opener_ticks;
         battle.actors[1].tp = 9;
         battle.actors[target.index()].hp = 1;
-        assert!(battle.start_actor_command(
-            ActionRequest {
-                actor: ActorId(1),
-                target,
-                action: ActionKey(0),
-            },
-            &mut vec![],
-        )?);
+        assert!(battle.start_actor_command(arte_request(ActorId(1)), &mut vec![],)?);
         opening(&mut battle);
         let mut frame = battle.snapshot();
         assert!(!frame.actors[target.index()].available());
@@ -602,10 +642,7 @@ fn companion_kill_during_unison_leaves_the_hud_with_the_opener_until_it_returns(
         assert!(frame.unison.is_none());
         // A full gauge cannot start a new opener once the boss defeat takes over.
         battle.add_unison_gauge(crate::MAX_UNISON_GAUGE, &mut vec![]);
-        frame = battle.step(BattleInput {
-            unison: Some(UnisonInput::Activate(ActorId(0))),
-            ..Default::default()
-        })?;
+        frame = battle.step(activate(ActorId(0)))?;
         assert!(frame.unison.is_none());
         let mut hold_ticks = 0;
         for _ in 0..20 {
@@ -619,45 +656,46 @@ fn companion_kill_during_unison_leaves_the_hud_with_the_opener_until_it_returns(
     Ok(())
 }
 
+fn elemental_conversion(
+    variant: &elemental::Variant,
+    prior: u16,
+    duration: u16,
+) -> (Battle, ActionKey) {
+    let mut battle = fixture(true);
+    let action = battle.prepared.actions.insert(ActionDefinition {
+        tp_cost: 7,
+        ..crate::tests::action(duration)
+    });
+    let base = variant.base;
+    let id = variant.id;
+    battle
+        .prepared
+        .elemental_variants
+        .insert(TechniqueId(id), (TechniqueId(base), variant.element, 200));
+    battle.actors[0].equipment.base_element = Some(variant.element);
+    battle.prepared.actor_setup[0].techniques =
+        vec![offensive(ActionKey(0), base), offensive(action, id)];
+    battle.learning_members[0] =
+        crate::tests::counted_techniques(ActorId(0), &[base], &[(base, prior), (id, 49)]);
+    (battle, action)
+}
+
 #[test]
 fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
-    use resonance_content::arte::elemental;
-
     for variant in elemental::VARIANTS {
-        let mut battle = fixture(true);
-        battle.prepared.elemental_variants.insert(
-            TechniqueId(variant.id),
-            (TechniqueId(variant.base), variant.element, 200),
-        );
-        battle.actors[0].equipment.base_element = Some(variant.element);
-        let action = battle.prepared.actions.insert(ActionDefinition {
-            normal: None,
-            tp_cost: 7,
-            execution: ActionExecution::Attack(crate::tests::attack(120)),
-        });
-        battle.prepared.actor_setup[0].techniques = vec![
-            offensive(ActionKey(0), variant.base),
-            offensive(action, variant.id),
-        ];
-        battle.learning_members[0] = crate::tests::counted_techniques(
-            ActorId(0),
-            &[variant.base],
-            &[(variant.base, 199), (variant.id, 49)],
-        );
+        let (mut battle, action) = elemental_conversion(variant, 199, 120);
         battle
             .prepare_unison_arte(ActorId(0), Some(TechniqueId(variant.base)))
             .unwrap()
             .commit();
-        let opener = opening(&mut battle);
-        contact(&mut battle, opener);
-        advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
-        battle.step(select(1)).unwrap();
+        select_members(&mut battle, &[0]);
         battle.step(Default::default()).unwrap();
+        let run = battle.unison.run.as_ref().unwrap();
+        let selection = &run.selections[0];
         let sequence = battle
-            .sequences()
-            .find(|(_, sequence)| sequence.actor == ActorId(0))
-            .unwrap()
-            .1;
+            .sequence(&selection.elemental_action.unwrap())
+            .unwrap();
+        assert_eq!(sequence.actor, ActorId(0));
         assert_eq!(
             sequence.action, action,
             "{} was not converted",
@@ -673,8 +711,7 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
         );
         assert!(battle.technique_acquisitions().is_empty());
         assert_eq!(battle.actors[0].tp, 0);
-        let run = battle.unison.run.as_ref().unwrap();
-        assert_eq!(run.selections[0].arte.ingredient, TechniqueId(1));
+        assert_eq!(selection.arte.ingredient, TechniqueId(1));
         assert!(run.deadline >= 120, "longer elemental action was truncated");
     }
 }
@@ -692,8 +729,7 @@ fn elemental_unison(entry: ActionDefinition) -> (Battle, ActionKey) {
     battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
     battle.learning_members[0] =
         crate::tests::counted_techniques(ActorId(0), &[1, 2], &[(1, 0), (2, 0)]);
-    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-    definition.entry_recovery = 12;
+    definition_mut(&mut battle).entry_recovery = 12;
     (battle, ice)
 }
 
@@ -720,8 +756,7 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
         });
         let (mut battle, ice) = elemental_unison(entry);
         battle.actors[0].equipment.luck = luck;
-        let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-        let member = &mut definition.members[0];
+        let member = &mut definition_mut(&mut battle).members[0];
         if airborne {
             member.artes[0].altitude = 50.;
         }
@@ -729,10 +764,7 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
             member.selected = Some(TechniqueId(2));
             member.artes[0].action = ice;
         }
-        let opener = opening(&mut battle);
-        contact(&mut battle, opener);
-        advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
-        battle.step(select(1))?;
+        select_members(&mut battle, &[0]);
         let mut expected = battle.random;
         let orbit = Orbit::new(&mut expected, CAMERA_PITCH);
         if !airborne {
@@ -776,10 +808,7 @@ fn elemental_unison_keeps_the_successful_steal_timeline() -> Result<()> {
         })),
     ));
     let (mut battle, _) = elemental_unison(entry);
-    let opener = opening(&mut battle);
-    contact(&mut battle, opener);
-    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
-    battle.step(select(1))?;
+    select_members(&mut battle, &[0]);
     battle.step(Default::default())?;
     let run = battle.unison.run.as_ref().unwrap();
     assert_eq!(run.deadline, 42);
@@ -793,7 +822,10 @@ fn elemental_unison_keeps_the_successful_steal_timeline() -> Result<()> {
 
 #[test]
 fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
-    use resonance_content::arte::elemental;
+    let hammer = elemental::VARIANTS
+        .iter()
+        .find(|row| row.id == elemental::ICE_HAMMER)
+        .unwrap();
 
     for (prior, minimum_uses, luck, toss) in [
         (199, 200, 0, false),
@@ -801,50 +833,30 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         (199, 201, 800, false),
         (999, 1000, 800, false),
     ] {
-        let mut battle = fixture(false);
-        battle.prepared.elemental_variants.insert(
-            TechniqueId(elemental::ICE_HAMMER),
-            (TechniqueId(40), crate::Element::Ice, 200),
-        );
-        battle.actors[0].equipment.base_element = Some(crate::Element::Ice);
+        let (mut battle, ice) = elemental_conversion(hammer, prior, 30);
         battle.actors[0].equipment.luck = luck;
-        let [mut hammer, ice, alternate] = [24, 30, 40].map(|duration| ActionDefinition {
-            normal: None,
-            tp_cost: 7,
-            execution: ActionExecution::Attack(crate::tests::attack(duration)),
-        });
-        let ice = battle.prepared.actions.insert(ice);
-        crate::tests::attack_mut(&mut hammer).entry = Some(AttackEntry {
-            alternate: Arc::new(alternate),
-            condition: EntryCondition::Lucky {
-                minimum_uses,
-                luck_divisor: 8u16.try_into().unwrap(),
-            },
-        });
-        battle.prepared.actions.entries[0] = Arc::new(hammer);
-        battle.prepared.actor_setup[0].techniques = vec![
-            offensive(ActionKey(0), 40),
-            offensive(ice, elemental::ICE_HAMMER),
-        ];
-        battle.learning_members[0] = crate::tests::counted_techniques(
-            ActorId(0),
-            &[40],
-            &[(40, prior), (elemental::ICE_HAMMER, 49)],
-        );
+        let base = Arc::make_mut(&mut battle.prepared.actions.entries[0]);
+        base.tp_cost = 7;
+        *crate::tests::attack_mut(base) = PreparedAttack {
+            entry: Some(AttackEntry {
+                alternate: Arc::new(ActionDefinition {
+                    tp_cost: 7,
+                    ..crate::tests::action(40)
+                }),
+                condition: EntryCondition::Lucky {
+                    minimum_uses,
+                    luck_divisor: 8u16.try_into().unwrap(),
+                },
+            }),
+            ..PreparedAttack::new(24)
+        };
         let mut expected_random = battle.random;
         let uses = (prior + 1).min(999);
         if minimum_uses <= uses {
             expected_random.next_u16();
         }
         let elemental = battle
-            .start_unison_arte(
-                ActionRequest {
-                    actor: ActorId(0),
-                    action: ActionKey(0),
-                    target: ActorId(2),
-                },
-                &mut vec![],
-            )
+            .start_unison_arte(arte_request(ActorId(0)), &mut vec![])
             .unwrap();
         assert_eq!(battle.random, expected_random);
         let (&id, sequence) = battle.sequences().next().unwrap();
@@ -856,11 +868,11 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         assert_eq!(attack.end_at, if toss { 40 } else { 30 });
         assert!(attack.entry.is_none());
         assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(40)),
+            battle.technique_uses(ActorId(0), TechniqueId(hammer.base)),
             Some(uses)
         );
         assert_eq!(
-            battle.technique_uses(ActorId(0), TechniqueId(elemental::ICE_HAMMER)),
+            battle.technique_uses(ActorId(0), TechniqueId(hammer.id)),
             Some(49)
         );
     }
@@ -884,34 +896,16 @@ fn normal_finisher_keeps_the_combo_through_unison_opening_and_selection() {
             .unwrap()
             .normals;
         for normal in [crate::NormalAttack::Neutral, crate::NormalAttack::Finisher] {
-            let action = Arc::make_mut(
-                &mut battle.prepared.actions.entries[normals[normal as usize].action.0],
-            );
-            let attack = crate::tests::attack_mut(action);
+            let attack = attack_mut(&mut battle, normals[normal as usize].action);
             attack.end_at = 30;
             attack.chain_at = Some(2);
-            attack.events = vec![(
-                0,
-                AttackEvent::Contact {
-                    definition: Arc::clone(&contact),
-                    duration: 1,
-                },
-            )];
+            attack.events = vec![(0, strike(Arc::clone(&contact), 1))];
         }
         let opener = battle.unison.openers[0];
-        let attack = crate::tests::attack_mut(Arc::make_mut(
-            &mut battle.prepared.actions.entries[opener.0],
-        ));
+        let attack = attack_mut(&mut battle, opener);
         attack.end_at = 30;
-        attack.events = vec![(
-            13,
-            AttackEvent::Contact {
-                definition: contact,
-                duration: 9,
-            },
-        )];
-        Arc::make_mut(battle.unison.definition.as_mut().unwrap()).members[0].opener_contact_ticks =
-            30;
+        attack.events = vec![(13, strike(contact, 9))];
+        definition_mut(&mut battle).members[0].opener_contact_ticks = 30;
         assert!(
             battle
                 .start_actor_command(
@@ -1007,9 +1001,7 @@ fn conversation_immunity_preserves_authored_immunity_and_excludes_opening_contac
         let mut battle = fixture(false);
         let target = ActorId(2);
         if immune {
-            Arc::make_mut(battle.unison.definition.as_mut().unwrap())
-                .immune_targets
-                .insert(target);
+            definition_mut(&mut battle).immune_targets.insert(target);
         }
         battle.enemy_conversations =
             crate::enemy_conversation::State::new(vec![crate::EnemyConversation {
@@ -1063,16 +1055,13 @@ fn opening_combo_handoff_releases_on_miss_and_excludes_finished_or_immune_target
             assert_eq!(battle.actors[2].reaction.combo_hits, 0);
         }
         if immune {
-            Arc::make_mut(battle.unison.definition.as_mut().unwrap())
-                .immune_targets
-                .insert(target);
+            definition_mut(&mut battle).immune_targets.insert(target);
         }
         // Another victim's recovery must keep running during this opener.
         battle.begin_hurt(ActorId(1), 1, &mut vec![]);
         battle.actors[1].reaction.combo_hits = 2;
         battle.actors[1].reaction.combo_damage = 10;
-        Arc::make_mut(battle.unison.definition.as_mut().unwrap()).members[0].opener_contact_ticks =
-            30;
+        definition_mut(&mut battle).members[0].opener_contact_ticks = 30;
         let opener = opening(&mut battle);
         let held = !expired && !immune;
         assert_eq!(battle.unison.holds_opening_combo(target), held);
@@ -1143,20 +1132,10 @@ fn finisher_arte_blocks_unison_until_its_chain_ends() {
             .family = family;
         assert!(
             battle
-                .start_actor_command(
-                    ActionRequest {
-                        actor: ActorId(0),
-                        action: ActionKey(0),
-                        target: ActorId(2),
-                    },
-                    &mut vec![],
-                )
+                .start_actor_command(arte_request(ActorId(0)), &mut vec![],)
                 .unwrap()
         );
-        let input = BattleInput {
-            unison: Some(UnisonInput::Activate(ActorId(0))),
-            ..Default::default()
-        };
+        let input = activate(ActorId(0));
         let blocked = family == Some(crate::ArteFamily::Finisher);
         assert_eq!(battle.step(input).unwrap().unison.is_none(), blocked);
         if blocked {
@@ -1382,8 +1361,7 @@ fn surviving_target_keeps_combo_through_unison_and_ordinary_recovery() {
 fn selected_unison_movers_separate_unless_the_move_passes_through() {
     for pass_through in [false, true] {
         let mut battle = fixture(false);
-        let attack =
-            crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0]));
+        let attack = attack_mut(&mut battle, ActionKey(0));
         attack.events = vec![
             (
                 4,
@@ -1400,10 +1378,7 @@ fn selected_unison_movers_separate_unless_the_move_passes_through() {
                 },
             ),
         ];
-        let opener = opening(&mut battle);
-        contact(&mut battle, opener);
-        advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
-        battle.step(select(1)).unwrap();
+        select_members(&mut battle, &[0]);
         advance_to_phase(&mut battle, UnisonPhase::Executing, 4);
 
         // Only the chosen fighter and target occupy the scene. The hidden ally's
@@ -1449,28 +1424,19 @@ fn combined_attack_stops_ingredient_recoil_and_keeps_its_last_stride() {
     let mut battle = fixture(true);
     // The performer moves from the left to the far side of the target at entry.
     // Its new body overlaps by two units, and its previous center directs the push along X.
-    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-    let execution = definition.recipes[0].execution.as_mut().unwrap();
+    let execution = definition_mut(&mut battle).recipes[0]
+        .execution
+        .as_mut()
+        .unwrap();
     execution.roles[0][0].placement = Some(UnisonPlacement {
         direction: [0., 0., 1.],
         distance: 10.,
     });
     battle.actors[2].body.collider = Some(crate::Collider::sphere(10.));
-    let mut strike = hit(1, false);
-    Arc::make_mut(&mut strike).hit.reaction.recoil.impulse = [10., 24.];
-    crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0])).events =
-        vec![(
-            10,
-            AttackEvent::Contact {
-                definition: strike,
-                duration: 1,
-            },
-        )];
-    let opener = opening(&mut battle);
-    contact(&mut battle, opener);
-    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
-    battle.step(select(1)).unwrap();
-    battle.step(select(2)).unwrap();
+    let mut contact = hit(1, false);
+    Arc::make_mut(&mut contact).hit.reaction.recoil.impulse = [10., 24.];
+    attack_mut(&mut battle, ActionKey(0)).events = vec![(10, strike(contact, 1))];
+    select_members(&mut battle, &[0, 1]);
     advance_to_phase(&mut battle, UnisonPhase::CombinationPose, 40);
     let target = &battle.actors[2];
     assert!(target.movement.forward_step > 2.);
@@ -1505,15 +1471,13 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
             [Some(model.clone()), Some(model.clone()), Some(model)],
         )
         .unwrap();
-        crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0]))
-            .events
-            .push((
-                4,
-                AttackEvent::Move {
-                    forward: Some(3.),
-                    vertical: None,
-                },
-            ));
+        attack_mut(&mut battle, ActionKey(0)).events.push((
+            4,
+            AttackEvent::Move {
+                forward: Some(3.),
+                vertical: None,
+            },
+        ));
         assert!(
             battle.unison.definition.as_ref().unwrap().members[1]
                 .selected_arte(&battle)
@@ -1661,10 +1625,7 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
         assert_eq!(
             battle.last_unison_completion(),
             Some(&if combination {
-                UnisonCompletion::CombinationExecuted {
-                    id: crate::UnisonRecipeId(1),
-                    actors: [ActorId(0), ActorId(1)],
-                }
+                executed(1, [0, 1])
             } else {
                 UnisonCompletion::NoCombination
             })

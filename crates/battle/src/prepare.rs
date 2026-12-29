@@ -77,6 +77,28 @@ pub struct ActionDefinition {
     pub tp_cost: u16,
 }
 
+impl ActionDefinition {
+    pub fn attack(attack: crate::PreparedAttack, tp_cost: u16) -> Self {
+        Self {
+            normal: None,
+            execution: ActionExecution::Attack(attack),
+            tp_cost,
+        }
+    }
+
+    pub fn normal(
+        mut attack: crate::PreparedAttack,
+        role: crate::NormalAttack,
+        rule: &resonance_content::battle_rules::Normal,
+    ) -> Self {
+        attack.chain_retry_at = rule.chain_retry_at;
+        Self {
+            normal: Some(role),
+            ..Self::attack(attack, 0)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OverlimitLink {
     pub after: Vec<crate::TechniqueId>,

@@ -335,11 +335,7 @@ pub(crate) fn attack(end_at: u16) -> PreparedAttack {
 }
 
 pub(crate) fn action(end_at: u16) -> ActionDefinition {
-    ActionDefinition {
-        normal: None,
-        tp_cost: 0,
-        execution: ActionExecution::Attack(attack(end_at)),
-    }
+    ActionDefinition::attack(attack(end_at), 0)
 }
 
 pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
@@ -347,22 +343,9 @@ pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
         normal: None,
         tp_cost: cost,
         execution: ActionExecution::Casting(Arc::new(CastingDefinition {
-            aim: crate::TechniqueTarget::Enemy,
-            release_voice: None,
-            armor: None,
-            incantation_lead: None,
-            self_incantation_lead: None,
-            fallback_incantation_lead: None,
-            chant: vec![],
             duration_override: Some(duration),
             profile_ticks: i16::try_from(duration).unwrap(),
-            spell_ticks: 0,
-            fixed_timing: false,
-            release_pose: Default::default(),
-            hide_primary_weapons: false,
-            recovery: 0,
-            release: Arc::new(crate::tests::volley()),
-            threat: None,
+            ..CastingDefinition::new(TechniqueTarget::Enemy, Arc::new(volley()))
         })),
     }
 }
@@ -397,6 +380,13 @@ pub(crate) fn normal_continuation(kind: NormalAttack) -> NormalContinuation {
         directions,
         fallback,
     }
+}
+
+pub(crate) fn cast_mut(action: &mut ActionDefinition) -> &mut CastingDefinition {
+    let ActionExecution::Casting(cast) = &mut action.execution else {
+        panic!("fixture requires a casting action")
+    };
+    Arc::make_mut(cast)
 }
 
 pub(crate) fn attack_mut(action: &mut ActionDefinition) -> &mut PreparedAttack {
@@ -662,6 +652,18 @@ fn projectile_definition() -> ProjectileDefinition {
             member: 28,
         }),
         ..Default::default()
+    }
+}
+
+pub(crate) fn recovery(at: u16, targets: RecoveryTargets, benefit: SpellBenefit) -> SpellRecovery {
+    SpellRecovery {
+        at,
+        duration: 1,
+        targets,
+        benefits: vec![benefit],
+        effect: None,
+        effect_placement: Default::default(),
+        flash: None,
     }
 }
 

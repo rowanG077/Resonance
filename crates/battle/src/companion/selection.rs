@@ -6,8 +6,8 @@ use crate::action_selection::BufferedAction;
 use crate::conditions::{Buff, Cure};
 use crate::control::NormalState::{self, Attack};
 use crate::{
-    ActionRequest, Actor, ActorId, NormalAttack, PreparedSpell, PreparedTechnique, Random,
-    RecoveryTargets, SpellOrigin, TechniqueTarget,
+    ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random, RecoveryTargets,
+    SpellOrigin, TechniqueTarget,
 };
 use anyhow::Result;
 
@@ -26,6 +26,12 @@ pub(super) struct OpeningDecision {
     pub action: OpeningAction,
 }
 
+enum Support {
+    Revival,
+    Healing,
+    Condition(Option<Cure>),
+}
+
 pub(super) struct Selection<'a, 'r> {
     pub battle: &'a crate::Battle,
     pub owner: ActorId,
@@ -42,7 +48,7 @@ impl Selection<'_, '_> {
         }
     }
 
-    fn allies(&self) -> impl Iterator<Item = (ActorId, &Actor)> + Clone {
+    fn allies(&self) -> impl Iterator<Item = (ActorId, &Actor)> {
         let side = self.battle.actors[self.owner.index()].side;
         self.battle
             .actors
@@ -185,6 +191,7 @@ impl Selection<'_, '_> {
         }
         let continuation = normal.continuations(control, equipment.combo_traits.jump_combo);
         let neutral = matches!(normal, Attack(Neutral));
+        let tactics = self.policy.tactics;
         let mut selected = loop {
             let choice = NormalAttack::ALL[usize::from(self.random.next_u16()) % 5];
             if choice != Rising
@@ -195,17 +202,14 @@ impl Selection<'_, '_> {
             }
         };
         if neutral && selected != Rising {
-            selected = self.policy.tactics.neutral_followup.unwrap_or(selected);
+            selected = tactics.neutral_followup.unwrap_or(selected);
         }
         let next = if continuation.directions & (1 << selected as u8) != 0 {
             selected
         } else {
             let fallback = continuation.fallback?;
             if neutral && fallback == Finisher {
-                self.policy
-                    .tactics
-                    .neutral_finisher_fallback
-                    .unwrap_or(fallback)
+                tactics.neutral_finisher_fallback.unwrap_or(fallback)
             } else {
                 fallback
             }
@@ -232,53 +236,113 @@ impl Selection<'_, '_> {
         let sampled = sample(&fallen, self.random)?;
         let leader = self.battle.preferred_party_leader();
         fallen.sort_unstable_by_key(|&id| (Some(id) != leader, id != sampled));
-        let mut choices = Vec::new();
-        for target in fallen {
-            for (row, request, spell) in self.support_spells(target, true) {
-                if row.capabilities.ai_target_scope.single()
-                    && spell
-                        .recovery
-                        .iter()
-                        .any(|pulse| self.reaches_ally(request, spell, pulse, target))
-                {
-                    choices.push(request);
-                }
-            }
-            if !choices.is_empty() {
-                break;
-            }
-        }
-        sample(&choices, self.random)
+        fallen
+            .into_iter()
+            .find_map(|target| self.support_spell(target, Support::Revival, false))
     }
 
-    fn support_spells(
-        &self,
+    fn healing(&mut self, threshold: u8) -> Option<ActionRequest> {
+        let actors = &self.battle.actors;
+        let owner = &actors[self.owner.index()];
+        let mut wounded: Vec<_> = self
+            .allies()
+            .filter(|(_, actor)| actor.available() && actor.hp_percent() <= i16::from(threshold))
+            .map(|(id, _)| id)
+            .collect();
+        // Prefer a martial self-heal while it can still restore HP.
+        if wounded.contains(&self.owner)
+            && owner.hp < owner.hp_recovery_cap()
+            && let Some(row) = self.techniques().copied().find(|row| {
+                row.capabilities.target == TechniqueTarget::SelfTarget
+                    && !row.capabilities.revives
+                    && !row.capabilities.spell
+                    && row.capabilities.healing
+                    && self.battle.autonomous_technique(self.owner, *row).is_some()
+            })
+        {
+            return Some(self.request(row.action, self.owner));
+        }
+        let group = wounded.len() >= 2;
+        wounded
+            .sort_unstable_by_key(|&id| (actors[id.index()].hp_percent(), std::cmp::Reverse(id)));
+        wounded
+            .into_iter()
+            .find_map(|target| self.support_spell(target, Support::Healing, group))
+    }
+
+    fn condition_category(&mut self, category: Option<Cure>) -> Option<ActionRequest> {
+        let targets: Vec<_> = self
+            .allies()
+            .filter(|(_, actor)| match category {
+                Some(cure) => actor.conditions.needs_cure(cure),
+                None => actor.available(),
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let target = sample(&targets, self.random)?;
+        let group = category.is_none() && targets.len() >= 2;
+        self.support_spell(target, Support::Condition(category), group)
+    }
+
+    fn support_spell(
+        &mut self,
         target: ActorId,
-        revival: bool,
-    ) -> impl Iterator<Item = (&PreparedTechnique, ActionRequest, &PreparedSpell)> {
-        self.techniques().filter_map(move |row| {
-            if row.capabilities.revives != revival {
-                return None;
+        need: Support,
+        prefer_group: bool,
+    ) -> Option<ActionRequest> {
+        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck};
+
+        let heals = |benefit: &crate::SpellBenefit| {
+            matches!(benefit, Hp(_) | HpWithoutLuck(_) | HpByDistance { .. })
+        };
+        let actors = &self.battle.actors;
+        let revival = matches!(need, Support::Revival);
+        let mut choices = Vec::new();
+        for row in self.techniques() {
+            // Check the actual spell's coverage but issue the affordable base command.
+            let Some(effective) = self.battle.autonomous_technique(self.owner, *row) else {
+                continue;
+            };
+            let caps = effective.capabilities;
+            if caps.revives != revival || matches!(need, Support::Healing) && !caps.healing {
+                continue;
             }
-            let selected = match row.capabilities.target {
+            let selected = match caps.target {
                 TechniqueTarget::Ally => target,
                 TechniqueTarget::SelfTarget if !revival => self.owner,
-                _ => return None,
+                _ => continue,
             };
-            let cast = self.battle.prepared.casting(row.action)?;
-            Some((
-                row,
-                self.request(row.action, selected),
-                cast.release.as_ref(),
-            ))
-        })
+            let Some(cast) = self.battle.prepared.casting(effective.action) else {
+                continue;
+            };
+            let request = self.request(row.action, selected);
+            let useful = cast.release.recovery.iter().any(|pulse| {
+                let reaches = |id| self.reaches_ally(request, cast.release.origin, pulse, id);
+                match need {
+                    Support::Revival => reaches(target),
+                    Support::Healing => reaches(target) && pulse.benefits.iter().any(heals),
+                    Support::Condition(category) => self.allies().any(|(id, actor)| {
+                        reaches(id)
+                            && pulse.benefits.iter().any(|&benefit| {
+                                condition_benefit_needed(actor, actors, category, benefit)
+                            })
+                    }),
+                }
+            });
+            if useful {
+                choices.push((caps.ai_target_scope, request));
+            }
+        }
+        let group = prefer_group && choices.iter().any(|(scope, _)| scope.group());
+        choices.retain(|(scope, _)| if group { scope.group() } else { scope.single() });
+        sample(&choices, self.random).map(|(_, request)| request)
     }
 
     // Predict coverage now. Release checks the actual positions again on each pulse.
     fn reaches_ally(
         &self,
         request: ActionRequest,
-        spell: &PreparedSpell,
+        origin: SpellOrigin,
         pulse: &crate::SpellRecovery,
         id: ActorId,
     ) -> bool {
@@ -290,7 +354,7 @@ impl Selection<'_, '_> {
             RecoveryTargets::Caster => id == request.actor,
             RecoveryTargets::Target | RecoveryTargets::SceneTarget => id == request.target,
             RecoveryTargets::Area { radius, inclusive } => {
-                let center = match spell.origin {
+                let center = match origin {
                     SpellOrigin::SceneFixed { position }
                     | SpellOrigin::FixedAtRelease { position } => position,
                     SpellOrigin::SceneCasterRoot | SpellOrigin::CasterRoot => {
@@ -304,99 +368,6 @@ impl Selection<'_, '_> {
             RecoveryTargets::OtherAllies => id != request.actor,
             RecoveryTargets::OpponentTarget | RecoveryTargets::LivingOpponents => false,
         }
-    }
-
-    fn healing(&mut self, threshold: u8) -> Option<ActionRequest> {
-        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck};
-        let mut wounded: Vec<_> = self
-            .allies()
-            .filter(|(_, actor)| actor.available() && actor.hp_percent() <= i16::from(threshold))
-            .collect();
-        // A self-heal can only help its owner.
-        if wounded
-            .iter()
-            .any(|&(id, actor)| id == self.owner && actor.hp < actor.hp_recovery_cap())
-            && let Some(row) = self.techniques().copied().find(|row| {
-                row.capabilities.target == TechniqueTarget::SelfTarget
-                    && !row.capabilities.revives
-                    && !row.capabilities.spell
-                    && row.capabilities.healing
-                    && self.battle.autonomous_technique(self.owner, *row).is_some()
-            })
-        {
-            return Some(self.request(row.action, self.owner));
-        }
-        let needs_group = wounded.len() >= 2;
-        wounded.sort_unstable_by_key(|(id, actor)| {
-            (actor.hp_percent(), std::cmp::Reverse(id.index()))
-        });
-        let mut choices = Vec::new();
-        for (target, _) in wounded {
-            for (row, request, spell) in self.support_spells(target, false) {
-                if !row.capabilities.healing {
-                    continue;
-                }
-                if spell.recovery.iter().any(|pulse| {
-                    self.reaches_ally(request, spell, pulse, target)
-                        && pulse.benefits.iter().any(|benefit| {
-                            matches!(benefit, Hp(_) | HpWithoutLuck(_) | HpByDistance { .. })
-                        })
-                }) {
-                    choices.push((row.capabilities.ai_target_scope, request));
-                }
-            }
-            if !choices.is_empty() {
-                break;
-            }
-        }
-        let group = needs_group && choices.iter().any(|(scope, _)| scope.group());
-        choices.retain(|(scope, _)| if group { scope.group() } else { scope.single() });
-        sample(&choices, self.random).map(|(_, request)| request)
-    }
-
-    fn condition_category(&mut self, category: Option<Cure>) -> Option<ActionRequest> {
-        let targets: Vec<_> = self
-            .allies()
-            .filter(|(_, actor)| match category {
-                Some(cure) => actor.conditions.needs_cure(cure),
-                None => actor.available(),
-            })
-            .map(|(id, _)| id)
-            .collect();
-        let target = sample(&targets, self.random)?;
-        let living = self.allies().filter(|(_, actor)| actor.available()).count();
-        for group in [true, false] {
-            if group && (category.is_some() || living < 2) {
-                continue;
-            }
-            let choices: Vec<_> = self
-                .support_spells(target, false)
-                .filter(|(row, _, _)| {
-                    let scope = row.capabilities.ai_target_scope;
-                    if group { scope.group() } else { scope.single() }
-                })
-                .filter_map(|(_, request, spell)| {
-                    let needed = spell.recovery.iter().any(|pulse| {
-                        self.allies().any(|(id, actor)| {
-                            self.reaches_ally(request, spell, pulse, id)
-                                && pulse.benefits.iter().any(|&benefit| {
-                                    condition_benefit_needed(
-                                        actor,
-                                        &self.battle.actors,
-                                        category,
-                                        benefit,
-                                    )
-                                })
-                        })
-                    });
-                    needed.then_some(request)
-                })
-                .collect();
-            if let Some(request) = sample(&choices, self.random) {
-                return Some(request);
-            }
-        }
-        None
     }
 
     fn battle_form(&self) -> bool {
@@ -477,7 +448,6 @@ impl Selection<'_, '_> {
             .then(|| crate::damage::resolve_element(crate::HitElement::Inherited, owner))
             .flatten();
         self.techniques()
-            .filter(|row| row.capabilities.offensive && row.capabilities.ai_target_scope.single())
             .filter_map(move |row| {
                 // Score the altered arte, but submit the original command.
                 let effective = self.battle.autonomous_technique(self.owner, *row)?;
@@ -487,6 +457,7 @@ impl Selection<'_, '_> {
                     ..effective
                 })
             })
+            .filter(|row| row.capabilities.offensive && row.capabilities.ai_target_scope.single())
             .filter(move |row| {
                 !opponent.resistance_known
                     || !matches!(

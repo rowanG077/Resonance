@@ -61,6 +61,31 @@ impl UnisonMember {
             .find(|arte| arte.action == action)
             .copied()
     }
+
+    fn windup(
+        &self,
+        battle: &mut Battle,
+        appearance: EffectAppearance,
+        voice: Option<Sound>,
+        cues: &mut Vec<Cue>,
+    ) {
+        let actor = self.actor;
+        battle.request_pose(actor, Some(self.windup_motion), self.windup_pose);
+        if let Some(voice) = voice {
+            cues.push(battle.voice_cue(actor, voice, crate::VoicePriority::Action, None));
+        }
+        let owner = &battle.actors[actor.index()];
+        cues.push(Cue::EffectDuringPause(EffectRequest {
+            owner: actor,
+            target: actor,
+            appearance,
+            origin: owner.effect_origin(),
+            heading: owner.heading,
+            follow: None,
+            scale: owner.effect_scale,
+            tint: Default::default(),
+        }));
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -77,14 +102,9 @@ pub struct UnisonRecipe {
 }
 
 impl UnisonRecipe {
-    fn roles_for(&self, actors: [ActorId; 2]) -> Option<[UnisonRole; 2]> {
+    fn roles_for(&self, actors: [ActorId; 2]) -> Option<[&UnisonRole; 2]> {
         let roles = &self.execution.as_ref()?.roles;
-        let role = |index: usize| {
-            roles[index]
-                .iter()
-                .find(|binding| binding.actor == actors[index])
-                .cloned()
-        };
+        let role = |index: usize| roles[index].iter().find(|r| r.actor == actors[index]);
         Some([role(0)?, role(1)?])
     }
 }
@@ -212,12 +232,8 @@ impl UnisonFrame {
             UnisonPhase::Windup => actor == self.initiator,
             UnisonPhase::Opening => true,
             UnisonPhase::Executing => self.target == Some(actor) || self.selected.contains(&actor),
-            UnisonPhase::CombinationPose => self
-                .combination
-                .as_ref()
-                .is_some_and(|row| row.actors.contains(&actor)),
-            UnisonPhase::Combined => {
-                self.target == Some(actor)
+            UnisonPhase::CombinationPose | UnisonPhase::Combined => {
+                (self.phase == UnisonPhase::Combined && self.target == Some(actor))
                     || self
                         .combination
                         .as_ref()
@@ -230,7 +246,7 @@ impl UnisonFrame {
 
 #[derive(Clone, Copy)]
 struct Selection {
-    member_index: usize,
+    actor: ActorId,
     arte: UnisonArte,
     started_at: u32,
     elemental_action: Option<ActionId>,
@@ -396,16 +412,11 @@ impl State {
     }
 
     pub(crate) fn holds_actor(&self, actor: ActorId) -> bool {
-        self.run.as_ref().is_some_and(|run| {
-            if run.phase == UnisonPhase::Combined {
-                return !run.combined.as_ref().unwrap().actors.contains(&actor);
-            }
-            run.phase != UnisonPhase::Opening
-                && (run.phase != UnisonPhase::Executing
-                    || !run.selections.iter().any(|selection| {
-                        self.definition.as_ref().unwrap().members[selection.member_index].actor
-                            == actor
-                    }))
+        self.run.as_ref().is_some_and(|run| match run.phase {
+            UnisonPhase::Opening => false,
+            UnisonPhase::Executing => !run.selections.iter().any(|s| s.actor == actor),
+            UnisonPhase::Combined => !run.combined.as_ref().unwrap().actors.contains(&actor),
+            _ => true,
         })
     }
 
@@ -474,10 +485,7 @@ impl State {
         let (selected, selected_actions): (Vec<_>, Vec<_>) = run
             .selections
             .iter()
-            .map(|selection| {
-                let actor = definition.members[selection.member_index].actor;
-                (actor, (actor, selection.arte.action))
-            })
+            .map(|s| (s.actor, (s.actor, s.arte.action)))
             .unzip();
         let hidden = (0..actors)
             .map(|index| ActorId(index as u8))
@@ -513,13 +521,13 @@ impl State {
             }),
             completion: run.completion.clone(),
             feedback: run.feedback,
-            combination: run.combined.as_ref().map(|combined| {
-                let recipe = &definition.recipes[combined.recipe];
-                UnisonCombinationFrame {
-                    id: recipe.id,
+            combination: run
+                .combined
+                .as_ref()
+                .map(|combined| UnisonCombinationFrame {
+                    id: definition.recipes[combined.recipe].id,
                     actors: combined.actors,
-                }
-            }),
+                }),
         })
     }
 }
@@ -617,6 +625,8 @@ impl Battle {
 
     /// Install already prepared artwork and action bindings before receiving battle input.
     pub fn configure_unison(&mut self, definition: UnisonDefinition) -> Result<()> {
+        let valid_direction =
+            |&[x, y, z]: &[f32; 3]| x.is_finite() && y == 0. && z.is_finite() && x.hypot(z) > 0.;
         ensure!(
             self.update == 0 && self.unison.definition.is_none(),
             "Unison is already configured or battle has advanced"
@@ -631,11 +641,7 @@ impl Battle {
                 && definition.short_weapon_penalty.is_finite()
                 && definition.short_weapon_penalty >= 0.
                 && definition.restore_height.is_finite()
-                && definition.placement.iter().all(|direction| direction
-                    .iter()
-                    .all(|value| value.is_finite())
-                    && direction[1] == 0.
-                    && direction[0].hypot(direction[2]) > 0.),
+                && definition.placement.iter().all(valid_direction),
             "invalid Unison placement"
         );
         let mut actors = BTreeSet::new();
@@ -697,55 +703,47 @@ impl Battle {
                     && recipe.prelude_x.iter().all(|x| x.is_finite()),
                 "invalid Unison combination recipe"
             );
-            if let Some(execution) = &recipe.execution {
-                for role in &execution.roles {
-                    let mut bound = BTreeSet::new();
-                    ensure!(!role.is_empty(), "Unison combination has an unbound role");
-                    for performer in role {
+            let Some(execution) = &recipe.execution else {
+                continue;
+            };
+            for role in &execution.roles {
+                let mut bound = BTreeSet::new();
+                ensure!(!role.is_empty(), "Unison combination has an unbound role");
+                for performer in role {
+                    ensure!(
+                        actors.contains(&performer.actor)
+                            && bound.insert(performer.actor)
+                            && self.prepared.actions.get(performer.action).is_some_and(
+                                |action| matches!(action.execution, ActionExecution::Attack(_))
+                            ),
+                        "invalid Unison combination action"
+                    );
+                    if let Some(placement) = performer.placement {
                         ensure!(
-                            actors.contains(&performer.actor)
-                                && bound.insert(performer.actor)
-                                && self.prepared.actions.get(performer.action).is_some_and(
-                                    |action| matches!(action.execution, ActionExecution::Attack(_))
-                                ),
-                            "invalid Unison combination action"
+                            placement.distance.is_finite()
+                                && placement.distance >= 0.
+                                && valid_direction(&placement.direction),
+                            "invalid Unison combination placement"
                         );
-                        if let Some(placement) = performer.placement {
-                            ensure!(
-                                placement.distance.is_finite()
-                                    && placement.distance >= 0.
-                                    && placement.direction.iter().all(|value| value.is_finite())
-                                    && placement.direction[1] == 0.
-                                    && placement.direction[0].hypot(placement.direction[2]) > 0.,
-                                "invalid Unison combination placement"
-                            );
-                        }
                     }
                 }
-                for &(pair, speaker, _) in &execution.voices {
-                    ensure!(
-                        pair[0] != pair[1]
-                            && pair.contains(&speaker)
-                            && pair
-                                .iter()
-                                .enumerate()
-                                .all(|(role, actor)| execution.roles[role]
-                                    .iter()
-                                    .any(|binding| binding.actor == *actor)),
-                        "invalid Unison combination speaker"
-                    );
-                }
+            }
+            for &(pair, speaker, _) in &execution.voices {
+                ensure!(
+                    pair[0] != pair[1]
+                        && pair.contains(&speaker)
+                        && recipe.roles_for(pair).is_some(),
+                    "invalid Unison combination speaker"
+                );
             }
         }
         self.unison.openers = definition
             .members
             .iter()
             .map(|member| {
-                self.prepared.actions.insert(ActionDefinition {
-                    normal: None,
-                    execution: ActionExecution::Attack(member.opener.clone()),
-                    tp_cost: 0,
-                })
+                self.prepared
+                    .actions
+                    .insert(ActionDefinition::attack(member.opener.clone(), 0))
             })
             .collect();
         self.unison.definition = Some(Arc::new(definition));
@@ -905,14 +903,13 @@ impl State {
         input: Option<UnisonInput>,
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        if self.run.is_none() {
+        let Some(run) = &mut self.run else {
             if let Some(UnisonInput::Activate(actor)) = input {
                 self.activate(battle, actor, cues)?;
             }
             return Ok(());
-        }
+        };
         let definition = self.definition.as_ref().unwrap();
-        let run = self.run.as_mut().unwrap();
         if let Some(feedback) = &mut run.feedback {
             if feedback.remaining != 0 {
                 feedback.expansion = feedback.expansion.saturating_add(1).min(feedback.limit);
@@ -931,9 +928,7 @@ impl State {
             run.phase = UnisonPhase::Executing;
             run.elapsed = 0;
             run.launch(battle, definition, cues)?;
-            let first = run.selections[0];
-            let performer =
-                battle.actors[definition.members[first.member_index].actor.index()].position;
+            let performer = battle.actors[run.selections[0].actor.index()].position;
             let target = &mut battle.actors[target.index()];
             let facing = crate::distance::planar_direction(
                 performer,
@@ -946,18 +941,22 @@ impl State {
         if let Some(UnisonInput::Select { pressed_slots }) = input
             && matches!(run.phase, UnisonPhase::Selecting | UnisonPhase::Executing)
         {
-            for (member_index, member) in definition.members.iter().enumerate() {
+            for member in &definition.members {
                 let actor = &battle.actors[member.actor.index()];
                 let button = 1 << actor.control_slot.index();
                 if pressed_slots & button == 0 || run.blocked & button != 0 || !actor.available() {
                     continue;
                 }
-                let Some(arte) = member.selected_arte(battle) else {
+                let Some(mut arte) = member.selected_arte(battle) else {
                     continue;
                 };
+                if member.short_weapon {
+                    arte.distance = (arte.distance - definition.short_weapon_penalty)
+                        .max(definition.minimum_distance);
+                }
                 run.blocked |= button;
                 run.selections.push(Selection {
-                    member_index,
+                    actor: member.actor,
                     arte,
                     started_at: 0,
                     elemental_action: None,
@@ -1021,26 +1020,19 @@ impl State {
                 self.run = None;
                 return Ok(());
             }
-            UnisonPhase::Executing if run.elapsed > run.deadline => {
-                if run.begin_combination(battle, definition, cues) {
-                    return Ok(());
-                }
-                run.finish(battle, definition, cues)?;
-                run.phase = UnisonPhase::Restoring;
-                run.elapsed = 0;
-                return Ok(());
-            }
             UnisonPhase::CombinationPose if run.elapsed > run.deadline => {
                 run.launch_combination(battle, definition, cues)?;
             }
-            UnisonPhase::Combined if run.elapsed > run.deadline => {
-                let combined = run.combined.as_ref().unwrap();
-                let recipe = &definition.recipes[combined.recipe];
-                run.completion = Some(UnisonCompletion::CombinationExecuted {
-                    id: recipe.id,
-                    actors: combined.actors,
-                });
-                run.finish(battle, definition, cues)?;
+            UnisonPhase::Executing | UnisonPhase::Combined if run.elapsed > run.deadline => {
+                if let Some(combined) = &run.combined {
+                    run.completion = Some(UnisonCompletion::CombinationExecuted {
+                        id: definition.recipes[combined.recipe].id,
+                        actors: combined.actors,
+                    });
+                } else if run.begin_combination(battle, definition, cues) {
+                    return Ok(());
+                }
+                run.finish(battle, cues)?;
                 run.phase = UnisonPhase::Restoring;
                 run.elapsed = 0;
                 return Ok(());
@@ -1054,7 +1046,7 @@ impl State {
             _ => {}
         }
         if matches!(run.phase, UnisonPhase::Executing | UnisonPhase::Combined) {
-            run.frame_camera(battle, definition);
+            run.frame_camera(battle);
         }
         if run.phase == UnisonPhase::Combined && run.elapsed >= run.deadline.saturating_sub(15) {
             run.color = None;
@@ -1137,20 +1129,7 @@ impl State {
             .reaction
             .protection
             .protect_transition(OPENER_PROTECTION_TICKS);
-        battle.request_pose(actor, Some(member.windup_motion), member.windup_pose);
-        if let Some(voice) = member.windup_voice {
-            cues.push(battle.voice_cue(actor, voice, crate::VoicePriority::Action, None));
-        }
-        cues.push(Cue::EffectDuringPause(EffectRequest {
-            owner: actor,
-            target: actor,
-            appearance: definition.windup_effect,
-            origin: battle.actors[actor.index()].effect_origin(),
-            heading: battle.actors[actor.index()].heading,
-            follow: None,
-            scale: battle.actors[actor.index()].effect_scale,
-            tint: Default::default(),
-        }));
+        member.windup(battle, definition.windup_effect, member.windup_voice, cues);
         cues.push(Cue::Sound {
             actor,
             sound: definition.windup_sound,
@@ -1247,31 +1226,39 @@ impl Run {
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
         let selection = self.selections.last_mut().unwrap();
-        let member = &definition.members[selection.member_index];
-        let slot = battle.actors[member.actor.index()].control_slot.index();
+        let slot = battle.actors[selection.actor.index()].control_slot.index();
         let target = self.target.unwrap();
-        let gap = if member.short_weapon {
-            (selection.arte.distance - definition.short_weapon_penalty)
-                .max(definition.minimum_distance)
-        } else {
-            selection.arte.distance
-        };
         battle.place_unison_actor(
-            member.actor,
+            selection.actor,
             target,
             definition.placement[slot],
-            gap,
+            selection.arte.distance,
             selection.arte.altitude,
         )?;
         selection.started_at = self.elapsed;
         selection.elemental_action = battle.start_unison_arte(
             ActionRequest {
-                actor: member.actor,
+                actor: selection.actor,
                 action: selection.arte.action,
                 target,
             },
             cues,
         )?;
+        // The spell's placement includes its release gesture and volley. Keep
+        // the selected ingredient and allow a longer substitution to finish.
+        if let Some(spell) = selection
+            .elemental_action
+            .and_then(|id| battle.sequence(&id))
+            && spell.elemental_change
+            && matches!(spell.definition.execution, ActionExecution::Casting(_))
+            && let Some(variant) = definition
+                .members
+                .iter()
+                .find(|member| member.actor == selection.actor)
+                .and_then(|member| member.artes.iter().find(|arte| arte.action == spell.action))
+        {
+            selection.arte.duration = selection.arte.duration.max(variant.duration);
+        }
         self.schedule_artes(definition.entry_recovery);
         Ok(())
     }
@@ -1298,7 +1285,7 @@ impl Run {
             self.selections
                 .iter()
                 .filter(move |selection| selection.arte.ingredient == ingredient)
-                .map(|selection| definition.members[selection.member_index].actor)
+                .map(|selection| selection.actor)
         };
         let mut pending = None;
         for (recipe_index, recipe) in definition.recipes.iter().enumerate() {
@@ -1319,7 +1306,7 @@ impl Run {
                     self.combined = Some(Combined {
                         recipe: recipe_index,
                         actors,
-                        roles,
+                        roles: roles.map(Clone::clone),
                         entry_bodies: [None; 2],
                         actions: [None; 2],
                     });
@@ -1360,17 +1347,7 @@ impl Run {
             owner.movement.forward = 0.;
             owner.movement.vertical = 0.;
             owner.hit_stop = 0;
-            battle.request_pose(actor, Some(member.windup_motion), member.windup_pose);
-            cues.push(Cue::EffectDuringPause(EffectRequest {
-                owner: actor,
-                target: actor,
-                appearance: prelude.effect,
-                origin: battle.actors[actor.index()].effect_origin(),
-                heading: 0.,
-                follow: None,
-                scale: battle.actors[actor.index()].effect_scale,
-                tint: Default::default(),
-            }));
+            member.windup(battle, prelude.effect, None, cues);
         }
         let speaker =
             combined.actors[usize::from(battle.random.next_u16()) % combined.actors.len()];
@@ -1463,22 +1440,21 @@ impl Run {
         Ok(())
     }
 
-    fn finish(
-        &mut self,
-        battle: &mut Battle,
-        definition: &UnisonDefinition,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    // Both camera focus and kill credit follow the last selection or the first combined role.
+    fn lead_actor(&self) -> ActorId {
+        match &self.combined {
+            Some(combined) => combined.actors[0],
+            None => self.selections.last().unwrap().actor,
+        }
+    }
+
+    fn finish(&mut self, battle: &mut Battle, cues: &mut Vec<Cue>) -> Result<()> {
         if let Some(finisher) = self.pending_defeat.take() {
             let target = self.target.unwrap();
             if battle.actors[target.index()].hp != 0 {
                 return Ok(());
             }
-            // Ordinary Unison credits its final selected performer when the scene finishes.
-            let attacker = self.combined.as_ref().map_or_else(
-                || definition.members[self.selections.last().unwrap().member_index].actor,
-                |combined| combined.actors[0],
-            );
+            let attacker = self.lead_actor();
             battle.record_technical_smash(target, true, finisher, cues);
             battle.enter_contact_death(target, cues);
             if finisher {
@@ -1525,15 +1501,11 @@ impl Run {
         }
     }
 
-    fn frame_camera(&mut self, battle: &Battle, definition: &UnisonDefinition) {
+    fn frame_camera(&mut self, battle: &Battle) {
+        let actor = battle.actors[self.lead_actor().index()].position;
         let Some(orbit) = &mut self.orbit else {
             return;
         };
-        let actor = self.combined.as_ref().map_or_else(
-            || definition.members[self.selections.last().unwrap().member_index].actor,
-            |combined| combined.actors[0],
-        );
-        let actor = battle.actors[actor.index()].position;
         let target = battle.actors[self.target.unwrap().index()].position;
         // Keep the ground in view through launches, including when a
         // second participant has already taken over the horizontal focus.
@@ -1543,7 +1515,7 @@ impl Run {
         } else {
             self.selections
                 .iter()
-                .map(|s| height(definition.members[s.member_index].actor))
+                .map(|s| height(s.actor))
                 .fold(0., f32::max)
         }
         .min(300.);

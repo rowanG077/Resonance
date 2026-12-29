@@ -1344,6 +1344,24 @@ impl Battle {
     }
 
     pub(crate) fn action_quote(&self, actor: ActorId, key: crate::ActionKey) -> u32 {
+        let resolved = if self.actors[actor.index()].equipment.casting.reducer
+            && let Some(row) = self.prepared.technique(actor, key)
+            && row.capabilities.spell
+        {
+            self.selection_technique(actor, *row).action
+        } else {
+            key
+        };
+        self.resolved_action_quote(actor, key, resolved)
+    }
+
+    /// Price the command, but apply repeat-cast discounts to the spell that will fire.
+    pub(crate) fn resolved_action_quote(
+        &self,
+        actor: ActorId,
+        key: crate::ActionKey,
+        resolved: crate::ActionKey,
+    ) -> u32 {
         let action = &self.prepared.actions[key];
         if self.runtime[actor.index()].free_arte_pending && action.normal.is_none() {
             return 0;
@@ -1352,7 +1370,7 @@ impl Battle {
             .special_guard(actor)
             .filter(|&binding| binding == key && self.special_guard_learned(actor, binding))
             .map_or_else(
-                || crate::tp::action_quote(&self.actors[actor.index()], key, action),
+                || crate::tp::action_quote(&self.actors[actor.index()], resolved, action),
                 |_| crate::tp::special_guard_debit(&self.actors[actor.index()], action.tp_cost),
             )
     }
@@ -3488,8 +3506,8 @@ impl Battle {
         if let Some(definition) = variation {
             sequence.select_attack_track(definition);
         }
-        // A manually selected variant and an automatic substitution both need
-        // the actual entry track. Leave its luck roll on the normal actor visit.
+        // A variant can extend the scene through its spell placement or attack track.
+        // Leave the attack's luck roll on the normal actor visit.
         let elemental = arte
             && self
                 .technique_catalogue_for_action(request.actor, action)
@@ -3509,6 +3527,9 @@ impl Battle {
         self.runtime[index].set_target(request.target);
         self.actors[index].guard.active = false;
         self.actors[index].attack_power = 100;
+        if matches!(sequence.execution, Execution::Casting(_)) {
+            self.actors[index].casting_state.power_percent = 100;
+        }
         self.actors[index].movement.locomotion = crate::Locomotion::Action;
         self.put_sequence(id, sequence);
         cues.push(Cue::Started {
