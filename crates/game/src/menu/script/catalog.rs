@@ -448,7 +448,7 @@ pub(super) mod tests {
             return Ok((*Catalog::stock()?).clone());
         }
         let mut files = stock_files();
-        let source = std::str::from_utf8(&files[&path])?;
+        let source = std::str::from_utf8(&files[&path])?.replace("\r\n", "\n");
         assert!(source.contains(from), "patch target missing in {path}");
         files.insert(path, source.replace(from, to).into_bytes().into());
         prepare(&menu_library(files)?)
