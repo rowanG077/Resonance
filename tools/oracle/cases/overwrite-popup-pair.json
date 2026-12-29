@@ -10,7 +10,7 @@
   },
   "native_replay": {
     "path": "overwrite-popup-keyboard.json",
-    "sha256": "fad51e32863fb582463c882ad2bc97f5c82d8a68ae700c2917e6ebe660e289ee"
+    "sha256": "386295140881de19e38a31359d207773edf3064f3aafd111d48e3dd2286e9db3"
   },
   "dolphin": {
     "state": {

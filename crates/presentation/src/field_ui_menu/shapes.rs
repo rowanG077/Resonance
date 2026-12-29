@@ -43,12 +43,12 @@ impl Canvas<'_, '_> {
                 ensure!(thickness > 0., "invalid line thickness");
                 line(self.draw, at(x0, y0)?, at(x1, y1)?, thickness);
             }
-            Operation::Portrait([source, i, j, k, x, y]) => {
-                let member = match paint_art::portrait(source, i, j, k)? {
+            Operation::Portrait([source, i, j, x, y]) => {
+                let member = match paint_art::portrait(source, i, j)? {
                     paint_art::Portrait::Party(slot) => self.formation_member(slot)?,
-                    paint_art::Portrait::Saved(bank, slot, actor) => {
+                    paint_art::Portrait::Saved(slot, actor) => {
                         let resonance_game::menu::Slot::Saved { party, .. } =
-                            self.save_slot(bank, slot)?
+                            self.save_slot(slot)?
                         else {
                             bail!("no save in this slot")
                         };

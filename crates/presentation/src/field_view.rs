@@ -354,6 +354,14 @@ impl Controls {
         self.input.position_pressed = [false; 2];
     }
 
+    /// Keep a tap while the renderer catches up with a selection change
+    /// (e.g. loading a preview), but never queue it through a busy operation.
+    pub(super) fn wait_for_menu(&mut self, menu: Option<&resonance_game::menu::Menu>) {
+        if menu.is_none_or(|menu| !menu.settled()) {
+            self.clear_actions();
+        }
+    }
+
     pub(super) fn consume(&mut self) -> FieldInput {
         let input = self.input;
         self.clear_actions();
@@ -1197,8 +1205,10 @@ pub(super) fn advance_live(
     scenario: Option<ResMut<super::saves::ScenarioInput>>,
     audio: Option<Res<super::field_audio::Control>>,
     testing: Option<Res<super::testing::Controls>>,
+    title: Option<Res<super::saves::title::TitleMenu>>,
 ) {
-    if testing.is_some_and(|c| c.skipping) {
+    // Title Load and Customize own the same input buffer until they close.
+    if title.is_some() || testing.is_some_and(|c| c.skipping) {
         return;
     }
     let Some(session) = session.as_mut().filter(|session| session.is_field()) else {
@@ -1252,8 +1262,11 @@ pub(super) fn advance_live(
             return;
         }
     }
-    if !ui.menu_published(session.field())
-        || parts.iter().any(|part| !part.prepared)
+    if !ui.menu_published(session.field()) {
+        controls.wait_for_menu(session.menu());
+        return;
+    }
+    if parts.iter().any(|part| !part.prepared)
         || !art.has_actor_instances(&session.field().events.world)
     {
         controls.clear_actions();

@@ -473,6 +473,21 @@ impl paint::Canvas for Canvas<'_, '_> {
             Draw::Texture(paint_art::Texture::Map(i), rect) => {
                 return self.world_map_resource(i, rect);
             }
+            Draw::Texture(paint_art::Texture::Screenshot(row), rect) => {
+                if let resonance_game::menu::Slot::Saved {
+                    screenshot: Some(_),
+                    ..
+                } = self.save_slot(row)?
+                {
+                    let [w, h] = crate::saves::thumbnail::SIZE.map(|v| v as f32);
+                    self.draw.quad(
+                        MaterialKey::Screenshot(row as usize),
+                        shapes::bounds(rect),
+                        [0., 0., w, h],
+                        [1.; 4],
+                    );
+                }
+            }
             Draw::Texture(source, _) => bail!("unsupported menu texture {source:?}"),
             Draw::Clip(rect) => {
                 ensure!(self.clips.len() < 8, "invalid clipping scope");

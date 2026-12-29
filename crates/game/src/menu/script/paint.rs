@@ -278,6 +278,11 @@ impl Painter<'_> {
 
     fn invoke(&mut self, name: &str, op: Operation, returns_value: bool) -> Reply {
         self.charge()?;
+        if let Operation::Portrait([tag, i, j, ..]) = op
+            && matches!(art::portrait(tag, i, j), Ok(art::Portrait::Saved(..)))
+        {
+            super::slots::browser(self)?;
+        }
         let result = self
             .canvas
             .call(op)
@@ -352,6 +357,9 @@ impl Host for Painter<'_> {
         let api = menu_api! { @register api;
             paint::texture(source: art::TEXTURE, x: F32, y: F32, w: F32, h: F32) => |h,a| {
                 let (source, rect) = art::Texture::decode(a).map_err(|e| e.to_string())?;
+                if matches!(source, art::Texture::Screenshot(_)) {
+                    super::slots::browser(h)?;
+                }
                 h.draw(Draw::Texture(source,rect))
             };
             paint::prediction(enabled: Bool) -> INTERPOLATION => |host,args| {
@@ -535,39 +543,45 @@ mod tests {
                 Ok(self.0)
             }
         }
-        let catalog = Catalog::stock_overlay(&[
-            (
-                "scripts/menu/load.sym",
-                r#"script menu; use game::ui; asset Child: ui::Screen = "menus/child";
+        for read in [
+            "let files = game::slots::directory();",
+            "game::paint::texture(Texture::Screenshot(0), 0.0, 0.0, 1.0, 1.0);",
+            "game::paint::portrait(Portrait::Saved(0, 0), 0.0, 0.0);",
+        ] {
+            let probe = format!(
+                "script menu; use game::paint::Texture; use game::paint::Portrait; pub task run() {{ {read} }}"
+            );
+            let catalog = Catalog::stock_overlay(&[
+                (
+                    "scripts/menu/load.sym",
+                    r#"script menu; use game::ui; asset Child: ui::Screen = "menus/child";
                 pub task run() { let result = await ui::push(Child); }"#,
-            ),
-            (
-                "menus/child/screen.jsonc",
-                r#"{"module":"child","paint":"probe"}"#,
-            ),
-            (
-                "scripts/child.sym",
-                "script menu; pub task run() { game::page::paint(); await game::ui::next_tick(); }",
-            ),
-            (
-                "scripts/probe.sym",
-                "script menu; pub task run() { let files = game::slots::directory(); }",
-            ),
-        ])?;
-        let mut menu = Menu::new(Page::Slots(Mode::Load), None, false);
-        menu.install_scripts(Arc::new(catalog))?;
-        assert_eq!(menu.take_command(), Some(crate::menu::Command::ReadSlots));
-        menu.finish(None);
-        menu.prime_page()?;
-        let error = menu
-            .script_frame()
-            .unwrap()
-            .run_paint(&mut Browser(&menu))
-            .unwrap_err();
-        assert!(
-            format!("{error:#}").contains("page unavailable"),
-            "{error:#}"
-        );
+                ),
+                (
+                    "menus/child/screen.jsonc",
+                    r#"{"module":"child","paint":"probe"}"#,
+                ),
+                (
+                    "scripts/child.sym",
+                    "script menu; pub task run() { game::page::paint(); await game::ui::next_tick(); }",
+                ),
+                ("scripts/probe.sym", &probe),
+            ])?;
+            let mut menu = Menu::new(Page::Slots(Mode::Load), None, false);
+            menu.install_scripts(Arc::new(catalog))?;
+            assert_eq!(menu.take_command(), Some(crate::menu::Command::ReadSlots));
+            menu.finish(None);
+            menu.prime_page()?;
+            let error = menu
+                .script_frame()
+                .unwrap()
+                .run_paint(&mut Browser(&menu))
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("page unavailable"),
+                "{error:#}"
+            );
+        }
         Ok(())
     }
 

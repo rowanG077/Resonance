@@ -254,8 +254,13 @@ impl Menu {
         if let Some(trace) = &mut self.scripts.returns {
             trace.push(self.ui.clone());
         }
-        if let Some(call) = self.scripts.stack.pop().and_then(|s| s.editor) {
-            self.character = call.character;
+        if let Some(screen) = self.scripts.stack.pop() {
+            if matches!(screen.admission, Some(Page::Slots(_))) && !self.has_file_browser() {
+                self.slots = None;
+            }
+            if let Some(call) = screen.editor {
+                self.character = call.character;
+            }
         }
         self.ui.instance = self
             .scripts
@@ -269,6 +274,14 @@ impl Menu {
         while self.scripts.stack.len() > 1 {
             self.pop_screen();
         }
+    }
+
+    /// The directory belongs to the browser even while a child editor is active.
+    pub fn has_file_browser(&self) -> bool {
+        self.scripts
+            .stack
+            .iter()
+            .any(|screen| matches!(screen.admission, Some(Page::Slots(_))))
     }
 
     /// Presentation context of the active VM. A script-only child uses
@@ -930,9 +943,11 @@ impl Menu {
         self.scripts.stack.last_mut().unwrap().editor = editor;
         self.begin_opening();
         if matches!(page, Page::Slots(_)) {
-            self.command = Some(crate::menu::Command::ReadSlots);
             self.slot_consent = None;
-            self.busy = true;
+            if self.slots.is_none() {
+                self.command = Some(crate::menu::Command::ReadSlots);
+                self.busy = true;
+            }
         }
         Ok(())
     }

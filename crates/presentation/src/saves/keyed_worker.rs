@@ -33,7 +33,12 @@ fn shifted<T: Resource>(before: &Library, after: &Library, key: &Key<T>) -> Resu
 }
 fn finish_menu(app: &mut App) -> Result<()> {
     let deadline = Instant::now() + std::time::Duration::from_secs(180);
-    while app.world().contains_resource::<super::Pending>() {
+    while app.world().contains_resource::<super::Pending>()
+        || app
+            .world()
+            .get_resource::<Previews>()
+            .is_some_and(|p| !p.reads.is_empty())
+    {
         super::update(app.world_mut());
         ensure!(Instant::now() < deadline, "save menu worker timed out");
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -60,7 +65,7 @@ fn failed_listing_requires_a_successful_retry_before_selecting_a_slot() -> Resul
     super::update(app.world_mut());
     finish_menu(&mut app)?;
     let mut menu = super::current(app.world_mut()).unwrap();
-    assert!(menu.slots.is_empty() && !menu.busy);
+    assert!(menu.slots.is_none() && !menu.busy);
     std::fs::remove_file(blocked)?;
     menu.step(resonance_game::field::FieldInput {
         pressed_buttons: [resonance_events::input::Button::Accept].into(),
@@ -69,10 +74,8 @@ fn failed_listing_requires_a_successful_retry_before_selecting_a_slot() -> Resul
     assert!(menu.busy && menu.ui.get("menu::slots_state::answer", -1) == -1);
     super::update(app.world_mut());
     finish_menu(&mut app)?;
-    assert!(matches!(
-        super::current(app.world_mut()).unwrap().slots[0],
-        Slot::Empty
-    ));
+    let menu = super::current(app.world_mut()).unwrap();
+    assert!(menu.slots.as_ref().unwrap().is_empty());
     Ok(())
 }
 
@@ -196,12 +199,23 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
     *resident.files.write().unwrap() = Some(files);
     app.insert_resource(resident);
     app.insert_resource(session);
-    super::start(app.world_mut(), resonance_game::menu::Command::Save(0))?;
+    super::update(app.world_mut());
     finish_menu(&mut app)?;
+    super::start(app.world_mut(), resonance_game::menu::Command::Save(0))?;
+    // Replacing the browser during the write must not send its completion
+    // into the new menu's uninitialized directory.
+    app.world_mut()
+        .resource_mut::<new_game::Session>()
+        .field_mut()
+        .menu = Some(Menu::new(Page::Main, None, false));
+    finish_menu(&mut app)?;
+    let main = app.world().resource::<new_game::Session>().menu().unwrap();
+    assert!(main.notice.is_none() && main.slots.is_none());
     let wire = store.read(&super::slot_id(0)?)?;
-    let saved = resonance_persistence::decode::<SceneCheckpoint>(&wire)?
-        .into_parts()
-        .1;
+    let save = resonance_persistence::decode::<SceneCheckpoint>(&wire)?;
+    // Saving without a render device must still produce a loadable checkpoint.
+    assert!(save.screenshot.is_none());
+    let saved = save.state;
     ensure!(
         saved.progress().script_assets.len() == 5,
         "save worker lost packed cells"
@@ -239,7 +253,10 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
         .files
         .write()
         .unwrap() = Some(metadata(&after)?);
-    // Reopen the load menu. The previous save notification already filled slot 0.
+    // The first page may warm the next six files but must leave 013 unread.
+    for row in [11, 12] {
+        store.write_new(&slot_id(row)?, &wire)?;
+    }
     app.world_mut()
         .resource_mut::<new_game::Session>()
         .field_mut()
@@ -248,13 +265,14 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
         None,
         false,
     ));
+    super::current(app.world_mut()).unwrap().prime_page()?;
     super::update(app.world_mut());
     finish_menu(&mut app)?;
+    let menu = super::current(app.world_mut()).unwrap();
+    assert!(matches!(menu.save_slot(11).unwrap(), Slot::Saved { .. }));
+    assert!(matches!(menu.save_slot(12).unwrap(), Slot::Loading(_)));
     ensure!(
-        matches!(
-            super::current(app.world_mut()).unwrap().slots[0],
-            Slot::Saved { .. }
-        ),
+        matches!(menu.save_slot(0).unwrap(), Slot::Saved { .. }),
         "reordered save preview was rejected"
     );
     super::start(app.world_mut(), resonance_game::menu::Command::Load(0))?;
@@ -369,7 +387,10 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
     finish_menu(&mut app)?;
     ensure!(
         matches!(
-            super::current(app.world_mut()).unwrap().slots[0],
+            super::current(app.world_mut())
+                .unwrap()
+                .save_slot(0)
+                .unwrap(),
             Slot::Saved { .. }
         ),
         "missing movie blocked the save preview"

@@ -13,16 +13,6 @@
       "keys": []
     },
     {
-      "update": 80,
-      "keys": [
-        "interact"
-      ]
-    },
-    {
-      "update": 81,
-      "keys": []
-    },
-    {
       "update": 140,
       "keys": [
         "interact"
@@ -93,16 +83,6 @@
       "keys": []
     },
     {
-      "update": 560,
-      "keys": [
-        "cancel"
-      ]
-    },
-    {
-      "update": 561,
-      "keys": []
-    },
-    {
       "update": 620,
       "keys": [
         "cancel"
@@ -160,16 +140,6 @@
     },
     {
       "update": 831,
-      "keys": []
-    },
-    {
-      "update": 869,
-      "keys": [
-        "interact"
-      ]
-    },
-    {
-      "update": 870,
       "keys": []
     },
     {

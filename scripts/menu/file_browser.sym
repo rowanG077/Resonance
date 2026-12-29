@@ -18,11 +18,11 @@ const Page: i32 = 38;
 const Save: i32 = 1;
 const Overwrite: i32 = 2;
 const Load: i32 = 3;
-// Save and Load share the last bank, row and scroll position. A page jump
-// retains the cursor's visible row until it reaches the end of the bank.
-fn move_cursor(action: Action, before: i32, origin: i32, count: i32) {
-    let previous = action == Action::PageUp || action == Action::PreviousTab;
-    let next = action == Action::PageDown || action == Action::NextTab;
+// Save and Load share the last row and scroll position. A page jump
+// retains the cursor's visible row until it reaches the end of the list.
+fn move_cursor(action: Action, before: i32, origin: i32) {
+    let previous = action == Action::Left || action == Action::PageUp || action == Action::PreviousTab;
+    let next = action == Action::Right || action == Action::PageDown || action == Action::NextTab;
     let mut row = before;
     let mut first = origin;
     let visible = file_list::rows();
@@ -30,12 +30,12 @@ fn move_cursor(action: Action, before: i32, origin: i32, count: i32) {
         let shift = math::min(first, visible);
         first -= shift;
         row -= shift;
-    } else if next && first + visible < count {
-        first = math::min(first + visible, count - visible);
-        row = math::min(row + visible, count - 1);
+    } else if next && first + visible < file_list::MaxNumber {
+        first = math::min(first + visible, file_list::MaxNumber - visible);
+        row += math::min(visible, file_list::MaxNumber - 1 - row);
     } else if action == Action::Up || action == Action::Down {
-        row = math::clamp(row + common::delta(action), 0, count - 1);
-        first = file_list::first(first, row, count);
+        row = math::clamp(row + common::delta(action), 0, file_list::MaxNumber - 1);
+        first = file_list::first(first, row);
     }
     if row != before {
         slots_state::row = row;
@@ -49,9 +49,9 @@ fn move_cursor(action: Action, before: i32, origin: i32, count: i32) {
 }
 // The prompt keeps its caption and answer while fading out, even if the
 // cursor moves to another file. Only a Yes arms a persistence request.
-fn choose(bank: i32, row: i32, yes: bool) -> bool {
+fn choose(row: i32, yes: bool) -> bool {
     if yes {
-        if !slots::prepare(bank, row) {
+        if !slots::prepare(row) {
             return false;
         }
     } else {
@@ -61,78 +61,71 @@ fn choose(bank: i32, row: i32, yes: bool) -> bool {
     popup_state::yes = yes;
     return true;
 }
-fn open_prompt(saving: bool, bank: i32, row: i32) {
+fn open_prompt(saving: bool, row: i32) {
+    let status = slots::entry(row).status;
+    if status == Status::Loading {
+        return;
+    }
     let mut kind = Load;
     if saving {
         kind = Overwrite;
-        if slots::entry(bank, row).status == Status::Empty {
+        if status == Status::Empty {
             kind = Save;
         }
     }
-    if choose(bank, row, kind != Overwrite) {
+    if choose(row, kind != Overwrite) {
         popup_state::kind = kind;
-        popup_state::bank = bank;
+        popup_state::row = row;
         ui::cue(Confirm);
     } else {
         ui::cue(Error);
     }
 }
-fn answer(action: Action, bank: i32, row: i32, yes: bool) {
+fn answer(action: Action, row: i32, yes: bool) {
     if action == Action::Cancel ||(action == Action::Confirm && !yes) {
         slots::withdraw();
         slots_state::answer = - 1;
         ui::cue(Cancel);
     } else if action == Action::Confirm {
-        slots::submit(bank, row);
+        slots::submit(row);
         slots_state::answer = - 1;
         ui::cue(Confirm);
     } else if (action == Action::Up && !yes) ||(action == Action::Down && yes) {
-        if choose(bank, row, !yes) {
+        if choose(row, !yes) {
             ui::cue(Navigate);
         }
     }
 }
 fn update(action: Action) {
-    let bank = slots_state::bank;
     let row = slots_state::row;
     let choice = slots_state::answer;
     if choice >= 0 {
-        answer(action, bank, row, choice == 1);
+        answer(action, row, choice == 1);
         return;
     }
     let info = slots::directory();
-    let count = info.count;
-    let listed = slots_state::listed;
     let mut first = slots_state::first;
     // A previous layout may have shown more rows than this one.
-    if count > 0 {
-        first = file_list::first(first, row, count);
+    if info.ready {
+        first = file_list::first(first, row);
         slots_state::first = first;
     }
     if action == Action::Cancel || action == Action::Menu {
-        if listed {
-            slots_state::listed = false;
-        } else {
-            page::leave();
-        }
+        page::leave();
         ui::cue(Cancel);
-    } else if count == 0 {
+    } else if !info.ready {
         if action == Action::Confirm {
             slots::retry();
             ui::cue(Confirm);
         }
-    } else if !listed {
-        if action == Action::Confirm {
-            slots_state::listed = true;
-            ui::cue(Confirm);
-        } else if (action == Action::Left && bank == 1) ||(action == Action::Right && bank == 0) {
-            slots_state::bank = 1 - bank;
-            ui::cue(Navigate);
-        }
     } else if action == Action::Confirm {
-        open_prompt(info.saving, bank, row);
+        open_prompt(info.saving, row);
+    } else if action == Action::Alternate && info.latest >= 0 && info.latest != row {
+        slots_state::row = info.latest;
+        slots_state::first = file_list::first(first, info.latest);
+        ui::cue(Page);
     } else {
-        move_cursor(action, row, first, count);
+        move_cursor(action, row, first);
     }
 }
 pub task browse() {
@@ -140,6 +133,10 @@ pub task browse() {
         if await prompt::begin() {
             update(ui::action());
         } else {
+            if slots::directory().ready {
+                let first = file_list::first(slots_state::first, slots_state::row);
+                slots::preview(first, file_list::rows());
+            }
             let opacity = popup_state::opacity;
             page::motion(0, 0, opacity == 0 || opacity == 255);
             page::paint();

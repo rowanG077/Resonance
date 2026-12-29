@@ -4913,9 +4913,11 @@ name = "resonance-presentation"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bevy",
  "bytemuck",
  "hound",
+ "image",
  "libc",
  "raw-window-handle",
  "resonance-asset-writer",

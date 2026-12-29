@@ -102,6 +102,7 @@ pub(super) const TEXTURE: Type = variants!(
         Type::F32,
         Type::F32
     ) = 4,
+    Screenshot(Type::I32) = 5,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,6 +128,7 @@ pub enum Texture {
     },
     Map(i32),
     Illustration(i32),
+    Screenshot(i32),
 }
 
 impl Texture {
@@ -168,6 +170,7 @@ impl Texture {
             }
             2 => Self::Map(i),
             3 => Self::Illustration(i),
+            5 => Self::Screenshot(i),
             _ => bail!("invalid texture source"),
         };
         Ok((source, rect(x, y, w, h)?))
@@ -394,20 +397,20 @@ art_enum!(
 pub(super) const PORTRAIT: Type = variants!(
     "game::paint::Portrait",
     Party(Type::I32) = 0,
-    Saved(Type::I32, Type::I32, Type::I32) = 1,
+    Saved(Type::I32, Type::I32) = 1,
     Member(Type::I32) = 2,
 );
 
 pub enum Portrait {
     Party(usize),
-    Saved(i32, i32, usize),
+    Saved(i32, usize),
     Member(usize),
 }
 
-pub fn portrait(tag: i32, i: i32, j: i32, k: i32) -> Result<Portrait> {
+pub fn portrait(tag: i32, i: i32, j: i32) -> Result<Portrait> {
     Ok(match tag {
         0 => Portrait::Party(i.try_into()?),
-        1 => Portrait::Saved(i, j, k.try_into()?),
+        1 => Portrait::Saved(i, j.try_into()?),
         2 => Portrait::Member(i.try_into()?),
         _ => bail!("invalid portrait source"),
     })

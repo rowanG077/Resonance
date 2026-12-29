@@ -140,7 +140,7 @@ pub(super) fn ready(world: &mut World, phase: Phase) -> bool {
                 .is_some_and(|art| art.ready(world.resource::<Assets<Image>>()))
                 && world
                     .get_resource::<super::super::title::TitleMenu>()
-                    .is_some_and(|menu| !menu.0.busy)
+                    .is_some_and(|menu| !menu.0.busy && !menu.0.visible_slots_pending())
         }
         Phase::Field | Phase::World | Phase::Battle | Phase::GameOver => {
             new_game::scene_ready(world)
@@ -157,7 +157,8 @@ pub(super) fn ready(world: &mut World, phase: Phase) -> bool {
                     (!s.is_field() || s.ready_for_field)
                         && s.audio.is_none()
                         && s.events().world.field_transition.is_none()
-                        && s.menu().is_none_or(|m| !m.busy)
+                        && s.menu()
+                            .is_none_or(|m| !m.busy && !m.visible_slots_pending())
                 })
         }
     }

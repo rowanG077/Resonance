@@ -81,6 +81,7 @@ type WorldHudArt<'a> = (&'a Handle<Surface>, [u32; 2], &'a [[u32; 4]; 7]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum MaterialKey {
     Texture(usize),
+    Screenshot(usize),
     Font,
     Cursor,
     InputIcons,
@@ -340,6 +341,9 @@ pub(super) struct MenuAssets<'a> {
 }
 
 pub(super) struct MenuArtwork {
+    server: AssetServer,
+    screenshots: BTreeMap<usize, std::sync::Arc<[u8]>>,
+    pending_screenshots: bool,
     library: resonance_content::library::Library,
     resolution: super::super::Resolution,
     spec: MenuArt,
@@ -632,6 +636,7 @@ impl MenuArtwork {
         self.spec.clone_from(&common.spec);
         self.input_atlas.clone_from(&common.input_atlas);
         self.materials.clone_from(&common.materials);
+        self.screenshots.clone_from(&common.screenshots);
     }
 
     pub(super) fn warm_canvases(
@@ -752,6 +757,9 @@ impl MenuArtwork {
 
     pub(super) fn fresh(&self, experience: std::sync::Arc<[u32]>) -> Self {
         Self {
+            server: self.server.clone(),
+            screenshots: Default::default(),
+            pending_screenshots: false,
             library: self.library.clone(),
             resolution: Default::default(),
             spec: self.spec.clone(),
@@ -964,6 +972,9 @@ impl MenuArtwork {
             },
         );
         let menu = Self {
+            server: server.clone(),
+            screenshots: Default::default(),
+            pending_screenshots: false,
             library: library.clone(),
             resolution: Default::default(),
             spec,
@@ -1042,7 +1053,11 @@ impl MenuArtwork {
     /// Entrance, panel and selection motion is complete; decorative pulses may continue.
     pub(super) fn visually_settled(&self, menu: &Menu, _tick: u32) -> bool {
         let page = ActivePage::for_menu(menu);
-        if self.active_page != Some(page) || !self.draws.ready().unwrap_or(false) {
+        if self.active_page != Some(page)
+            || menu.visible_slots_pending()
+            || self.pending_screenshots
+            || !self.draws.ready().unwrap_or(false)
+        {
             return false;
         }
         if matches!(page, ActivePage::Script(_)) {
@@ -1080,6 +1095,8 @@ impl MenuArtwork {
     }
     fn set_page(&mut self, page: Option<ActivePage>) {
         if self.active_page != page {
+            // Returning to the title selector bypasses the file browser's paint pass.
+            self.retain_screenshots(&BTreeSet::new());
             if page.is_none() {
                 self.animation.trail = Default::default();
             }
@@ -1089,16 +1106,17 @@ impl MenuArtwork {
         }
     }
 
-    pub(crate) fn close_page(&mut self) {
-        self.set_page(None);
-    }
-
     pub(crate) fn clear_page(&mut self, commands: &mut Commands) {
-        self.close_page();
-        for layer in self.layers.values_mut() {
+        self.set_page(None);
+        self.layers.retain(|key, layer| {
+            if matches!(key.2, MaterialKey::Screenshot(_)) {
+                commands.entity(layer.entity).try_despawn();
+                return false;
+            }
             layer.show(false, commands);
             layer.uploaded = None;
-        }
+            true
+        });
     }
 
     fn begin_drawing<'a>(
@@ -1153,15 +1171,94 @@ impl MenuArtwork {
         )
     }
 
+    /// Only the visible rows in this display list keep a GPU texture.
+    fn retain_screenshots(&mut self, rows: &BTreeSet<usize>) {
+        self.pending_screenshots = false;
+        self.screenshots.retain(|row, _| {
+            if rows.contains(row) {
+                return true;
+            }
+            self.materials.remove(&MaterialKey::Screenshot(*row));
+            false
+        });
+    }
+
+    fn prepare_screenshots(
+        &mut self,
+        menu: Option<&Menu>,
+        batches: &mut DrawBatches,
+    ) -> Result<()> {
+        use crate::saves::thumbnail;
+        let rows = slots::screenshot_rows(batches)?;
+        self.retain_screenshots(&rows);
+        for row in rows {
+            let Some(resonance_game::menu::Slot::Saved {
+                screenshot: Some(source),
+                ..
+            }) = menu
+                .and_then(|m| m.slots.as_ref())
+                .map(|slots| slots.get(row))
+            else {
+                anyhow::bail!("missing screenshot for selected file")
+            };
+            if self
+                .screenshots
+                .get(&row)
+                .is_some_and(|old| std::sync::Arc::ptr_eq(old, source))
+            {
+                continue;
+            }
+            self.screenshots.insert(row, source.clone());
+            let source = source.clone();
+            let image = self.server.add_async(async move {
+                Ok::<_, std::convert::Infallible>(thumbnail::decode(&source).unwrap_or_else(
+                    |error| {
+                        warn!(
+                            "Ignoring damaged screenshot for save {}: {error:#}",
+                            row + 1
+                        );
+                        Image::transparent()
+                    },
+                ))
+            });
+            self.materials.insert(
+                MaterialKey::Screenshot(row),
+                MenuMaterial {
+                    material: self.server.add(Surface::plain(image.clone())),
+                    sampling: image.clone(),
+                    image,
+                    size: thumbnail::SIZE,
+                },
+            );
+        }
+        // Pending images must not hold up the menu's input fence. Replays
+        // still wait for every requested image to reach the display list.
+        if !self.screenshots.is_empty() {
+            batches.retain(|&(_, _, key), batch| {
+                if matches!(key, MaterialKey::Screenshot(_))
+                    && !batch.indices.is_empty()
+                    && !self.server.is_loaded(self.materials[&key].image.id())
+                {
+                    self.pending_screenshots = true;
+                    return false;
+                }
+                true
+            });
+        }
+        Ok(())
+    }
+
     fn submit_drawing(&mut self, batches: DrawBatches, commands: &mut Commands) -> Result<()> {
         self.layers.retain(|key, layer| {
             if batches
                 .get(key)
                 .is_none_or(|batch| batch.indices.is_empty())
             {
-                // Script runs are allocated on demand. A changing command list
-                // must not accumulate a canvas per historical material/position.
-                if matches!(key.1, DrawRole::Script(_)) {
+                // Dynamic canvases retain their material, including the texture.
+                // Drop them when the script stops drawing them.
+                if matches!(key.1, DrawRole::Script(_))
+                    || matches!(key.2, MaterialKey::Screenshot(_))
+                {
                     commands.entity(layer.entity).try_despawn();
                     return false;
                 }
@@ -1572,9 +1669,10 @@ impl MenuArtwork {
                 || self.sample(source, font, dialogue, frame, &self.animation),
                 Ok,
             )
-            .and_then(|(page, batches, trail)| {
+            .and_then(|(page, mut batches, trail)| {
                 self.animation.trail = trail;
                 self.set_page(page);
+                self.prepare_screenshots(source.menu(), &mut batches)?;
                 self.submit_drawing(batches, commands)
             });
         if result.is_err() {

@@ -4,8 +4,6 @@
   "inputs": [
     {"update":20,"keys":["interact"]},
     {"update":21,"keys":[]},
-    {"update":80,"keys":["interact"]},
-    {"update":81,"keys":[]},
     {"update":140,"keys":["interact"]},
     {"update":141,"keys":[]},
     {"update":200,"keys":["interact"]},
@@ -20,8 +18,6 @@
     {"update":461,"keys":[]},
     {"update":500,"keys":["cancel"]},
     {"update":501,"keys":[]},
-    {"update":560,"keys":["cancel"]},
-    {"update":561,"keys":[]},
     {"update":620,"keys":["cancel"]},
     {"update":621,"keys":[]},
     {"update":680,"keys":["menu"]},
@@ -34,8 +30,6 @@
     {"update":801,"keys":[]},
     {"update":830,"keys":["interact"]},
     {"update":831,"keys":[]},
-    {"update":860,"keys":["interact"]},
-    {"update":861,"keys":[]},
     {"update":890,"keys":["interact"]},
     {"update":891,"keys":[]},
     {"update":950,"keys":["down"]},
@@ -77,10 +71,10 @@
     "403": "overwrite-23",
     "404": "overwrite-24",
     "499": "overwrite-no",
-    "610": "save-bank",
+    "610": "save-list",
     "670": "field",
     "790": "system",
-    "850": "load-bank",
+    "850": "load-opened",
     "880": "load-slot",
     "910": "load-0",
     "911": "load-1",
@@ -115,7 +109,7 @@
       "map_id": 332,
       "story": 2500,
       "free_control": false,
-      "saved_slot": "a-001"
+      "saved_slot": "001"
     },
     "1200": {
       "map_id": 332,

@@ -92,6 +92,10 @@ impl Capture {
         self.copied.load(Ordering::Acquire) == self.generation
     }
 
+    pub(super) fn image(&self) -> Option<Handle<Image>> {
+        self.ready().then(|| self.target.clone())
+    }
+
     pub(crate) fn copy_native(
         &self,
         source: &Texture,
@@ -156,6 +160,7 @@ fn sync(
         let size = source.texture_descriptor.size;
         let mut target_image =
             Image::new_target_texture(size.width, size.height, TextureFormat::Bgra8Unorm, None);
+        target_image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
         target_image.sampler = ImageSampler::linear();
         let target = images.add(target_image);
         let material = materials.add(Material {
@@ -197,6 +202,10 @@ fn sync(
     let identity = field.map(|f| (f.field.clone(), f.events.tick()));
     // Closing has one fully transparent pose before field simulation resumes.
     let held = field.is_some_and(|f| f.menu_is_open())
+        || state
+            .live
+            .as_ref()
+            .is_some_and(|s| !s.is_field() && s.menu().is_some())
         || backdrop.held && identity.is_some() && identity == backdrop.field;
     // Submit the transparent quad during preparation, then only draw it for menus.
     let warming = field.is_some() && resident.is_some_and(|r| !r.active.load(Ordering::Acquire));

@@ -135,10 +135,11 @@ fn advance(
     let Some(mut menu) = menu else {
         return;
     };
-    let input = controls.consume();
     if art.is_none_or(|art| !art.ready(&images)) {
+        controls.wait_for_menu(Some(&menu.0));
         return;
     }
+    let input = controls.consume();
     if let Some(mut scenario) = scenario {
         scenario.acknowledge_input();
     }
@@ -333,12 +334,22 @@ mod tests {
             let mut app = load_app(&root, &diagnostics);
             app.init_resource::<ButtonInput<KeyCode>>()
                 .init_resource::<field_view::Controls>()
+                .init_resource::<crate::display::Display>()
+                .init_resource::<loading::Resident>()
                 .insert_resource(audio::MenuSounds {
                     control: Some(control),
                 })
                 .init_resource::<crate::battle::MenuMemory>()
                 .insert_resource(selector_tests::revealed(1))
-                .add_systems(Update, (field_view::gather_controls, advance).chain());
+                .add_systems(
+                    Update,
+                    (
+                        field_view::gather_controls,
+                        advance,
+                        field_view::advance_live,
+                    )
+                        .chain(),
+                );
             let mut materials = Assets::<Surface>::default();
             let mut overlay = MenuOverlay::load_with(
                 |path| {
@@ -371,6 +382,7 @@ mod tests {
             world.resource_scope(|world, mut menu: Mut<TitleMenu>| {
                 menu.0.prime_page()?;
                 menu.0.take_command();
+                menu.0.slots = Some(Default::default());
                 menu.0.finish(None);
                 overlay.render(Some(&menu.0), 0, default(), None, &mut world.commands())
             })?;
@@ -382,13 +394,14 @@ mod tests {
                 images.insert(image.id(), Image::default())?;
             }
             assert!(!overlay.ready(&images));
-            world
+            let completed = world
                 .resource::<crate::field_ui::MenuDraws>()
                 .0
                 .lock()
                 .unwrap()
                 .completed
-                .store(true, std::sync::atomic::Ordering::Release);
+                .clone();
+            completed.store(true, std::sync::atomic::Ordering::Release);
             let images = world.resource::<Assets<Image>>();
             assert!(overlay.ready(images));
             assert!(overlay.images().any(|image| !images.contains(image.id())));
@@ -409,24 +422,30 @@ mod tests {
                 continue;
             }
             let menu = &app.world().resource::<TitleMenu>().0;
-            assert_eq!(menu.ui.get("menu::slots_state::bank", 0), 1);
+            assert_eq!(menu.ui.get("menu::slots_state::row", 0), 6);
+            assert_eq!(menu.ui.get("menu::slots_state::first", 0), 6);
             let mut pending = app.world_mut().resource_mut::<PendingInput>();
             pending.held.accept = true;
             pending.pressed.accept = true;
             let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
             keys.reset_all();
             keys.press(KeyCode::Escape);
+            // Cancel is pressed and released while the new page awaits its preview.
+            completed.store(false, std::sync::atomic::Ordering::Release);
+            app.update();
+            assert!(app.world().contains_resource::<TitleMenu>());
+            app.world_mut()
+                .resource_mut::<ButtonInput<KeyCode>>()
+                .reset_all();
+            completed.store(true, std::sync::atomic::Ordering::Release);
             app.update();
             assert!(!app.world().contains_resource::<TitleMenu>());
             let memory = app.world().resource::<crate::battle::MenuMemory>();
-            assert_eq!(memory.ui.get("menu::slots_state::bank", 0), 1);
-            assert_eq!(
-                app.world()
-                    .resource::<Selector>()
-                    .ui()
-                    .get("menu::slots_state::bank", 0),
-                1
-            );
+            let selector = app.world().resource::<Selector>();
+            for key in ["menu::slots_state::row", "menu::slots_state::first"] {
+                assert_eq!(memory.ui.get(key, 0), 6);
+                assert_eq!(selector.ui().get(key, 0), 6);
+            }
             assert!(app.world().contains_resource::<crate::TitleActive>());
             let pending = app.world().resource::<PendingInput>();
             assert!(pending.held.accept);
@@ -615,7 +634,7 @@ mod options_tests {
     #[test]
     #[ignore = "requires installed title assets, no graphics or audio device"]
     fn title_menu_scripts_drive_load_and_customize() -> Result<()> {
-        use resonance_events::input::Button::{self, Accept, Cancel, Down, NextPage, Right};
+        use resonance_events::input::Button::{self, Accept, Cancel, Down, Left, NextPage, Right};
         use resonance_game::{field::FieldInput, menu::Command};
         use symphonia_constants::ServiceCue;
 
@@ -655,6 +674,8 @@ mod options_tests {
             assert!(menu.resources.is_none() && menu.checkpoint.is_none());
             if action == TitleAction::Load {
                 assert_eq!(menu.take_command(), Some(Command::ReadSlots));
+                assert!(menu.slots.is_none());
+                menu.slots = Some(Default::default());
                 menu.finish(None);
             }
             for _ in 0..12 {
@@ -665,22 +686,28 @@ mod options_tests {
 
         let mut load = open(TitleAction::Load)?;
         assert_eq!(load.page(), Page::Slots(Mode::Load));
-        assert_eq!(load.ui.get("menu::slots_state::listed", 0), 0);
-        tick(&mut load, Some(Right), Some(ServiceCue::Navigate))?;
-        assert_eq!(load.ui.get("menu::slots_state::bank", 0), 1);
-        tick(&mut load, Some(Accept), Some(ServiceCue::Confirm))?;
-        assert_eq!(load.ui.get("menu::slots_state::listed", 0), 1);
-        for (button, cue, row) in [
-            (NextPage, ServiceCue::Page, 6),
-            (Down, ServiceCue::Navigate, 7),
+        assert_eq!(
+            load.script_frame().unwrap().value("menu::slots_state::row"),
+            Some(0)
+        );
+        // Confirm on an empty row should immediately report an unavailable file.
+        tick(&mut load, Some(Accept), Some(ServiceCue::Error))?;
+        assert_eq!(
+            load.script_frame()
+                .unwrap()
+                .value("menu::slots_state::answer"),
+            Some(-1)
+        );
+        for (button, cue, row, first) in [
+            (Right, ServiceCue::Page, 6, 6),
+            (Down, ServiceCue::Navigate, 7, 6),
+            (NextPage, ServiceCue::Page, 13, 12),
+            (Left, ServiceCue::Page, 7, 6),
         ] {
             tick(&mut load, Some(button), Some(cue))?;
-            assert_eq!(load.ui.get("menu::slots_state::first", 0), 6);
+            assert_eq!(load.ui.get("menu::slots_state::first", 0), first);
             assert_eq!(load.ui.get("menu::slots_state::row", 0), row);
         }
-        tick(&mut load, Some(Cancel), Some(ServiceCue::Cancel))?;
-        assert_eq!(load.ui.get("menu::slots_state::listed", 0), 0);
-        assert!(!load.closed);
         tick(&mut load, Some(Cancel), Some(ServiceCue::Cancel))?;
         assert!(load.closed);
 

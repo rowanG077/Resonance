@@ -2,6 +2,7 @@ script library;
 use std::math;
 use menu::widgets;
 use menu::skin;
+use menu::file_list;
 use menu::popup_state;
 use game::paint;
 use game::paint::WindowStyle;
@@ -67,23 +68,15 @@ pub fn choices(text: Text, selected: bool, opacity: i32, yes: Text, no: Text, le
 pub fn confirm(text: Text, selected: bool, opacity: i32) {
     choices(text, selected, opacity, view::label(captions::Yes), view::label(captions::No), 0, 0, Font);
 }
-fn confirmation(kind: i32, bank: i32) -> Text {
+fn confirmation(kind: i32, row: i32) -> Text {
+    let mut caption = captions::ConfirmLoad;
     if kind == Save {
-        if bank == 0 {
-            return view::label(captions::ConfirmSaveA);
-        }
-        return view::label(captions::ConfirmSaveB);
+        caption = captions::ConfirmSave;
+    } else if kind == Overwrite {
+        caption = captions::ConfirmOverwrite;
     }
-    if kind == Overwrite {
-        if bank == 0 {
-            return view::label(captions::ConfirmOverwriteA);
-        }
-        return view::label(captions::ConfirmOverwriteB);
-    }
-    if bank == 0 {
-        return view::label(captions::ConfirmLoadA);
-    }
-    return view::label(captions::ConfirmLoadB);
+    let question = std::text::replace(view::label(caption), "%d", file_list::number(row));
+    return paint::wrapped(question, f32(Font), 600.0);
 }
 // Draw last so the retained prompt can fade over the newly active page.
 pub fn draw() {
@@ -95,7 +88,7 @@ pub fn draw() {
     if kind == Notice {
         notice(view::popup_message(32), opacity);
     } else {
-        let text = confirmation(kind, popup_state::bank);
+        let text = confirmation(kind, popup_state::row);
         confirm(text, popup_state::yes, opacity);
     }
 }

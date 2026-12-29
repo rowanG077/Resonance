@@ -65,16 +65,18 @@ fn load_save_archive() -> Result<()> {
         let bytes = store.read(&id)?;
         let save = resonance_persistence::decode::<SceneCheckpoint>(&bytes)
             .with_context(|| format!("decoding {}", id.as_str()))?;
-        let saved = save.state;
         let Slot::Saved {
             party,
             played_ticks,
+            screenshot,
             ..
-        } = preview(save.header, &saved, &data)
-            .with_context(|| format!("restoring {}", id.as_str()))?
+        } = preview(&save, &data).with_context(|| format!("restoring {}", id.as_str()))?
         else {
             anyhow::bail!("{} is unavailable from Continue", id.as_str())
         };
+        // The archived checkpoints predate screenshot capture.
+        assert!(screenshot.is_none(), "{id:?}");
+        let saved = save.state;
         assert_eq!(party.formation, saved.progress().party.formation, "{id:?}");
         assert_eq!(played_ticks, saved.played_ticks(), "{id:?}");
 

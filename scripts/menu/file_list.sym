@@ -1,20 +1,46 @@
 script library;
+use std::format;
+use std::text;
+use std::text::Text;
+use game::slots;
+// Both the zero-based row and its displayed number must fit a script i32.
+pub const MaxNumber: i32 = 2147483647;
 // Save and Load use one window for navigation and drawing, including
 // the frame when a directory read restores a different layout's cursor.
 pub fn rows() -> i32 {
     return 6;
 }
-pub fn first(origin: i32, row: i32, count: i32) -> i32 {
+fn digits(value: i32, width: i32) -> Text {
+    return text::replace(format::padded(value, width), " ", text::literal("0"));
+}
+// The list and the confirmation use the same one-based file number.
+pub fn number(row: i32) -> Text {
+    return digits(row + 1, 3);
+}
+pub fn duration(time: game::party::PlayTime) -> Text {
+    return text::concat(text::concat(time.hours, text::literal(":")), digits(time.minutes, 2));
+}
+pub fn timestamp(date: slots::DateTime) -> Text {
+    if date.year == 0 {
+        return text::literal("");
+    }
+    let year = text::concat(format::decimal(date.year), text::literal("-"));
+    let month = text::concat(digits(date.month, 2), text::literal("-"));
+    let day = text::concat(digits(date.day, 2), text::literal(" "));
+    let hour = text::concat(digits(date.hour, 2), text::literal(":"));
+    return text::concat(text::concat(text::concat(year, month), day), text::concat(hour, digits(date.minute, 2)));
+}
+pub fn first(origin: i32, row: i32) -> i32 {
     let visible = rows();
     let mut start = origin;
-    if start > count - visible {
-        start = count - visible;
+    if start > MaxNumber - visible {
+        start = MaxNumber - visible;
     }
     if start > row {
         return row;
     }
     if start + visible <= row {
-        return row + 1 - visible;
+        return row - visible + 1;
     }
     return start;
 }

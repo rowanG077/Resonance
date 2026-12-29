@@ -485,11 +485,11 @@ pub(super) fn run(
             // Retain content from observed menu state, never the native output.
             if let Some(screen) = value["save_screen_word"].as_u64().map(|v| v >> 16)
                 && matches!(screen, 6 | 13 | 14) {
-                popup_content = json!({"confirmation":{
-                    "kind":match screen { 6 => "save", 13 => "overwrite", _ => "load" },
-                    "bank":value["save_selection_word"].as_u64().context("missing bank")? >> 24,
-                    "yes":(value["save_mode_word"].as_u64().context("missing choice")? >> 8) & 255 == 0,
-                }});
+                popup_content = json!({
+                    "kind":match screen { 6 => 1, 13 => 2, _ => 3 },
+                    "row":(value["save_selection_word"].as_u64().context("missing slot")? >> 16) & 255,
+                    "yes":i32::from((value["save_mode_word"].as_u64().context("missing choice")? >> 8) & 255 == 0),
+                });
             }
             if value["save_popup_alpha_word"].as_u64().is_some_and(|v| v >> 24 == 0) {
                 popup_content = Value::Null;
@@ -2666,6 +2666,9 @@ fn slot_confirmation(native: &Value, source: &Value, animated: bool) -> Result<V
         )?)
     };
     let selection = word("save_selection_word")?;
+    // Paired recordings use the first memory card. Its zero-based row
+    // corresponds directly to the native list, starting at file 001.
+    ensure!(selection >> 24 == 0, "unsupported source memory card");
     let mode = word("save_mode_word")?;
     let screens = word("save_screen_word")?;
     let screen = screens >> 16;
@@ -2681,11 +2684,13 @@ fn slot_confirmation(native: &Value, source: &Value, animated: bool) -> Result<V
         "unsupported source popup screen"
     );
     let yes = (mode >> 8) & 255 == 0;
-    let mut expected = json!({"page":page,"bank":selection >> 24,"slot":(selection >> 16) & 255,
-        "confirmation":confirming.then_some(yes),"focus":"List","busy":false,"notice":null});
+    let answer = if confirming { i32::from(yes) } else { -1 };
+    let mut expected = json!({"page":page,"row":(selection >> 16) & 255,
+        "answer":answer,"busy":false,"notice":null});
     let menu = &native["menu"];
-    let mut actual = json!({"page":menu["page"],"bank":menu["bank"],"slot":menu["slot"],
-        "confirmation":menu["confirmation"],"focus":menu["focus"],"busy":menu["busy"],"notice":menu["notice"]});
+    let ui = &menu["ui"];
+    let mut actual = json!({"page":menu["page"],"row":ui["menu::slots_state::row"],
+        "answer":ui["menu::slots_state::answer"],"busy":menu["busy"],"notice":menu["notice"]});
     if animated {
         expected["popup"] = if opacity == 0 {
             Value::Null
@@ -2696,7 +2701,16 @@ fn slot_confirmation(native: &Value, source: &Value, animated: bool) -> Result<V
             );
             json!({"content":source["save_popup_content"],"opacity":opacity})
         };
-        actual["popup"] = menu["popup"].clone();
+        let alpha = &ui["menu::popup_state::opacity"];
+        actual["popup"] = if alpha == 0 {
+            Value::Null
+        } else {
+            json!({"opacity":alpha,"content":{
+                "kind":ui["menu::popup_state::kind"],
+                "row":ui["menu::popup_state::row"],
+                "yes":ui["menu::popup_state::yes"],
+            }})
+        };
     }
     let passed = expected == actual && (animated || opacity == 255 && confirming);
     Ok(
@@ -2925,6 +2939,27 @@ mod tests {
         ] {
             assert!(replay_captures(&invalid).is_err());
         }
+    }
+
+    #[test]
+    fn dismissed_save_prompt_keeps_its_row_as_the_selection_moves() -> Result<()> {
+        let source = json!({
+            "save_selection_word":8 << 16, "save_screen_word":5 << 16,
+            "save_mode_word":0, "save_popup_alpha_word":96 << 24,
+            "save_popup_content":{"kind":2, "row":7, "yes":0},
+        });
+        let mut native = json!({"menu":{
+            "page":"Slots(Save)", "busy":false, "notice":null,
+            "ui":{
+                "menu::slots_state::row":8, "menu::slots_state::answer":-1,
+                "menu::popup_state::opacity":96, "menu::popup_state::kind":2,
+                "menu::popup_state::row":7, "menu::popup_state::yes":0,
+            },
+        }});
+        assert_eq!(slot_confirmation(&native, &source, true)?["passed"], true);
+        native["menu"]["ui"]["menu::popup_state::row"] = json!(8);
+        assert_eq!(slot_confirmation(&native, &source, true)?["passed"], false);
+        Ok(())
     }
 
     #[test]

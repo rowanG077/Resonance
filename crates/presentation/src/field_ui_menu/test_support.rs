@@ -318,14 +318,11 @@ impl Fixture {
     pub(super) fn saved_slot(&self, played_ticks: u64) -> Slot {
         Slot::Saved {
             location: "Iselia".into(),
+            saved_at: None,
+            synopsis: "The Chosen".into(),
+            screenshot: None,
             played_ticks,
-            party: Box::new(self.party.clone()),
-            vitals: self
-                .party
-                .members
-                .iter()
-                .map(|m| (m.character.clone(), m.maximum_vitals()))
-                .collect(),
+            party: self.party.clone().into(),
         }
     }
 
@@ -359,6 +356,7 @@ impl Fixture {
                     MaterialKey::Cursor => self.dialogue.cursor.path.clone(),
                     MaterialKey::InputIcons => resonance_content::input_prompts::IMAGE_PATH.into(),
                     MaterialKey::Texture(i) => self.art.textures[i].path.clone(),
+                    MaterialKey::Screenshot(row) => format!("slot-{:03}", row + 1),
                 };
                 serde_json::json!({"plane":plane,"role":format!("{role:?}"),"texture":texture,"positions":batch.positions,"uv":batch.uv,"colors":batch.colors})
             }).collect();

@@ -38,7 +38,7 @@ fn failed_steam_import_preserves_the_previous_library_and_saves() {
     fs::write(&exe, b"incomplete executable").unwrap();
     let saves = root.join("player/saves");
     fs::create_dir_all(&saves).unwrap();
-    let slot = saves.join("slot-a-001.json");
+    let slot = saves.join("slot-001.json");
     fs::write(&slot, b"existing save").unwrap();
 
     for args in [
