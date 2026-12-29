@@ -1,0 +1,109 @@
+script menu;
+use game::items::Wearer;
+use std::math;
+use menu::widgets;
+use menu::inventory_window;
+use menu::item_state;
+use menu::paint::popup;
+use game::collection;
+use game::paint;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::captions;
+use game::view;
+use menu::book_window::Columns;
+use menu::book_window::Rows;
+use menu::book_window::ScrollTicks;
+use menu::collection_state;
+use menu::paint::book;
+use menu::paint::items;
+use menu::skin;
+use std::format;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Top: i32 = 96;
+const RowHeight: i32 = 28;
+const TabSize: i32 = 32;
+// The original marker advances five pixels farther per column than the icons.
+const ItemStride: i32 = 197;
+const MarkerStride: i32 = 202;
+fn counter(row: i32, count: i32, categories: bool) -> Text {
+    if count == 0 {
+        return text::literal("-/-");
+    }
+    if categories {
+        return text::concat(text::literal("-/"), format::decimal(count));
+    }
+    return format::ratio(row + 1, count);
+}
+fn tabs(x: i32, category: i32) {
+    // Skip the inventory's Recent tab.
+    for index in 1 .. inventory_window::TabCount {
+        let active = index - 1 == category;
+        items::tab(index, x +(index - 1) * TabSize, skin::pick(active, 52, 56), active);
+    }
+}
+fn grid(slide: i32, category: i32, first: i32, count: i32) {
+    let visible = Rows * Columns;
+    let time = paint::prediction(true);
+    let other = skin::sample(time, collection_state::view.first, collection_state::view.scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, collection_state::view.scroll, other, visible, Columns, RowHeight, ScrollTicks);
+    let start = visible_rows.first;
+    let top = Top - visible_rows.offset;
+    paint::scroll(f32(Top), f32(Top + Rows * RowHeight), visible_rows.shift);
+    for i in 0 .. math::min(visible_rows.count, count - start) {
+        let entry = collection::item(category, start + i);
+        let item = game::items::info(entry.id);
+        let x = 28 - slide + i % Columns * ItemStride;
+        let y = top + i / Columns * RowHeight;
+        let color = skin::pick(entry.recent, 4, White);
+        items::icon(item.icon, x, y, false);
+        layout::text(item.name, x + 24, y, 14, 24, color);
+    }
+    paint::end_clip();
+    if first > 0 {
+        widgets::arrow(false, f32(306 - slide), 80.0);
+    }
+    if first + visible < count {
+        widgets::arrow(true, f32(306 - slide), 312.0);
+    }
+}
+pub task run() {
+    skin::background();
+    let fade = collection_state::view.slide.fade;
+    let slide = fade * 628 / 256;
+    let drop = fade * 120 / 256;
+    let row = collection_state::view.row;
+    let first = collection_state::view.first;
+    let category = collection_state::view.category;
+    let categories = collection_state::view.categories;
+    let tab = collection::category(category);
+    let count = tab.count;
+    book::heading(view::label(captions::CollectorsBook), fade);
+    widgets::frame(f32(16 - slide), 60.0, 604.0, 264.0, true, false, WindowStyle::Normal);
+    widgets::frame(16.0, f32(336 + drop), 604.0, 92.0, !categories && count > 0, true, WindowStyle::Normal);
+    layout::text(counter(row, count, categories), 32 - slide, 64, 16, 16, White);
+    let rate = text::concat(format::decimal(book::completion(count, tab.total)), text::literal("%"));
+    layout::text(rate, 232 - slide, 64, 16, 16, White);
+    let tab_x = 362 - slide;
+    let mut x = tab_x + category * TabSize;
+    let mut y = 68;
+    if !categories {
+        let slot = row - first;
+        x = 28 - slide + slot % Columns * MarkerStride;
+        y = Top + slot / Columns * RowHeight;
+        layout::highlight(x, y, 168, 24, 255);
+        y += 8;
+    }
+    tabs(tab_x, category);
+    grid(slide, category, first, count);
+    if count > 0 {
+        paint::offset(0.0, f32(drop));
+        items::description(collection_state::view.description_previous, collection_state::view.current, collection_state::view.description_opacity, 255 - fade, item_state::statistics, Wearer::Base);
+        paint::offset(0.0, 0.0);
+    }
+    book::cursor(x, y, fade);
+    popup::draw();
+}

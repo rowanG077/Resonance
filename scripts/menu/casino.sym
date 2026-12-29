@@ -1,0 +1,238 @@
+script menu;
+use std::math;
+use game::casino;
+use game::casino::Command;
+use game::casino::Phase;
+use game::casino::View;
+use game::page;
+use game::service;
+use game::service::Kind;
+use game::ui;
+use game::ui::Action;
+use menu::casino_menu;
+use menu::casino_menu::Focus;
+use menu::casino_state::Cursor;
+use menu::casino_state::view;
+use menu::common;
+const Move: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+struct Keys {
+    accept: bool,
+    cancel: bool,
+    help: bool,
+    horizontal: i32,
+    vertical: i32,
+}
+fn sample() -> Keys {
+    let d = service::directions();
+    return Keys {
+        accept: ui::button(Action::Confirm).pressed,
+        cancel: ui::button(Action::Cancel).pressed,
+        help: d.skit,
+        horizontal: common::flag(d.right) - common::flag(d.left),
+        vertical: common::flag(d.down) - common::flag(d.up),
+    };
+}
+fn send(command: Command) {
+    casino::submit(command, 0);
+}
+fn delta(k: Keys) -> i32 {
+    if k.vertical != 0 {
+        return k.vertical;
+    }
+    return k.horizontal;
+}
+fn navigate(row: i32, count: i32, k: Keys) -> i32 {
+    if delta(k) != 0 {
+        ui::cue(Move);
+        return common::wrap(row, count, delta(k));
+    }
+    return row;
+}
+fn betting(chips: i32) -> Focus {
+    if chips == 0 {
+        return Focus::Broke;
+    }
+    return Focus::Table;
+}
+fn menu(before: Cursor, k: Keys, chips: i32) -> Cursor {
+    let mut c = before;
+    send(Command::Wait);
+    if k.cancel || k.accept {
+        if k.cancel {
+            ui::cue(Cancel);
+        } else {
+            ui::cue(Confirm);
+        }
+        if c.focus == Focus::Main {
+            c.focus = betting(chips);
+            if c.row == 1 {
+                c.focus = Focus::Rules;
+            }
+            c.row = 0;
+        } else if c.focus == Focus::Rules {
+            if k.cancel || c.row == 12 {
+                c.focus = Focus::Main;
+                c.row = 1;
+            } else {
+                c.focus = Focus::Help;
+                c.page = 0;
+            }
+        } else if c.focus == Focus::Help {
+            c.focus = Focus::Rules;
+        } else {
+            c.focus = Focus::Main;
+        }
+    } else if c.focus == Focus::Main {
+        c.row = navigate(c.row, 3, k);
+    } else if c.focus == Focus::Rules {
+        c.row = navigate(c.row, 13, k);
+    } else if c.focus == Focus::Help {
+        if k.horizontal != 0 {
+            c.page += k.horizontal;
+            ui::cue(Move);
+        } else if k.vertical != 0 {
+            c.row = navigate(c.row, 12, k);
+            c.page = 0;
+        }
+    }
+    return c;
+}
+fn blackjack(before: Cursor, t: View, k: Keys) -> Cursor {
+    if before.focus != Focus::Table {
+        return menu(before, k, t.chips);
+    }
+    let mut c = before;
+    let p = t.phase;
+    if p == Phase::Bet {
+        if k.cancel {
+            c.focus = Focus::Main;
+            send(Command::Cancel);
+        } else if k.accept {
+            if t.stake > 0 {
+                c.previous = t.stake;
+            }
+            send(Command::Play);
+        } else if ui::button(Action::Menu).pressed {
+            casino::submit(Command::Stake, math::min(c.previous, t.maximum));
+        } else {
+            let mut step = 1;
+            if ui::button(Action::NextTab).held {
+                step = 10;
+            }
+            casino::submit(Command::Stake, math::clamp(t.stake - delta(k) * step, 0, t.maximum));
+        }
+    } else if p == Phase::Deal {
+        send(Command::Wait);
+    } else if casino_menu::choosing(p) {
+        if !k.cancel && !k.accept && !t.expires {
+            c.row = navigate(c.row, 2, k);
+            send(Command::Wait);
+        } else {
+            let yes = !k.cancel && c.row == 0;
+            if k.cancel {
+                send(Command::Cancel);
+            } else if yes {
+                send(Command::Yes);
+            } else {
+                send(Command::No);
+            }
+            // After a win the wager stays on the table until paid or replayed.
+            if p == Phase::Again && t.bet == 0 {
+                c.focus = Focus::Main;
+                if yes {
+                    c.focus = betting(t.chips);
+                }
+            }
+            c.row = 0;
+        }
+    } else if k.accept || k.cancel {
+        if p == Phase::Collect {
+            c.focus = Focus::Main;
+        }
+        if k.cancel {
+            send(Command::Cancel);
+        } else {
+            send(Command::Advance);
+        }
+    } else {
+        send(Command::Wait);
+    }
+    return c;
+}
+fn slots(before: Cursor, t: View, k: Keys) -> Cursor {
+    let mut c = before;
+    if t.phase != Phase::SlotsBet {
+        send(Command::Wait);
+    } else if c.focus == Focus::Quit {
+        if k.accept {
+            c.focus = Focus::Table;
+            ui::cue(Confirm);
+        } else {
+            c.row = navigate(c.row, 2, k);
+        }
+        send(Command::Wait);
+    } else if c.focus == Focus::Help {
+        if k.help || k.cancel {
+            c.focus = Focus::Table;
+            ui::cue(Cancel);
+        }
+        send(Command::Wait);
+    } else if k.help {
+        c.focus = Focus::Help;
+        ui::cue(Confirm);
+        send(Command::Wait);
+    } else {
+        // Raising at the machine's affordable limit starts the spin.
+        let increase = k.accept || k.vertical < 0;
+        let maximum = ui::button(Action::Menu).pressed;
+        if ui::button(Action::Alternate).pressed || ui::button(Action::Details).pressed ||((increase || maximum) && t.stake == t.maximum) {
+            send(Command::Play);
+        } else if k.cancel && t.stake == 0 {
+            c.focus = Focus::Quit;
+            c.row = 0;
+            ui::cue(Cancel);
+            send(Command::Wait);
+        } else if k.cancel || k.vertical > 0 {
+            casino::submit(Command::Stake, math::max(0, t.stake - 1));
+        } else if maximum {
+            casino::submit(Command::Stake, t.maximum);
+        } else if increase {
+            casino::submit(Command::Stake, t.stake + 1);
+        } else {
+            send(Command::Wait);
+        }
+    }
+    return c;
+}
+pub task run() {
+    let cards = service::summary().kind == Kind::Blackjack;
+    if cards && casino::view().phase == Phase::Bet {
+        view.focus = Focus::Main;
+    }
+    while true {
+        let t = casino::view();
+        let k = sample();
+        if (view.focus == Focus::Main &&(k.cancel ||(k.accept && view.row == 2))) ||(view.focus == Focus::Quit &&(k.cancel ||(k.accept && view.row == 1))) {
+            ui::cue(Cancel);
+            return;
+        }
+        if cards {
+            view = blackjack(view, t, k);
+        } else {
+            view = slots(view, t, k);
+            if view.focus == Focus::Quit || t.phase != Phase::SlotsBet {
+                view.idle = 0;
+            }
+        }
+        // The table consumes the order before this paint program reads its state.
+        page::paint();
+        await ui::next_tick();
+        // Both blink (256) and sparkle (40) cycles repeat after 1280 ticks.
+        view.tick =(view.tick + 1) % 1280;
+        if !cards && view.focus != Focus::Quit {
+            view.idle = math::min(view.idle + 1, 65535);
+        }
+    }
+}

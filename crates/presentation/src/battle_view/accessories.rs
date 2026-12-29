@@ -172,6 +172,16 @@ impl State {
         }
     }
 
+    /// The preview can start partway through an action or loop back to its first pose.
+    pub fn sample_menu(&mut self, frame: &BattleFrame) -> Result<Vec<Frame>> {
+        if self.update.is_none_or(|last| last > frame.update) {
+            self.update = Some(0);
+            self.age = 0;
+            self.sparkles = Sparkles::default();
+        }
+        self.sample(frame)
+    }
+
     pub fn sample(&mut self, frame: &BattleFrame) -> Result<Vec<Frame>> {
         let owner = self.source.owner;
         let body = frame.models.iter().find(|model| model.actor == owner);
@@ -535,6 +545,33 @@ mod tests {
                 .iter()
                 .all(|pose| !pose.depth_write && pose.uv == Some((1, [24. * 0.02, 0.])))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn menu_wings_rewind_motion_and_sparkles_with_the_action() -> Result<()> {
+        let (mut frame, mut source) = fixture()?;
+        source.motion = Some(motion());
+        source.style = AccessoryStyle::Colette {
+            sparkle_texture: resonance_content::battle_effect::EffectTexture {
+                sampler: Default::default(),
+                images: vec![],
+                palette_sets: vec![],
+            },
+        };
+        let mut state = State::new(source);
+        frame.update = 12;
+        let poses = state.sample_menu(&frame)?;
+        assert_eq!(poses.len(), 3);
+        let position = state.sparkles()[0].position;
+        assert_eq!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
+        assert_eq!(state.sparkles()[0].position, position);
+        frame.update = 1;
+        assert_ne!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
+        assert!(state.sparkles().is_empty());
+        frame.update = 12;
+        assert_eq!(state.sample_menu(&frame)?[0].uv, poses[0].uv);
+        assert_eq!(state.sparkles()[0].position, position);
         Ok(())
     }
 

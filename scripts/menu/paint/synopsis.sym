@@ -1,0 +1,170 @@
+script menu;
+use std::math;
+use menu::widgets;
+use menu::popup_state;
+use menu::synopsis_state;
+use menu::paint::popup;
+use game::paint;
+use menu::layout;
+use menu::paint::typography;
+use menu::captions;
+use game::paint::Texture;
+use game::synopsis;
+use game::view;
+use menu::skin;
+use menu::viewport::SynopsisRows;
+use menu::viewport::ReaderRows;
+use menu::viewport::SynopsisScrollTicks;
+use std::format;
+use std::text;
+use std::text::Text;
+const ListPitch: i32 = 28;
+const TextPitch: i32 = 27;
+const MapWidth: i32 = 256;
+const MapHeight: i32 = 192;
+const Gold: i32 = 8;
+const White: i32 = 9;
+fn date(entry: synopsis::Entry) -> Text {
+    let day = entry.day;
+    if day == 0 {
+        return text::literal("--");
+    }
+    let month = text::concat(entry.month, text::literal(" "));
+    let year = text::concat(text::literal(", "), format::decimal(entry.year));
+    return text::concat(text::concat(month, format::padded(day, 2)), year);
+}
+fn summary(entry: synopsis::Entry, top: i32) {
+    layout::frame(304, top, 316, 60);
+    layout::text(entry.heading, 312, top + 4, 16, 24, White);
+    let label = view::label(captions::Level);
+    let level = entry.level;
+    let mut value = text::literal(" --");
+    if level >= 0 {
+        value = format::padded(level, 3);
+    }
+    layout::text(label, 312, top + 32, 16, 24, Gold);
+    layout::text(value, 312 + layout::width(label, 16), top + 32, 16, 24, White);
+    layout::text(date(entry), 408, top + 32, 16, 24, White);
+}
+fn map(world: i32, left: i32, top: i32, fade: i32) {
+    if world >= 0 {
+        paint::opacity(255);
+        paint::quad(paint::Area::Rect(f32(left - 8), f32(top - 8), f32(MapWidth + 16), f32(MapHeight + 16)), paint::Brush::Solid(0.0, 0.0, 0.0, 1.0), 0.0);
+        paint::opacity(255 - fade);
+        paint::texture(Texture::Map(world), f32(left), f32(top), f32(MapWidth), f32(MapHeight));
+    }
+}
+fn marker(entry: synopsis::Entry, left: i32, top: i32) {
+    if entry.has_point {
+        let phase = view::frame().tick % 60 * 512 / 60;
+        let alpha = math::min(phase, 511 - phase);
+        let x = left + entry.x * MapWidth / 256;
+        let y = top + entry.y * MapHeight / 192;
+        paint::plane(2);
+        paint::opacity(255);
+        paint::quad(paint::Area::Rect(f32(x - 1), f32(top), 2.0, f32(MapHeight)), paint::Brush::Solid(1.0, 1.0, 1.0, f32(alpha) / 255.0), 0.0);
+        paint::quad(paint::Area::Rect(f32(left), f32(y - 1), f32(MapWidth), 2.0), paint::Brush::Solid(1.0, 1.0, 1.0, f32(alpha) / 255.0), 0.0);
+    }
+}
+fn list(left: i32, reading: bool) -> i32 {
+    let row = synopsis_state::view.row;
+    let first = synopsis_state::view.first;
+    let count = synopsis::count();
+    let x = left + 16;
+    let start = 84;
+    let selected = start +(row - first) * ListPitch;
+    layout::frame(left, 60, 276, 368);
+    layout::text(format::ratio(row + 1, count), x, 60, 16, 16, White);
+    layout::highlight(x, selected, 240, 24, skin::pick(reading, 127, 255));
+    let time = paint::prediction(true);
+    let other = skin::sample(time, synopsis_state::view.first, synopsis_state::view.list_scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, synopsis_state::view.list_scroll, other, SynopsisRows, 1, ListPitch, SynopsisScrollTicks);
+    paint::scroll(f32(start), f32(start + SynopsisRows * ListPitch), visible_rows.shift);
+    let mut index = visible_rows.first;
+    let end = math::min(index + visible_rows.count, count);
+    let mut y = start - visible_rows.offset;
+    while index < end {
+        let entry = synopsis::entry(index);
+        let color = skin::pick(entry.value == 3, White, 6);
+        layout::fitted(entry.title, x, y, 20, 24, 240, color);
+        y += ListPitch;
+        index += 1;
+    }
+    paint::end_clip();
+    if first > 0 {
+        widgets::arrow(false, f32(left + 126), 68.0);
+    }
+    if first + SynopsisRows < count {
+        widgets::arrow(true, f32(left + 126), 416.0);
+    }
+    return selected + 12;
+}
+fn reader(count: i32) {
+    let row = synopsis_state::view.row;
+    let opacity = synopsis_state::view.opacity;
+    let height = math::min(count, ReaderRows) * TextPitch + 17;
+    let rest = 428 - height;
+    let top = rest +(456 - rest) *(255 - opacity) / 256;
+    paint::plane(2);
+    paint::opacity(opacity / 2);
+    widgets::dim(255, false);
+    paint::opacity(opacity);
+    paint::quad(paint::Area::Rect(16.0, f32(top), 604.0, f32(height)), paint::Brush::Shade(false), 0.0);
+    paint::plane(3);
+    layout::frame(16, top, 604, height);
+    let line = synopsis_state::view.line;
+    let phase = synopsis_state::view.text_scroll;
+    let start = top + 4;
+    let time = paint::prediction(true);
+    let other = skin::sample(time, synopsis_state::view.line, synopsis_state::view.text_scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(line, phase, other, ReaderRows, 1, TextPitch, SynopsisScrollTicks);
+    paint::scroll(f32(start), f32(start + ReaderRows * TextPitch), visible_rows.shift);
+    let mut index = visible_rows.first;
+    let end = math::min(index + visible_rows.count, count);
+    let mut y = start - visible_rows.offset;
+    while index < end {
+        paint::rich_line(view::rich_text(view::RichSource::Synopsis(row, index)), 0, 24.0, f32(y), 24.0);
+        if index + 1 < count {
+            paint::opacity(opacity / 2);
+            paint::quad(paint::Area::Rect(24.0, f32(y + TextPitch - 2), 576.0, 2.0), paint::Brush::Solid(32.0 / 255.0, 32.0 / 255.0, 32.0 / 255.0, 1.0), 0.0);
+            paint::opacity(opacity);
+        }
+        y += TextPitch;
+        index += 1;
+    }
+    paint::end_clip();
+    let arrow_line = skin::pick(phase > 0 && phase < SynopsisScrollTicks - 1, visible_rows.first, line);
+    if arrow_line > 0 {
+        widgets::arrow(false, 306.0, f32(top - 12));
+    }
+    if end < count {
+        widgets::arrow(true, 306.0, f32(top + height - 8));
+    }
+    paint::opacity(255);
+}
+pub task run() {
+    skin::background();
+    let fade = synopsis_state::view.fade;
+    let reading = synopsis_state::view.reading;
+    let popup = popup_state::opacity != 0;
+    let left = 16 - fade * 280 / 256;
+    let map_x = 336 + fade * 344 / 256;
+    typography::heading(view::label(captions::Synopsis), 16, 16 - fade * 76 / 256, 32);
+    let entry = synopsis::entry(synopsis_state::view.row);
+    summary(entry, 60 - fade * 132 / 256);
+    map(entry.world, map_x, 156, fade);
+    let cursor = list(left, reading);
+    marker(entry, map_x, 156);
+    paint::opacity(255 - fade);
+    let modal = reading || popup;
+    paint::plane(skin::pick(modal, 1, 2));
+    if menu::skin::cursor_visible() {
+        widgets::cursor(f32(left + 16), f32(cursor), paint::Cursor::Trail(skin::pick(modal, 127, 255)));
+    }
+    if reading && !popup {
+        reader(entry.lines);
+    }
+    popup::draw();
+}

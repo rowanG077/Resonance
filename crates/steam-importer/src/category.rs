@@ -5,6 +5,7 @@ use super::*;
 pub enum Category {
     Tables,
     MenuArt,
+    MenuScripts,
     BattleUi,
     FieldScripts,
     FieldSettings,
@@ -22,6 +23,7 @@ impl std::str::FromStr for Category {
         Ok(match value {
             "tables" => Self::Tables,
             "menu-art" => Self::MenuArt,
+            "menu-scripts" => Self::MenuScripts,
             "battle-ui" => Self::BattleUi,
             "field-scripts" => Self::FieldScripts,
             "field-settings" => Self::FieldSettings,
@@ -32,7 +34,7 @@ impl std::str::FromStr for Category {
             "enemy-rules" => Self::EnemyRules,
             "resident-effects" => Self::ResidentEffects,
             _ => anyhow::bail!(
-                "unknown Steam category {value}; expected tables, menu-art, battle-ui, field-scripts, field-settings, party-models, martial-attacks, enemy-models, enemy-effects, enemy-rules or resident-effects; field scenery, field actors and audio require a full cook"
+                "unknown Steam category {value}; expected tables, menu-art, menu-scripts, battle-ui, field-scripts, field-settings, party-models, martial-attacks, enemy-models, enemy-effects, enemy-rules or resident-effects; field scenery, field actors and audio require a full cook"
             ),
         })
     }
@@ -53,7 +55,10 @@ pub fn cook_category(
         _ => ensure!(ids.is_empty(), "this category does not accept --id"),
     }
     resonance_importer::update_library(installation, output, |inputs, output| {
-        if matches!(category, Category::Tables | Category::FieldScripts) {
+        if matches!(
+            category,
+            Category::Tables | Category::FieldScripts | Category::MenuScripts
+        ) {
             script::scripts()?.check_definitions(inputs).context(
                 "script definitions changed, run a full Steam import before updating scripts",
             )?;
@@ -77,6 +82,7 @@ pub fn cook_category(
                 dialogue::cook(&source, output)?;
                 menu_art::cook(&source, output, menu_art::sprites(&source)?)
             }
+            Category::MenuScripts => resonance_importer::scripts::cook_menu(output),
             Category::BattleUi => battle_ui::cook(&source, output),
             Category::FieldScripts => {
                 retired = field_core::cook(&source, inputs, output, field)?.1;
@@ -149,6 +155,12 @@ mod tests {
             &[],
             "incompatible script definitions",
         );
+        rejected(
+            "menu-scripts".parse()?,
+            &[],
+            "incompatible script definitions",
+        );
+        rejected(Category::MenuScripts, &[1], "does not accept --id");
         output::json(
             &output.path().join("audio/sounds/shared/sound.jsonc"),
             &serde_json::json!({"kind":"voice","source":"line.flac"}),

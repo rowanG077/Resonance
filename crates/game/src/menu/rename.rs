@@ -1,57 +1,43 @@
 use super::*;
-use symphonia_constants::ServiceCue;
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum Focus {
-    #[default]
-    Name,
-    Keyboard,
-    Commands,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum Origin {
-    #[default]
-    Status,
-    Items,
-}
-
+/// A name change stays separate from the party until the user saves it.
+/// The character is a member index, independent of formation order.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Rename {
-    pub focus: Focus,
-    pub origin: Origin,
     pub character: usize,
     pub value: String,
-    pub position: usize,
-    pub column: usize,
-    pub row: usize,
-    pub command: usize,
-    pub fade: u8,
-    pub closing: bool,
-    pub pending: bool,
 }
 
 impl Rename {
-    fn replace_cell(&mut self, text: &str) {
+    pub(super) fn matching_key(&self, position: usize, keyboard: &str) -> Option<usize> {
+        self.value
+            .chars()
+            .nth(position)
+            .and_then(|c| keyboard.chars().position(|key| key == c))
+    }
+
+    /// Edit one Unicode scalar. A keyboard glyph may also be appended at the end.
+    pub(super) fn replace_cell(
+        &mut self,
+        position: usize,
+        glyph: Option<char>,
+    ) -> Result<(), String> {
         let mut chars = self.value.char_indices();
-        let start = chars
-            .nth(self.position)
-            .map_or(self.value.len(), |(i, _)| i);
-        self.value.replace_range(start..chars.offset(), text);
-    }
-
-    fn erase(&mut self) -> bool {
-        if self.value.is_empty() {
-            return false;
+        if let Some((start, _)) = chars.nth(position) {
+            let mut buffer = [0; 4];
+            let text: &str = match glyph {
+                Some(c) => c.encode_utf8(&mut buffer),
+                None => "",
+            };
+            self.value.replace_range(start..chars.offset(), text);
+        } else if let Some(c) = glyph
+            && position == self.value.chars().count()
+        {
+            self.value.push(c);
+        } else {
+            return Err("invalid name editor cell".into());
         }
-        self.position = self.position.min(self.value.chars().count() - 1);
-        self.replace_cell("");
-        true
-    }
-
-    fn replace(&mut self, character: char) {
-        self.replace_cell(character.encode_utf8(&mut [0; 4]));
-        self.position = (self.position + 1).min(5);
+        Ok(())
     }
 }
 
@@ -100,206 +86,102 @@ impl Menu {
             })
         })
     }
-    pub(super) fn open_rename(&mut self, origin: Origin, character: usize) -> bool {
+    pub(super) fn open_rename(&mut self, character: usize) -> bool {
         if !self.admit_page(Page::Rename) {
             return false;
         }
-        self.rename = Rename {
-            origin,
+        self.drafts_mut().rename = Rename {
             character,
             value: self.character_name(character).into(),
-            fade: 231,
-            pending: true,
-            ..Default::default()
         };
-        if origin == Origin::Status {
-            self.status.closing = true;
-        } else {
-            self.close_items(Page::Rename);
-        }
         true
     }
-    pub(super) fn advance_rename(&mut self) {
-        let state = &mut self.rename;
-        let finished = state.closing && state.fade == 255;
-        state.pending = false;
-        state.fade = if state.closing {
-            state.fade.saturating_add(25)
-        } else {
-            state.fade.saturating_sub(25)
-        };
-        if finished {
-            self.page = match state.origin {
-                Origin::Status => {
-                    self.status.page_fade = 206;
-                    Page::Status
-                }
-                Origin::Items => {
-                    self.open_items();
-                    Page::Items
-                }
-            };
-        }
-    }
-    pub(super) fn step_rename(&mut self, input: Input) -> Option<ServiceCue> {
-        use MenuAction::*;
-        let [left, right, up, down] = [Left, Right, Up, Down].map(|action| input == Some(action));
-        let original = self.character_name(self.rename.character).to_owned();
-        let data = match self
-            .rename_data
+
+    /// The button shortcut uses a localized preset, the restore command uses
+    /// the character's current saved name.
+    pub(super) fn restore_rename(&mut self, preset: bool) -> anyhow::Result<()> {
+        let data = &self
+            .resources
             .as_ref()
-            .context("name editor page has not been prepared")
+            .context("missing name resources")?
+            .data;
+        let member = self
+            .checkpoint
+            .as_ref()
+            .context("missing name checkpoint")?
+            .progress()
+            .party
+            .members
+            .get(self.drafts().rename.character)
+            .context("missing name editor character")?;
+        let value = if preset {
+            self.rename_data()?
+                .defaults
+                .get(&member.character)
+                .or_else(|| data.initial_names.get(&member.character))
+                .map(String::as_str)
+        } else {
+            member.display_name(data)
+        }
+        .context("missing name editor default")?
+        .to_owned();
+        self.drafts_mut().rename.value = value;
+        Ok(())
+    }
+
+    /// Validate the stored override independently of how the editor was driven.
+    pub(super) fn save_rename(&mut self) -> anyhow::Result<bool> {
+        let state = &self.scripts.drafts().rename;
+        if state.value.is_empty() || state.value.chars().any(char::is_control) || !self.can_rename()
         {
-            Ok(data) => data,
-            Err(error) => {
-                self.report_failure("Name editor is unavailable", error);
-                return Some(ServiceCue::Error);
-            }
-        };
-        let names = &self.resources.as_ref()?.data.initial_names;
-        let owner = &self.party().members[self.rename.character].character;
-        let default_name = data.defaults.get(owner).unwrap_or(&names[owner]).clone();
-        let state = &mut self.rename;
-        if state.pending || state.fade != 0 || state.closing {
-            return None;
+            return Ok(false);
         }
-        match state.focus {
-            Focus::Name => {
-                if input == Some(Cancel) || up {
-                    state.focus = Focus::Commands;
-                    state.command = 0;
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(Confirm) || down {
-                    state.focus = Focus::Keyboard;
-                    let key = state
-                        .value
-                        .chars()
-                        .nth(state.position)
-                        .and_then(|c| data.keyboard.chars().position(|key| key == c))
-                        .unwrap_or(0);
-                    state.column = key % 13;
-                    state.row = key / 13;
-                    return Some(if input == Some(Confirm) {
-                        ServiceCue::Confirm
-                    } else {
-                        ServiceCue::Navigate
-                    });
-                }
-                if input == Some(Menu) {
-                    state.value.clone_from(&default_name);
-                    state.position = 0;
-                    return Some(ServiceCue::Confirm);
-                }
-                if input == Some(Alternate) {
-                    return state.erase().then_some(ServiceCue::Navigate);
-                }
-                if left && state.position > 0 {
-                    state.position -= 1;
-                    return Some(ServiceCue::Navigate);
-                }
-                if right && state.position < 5 && state.position < state.value.chars().count() {
-                    state.position += 1;
-                    return Some(ServiceCue::Navigate);
-                }
-            }
-            Focus::Keyboard => {
-                if input == Some(Cancel) {
-                    state.focus = Focus::Name;
-                    return Some(ServiceCue::Cancel);
-                }
-                if input == Some(Confirm) {
-                    let key = state.row * 13 + state.column;
-                    state.replace(
-                        data.keyboard
-                            .chars()
-                            .nth(key)
-                            .expect("validated name keyboard"),
-                    );
-                    return Some(ServiceCue::Confirm);
-                }
-                if left {
-                    state.column = (state.column + 12) % 13;
-                }
-                if right {
-                    state.column = (state.column + 1) % 13;
-                }
-                if up {
-                    state.row = (state.row + 7) % 8;
-                }
-                if down {
-                    state.row = (state.row + 1) % 8;
-                }
-                return (left || right || up || down).then_some(ServiceCue::Navigate);
-            }
-            Focus::Commands => {
-                if input == Some(Cancel) || down {
-                    state.focus = Focus::Name;
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(Confirm) {
-                    match state.command {
-                        0 => {
-                            if state.value.is_empty() {
-                                return Some(ServiceCue::Error);
-                            }
-                            let member =
-                                &mut self.checkpoint.as_mut()?.progress_mut().party.members
-                                    [state.character];
-                            self.party_changed |= state.value != original;
-                            // Only the saved override has a twelve-character limit.
-                            member.name = (state.value != names[&member.character])
-                                .then(|| state.value.chars().take(12).collect());
-                            state.closing = true;
-                            return Some(ServiceCue::Confirm);
-                        }
-                        1 => {
-                            state.value = original;
-                            state.position = state.position.min(state.value.chars().count());
-                            return Some(ServiceCue::Confirm);
-                        }
-                        2 => {
-                            state.closing = true;
-                            return Some(ServiceCue::Cancel);
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                if left {
-                    state.command = (state.command + 2) % 3;
-                }
-                if right {
-                    state.command = (state.command + 1) % 3;
-                }
-                return (left || right).then_some(ServiceCue::Navigate);
-            }
-        }
-        None
+        let data = &self
+            .resources
+            .as_ref()
+            .context("missing name resources")?
+            .data;
+        let member = self
+            .checkpoint
+            .as_mut()
+            .context("missing name checkpoint")?
+            .progress_mut()
+            .party
+            .members
+            .get_mut(state.character)
+            .context("missing name editor character")?;
+        let initial = data
+            .initial_names
+            .get(&member.character)
+            .context("missing initial character name")?;
+        self.party_changed |= state.value != member.name.as_deref().unwrap_or(initial);
+        // Only the saved override has a twelve-character limit.
+        member.name = (state.value != *initial).then(|| state.value.chars().take(12).collect());
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn localized_name_cursor_edits_character_cells() {
-        let mut state = Rename {
+    fn localized_name_edits_character_cells() {
+        let mut draft = Rename {
+            character: 0,
             value: "Génis".into(),
-            position: 2,
-            ..Default::default()
         };
-        assert!(state.erase());
-        assert_eq!(state.value, "Géis");
-        state.position = 1;
-        state.replace('e');
-        assert_eq!((state.value.as_str(), state.position), ("Geis", 2));
-        state.position = 4;
-        assert!(state.erase());
-        assert_eq!((state.value.as_str(), state.position), ("Gei", 3));
-        state.value.clear();
-        state.position = 0;
-        assert!(!state.erase());
-        state.replace('L');
-        assert_eq!((state.value.as_str(), state.position), ("L", 1));
+        assert_eq!(draft.matching_key(1, "gé"), Some(1));
+        draft.replace_cell(2, None).unwrap();
+        assert_eq!(draft.value, "Géis");
+        draft.replace_cell(1, Some('e')).unwrap();
+        assert_eq!(draft.value, "Geis");
+        draft.replace_cell(3, None).unwrap();
+        assert_eq!(draft.value, "Gei");
+        draft.value.clear();
+        assert!(draft.replace_cell(0, None).is_err());
+        assert!(draft.replace_cell(1, Some('X')).is_err());
+        draft.replace_cell(0, Some('L')).unwrap();
+        assert_eq!(draft.value, "L");
     }
 }

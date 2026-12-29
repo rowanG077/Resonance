@@ -1,4 +1,4 @@
-use super::{Button, Controls, Cue, MAX_CHIPS, PartyCharacterId, Random};
+use super::{Cue, MAX_CHIPS, Order, PartyCharacterId, Random};
 use SlotPhase::*;
 
 /// The first coin enables the center row, the next two add horizontal
@@ -55,7 +55,6 @@ pub enum SlotPhase {
     Bet,
     Spin,
     Payout,
-    Again,
 }
 
 #[derive(Clone, Debug)]
@@ -65,8 +64,6 @@ pub struct Slots {
     pub unit: u32,
     pub bet: u32,
     pub lines: usize,
-    pub selection: usize,
-    pub help: bool,
     pub stopped: usize,
     pub wins: [u32; 5],
     pub payout: u32,
@@ -97,8 +94,6 @@ impl Slots {
             unit,
             bet: 0,
             lines: 0,
-            selection: 0,
-            help: false,
             stopped: 3,
             wins: [0; 5],
             payout: 0,
@@ -311,60 +306,29 @@ impl Slots {
         None
     }
 
+    pub(crate) fn max_lines(&self, chips: u32) -> u32 {
+        ((chips + self.bet) / self.unit).min(5)
+    }
+
     pub(super) fn step(
         &mut self,
-        controls: Controls,
+        order: Order,
         chips: &mut u32,
         leader: PartyCharacterId,
         random: &mut Random,
     ) -> Option<Cue> {
+        use Order::*;
         self.age = self.age.saturating_add(1);
-        let accept = controls.pressed(Button::Accept);
-        let cancel = controls.pressed(Button::Cancel);
-        match self.phase {
-            Spin => self.roll(),
-            Payout => self.pay(chips),
-            Again if cancel || (accept && self.selection == 1) => Some(Cue::Exit),
-            Again if accept => {
-                self.phase = Bet;
-                self.age = 0;
-                Some(Cue::Confirm)
-            }
-            Again => controls.navigate(&mut self.selection, 2),
-            Bet if controls.pressed(Button::Skit) || (cancel && self.help) => {
-                self.help = !self.help;
-                Some(if self.help { Cue::Confirm } else { Cue::Cancel })
-            }
-            Bet if self.help => None,
-            Bet => {
-                let max = ((*chips + self.bet) / self.unit).min(5) as usize;
-                let increase = accept || controls.vertical < 0;
-                let maximum = controls.pressed(Button::Menu);
-                if controls.pressed(Button::Ring)
-                    || controls.pressed(Button::Start)
-                    || ((increase || maximum) && self.lines == max)
-                {
-                    return Some(if self.lines > 0 {
-                        self.spin(leader, random)
-                    } else {
-                        Cue::Error
-                    });
-                }
-                if cancel && self.lines == 0 {
-                    self.phase = Again;
-                    self.age = 0;
-                    self.selection = 0;
-                    return Some(Cue::Cancel);
-                }
-                let lines = if cancel || controls.vertical > 0 {
-                    self.lines.saturating_sub(1)
-                } else if maximum {
-                    max
-                } else if increase {
-                    self.lines + 1
-                } else {
-                    return None;
-                };
+        match (self.phase, order) {
+            (Spin, _) => self.roll(),
+            (Payout, _) => self.pay(chips),
+            (Bet, Play) => Some(if self.lines > 0 {
+                self.spin(leader, random)
+            } else {
+                Cue::Error
+            }),
+            (Bet, Stake(lines)) if lines <= self.max_lines(*chips) => {
+                let lines = lines as usize;
                 if self.lines == lines {
                     return None;
                 }
@@ -379,6 +343,7 @@ impl Slots {
                 *chips -= self.bet;
                 Some(cue)
             }
+            _ => None,
         }
     }
 }
@@ -395,13 +360,13 @@ fn multiple_lines_pay_once_each_at_the_machine_denomination() {
     assert_eq!(slots.wins, [10_000, 50, 10, 10, 0]);
     let mut chips = 60;
     let mut random = Random::default();
-    let controls = Controls {
-        input: Default::default(),
-        horizontal: 0,
-        vertical: 0,
-    };
     for _ in 0..150 {
-        slots.step(controls, &mut chips, PartyCharacterId::Lloyd, &mut random);
+        slots.step(
+            Order::Wait,
+            &mut chips,
+            PartyCharacterId::Lloyd,
+            &mut random,
+        );
     }
     assert_eq!((slots.phase, slots.bet, chips), (Bet, 0, 10_130));
 }

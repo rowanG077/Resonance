@@ -39,8 +39,8 @@ fn publish(host: &mut NativeHost<'_>, command: NamedAudioCommand) -> Result<Nati
     Ok(NativeResult::Continue(None))
 }
 pub(super) const fn register(
-    bindings: NativeBindings<NativeHost<'_>>,
-) -> NativeBindings<NativeHost<'_>> {
+    bindings: AuthoredBindings<NativeHost<'_>>,
+) -> AuthoredBindings<NativeHost<'_>> {
     bindings
         .function_values("game::audio::sound", &[SOUND], None, false, |h, a, _| {
             let key = h.key::<sound::Definition>(&a[0])?;

@@ -1,0 +1,5 @@
+{
+  "access": "scene",
+  "module": "menu::crafting",
+  "paint": "menu::paint::crafting"
+}

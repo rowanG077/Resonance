@@ -1,0 +1,8 @@
+script library;
+// Header order and picker viewport shared by both controllers and painters.
+pub enum Focus {
+    Name,
+    Title,
+    Costume,
+}
+pub const Visible: i32 = 9;

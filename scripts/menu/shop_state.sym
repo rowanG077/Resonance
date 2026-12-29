@@ -1,0 +1,40 @@
+script library;
+use menu::shop_list;
+use menu::shop_list::Focus;
+pub enum Exit {
+    None,
+    Field,
+    Equip,
+}
+pub struct Cursor {
+    choice: i32,
+    focus: Focus,
+    row: i32,
+    first: i32,
+    scroll: i32,
+    category: i32,
+    character: i32,
+    item: i32,
+    yes: bool,
+    exit: Exit,
+    fade: i32,
+    previous: i32,
+    description: i32,
+    description_fade: i32,
+}
+pub instance view: Cursor = Cursor {
+    choice: shop_list::Buy,
+    focus: Focus::Root,
+    row: 0,
+    first: 0,
+    scroll: 0,
+    category: 0,
+    character: 0,
+    item: 0,
+    yes: true,
+    exit: Exit::None,
+    fade: 231,
+    previous: - 1,
+    description: - 1,
+    description_fade: 240,
+};

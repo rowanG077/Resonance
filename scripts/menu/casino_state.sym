@@ -1,0 +1,18 @@
+script library;
+use menu::casino_menu::Focus;
+pub struct Cursor {
+    focus: Focus,
+    row: i32,
+    page: i32,
+    previous: i32,
+    tick: i32,
+    idle: i32,
+}
+pub instance view: Cursor = Cursor {
+    focus: Focus::Table,
+    row: 0,
+    page: 0,
+    previous: 100,
+    tick: 0,
+    idle: 0,
+};

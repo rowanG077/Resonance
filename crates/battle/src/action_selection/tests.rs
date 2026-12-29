@@ -50,7 +50,6 @@ fn prepared_fixture() -> PreparedBattle {
             reach: 120.,
             minimum_reach: 0.,
         }),
-        shortcuts: [Some(crate::TechniqueId(BASIC.0 as u16)); 4],
         walk_speed: 5.,
         run_speed: 10.,
         turn_ticks: 8,

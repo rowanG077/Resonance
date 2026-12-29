@@ -5,7 +5,10 @@ use bevy::{
     prelude::*,
     window::PrimaryWindow,
 };
-use resonance_content::input::{AxisDirection, Keymap, PhysicalInput, StandardAction};
+use resonance_battle::{Actor, ActorId, Control, Side};
+use resonance_content::input::{
+    ArteAction, ArteBinding, AxisDirection, Keymap, PhysicalInput, StandardAction,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 const STICK_DEAD_ZONE: f32 = 0.2;
@@ -369,12 +372,7 @@ fn gather_host_input(
         title.as_ref().map(|title| &title.0),
     )
     .map(|(_, menu)| menu);
-    if menu.is_some_and(|menu| {
-        menu.page == resonance_game::menu::Page::Customize
-            && (menu.customize.focus == resonance_game::menu::customize::Focus::Controls
-                || menu.customize.capture.is_some())
-            || menu.tech.capture.is_some()
-    }) {
+    if menu.is_some_and(|menu| menu.default_keymap() || menu.needs_physical_capture()) {
         return;
     }
     let party = battle
@@ -391,15 +389,13 @@ fn gather_host_input(
             .into_iter()
             .filter(|&action| physical.edge(&map, action)),
     );
-    // Inspection shortcuts obey recorder ownership and never shadow a binding.
     input.slow_motion = physical.pressed.iter().any(|key| {
         matches!(key, PhysicalInput::Key(name) if name == "F10")
             && !map.bindings.iter().any(|inputs| inputs.contains(key))
             && !party.is_some_and(|party| {
                 party.members.iter().any(|member| {
                     member
-                        .arte_bindings
-                        .iter()
+                        .active_bindings()
                         .any(|binding| binding.chord.0.contains(key))
                 })
             })
@@ -435,10 +431,7 @@ pub(crate) fn active_keymap(
     party: Option<&resonance_events::party::Party>,
     preferences: Option<&crate::config::Preferences>,
 ) -> Keymap {
-    if menu.is_some_and(|menu| {
-        menu.page == resonance_game::menu::Page::Customize
-            && menu.customize.focus == resonance_game::menu::customize::Focus::Controls
-    }) {
+    if menu.is_some_and(|menu| menu.default_keymap()) {
         return Keymap::default();
     }
     menu.and_then(|menu| menu.preferences())
@@ -468,39 +461,91 @@ pub(crate) fn settings(
         .unwrap_or_default()
 }
 
-/// Resolve each actor's most specific chord on a port. Auto actors
-/// listen to port one while manual actors retain their independent controller.
-pub(crate) fn resolve_arte_bindings<
-    'a,
-    'b,
-    'i,
-    B: IntoIterator<Item = &'a resonance_content::input::ArteBinding>,
->(
+/// Keep the initiating chord latched on its port through binding edits and
+/// formation changes. A held button cannot cast again as the next character.
+pub(crate) type HeldBindings = BTreeSet<(usize, Vec<PhysicalInput>)>;
+
+/// Actor indices stay stable when the players swap formation slots.
+pub(crate) struct ArteRoster<'a> {
+    pub actors: &'a [Actor],
+    pub characters: &'a [resonance_content::characters::Key],
+}
+
+impl ArteRoster<'_> {
+    fn owner(&self, port: usize) -> Option<ActorId> {
+        let index = self.actors.iter().position(|actor| {
+            actor.side == Side::Party
+                && matches!(actor.control, Control::Manual | Control::SemiAuto)
+                && actor.control_slot.index() == port
+        })?;
+        ActorId::from_index(index).ok()
+    }
+
+    fn caster(&self, owner: ActorId, binding: &ArteBinding) -> Option<ActorId> {
+        let Some(character) = &binding.caster else {
+            return Some(owner);
+        };
+        let index = self.characters.iter().position(|key| key == character)?;
+        let caster = ActorId::from_index(index).ok()?;
+        (caster == owner || self.actors.get(index)?.accepts_assist()).then_some(caster)
+    }
+}
+
+/// Both named and recorded chords belong to the character on this port.
+/// A binding can command a companion without reading the companion's buttons.
+pub(crate) fn resolve_arte_bindings<'a, 'i, B: IntoIterator<Item = &'a ArteBinding>>(
     port: usize,
     physical: &PhysicalState,
     menu_inputs: impl Iterator<Item = &'i PhysicalInput> + Clone,
-    previously_active: &BTreeSet<(usize, usize)>,
+    previously_active: &HeldBindings,
     map: &Keymap,
-    actors: impl IntoIterator<
-        Item = (
-            resonance_battle::ActorId,
-            &'b resonance_battle::Actor,
-            usize,
-            B,
-        ),
-    >,
+    roster: ArteRoster<'_>,
+    bindings: impl FnOnce(ActorId) -> Option<B>,
 ) -> ArteResolution<'a> {
-    let held = physical.capture_inputs(map);
+    let Some(actor_id) = roster.owner(port) else {
+        return ArteResolution::default();
+    };
+    let Some(bindings) = bindings(actor_id) else {
+        return ArteResolution::default();
+    };
+    let mut held = physical.capture_inputs(map);
+    // Expand the player's keymap once for this port. Standard chords follow
+    // the configured actions, recorded chords retain their physical inputs.
+    // Movement can carry over from a menu, but closing a menu cannot cast.
+    let blocked = |input: &PhysicalInput| menu_inputs.clone().any(|key| key == input);
+    let active_keys = |action: ArteAction| {
+        action
+            .controls()
+            .iter()
+            .flat_map(|&control| map.get(control))
+            .filter(|key| physical.pressed.contains(key) || physical.values.contains_key(key))
+    };
+    for action in crate::battle::input::arte_actions(physical, map)
+        .into_iter()
+        .flatten()
+    {
+        use ArteAction::{MoveDown, MoveHorizontal, MoveUp};
+        if matches!(action, MoveUp | MoveDown | MoveHorizontal)
+            || active_keys(action).any(|key| !blocked(key))
+        {
+            held.insert(PhysicalInput::Action(action));
+        }
+    }
     // Keep the chosen direction for each source. When it came from the
     // menu, apply the usual capture order to its eligible physical aliases.
     let eligible = menu_inputs
         .clone()
         .any(|input| held.contains(input))
         .then(|| {
-            physical.capture_matching_inputs(map, |input| {
-                !menu_inputs.clone().any(|blocked| blocked == input)
-                    && held.iter().any(|chosen| map.same_arte_input(input, chosen))
-            })
+            let mut keys = physical.capture_matching_inputs(map, |input| {
+                !blocked(input) && held.iter().any(|chosen| map.same_arte_input(input, chosen))
+            });
+            keys.extend(
+                held.iter()
+                    .filter(|i| matches!(i, PhysicalInput::Action(_)))
+                    .cloned(),
+            );
+            keys
         });
     // A new combat button can use a direction already held when the menu closed.
     // Keep menu buttons excluded, even in chords with several buttons.
@@ -522,90 +567,104 @@ pub(crate) fn resolve_arte_bindings<
     let mut matches = Vec::new();
     let mut active = BTreeSet::new();
     let mut consumed = BTreeSet::new();
-    for (actor_id, actor, member, bindings) in actors {
-        let owner = if actor.control == resonance_battle::Control::Auto {
-            0
-        } else {
-            actor.control_slot.index()
+    for binding in bindings {
+        // Moving while holding Tech changes the modifier, never the
+        // initiating press. Recorded chords require all of their inputs.
+        let tech = PhysicalInput::Action(ArteAction::Tech);
+        let uses_tech = binding.chord.0.contains(&tech);
+        let trigger = || {
+            (
+                port,
+                if uses_tech {
+                    vec![tech.clone()]
+                } else {
+                    binding.chord.0.clone()
+                },
+            )
         };
-        if actor.side != resonance_battle::Side::Party || owner != port {
+        // A fresh button can complete the chord with a menu direction.
+        // Keep it active while held so changing direction aliases cannot repeat it.
+        let usable = with_menu_directions
+            .as_ref()
+            .filter(|_| {
+                binding.chord.0.iter().any(|input| {
+                    map.direction(input).is_none()
+                        && (physical.pressed.contains(input)
+                            || previously_active.contains(&trigger()))
+                })
+            })
+            .unwrap_or(eligible);
+        let matched = binding.chord.matches(usable, map) && binding.chord.validate(map).is_ok();
+        if matched || uses_tech && usable.contains(&tech) {
+            active.insert(trigger());
+        }
+        if !matched || !binding.chord.matches_directions(&held, map) {
             continue;
         }
-        for (index, binding) in bindings.into_iter().enumerate() {
-            // A fresh button can complete the chord with a menu direction.
-            // Keep it active while held so changing direction aliases cannot repeat it.
-            let usable = with_menu_directions
-                .as_ref()
-                .filter(|_| {
-                    binding.chord.0.iter().any(|input| {
-                        map.direction(input).is_none()
-                            && (physical.pressed.contains(input)
-                                || previously_active.contains(&(member, index)))
-                    })
-                })
-                .unwrap_or(eligible);
-            if binding.chord.validate(map).is_ok() && binding.chord.matches(usable, map) {
-                active.insert((member, index));
-                if !binding.chord.matches_directions(&held, map) {
-                    continue;
+        let Some(caster) = roster.caster(actor_id, binding) else {
+            continue;
+        };
+        let mut inputs = binding.chord.held_inputs(usable, map);
+        if binding.chord.is_logical() {
+            // Check physical overlaps without eating movement or casting delay.
+            for token in &binding.chord.0 {
+                if let PhysicalInput::Action(action) = token {
+                    inputs.extend(active_keys(*action).cloned());
                 }
-                let inputs = binding.chord.held_inputs(usable, map);
-                consumed.extend(inputs.iter().cloned());
-                matches.push(ArteMatch {
-                    actor: actor_id,
-                    member,
-                    index,
-                    binding,
-                    inputs,
-                });
             }
+        } else {
+            consumed.extend(inputs.iter().cloned());
         }
+        matches.push(ArteMatch {
+            actor: actor_id,
+            caster,
+            fresh: !previously_active.contains(&trigger()),
+            binding,
+            inputs,
+        });
     }
     matches.sort_by_key(|m| {
         (
             std::cmp::Reverse(m.binding.chord.0.len()),
-            m.member,
-            m.index,
+            // A recorded override wins ties with a standard action alias.
+            m.binding.chord.is_logical(),
         )
     });
-    let mut selected_actors = BTreeSet::new();
-    let mut selected_inputs = BTreeSet::new();
-    let selected = matches
-        .into_iter()
-        .filter(|m| {
-            if selected_actors.contains(&m.actor.index()) || !m.inputs.is_disjoint(&selected_inputs)
-            {
-                return false;
-            }
-            selected_actors.insert(m.actor.index());
-            selected_inputs.extend(m.inputs.iter().cloned());
-            true
-        })
-        .collect();
+    let mut claimed = BTreeSet::new();
+    let selected = matches.into_iter().find(|m| {
+        if !m.inputs.is_disjoint(&claimed) {
+            return false;
+        }
+        // A held chord still wins overlaps, but an independent press can
+        // supply this player's command for the update.
+        claimed.extend(m.inputs.iter().cloned());
+        m.fresh
+    });
     ArteResolution {
         selected,
         active,
         consumed,
     }
 }
+#[derive(Default)]
 pub(crate) struct ArteResolution<'a> {
-    pub selected: Vec<ArteMatch<'a>>,
-    pub active: BTreeSet<(usize, usize)>,
+    pub selected: Option<ArteMatch<'a>>,
+    pub active: HeldBindings,
     pub consumed: BTreeSet<PhysicalInput>,
 }
 pub(crate) struct ArteMatch<'a> {
-    pub actor: resonance_battle::ActorId,
-    pub member: usize,
-    pub index: usize,
-    pub binding: &'a resonance_content::input::ArteBinding,
+    pub actor: ActorId,
+    pub caster: ActorId,
+    fresh: bool,
+    pub binding: &'a ArteBinding,
     inputs: BTreeSet<PhysicalInput>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{ActorId, Control, ControllerPort, Side};
-    use resonance_content::input::{ArteBinding, InputChord};
+    use resonance_battle::ControllerPort;
+    use resonance_content::input::InputChord;
 
     fn arte(id: u16) -> resonance_content::arte::document::Key {
         resonance_content::arte::document::Key::new(format!("battle/artes/input-test-{id}"))
@@ -646,7 +705,7 @@ mod tests {
         );
 
         // A load menu still owns the screen over a retained Customize page.
-        title.page = Page::Slots(resonance_game::menu::Mode::Load);
+        title.start_at(Page::Slots(resonance_game::menu::Mode::Load));
         assert_eq!(
             active_menu(Some(&session), Some(&title)).unwrap().0,
             MenuOwner::Title
@@ -750,11 +809,21 @@ mod tests {
         use resonance_game::menu::{Page, input_capture::Capture};
         for page in [Page::Customize, Page::Tech] {
             let mut menu = TitleMenu::load(&Default::default());
-            menu.0.page = page;
+            menu.0.start_at(page);
             if page == Page::Customize {
-                menu.0.customize.capture = Some(Capture::after_opening([]));
+                menu.0.drafts_mut().key_capture =
+                    Some((StandardAction::Confirm, Capture::after_opening([])));
             } else {
-                menu.0.tech.capture = Some(Capture::chord([]));
+                menu.0.drafts_mut().arte_binding =
+                    resonance_game::menu::techniques::Recording::Capturing {
+                        owner: 0,
+                        input: Capture::chord([]),
+                        target: resonance_events::party::TechniqueShortcut {
+                            character: resonance_content::characters::Key::new("characters/lloyd")
+                                .unwrap(),
+                            technique: arte(1),
+                        },
+                    };
             }
             app.insert_resource(menu);
             for state in [
@@ -887,23 +956,33 @@ mod tests {
 
     #[test]
     fn host_axis_shortcuts_consume_tilts_while_controls_owns_input() {
-        use resonance_game::menu::{Menu, Page, customize::Focus};
+        use resonance_game::menu::Menu;
         let (mut app, pad) = host_axis_app(AxisDirection::RightRight);
-        let mut menu = Menu::new(Page::Customize, None, false);
-        menu.customize.draft = app
+        let settings = app
             .world()
             .resource::<crate::config::Preferences>()
             .settings
             .clone();
-        menu.customize.focus = Focus::Controls;
+        let mut menu = Menu::title_customize(
+            settings,
+            resonance_content::test_support::options(resonance_content::options::DIFFICULTIES),
+        )
+        .unwrap();
+        menu.ui.set_instance("menu::customize_state::fade", 0);
+        menu.ui.set_instance("menu::customize_state::panel", 6);
+        menu.prime_page().unwrap();
+        assert!(menu.default_keymap());
         app.insert_resource(crate::saves::title::TitleMenu(menu));
         let axis = GamepadAxis::RightStickX;
         assert!(!pause_axis_frame(&mut app, &[(pad, axis, 0.9)]));
-        app.world_mut()
-            .resource_mut::<crate::saves::title::TitleMenu>()
-            .0
-            .customize
-            .focus = Focus::Options;
+        {
+            let mut title = app
+                .world_mut()
+                .resource_mut::<crate::saves::title::TitleMenu>();
+            title.0.ui.set_instance("menu::customize_state::panel", 0);
+            title.0.step(default());
+            assert!(!title.0.default_keymap());
+        }
         for value in [0.71, 0.73, 0.9, 0.] {
             assert!(!pause_axis_frame(&mut app, &[(pad, axis, value)]));
         }
@@ -1022,6 +1101,26 @@ mod tests {
         }
     }
 
+    fn resolve_chords<'a>(
+        port: usize,
+        physical: &PhysicalState,
+        actor: &Actor,
+        bindings: &'a [ArteBinding],
+    ) -> ArteResolution<'a> {
+        resolve_arte_bindings(
+            port,
+            physical,
+            std::iter::empty(),
+            &BTreeSet::new(),
+            &Keymap::default(),
+            ArteRoster {
+                actors: std::slice::from_ref(actor),
+                characters: &[],
+            },
+            |_| Some(bindings),
+        )
+    }
+
     #[test]
     fn moderate_stick_tilts_record_and_resolve_combos_with_every_standard_button() {
         use AxisDirection::*;
@@ -1078,24 +1177,12 @@ mod tests {
                 );
                 chord.validate(&map).unwrap();
                 let binding = [ArteBinding {
+                    caster: None,
                     technique: arte(66),
                     chord,
                 }];
-                let resolution = resolve_arte_bindings(
-                    0,
-                    &physical,
-                    std::iter::empty(),
-                    &BTreeSet::new(),
-                    &map,
-                    [(
-                        ActorId::from_index(0).unwrap(),
-                        &actor,
-                        0,
-                        binding.as_slice(),
-                    )],
-                );
-                assert_eq!(resolution.selected.len(), 1);
-                assert_eq!(resolution.selected[0].binding.technique, arte(66));
+                let resolution = resolve_chords(0, &physical, &actor, &binding);
+                assert_eq!(resolution.selected.unwrap().binding.technique, arte(66));
             }
         }
         assert!(
@@ -1105,7 +1192,7 @@ mod tests {
         );
     }
     #[test]
-    fn longest_overlapping_chord_wins_across_characters_and_ports_are_independent() {
+    fn most_specific_chord_belongs_to_the_player_on_its_port() {
         let mut manual = crate::test_support::actor(Side::Party, 100, 20);
         manual.control = Control::Manual;
         manual.control_slot = ControllerPort::Three;
@@ -1114,113 +1201,37 @@ mod tests {
         let cancel = PhysicalInput::Button("East".into());
         let axis = PhysicalInput::Axis(AxisDirection::LeftRight);
         let bindings = [
-            [ArteBinding {
+            ArteBinding {
+                caster: None,
                 technique: arte(1),
                 chord: InputChord(vec![cancel.clone()]),
-            }],
-            [ArteBinding {
+            },
+            ArteBinding {
+                caster: None,
                 technique: arte(35),
                 chord: InputChord(vec![cancel.clone(), axis.clone()]),
-            }],
+            },
         ];
         let physical = PhysicalState {
             pressed: [cancel.clone(), axis].into(),
             ..Default::default()
         };
-        let sample = |port, actor| {
-            resolve_arte_bindings(
-                port,
-                &physical,
-                std::iter::empty(),
-                &BTreeSet::new(),
-                &Keymap::default(),
-                [
-                    (
-                        ActorId::from_index(0).unwrap(),
-                        actor,
-                        0,
-                        bindings[0].as_slice(),
-                    ),
-                    (
-                        ActorId::from_index(1).unwrap(),
-                        actor,
-                        1,
-                        bindings[1].as_slice(),
-                    ),
-                ],
-            )
-        };
-        assert!(sample(0, &manual).selected.is_empty());
+        let sample = |port, actor| resolve_chords(port, &physical, actor, &bindings);
+        assert!(sample(0, &manual).selected.is_none());
         let resolution = sample(2, &manual);
-        assert_eq!(resolution.selected.len(), 1);
-        assert_eq!(resolution.selected[0].binding.technique, arte(35));
+        assert_eq!(resolution.selected.unwrap().binding.technique, arte(35));
         assert_eq!(resolution.active.len(), 2);
         assert_eq!(resolution.consumed, physical.pressed);
-        assert_eq!(sample(0, &auto).selected[0].binding.technique, arte(35));
-        assert!(sample(2, &auto).selected.is_empty());
-        let single = resolve_arte_bindings(
-            0,
-            &PhysicalState {
-                pressed: [cancel].into(),
-                ..Default::default()
-            },
-            std::iter::empty(),
-            &BTreeSet::new(),
-            &Keymap::default(),
-            [(
-                ActorId::from_index(0).unwrap(),
-                &auto,
-                0,
-                bindings[0].as_slice(),
-            )],
-        );
-        assert_eq!(single.selected[0].binding.technique, arte(1));
-    }
-    #[test]
-    fn independent_ai_character_hotkeys_are_not_limited_to_one_per_controller() {
-        let mut actor = crate::test_support::actor(Side::Party, 100, 20);
-        actor.control = Control::Auto;
-        actor.control_slot = ControllerPort::Four;
-        let keys = [
-            PhysicalInput::Key("F11".into()),
-            PhysicalInput::Key("F12".into()),
-        ];
-        let bindings: [_; 2] = std::array::from_fn(|i| {
-            [ArteBinding {
-                technique: arte(66 + i as u16),
-                chord: InputChord(vec![keys[i].clone()]),
-            }]
-        });
-        let actors = [
-            (
-                ActorId::from_index(0).unwrap(),
-                &actor,
-                0,
-                bindings[0].as_slice(),
-            ),
-            (
-                ActorId::from_index(1).unwrap(),
-                &actor,
-                1,
-                bindings[1].as_slice(),
-            ),
-        ];
-        let ArteResolution {
-            selected, active, ..
-        } = resolve_arte_bindings(
-            0,
-            &PhysicalState {
-                pressed: keys.into(),
-                ..Default::default()
-            },
-            std::iter::empty(),
-            &BTreeSet::new(),
-            &Keymap::default(),
-            actors,
-        );
-        assert_eq!(selected.len(), 2);
-        assert_eq!(selected[0].binding.technique, arte(66));
-        assert_eq!(selected[1].binding.technique, arte(67));
-        assert_eq!(active.len(), 2);
+        for port in [0, 2] {
+            let ignored = sample(port, &auto);
+            assert!(ignored.selected.is_none());
+            assert!(ignored.active.is_empty() && ignored.consumed.is_empty());
+        }
+        let physical = PhysicalState {
+            pressed: [cancel].into(),
+            ..Default::default()
+        };
+        let single = resolve_chords(2, &physical, &manual, &bindings[..1]);
+        assert_eq!(single.selected.unwrap().binding.technique, arte(1));
     }
 }

@@ -7,11 +7,43 @@ use crate::{
 };
 use resonance_content::library::Library;
 use resonance_content::menu_data::CustomizeSettings;
-use resonance_game::menu::{Menu, Mode, Page};
+use resonance_game::TitleAction;
+use resonance_game::menu::{Command as MenuCommand, Menu, Mode, Page};
+mod artwork;
+mod selector;
+pub(crate) use artwork::Artwork;
+pub(crate) use selector::Selector;
+#[cfg(test)]
+pub(crate) mod selector_tests;
 
 #[derive(Resource)]
 pub(crate) struct TitleMenu(pub Menu);
 impl TitleMenu {
+    /// The title and both game-over paths share the same retained menu code.
+    /// No player checkpoint or gameplay definitions are required.
+    pub(crate) fn open(world: &World, action: TitleAction) -> Result<Self> {
+        let settings = &world.resource::<Preferences>().settings;
+        let title = world
+            .get_resource::<crate::session_screen::Title>()
+            .context("missing title content")?;
+        let mut menu = match action {
+            TitleAction::Load => Self::load(settings),
+            TitleAction::Customize => {
+                let library = title
+                    .files
+                    .as_ref()
+                    .and_then(|files| files.library())
+                    .context("missing title menu namespace")?;
+                Self::customize(settings, library)?
+            }
+            TitleAction::NewGame => anyhow::bail!("New Game is not a title submenu"),
+        };
+        menu.0.ui = crate::battle::MenuMemory::retained(world);
+        menu.0.install_scripts(title.menu_scripts.clone())?;
+        menu.0.prime_page()?;
+        Ok(menu)
+    }
+
     pub fn load(preferences: &CustomizeSettings) -> Self {
         let mut menu = Menu::new(Page::Slots(Mode::Load), None, false);
         menu.customize.draft = preferences.clone();
@@ -44,34 +76,37 @@ pub(super) fn install(app: &mut App) {
         );
 }
 fn prepare(world: &mut World) {
-    let ui_resident = world
-        .get_resource::<crate::field_ui::Resident>()
-        .cloned()
-        .unwrap_or_default();
-    if !world.contains_resource::<TitleMenu>() || world.contains_resource::<MenuOverlay>() {
+    if world.contains_resource::<MenuOverlay>()
+        || !world.contains_resource::<TitleMenu>()
+            && !world
+                .get_resource::<Selector>()
+                .is_some_and(Selector::draws)
+    {
         return;
     }
-    let server = world.resource::<AssetServer>().clone();
-    let files = world
-        .resource::<crate::loading::Resident>()
-        .files
-        .read()
-        .unwrap()
-        .clone();
-    let diagnostics = crate::diagnostics::policy(world);
-    let result = (|| {
-        let files = files.context("title menu needs prepared UI resources")?;
+    let result = world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
+        let resident = world.resource::<loading::Resident>();
+        let files = resident
+            .files
+            .read()
+            .unwrap()
+            .clone()
+            .context("title menu needs prepared UI resources")?;
+        let ui = world
+            .get_resource::<crate::field_ui::Resident>()
+            .cloned()
+            .unwrap_or_default();
         MenuOverlay::load_with(
             |path| Ok(files.read(path)?.to_vec()),
             files
                 .library()
                 .context("title menu needs a captured library")?,
-            &server,
-            &mut world.resource_mut::<Assets<Surface>>(),
-            &diagnostics,
-            &ui_resident,
+            world.resource(),
+            &mut materials,
+            &crate::diagnostics::policy(world),
+            &ui,
         )
-    })();
+    });
     match result {
         Ok(overlay) => {
             world.insert_resource(overlay);
@@ -83,7 +118,9 @@ fn prepare(world: &mut World) {
 #[allow(clippy::too_many_arguments)] // Shared input, artwork readiness, and title preferences.
 fn advance(
     mut commands: Commands,
-    mut menu: Option<ResMut<TitleMenu>>,
+    menu: Option<ResMut<TitleMenu>>,
+    memory: Option<ResMut<crate::battle::MenuMemory>>,
+    selector: Option<ResMut<Selector>>,
     art: Option<Res<MenuOverlay>>,
     images: Res<Assets<Image>>,
     mut controls: ResMut<field_view::Controls>,
@@ -95,7 +132,7 @@ fn advance(
     mut failures: field_view::Failures,
     scenario: Option<ResMut<ScenarioInput>>,
 ) {
-    let Some(menu) = &mut menu else {
+    let Some(mut menu) = menu else {
         return;
     };
     let input = controls.consume();
@@ -105,10 +142,16 @@ fn advance(
     if let Some(mut scenario) = scenario {
         scenario.acknowledge_input();
     }
-    let closing = menu.0.customize.transition.page_closing;
-    let cue = menu.0.step(input);
-    if !closing && menu.0.page == Page::Customize && menu.0.customize.transition.page_closing {
-        if let Err(error) = preferences.commit(menu.0.customize.draft.clone()) {
+    let menu = &mut menu.0;
+    let committed = menu.customize.committed;
+    let cue = menu.step(input);
+    if let Some(error) = menu.take_failure()
+        && !failures.skip("title menu script", error)
+    {
+        return;
+    }
+    if !committed && menu.page() == Page::Customize && menu.customize.committed {
+        if let Err(error) = preferences.commit(menu.customize.draft.clone()) {
             commands.queue(move |world: &mut World| {
                 report(
                     world,
@@ -116,54 +159,63 @@ fn advance(
                 );
             });
         }
-        if let Some(control) = &sounds.control {
-            control.settings(
-                preferences.settings.volumes.music,
-                preferences.settings.volumes.effects,
-                preferences.settings.stereo,
-            );
-        }
+        apply_audio(
+            &sounds,
+            &preferences.settings,
+            preferences.settings.volumes.music,
+        );
     }
     if let Some(cue) = cue {
-        if game_over.is_some() {
-            if let Some(audio) = &battle_audio {
-                let result = u16::try_from(cue)
+        let result = if game_over.is_some() {
+            battle_audio.map(|audio| {
+                u16::try_from(cue)
                     .context("invalid load-menu sound ID")
-                    .and_then(|cue| audio.system_cue(cue));
-                if let Err(error) = result
-                    && !failures.skip("load menu cue", error)
-                {
-                    return;
-                }
-            }
-        } else if let Some(control) = &sounds.control {
-            let name = match cue {
-                1 | 38 => "navigate",
-                2 => "confirm",
-                3 => "back",
-                _ => "error",
-            };
-            if let Err(error) = control.play(name)
-                && !failures.skip("load menu cue", error)
-            {
-                return;
-            }
+                    .and_then(|cue| audio.system_cue(cue))
+            })
+        } else {
+            sounds
+                .control
+                .as_ref()
+                .map(|control| control.play(cue_name(cue)))
+        };
+        if let Some(Err(error)) = result
+            && !failures.skip("load menu cue", error)
+        {
+            return;
         }
     }
-    if menu.0.closed {
+    // A successful load replaces the title directly, without a closing tick.
+    if (menu.closed || matches!(menu.command(), Some(MenuCommand::Load(_))))
+        && let Some(mut memory) = memory
+    {
+        memory.ui = menu.ui.retained();
+    }
+    if menu.closed {
+        if let Some(mut selector) = selector {
+            selector.merge_retained(&menu.ui);
+        }
         commands.remove_resource::<TitleMenu>();
-        *pending = PendingInput {
-            held: pending.held,
-            ..Default::default()
-        };
+        reset_edges(&mut pending);
     }
 }
+pub(crate) fn cue_name(cue: i16) -> &'static str {
+    match cue {
+        1 | 38 => "navigate",
+        2 => "confirm",
+        3 => "back",
+        _ => "error",
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Menu state, prepared drawing resources, and the presentation clock.
 fn render(
     mut commands: Commands,
     mut prediction: ResMut<crate::field_view::Prediction>,
     display: Res<crate::display::Display>,
     menu: Option<Res<TitleMenu>>,
+    selector: Option<Res<Selector>>,
+    movie: Option<Res<crate::movie::Playback>>,
+    boot: Option<Res<crate::boot::Playback>>,
     art: Option<ResMut<MenuOverlay>>,
     images: Res<Assets<Image>>,
     server: Res<AssetServer>,
@@ -174,29 +226,46 @@ fn render(
         return;
     };
     art.set_prompt_device(prompt_device.device());
-    let ready = art
-        .render(
-            menu.as_ref().map(|m| &m.0),
+    let drawing = if let Some(menu) = menu {
+        art.render(
+            Some(&menu.0),
             clock.0.tick(),
             display.0,
             Some(&mut prediction),
             &mut commands,
         )
-        .and_then(|()| art.drawn_images_ready(&images, &server));
+    } else {
+        let hidden = movie.is_some_and(|m| m.active) || boot.is_some_and(|b| b.active());
+        let frame = selector
+            .as_ref()
+            .filter(|_| !hidden)
+            .and_then(|s| s.frame());
+        art.render_script(frame, clock.0.tick(), display.0, &mut commands)
+    };
+    let ready = drawing.and_then(|()| art.drawn_images_ready(&images, &server));
     if let Err(error) = ready {
         art.hide(&mut commands);
         commands.queue(move |world: &mut World| unavailable(world, error));
     }
 }
-fn unavailable(world: &mut World, error: anyhow::Error) {
-    retire(world);
-    let mut pending = world.resource_mut::<PendingInput>();
+fn reset_edges(pending: &mut PendingInput) {
     *pending = PendingInput {
         held: pending.held,
-        ..Default::default()
+        ..default()
     };
-    if let Err(error) = crate::diagnostics::policy(world).report("load menu artwork", error) {
-        crate::diagnostics::fatal(world, "load menu artwork", error);
+}
+
+fn unavailable(world: &mut World, error: anyhow::Error) {
+    if !world.contains_resource::<TitleMenu>() {
+        // A broken root selector has no parent screen to return to.
+        crate::diagnostics::fatal(world, "title menu artwork", error);
+        return;
+    }
+    let scope = "load menu artwork";
+    retire(world);
+    reset_edges(&mut world.resource_mut::<PendingInput>());
+    if let Err(error) = crate::diagnostics::policy(world).report(scope, error) {
+        crate::diagnostics::fatal(world, scope, error);
     }
 }
 
@@ -213,14 +282,16 @@ fn preview(
         .as_ref()
         .and_then(|m| m.0.preferences())
         .unwrap_or(&preferences.settings);
+    apply_audio(&sounds, &preferences.settings, draft.volumes.music);
+}
+
+// Only the music level previews an uncommitted edit.
+fn apply_audio(sounds: &audio::MenuSounds, settings: &CustomizeSettings, music: u8) {
     if let Some(control) = &sounds.control {
-        control.settings(
-            draft.volumes.music,
-            preferences.settings.volumes.effects,
-            preferences.settings.stereo,
-        );
+        control.settings(music, settings.volumes.effects, settings.stereo);
     }
 }
+
 pub(crate) fn retire(world: &mut World) {
     world.remove_resource::<TitleMenu>();
     if let Some(overlay) = world.remove_resource::<MenuOverlay>() {
@@ -231,48 +302,43 @@ pub(crate) fn retire(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{asset_root, image_app};
+    use resonance_content::{
+        diagnostics::Diagnostics, font::DialogueArt, preparation::ASSET_LIMIT,
+    };
+    use std::{fs, path::Path, time::Duration};
+
+    fn load_app(root: &Path, diagnostics: &Diagnostics) -> App {
+        let mut app = image_app(root);
+        app.init_resource::<PendingInput>()
+            .init_resource::<Preferences>()
+            .add_message::<AppExit>()
+            .insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()))
+            .insert_resource(crate::TitleActive)
+            .insert_resource(TitleMenu::load(&default()));
+        app
+    }
 
     #[test]
     #[ignore = "requires prepared menu artwork and title audio; no device"]
     fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<()> {
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-            PathBuf::from,
-        );
-        let view = std::cell::RefCell::new(
-            resonance_content::library::Library::open(&root, &[])?.snapshot(),
-        );
-        let library = view.borrow().library().clone();
+        let root = asset_root();
+        let library = Library::open(&root, &[])?;
+        let view = std::cell::RefCell::new(library.snapshot());
         for paranoid in [false, true] {
-            let diagnostics = resonance_content::diagnostics::Diagnostics::new(paranoid);
+            let diagnostics = Diagnostics::new(paranoid);
             let (source, control) =
                 audio::PlaybackAssets::load(&root, diagnostics.clone())?.session(false);
             drop(source);
-            let mut app = App::new();
-            crate::texture::decoded_files(&mut app, &root);
-            app.add_plugins((
-                MinimalPlugins,
-                AssetPlugin {
-                    file_path: root.to_string_lossy().into_owned(),
-                    ..Default::default()
-                },
-            ))
-            .register_asset_loader(crate::texture::Loader(
-                bevy::image::CompressedImageFormats::NONE,
-            ))
-            .init_asset::<Image>()
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<field_view::Controls>()
-            .init_resource::<PendingInput>()
-            .init_resource::<Preferences>()
-            .add_message::<AppExit>()
-            .insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()))
-            .insert_resource(audio::MenuSounds {
-                control: Some(control),
-            })
-            .insert_resource(crate::TitleActive)
-            .insert_resource(TitleMenu::load(&Default::default()))
-            .add_systems(Update, (field_view::gather_controls, advance).chain());
+            let mut app = load_app(&root, &diagnostics);
+            app.init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<field_view::Controls>()
+                .insert_resource(audio::MenuSounds {
+                    control: Some(control),
+                })
+                .init_resource::<crate::battle::MenuMemory>()
+                .insert_resource(selector_tests::revealed(1))
+                .add_systems(Update, (field_view::gather_controls, advance).chain());
             let mut materials = Assets::<Surface>::default();
             let mut overlay = MenuOverlay::load_with(
                 |path| {
@@ -280,10 +346,7 @@ mod tests {
                         !path.starts_with("game/"),
                         "Load must not admit gameplay definitions"
                     );
-                    let bytes = view
-                        .borrow_mut()
-                        .read(path, resonance_content::preparation::ASSET_LIMIT)?
-                        .to_vec();
+                    let bytes = view.borrow_mut().read(path, ASSET_LIMIT)?.to_vec();
                     if path == "ui/menu.jsonc" {
                         let mut document: serde_json::Value = serde_json::from_slice(&bytes)?;
                         document["sprites"]["rects"]
@@ -304,42 +367,31 @@ mod tests {
                 &crate::field_ui::Resident::default(),
             )?;
             app.insert_resource(materials);
-            app.world_mut().resource_mut::<TitleMenu>().0.take_command();
-            app.world_mut().resource_mut::<TitleMenu>().0.finish(None);
-            let mut queue = bevy::ecs::world::CommandQueue::default();
-            overlay.render(
-                Some(&app.world().resource::<TitleMenu>().0),
-                0,
-                crate::Resolution::default(),
-                None,
-                &mut Commands::new(&mut queue, app.world()),
-            )?;
-            queue.apply(app.world_mut());
-            // Admit only images used by the actual Load drawing. Other menu
-            // textures are still absent when navigation and cancel execute.
-            assert!(!overlay.ready(app.world().resource::<Assets<Image>>()));
+            let world = app.world_mut();
+            world.resource_scope(|world, mut menu: Mut<TitleMenu>| {
+                menu.0.prime_page()?;
+                menu.0.take_command();
+                menu.0.finish(None);
+                overlay.render(Some(&menu.0), 0, default(), None, &mut world.commands())
+            })?;
+            world.flush();
+            // Admit only the Load drawing, and require a submitted draw too.
+            let mut images = world.resource_mut::<Assets<Image>>();
+            assert!(!overlay.ready(&images));
             for image in overlay.drawn_images() {
-                app.world_mut()
-                    .resource_mut::<Assets<Image>>()
-                    .insert(image.id(), Image::default())?;
+                images.insert(image.id(), Image::default())?;
             }
-            assert!(
-                !overlay.ready(app.world().resource::<Assets<Image>>()),
-                "decoded images must still await a submitted menu draw"
-            );
-            app.world()
+            assert!(!overlay.ready(&images));
+            world
                 .resource::<crate::field_ui::MenuDraws>()
                 .0
                 .lock()
                 .unwrap()
                 .completed
                 .store(true, std::sync::atomic::Ordering::Release);
-            assert!(overlay.ready(app.world().resource::<Assets<Image>>()));
-            assert!(
-                overlay
-                    .images()
-                    .any(|image| !app.world().resource::<Assets<Image>>().contains(image.id()))
-            );
+            let images = world.resource::<Assets<Image>>();
+            assert!(overlay.ready(images));
+            assert!(overlay.images().any(|image| !images.contains(image.id())));
             app.insert_resource(overlay);
             app.world_mut()
                 .resource_mut::<ButtonInput<KeyCode>>()
@@ -356,23 +408,78 @@ mod tests {
             if paranoid {
                 continue;
             }
-            assert_eq!(app.world().resource::<TitleMenu>().0.bank, 1);
+            let menu = &app.world().resource::<TitleMenu>().0;
+            assert_eq!(menu.ui.get("menu::slots_state::bank", 0), 1);
             let mut pending = app.world_mut().resource_mut::<PendingInput>();
             pending.held.accept = true;
             pending.pressed.accept = true;
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .reset_all();
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .press(KeyCode::Escape);
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::Escape);
             app.update();
             assert!(!app.world().contains_resource::<TitleMenu>());
+            let memory = app.world().resource::<crate::battle::MenuMemory>();
+            assert_eq!(memory.ui.get("menu::slots_state::bank", 0), 1);
+            assert_eq!(
+                app.world()
+                    .resource::<Selector>()
+                    .ui()
+                    .get("menu::slots_state::bank", 0),
+                1
+            );
             assert!(app.world().contains_resource::<crate::TitleActive>());
             let pending = app.world().resource::<PendingInput>();
             assert!(pending.held.accept);
             assert!(!pending.pressed.accept);
             assert!(app.world().resource::<Messages<AppExit>>().is_empty());
+
+            // Return to the title and open a modded Customize menu. Tolerant
+            // diagnostics allow advance() to continue after the failed layout.
+            let output = tempfile::tempdir()?;
+            resonance_content::library::init_mod(output.path())?;
+            let config = output.path().join("config.toml");
+            let preferences = Preferences::load(config.clone())?;
+            let original = preferences.settings.clone();
+            let controller = output.path().join("scripts/menu/customize.sym");
+            std::fs::create_dir_all(controller.parent().unwrap())?;
+            std::fs::write(
+                controller,
+                r#"script menu;
+                   use game::page;
+                   use game::paint;
+                   use game::ui;
+                   use game::customize;
+                   use game::customize::Finish;
+                   pub task run() {
+                       let mut saved = false;
+                       while true {
+                           if page::begin() {
+                               let mut settings = customize::draft().settings;
+                               settings.message_speed = 7;
+                               customize::edit(settings);
+                               customize::finish(Finish::Commit);
+                               saved = true;
+                           } else if saved {
+                               paint::frame(0.0, 0.0, -1.0, 32.0, false, false, paint::WindowStyle::Normal);
+                           }
+                           await ui::next_tick();
+                       }
+                   }"#,
+            )?;
+            let library = Library::open_paths(&root, &[output.path().to_owned()])?;
+            let title = crate::title_field::prepare(&library, false, diagnostics.clone())?;
+            let mut menu = TitleMenu::customize(&original, &library)?;
+            menu.0.install_scripts(title.menu_scripts)?;
+            menu.0.prime_page()?;
+            app.insert_resource(preferences)
+                .insert_resource(menu)
+                .update();
+            assert!(diagnostics.entries().iter().any(|entry| {
+                entry.scope == "title menu script" && entry.message.contains("menu dimensions")
+            }));
+            assert!(!app.world().contains_resource::<TitleMenu>());
+            assert_eq!(app.world().resource::<Preferences>().settings, original);
+            assert!(!config.exists());
         }
         Ok(())
     }
@@ -380,139 +487,66 @@ mod tests {
     #[test]
     #[ignore = "requires prepared menu artwork"]
     fn missing_and_corrupt_menu_images_retire_load_menu_and_honor_policy() -> Result<()> {
-        use std::{fs, time::Duration};
-
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-            PathBuf::from,
-        );
-        let base = resonance_content::library::Library::open(&root, &[])?;
-        let dialogue = base.document::<resonance_content::font::DialogueArt>(
-            resonance_content::font::DialogueArt::PATH,
-        )?;
-        let directory = std::env::temp_dir().join(format!(
-            "resonance-menu-images-{}-{}",
-            std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
-        ));
-        fs::create_dir(&directory)?;
-        resonance_content::library::init_mod(&directory)?;
-        let ready = format!(
-            "ready.{}",
-            std::path::Path::new(&dialogue.textures[0].path)
-                .extension()
-                .and_then(|value| value.to_str())
-                .context("dialogue image has no suffix")?
-        );
-        fs::copy(
-            root.join(&dialogue.textures[0].path),
-            directory.join(&ready),
-        )?;
-        let prompt_path = resonance_content::input_prompts::IMAGE_PATH;
-        fs::create_dir_all(directory.join(prompt_path).parent().unwrap())?;
-        fs::copy(root.join(prompt_path), directory.join(prompt_path))?;
-        fs::write(directory.join("broken.ktx2"), b"not a KTX2 texture")?;
-        let mut dialogue = dialogue.clone();
-        dialogue.cursor.path = ready.clone();
-        let mut font = base
-            .catalogue::<resonance_content::font::BitmapFont>()?
-            .get(&resonance_content::font::Key::from_entry_path(
-                &dialogue.font,
-            )?)?
-            .clone();
-        font.texture = ready.clone();
-        for (path, bytes) in [
-            (
-                resonance_content::font::DialogueArt::PATH,
-                serde_json::to_vec(&dialogue)?,
-            ),
-            (dialogue.font.as_str(), serde_json::to_vec(&font)?),
-        ] {
-            let path = directory.join(path);
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, bytes)?;
-        }
-        let library = resonance_content::library::Library::open_paths(
-            &root,
-            std::slice::from_ref(&directory),
-        )?;
+        let root = asset_root();
+        let library = Library::open(&root, &[])?;
         let view = std::cell::RefCell::new(library.snapshot());
-        let read = |path: &str| -> Result<Vec<u8>> {
-            Ok(view
-                .borrow_mut()
-                .read(path, resonance_content::preparation::ASSET_LIMIT)?
-                .to_vec())
-        };
+        let (dialogue, font) = DialogueArt::select(&library, |_| Ok(()))?;
+        let temp = tempfile::tempdir()?;
+        let directory = temp.path();
+        // Keep the cursor, prompt and font healthy alongside the faulty window.
+        for path in [
+            dialogue.cursor.path.as_str(),
+            &font.texture,
+            resonance_content::input_prompts::IMAGE_PATH,
+        ] {
+            let dest = directory.join(path);
+            fs::create_dir_all(dest.parent().unwrap())?;
+            fs::copy(root.join(path), dest)?;
+        }
+        fs::write(directory.join("broken.ktx2"), b"not a KTX2 texture")?;
         for paranoid in [false, true] {
             for image_path in ["missing.ktx2", "broken.ktx2"] {
-                let mut app = App::new();
-                let diagnostics = resonance_content::diagnostics::Diagnostics::new(paranoid);
-                crate::texture::decoded_files(&mut app, &directory);
-                app.add_plugins((
-                    MinimalPlugins,
-                    AssetPlugin {
-                        file_path: directory.to_string_lossy().into_owned(),
-                        ..Default::default()
-                    },
-                ))
-                .register_asset_loader(crate::texture::Loader(
-                    bevy::image::CompressedImageFormats::NONE,
-                ))
-                .init_asset::<Image>()
-                .init_asset::<Mesh>()
-                .init_resource::<crate::display::Display>()
-                .init_resource::<crate::field_view::Prediction>()
-                .init_resource::<crate::Clock>()
-                .init_resource::<crate::input_icons::DeviceTracker>()
-                .init_resource::<PendingInput>()
-                .init_resource::<Preferences>()
-                .add_message::<AppExit>()
-                .insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()))
-                .insert_resource(crate::TitleActive)
-                .insert_resource(TitleMenu::load(&Default::default()))
-                .add_systems(Update, render);
-                let server = app.world().resource::<AssetServer>().clone();
+                let diagnostics = Diagnostics::new(paranoid);
+                let mut app = load_app(directory, &diagnostics);
+                app.init_asset::<Mesh>()
+                    .init_resource::<crate::display::Display>()
+                    .init_resource::<crate::field_view::Prediction>()
+                    .init_resource::<crate::Clock>()
+                    .init_resource::<crate::input_icons::DeviceTracker>()
+                    .add_systems(Update, render);
+                app.world_mut().resource_mut::<TitleMenu>().0.prime_page()?;
+                let server = app.world().resource::<AssetServer>();
                 let mut materials = Assets::<Surface>::default();
                 let overlay = MenuOverlay::load_with(
                     |path| {
-                        if path == ready || path == image_path {
+                        if path == image_path {
                             return Ok(fs::read(directory.join(path))?);
                         }
-                        if path.ends_with(".ktx2") {
-                            return read(path);
+                        let bytes = view.borrow_mut().read(path, ASSET_LIMIT)?;
+                        if path != "ui/menu.jsonc" {
+                            return Ok(bytes.to_vec());
                         }
-                        if path == "ui/menu.jsonc" {
-                            let mut menu: resonance_content::menu::document::Definition =
-                                serde_json::from_slice(&read(path)?)?;
-                            for image in menu.images.values_mut().chain(&mut menu.patterns).chain(
-                                menu.windows.values_mut().flat_map(|window| {
-                                    std::iter::once(&mut window.fill)
-                                        .chain(window.patterns.iter_mut().flatten())
-                                        .chain(
-                                            window
-                                                .frame
-                                                .iter_mut()
-                                                .flat_map(|frame| frame.values_mut()),
-                                        )
-                                        .chain(&mut window.heading)
-                                        .chain(&mut window.cursor)
-                                }),
-                            ) {
+                        let mut menu: resonance_content::menu::document::Definition =
+                            serde_json::from_slice(&bytes)?;
+                        for image in &mut menu.patterns {
+                            image.image = image_path.into();
+                        }
+                        for window in menu.windows.values_mut() {
+                            window.fill.image = image_path.into();
+                            for image in window.patterns.iter_mut().flatten() {
                                 image.image = image_path.into();
                             }
-                            return Ok(serde_json::to_vec(&menu)?);
                         }
-                        read(path)
+                        Ok(serde_json::to_vec(&menu)?)
                     },
                     &library,
-                    &server,
+                    server,
                     &mut materials,
                     &diagnostics,
-                    &crate::field_ui::Resident::default(),
+                    &default(),
                 )?;
-                app.insert_resource(materials);
-                let healthy = server.load::<Image>(ready.clone());
-                app.insert_resource(overlay);
+                let healthy = server.load::<Image>(font.texture.clone());
+                app.insert_resource(materials).insert_resource(overlay);
                 let began = Instant::now();
                 let mut exit_requested = false;
                 while !diagnostics.has_errors()
@@ -543,7 +577,6 @@ mod tests {
                 assert_eq!(exit_requested, paranoid);
             }
         }
-        fs::remove_dir_all(directory)?;
         Ok(())
     }
 
@@ -551,12 +584,13 @@ mod tests {
     fn unavailable_load_menu_returns_to_its_caller_and_honors_error_policy() {
         for paranoid in [false, true] {
             let mut world = World::new();
-            let diagnostics = resonance_content::diagnostics::Diagnostics::new(paranoid);
+            let diagnostics = Diagnostics::new(paranoid);
             world.insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()));
             world.init_resource::<Messages<AppExit>>();
             world.init_resource::<PendingInput>();
-            world.resource_mut::<PendingInput>().held.accept = true;
-            world.resource_mut::<PendingInput>().pressed.accept = true;
+            let mut pending = world.resource_mut::<PendingInput>();
+            pending.held.accept = true;
+            pending.pressed.accept = true;
             world.insert_resource(TitleMenu::load(&Default::default()));
             unavailable(&mut world, anyhow::anyhow!("missing menu glyph"));
             assert!(!world.contains_resource::<TitleMenu>());
@@ -579,11 +613,101 @@ mod options_tests {
     use std::{fs, sync::Arc};
 
     #[test]
+    #[ignore = "requires installed title assets, no graphics or audio device"]
+    fn title_menu_scripts_drive_load_and_customize() -> Result<()> {
+        use resonance_events::input::Button::{self, Accept, Cancel, Down, NextPage, Right};
+        use resonance_game::{field::FieldInput, menu::Command};
+        use symphonia_constants::ServiceCue;
+
+        fn tick(menu: &mut Menu, button: Option<Button>, cue: Option<ServiceCue>) -> Result<()> {
+            let before = menu.tick;
+            let actual = menu.step(FieldInput {
+                pressed_buttons: button.into_iter().collect(),
+                ..Default::default()
+            });
+            if let Some(error) = menu.take_failure() {
+                return Err(error);
+            }
+            assert_eq!(menu.tick, before + 1);
+            assert_eq!(actual, cue.map(ServiceCue::raw), "{button:?}");
+            assert_eq!(menu.command(), None);
+            if !menu.closed {
+                assert_eq!(menu.script_key().unwrap().as_str(), menu.page().screen());
+                let frame = menu.script_frame().context("missing title menu layout")?;
+                assert!(frame.managed && frame.themed());
+            }
+            Ok(())
+        }
+
+        let root = crate::test_support::installed_assets()?;
+        let library = Library::open(&root, &[])?;
+        let title = crate::title_field::prepare(&library, false, Diagnostics::new(true))?;
+        let mut world = World::new();
+        world.insert_resource(crate::session_screen::Title {
+            files: Some(title.files),
+            events: None,
+            audio: None,
+            menu_scripts: title.menu_scripts,
+        });
+        world.init_resource::<Preferences>();
+        let open = |action| -> Result<Menu> {
+            let mut menu = TitleMenu::open(&world, action)?.0;
+            assert!(menu.resources.is_none() && menu.checkpoint.is_none());
+            if action == TitleAction::Load {
+                assert_eq!(menu.take_command(), Some(Command::ReadSlots));
+                menu.finish(None);
+            }
+            for _ in 0..12 {
+                tick(&mut menu, None, None)?;
+            }
+            Ok(menu)
+        };
+
+        let mut load = open(TitleAction::Load)?;
+        assert_eq!(load.page(), Page::Slots(Mode::Load));
+        assert_eq!(load.ui.get("menu::slots_state::listed", 0), 0);
+        tick(&mut load, Some(Right), Some(ServiceCue::Navigate))?;
+        assert_eq!(load.ui.get("menu::slots_state::bank", 0), 1);
+        tick(&mut load, Some(Accept), Some(ServiceCue::Confirm))?;
+        assert_eq!(load.ui.get("menu::slots_state::listed", 0), 1);
+        for (button, cue, row) in [
+            (NextPage, ServiceCue::Page, 6),
+            (Down, ServiceCue::Navigate, 7),
+        ] {
+            tick(&mut load, Some(button), Some(cue))?;
+            assert_eq!(load.ui.get("menu::slots_state::first", 0), 6);
+            assert_eq!(load.ui.get("menu::slots_state::row", 0), row);
+        }
+        tick(&mut load, Some(Cancel), Some(ServiceCue::Cancel))?;
+        assert_eq!(load.ui.get("menu::slots_state::listed", 0), 0);
+        assert!(!load.closed);
+        tick(&mut load, Some(Cancel), Some(ServiceCue::Cancel))?;
+        assert!(load.closed);
+
+        let mut customize = open(TitleAction::Customize)?;
+        let mut settings = world.resource::<Preferences>().settings.clone();
+        assert_eq!(customize.page(), Page::Customize);
+        assert_eq!(customize.customize.draft, settings);
+        tick(&mut customize, Some(Right), Some(ServiceCue::Navigate))?;
+        settings.message_speed += 1;
+        assert_eq!(customize.customize.draft, settings);
+        tick(&mut customize, Some(Down), Some(ServiceCue::Navigate))?;
+        assert_eq!(customize.ui.get("menu::customize_state::row", 0), 1);
+        tick(&mut customize, Some(Cancel), Some(ServiceCue::Cancel))?;
+        assert_eq!(customize.ui.get("menu::customize_state::closing", 0), 1);
+        for _ in 0..11 {
+            assert!(!customize.closed);
+            tick(&mut customize, None, None)?;
+        }
+        assert!(customize.closed);
+        assert_eq!(customize.customize.draft, settings);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires current options library; no media or output devices"]
     fn title_options_use_active_mod_layers_and_preserve_user_config() -> Result<()> {
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let root = std::path::Path::new(&root);
+        let root = &crate::test_support::installed_assets()?;
         let mut doc: Document = Library::open_paths(root, &[])?
             .snapshot()
             .json(options::PATH, resonance_content::preparation::JSON_LIMIT)?;
@@ -617,32 +741,19 @@ mod options_tests {
         };
         let title = TitleMenu::customize(&preferences, &resident.library(root)?)?;
         let field = options::load(&files)?;
+        let data = title.0.customize_data()?;
+        let document = &data.document;
+        assert!(Arc::ptr_eq(document, &field.document));
+        assert_eq!(data.defaults, field.defaults);
         assert_eq!(
-            serde_json::to_value(&title.0.customize_data()?.document)?,
-            serde_json::to_value(&field.document)?
-        );
-        assert_eq!(title.0.customize_data()?.defaults, field.defaults);
-        assert!(Arc::ptr_eq(
-            &title.0.customize_data()?.document,
-            &field.document
-        ));
-        assert_eq!(
-            title
-                .0
-                .customize_data()?
-                .document
-                .option_name(resonance_content::menu_data::COMBINED_BATTLES_OPTION),
+            document.option_name(resonance_content::menu_data::COMBINED_BATTLES_OPTION),
             "Nearby Battles"
         );
         assert_eq!(
-            title
-                .0
-                .customize_data()?
-                .document
-                .confirmation("forget_arte_paths")?,
+            document.confirmation("forget_arte_paths")?,
             "Forget the other path?"
         );
-        assert_eq!(title.0.customize_data()?.defaults.window, 2);
+        assert_eq!(data.defaults.window, 2);
         assert_eq!(title.0.customize.draft, preferences);
         let config = output.path().join("config.toml");
         fs::write(&config, toml::to_string_pretty(&preferences)?)?;
@@ -652,13 +763,8 @@ mod options_tests {
             TitleMenu::load(&loaded.settings).0.preferences(),
             Some(&preferences)
         );
-        assert_eq!(
-            TitleMenu::customize(&loaded.settings, &library)?
-                .0
-                .customize
-                .draft,
-            preferences
-        );
+        let customize = TitleMenu::customize(&loaded.settings, &library)?;
+        assert_eq!(customize.0.customize.draft, preferences);
         Ok(())
     }
 }

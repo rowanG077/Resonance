@@ -250,7 +250,7 @@ mod tests {
             Page::Customize,
             Page::Tech,
         ] {
-            world.resource_mut::<TitleMenu>().0.page = page;
+            world.resource_mut::<TitleMenu>().0.start_at(page);
             // Entering Customize initializes the monitor choices once.
             world.run_system_once(display::preview_preferences).unwrap();
             let source = world.resource_mut::<TitleMenu>().last_changed();
@@ -271,8 +271,11 @@ mod tests {
         // Captures still mutate the source and finish on release.
         {
             let mut menu = world.resource_mut::<TitleMenu>();
-            menu.0.page = Page::Customize;
-            menu.0.customize.capture = Some(Capture::after_opening([]));
+            menu.0.start_at(Page::Customize);
+            menu.0.drafts_mut().key_capture = Some((
+                resonance_content::input::StandardAction::Confirm,
+                Capture::after_opening([]),
+            ));
         }
         let source = world.resource_mut::<TitleMenu>().last_changed();
         world.increment_change_tick();
@@ -284,7 +287,7 @@ mod tests {
         *world.resource_mut::<ButtonInput<KeyCode>>() = Default::default();
         world.run_system_once(field_view::gather_controls).unwrap();
         let menu = &world.resource::<TitleMenu>().0;
-        assert!(menu.customize.capture.is_none());
+        assert!(menu.drafts().key_capture.is_none());
         assert!(
             menu.customize
                 .draft
@@ -294,8 +297,11 @@ mod tests {
         );
 
         // A pending validation notice must also be delivered without a recorder.
-        world.resource_mut::<TitleMenu>().0.customize.binding_error =
-            Some("invalid binding".into());
+        world
+            .resource_mut::<TitleMenu>()
+            .0
+            .drafts_mut()
+            .binding_error = Some("invalid binding".into());
         world.run_system_once(field_view::gather_controls).unwrap();
         assert_eq!(
             world.resource::<TitleMenu>().0.notice.as_deref(),
@@ -316,11 +322,13 @@ mod tests {
             std::env::var_os("RESONANCE_TEST_ASSETS")
                 .ok_or_else(|| anyhow::anyhow!("set RESONANCE_TEST_ASSETS"))?,
         );
-        let package = new_game::FieldPackage::prepare(
-            &root,
-            &resonance_content::library::Library::open(&root, &[])?.native_key(332)?,
+        let library = resonance_content::library::Library::open(&root, &[])?;
+        let package = new_game::FieldPackage::capture(
+            &library,
+            &library.native_key(332)?,
             &mut Default::default(),
             || false,
+            resonance_content::diagnostics::Diagnostics::new(true),
         )?;
         let checkpoint = crate::test_support::field_checkpoint(&package.files)?;
         let session = new_game::Session::load_prepared(Arc::new(package), Some(checkpoint), None)?;
@@ -354,14 +362,21 @@ mod tests {
                     .map(Endpoint::Field)
             });
         };
-        for menu in [
-            None,
-            Some(resonance_game::menu::Menu::new(
-                resonance_game::menu::Page::Main,
-                None,
-                false,
-            )),
-        ] {
+        // A live field has already prepared its scripts before prediction.
+        // Compiling the stock catalogue inside the prediction arena would
+        // measure startup allocations instead of the cost of a menu tick.
+        let mut main =
+            resonance_game::menu::Menu::new(resonance_game::menu::Page::Main, None, false);
+        main.install_scripts(
+            world
+                .resource::<new_game::Session>()
+                .field_package()
+                .menu_scripts
+                .clone(),
+        )?;
+        main.prime_page()?;
+        for menu in [None, Some(main)] {
+            let open = menu.is_some();
             world.resource_mut::<new_game::Session>().field_mut().menu = menu;
             *world.resource_mut::<ButtonInput<KeyCode>>() = Default::default();
             world.run_system_once(constrain).unwrap();
@@ -370,7 +385,7 @@ mod tests {
             let mut prediction = Prediction::default();
             prediction.reserve()?;
             predict(&mut world, &mut prediction);
-            assert_eq!(prediction.counts(), [1, 0]);
+            assert_eq!(prediction.counts(), [1, 0], "menu open: {open}");
             for _ in 0..60 {
                 world.increment_change_tick();
                 world.run_system_once(constrain).unwrap();
@@ -413,8 +428,9 @@ mod tests {
             std::env::var_os("RESONANCE_TEST_ASSETS")
                 .ok_or_else(|| anyhow::anyhow!("set RESONANCE_TEST_ASSETS"))?,
         );
-        let package = Arc::new(crate::overworld::Package::prepare(
-            &root,
+        let library = resonance_content::library::Library::open(&root, &[])?;
+        let package = Arc::new(crate::overworld::Package::capture(
+            &library,
             &mut Default::default(),
             || false,
             Default::default(),

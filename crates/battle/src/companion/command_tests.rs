@@ -1,16 +1,16 @@
 use super::*;
 
 pub(super) fn assist_input(
-    battle: &mut Battle,
+    battle: &Battle,
     actor: ActorId,
     action: crate::ActionKey,
 ) -> Result<crate::ControlInput> {
     let leader = ActorId(0);
-    battle
-        .prepare_assist_shortcut(leader, 0, Some((actor, action)))?
-        .commit();
+    let technique = battle
+        .learned_technique(actor, action)
+        .context("missing assist technique")?;
     let mut input = crate::ControlInput::neutral(leader);
-    input.assist[0].pressed = true;
+    input.assigned_assist = Some((actor, technique.catalogue));
     Ok(input)
 }
 
@@ -437,7 +437,7 @@ fn support_shortcuts_select_the_lowest_hp_percentage_when_casting_starts() -> Re
         let input = if healing || approach_control.is_some() {
             assigned
         } else {
-            assist_input(&mut battle, caster, action)?
+            assist_input(&battle, caster, action)?
         };
         battle.step(input.into())?;
         assert_eq!(battle.pending_technique(caster), Some(action));
@@ -535,7 +535,7 @@ fn revival_assist_cancels_when_the_last_fallen_ally_recovers_before_casting() ->
         (approaching, crate::Activity::Approaching),
     ] {
         let tp = battle.actors[caster.index()].tp;
-        let input = assist_input(&mut battle, caster, action)?;
+        let input = assist_input(&battle, caster, action)?;
         battle.step(input.into())?;
         assert_eq!(battle.pending_technique(caster), Some(action));
         assert_eq!(battle.activity(caster), activity);
@@ -569,7 +569,7 @@ fn queued_enemy_command_uses_the_edited_target_handler() -> Result<()> {
         .target_strategies[0] = crate::TargetPolicy::Farthest;
     let mut battle = prepared.finish()?;
     let owner = ActorId(2);
-    let input = assist_input(&mut battle, owner, crate::ActionKey(7))?;
+    let input = assist_input(&battle, owner, crate::ActionKey(7))?;
     let frame = battle.step(input.into())?;
     assert!(
         frame

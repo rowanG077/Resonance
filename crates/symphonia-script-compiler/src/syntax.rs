@@ -1,5 +1,5 @@
 use crate::{Diagnostic, Location, ScriptKind};
-use symphonia_script::message::TextEncoding;
+use symphonia_script::{authored::StateScope, message::TextEncoding};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Kind {
@@ -19,6 +19,22 @@ pub(crate) struct Token {
 impl Token {
     pub fn is(&self, text: &str) -> bool {
         matches!(&self.kind, Kind::Word(v) | Kind::Symbol(v) if v == text)
+    }
+
+    fn binding_kind(&self) -> Option<BindingKind> {
+        let Kind::Word(word) = &self.kind else {
+            return None;
+        };
+        Some(match word.as_str() {
+            "const" | "message" => BindingKind::Constant,
+            "asset" => BindingKind::Asset,
+            "state" => BindingKind::State(StateScope::Persistent),
+            "instance" => BindingKind::State(StateScope::Instance),
+            "visit" => BindingKind::State(StateScope::Visit),
+            "session" => BindingKind::State(StateScope::Session),
+            "encounter" => BindingKind::State(StateScope::Encounter),
+            _ => return None,
+        })
     }
 }
 
@@ -193,6 +209,7 @@ pub(crate) enum TypeRef {
     Array(Box<TypeRef>, u16),
     Optional(Box<TypeRef>),
     Task(Option<Box<TypeRef>>),
+    Screen(String, Box<TypeRef>, Box<TypeRef>),
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Expr {
@@ -267,7 +284,7 @@ pub(crate) struct Function {
 pub(crate) enum BindingKind {
     Constant,
     Asset,
-    State,
+    State(StateScope),
 }
 #[derive(Clone, Debug)]
 pub(crate) struct Binding {
@@ -435,7 +452,11 @@ impl<'a> Cursor<'a> {
     }
     fn header(&mut self) -> Result<ScriptKind, Diagnostic> {
         if !self.take("script") {
-            return Err(self.at().error("expected 'script field;', 'script model;', 'script library;' or 'script scenario;'; script declaration must precede imports and definitions"));
+            return Err(self.at().error(
+                "expected 'script field;', 'script menu;', 'script model;', 'script library;', \
+                 'script assets;' or 'script scenario;'. The script declaration must precede \
+                 imports and definitions",
+            ));
         }
         let token = self.token();
         let Kind::Word(name) = &token.kind else {
@@ -444,13 +465,14 @@ impl<'a> Cursor<'a> {
         let kind = match name.as_str() {
             "assets" => ScriptKind::Assets,
             "field" => ScriptKind::Field,
+            "menu" => ScriptKind::Menu,
             "model" => ScriptKind::Model,
             "library" => ScriptKind::Library,
             "scenario" => ScriptKind::Scenario,
             _ => {
-                return Err(token
-                    .at
-                    .error("unknown script kind; expected field, model, library or scenario"));
+                return Err(token.at.error(
+                    "unknown script kind. Expected field, menu, model, library, assets or scenario",
+                ));
             }
         };
         self.advance();
@@ -494,6 +516,12 @@ impl<'a> Cursor<'a> {
             let inner = self.ty()?;
             self.type_end()?;
             Ok(TypeRef::Optional(Box::new(inner)))
+        } else if name.rsplit("::").next() == Some("Screen") && self.take("<") {
+            let request = self.ty()?;
+            self.expect(",")?;
+            let result = self.ty()?;
+            self.type_end()?;
+            Ok(TypeRef::Screen(name, Box::new(request), Box::new(result)))
         } else if name == "Task" {
             let result = if self.take("<") {
                 let result = self.ty()?;
@@ -537,17 +565,9 @@ impl<'a> Cursor<'a> {
                 }
                 module.imports.push((self.path()?, at));
                 self.expect(";")?;
-            } else if self.token().is("const")
-                || self.token().is("asset")
-                || self.token().is("message")
-                || self.token().is("state")
-            {
-                let state = self.take("state");
-                let asset = !state && self.take("asset");
-                let message = !asset && !state && self.take("message");
-                if !state && !asset && !message {
-                    self.expect("const")?;
-                }
+            } else if let Some(kind) = self.token().binding_kind() {
+                let message = self.token().is("message");
+                self.advance();
                 let name = self.name()?;
                 if message && self.take("(") {
                     let mut parameters = Vec::new();
@@ -582,7 +602,7 @@ impl<'a> Cursor<'a> {
                 } else {
                     None
                 };
-                if (asset || state) && ty.is_none() {
+                if kind != BindingKind::Constant && ty.is_none() {
                     return Err(at.error("asset and state declarations require a type"));
                 }
                 self.expect("=")?;
@@ -599,13 +619,7 @@ impl<'a> Cursor<'a> {
                 module.bindings.push(Binding {
                     name,
                     public,
-                    kind: if state {
-                        BindingKind::State
-                    } else if asset {
-                        BindingKind::Asset
-                    } else {
-                        BindingKind::Constant
-                    },
+                    kind,
                     ty,
                     value,
                 });

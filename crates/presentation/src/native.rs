@@ -177,10 +177,10 @@ pub(crate) enum Material {
     Backdrop {
         source: AssetId<Image>,
     },
-    /// An offscreen camera's premultiplied image, scaled by the opacity in
-    /// the draw's parameters: the model preview.
+    /// An offscreen camera's premultiplied image and optional dissolve source.
     Composite {
         source: AssetId<Image>,
+        previous: Option<AssetId<Image>>,
     },
     /// The title's glow billboards: texture times vertex color, fourfold RGB
     /// gain, added to the scene.
@@ -736,9 +736,9 @@ fn collect_3d(
     state: &mut State,
     frame: &mut Frame,
     content: &mut Content,
-    layers: &RenderLayers,
-    frustum: Option<&Frustum>,
+    (layers, frustum): (&RenderLayers, Option<&Frustum>),
     origin: f32,
+    composite: bool,
     visible: &mut Vec<Entity>,
 ) -> &'static str {
     let mut unsupported = "";
@@ -815,7 +815,11 @@ fn collect_3d(
                 .map(|surface| {
                     (
                         Material::Surface {
-                            key: surface.key,
+                            key: if composite {
+                                surface.key.for_composite()
+                            } else {
+                                surface.key
+                            },
                             textures: surface.textures,
                         },
                         surface.row,
@@ -959,9 +963,11 @@ fn collect_2d(
         } else if let Some(composite) =
             composite.and_then(|composite| content.composites.get(&composite.0))
         {
-            let (source, opacity) = composite.native();
-            params[0] = opacity;
-            Some(Material::Composite { source })
+            params = composite.params();
+            Some(Material::Composite {
+                source: composite.image.id(),
+                previous: composite.previous.as_ref().map(Handle::id),
+            })
         } else {
             None
         };
@@ -1188,14 +1194,18 @@ fn compile(
         }
         state.pending.clear();
         let visible = compiled.views.entry(candidate.entity).or_default();
+        let color = match camera.clear_color {
+            ClearColorConfig::Custom(color) => color,
+            _ => clear.0,
+        };
         if three_d {
             let issue = collect_3d(
                 state,
                 &mut frame,
                 &mut content,
-                &layers,
-                frustum,
+                (&layers, frustum),
                 view_from_world.row(2).w,
+                candidate.offscreen.is_some() && !shadow && color.alpha() == 0.,
                 visible,
             );
             if !issue.is_empty() {
@@ -1231,10 +1241,6 @@ fn compile(
             target
         } else {
             continue;
-        };
-        let color = match camera.clear_color {
-            ClearColorConfig::Custom(color) => color,
-            _ => clear.0,
         };
         let dissolve = dissolves
             .get(candidate.entity)

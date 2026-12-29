@@ -98,7 +98,6 @@ impl FieldSession {
         Self {
             diagnostics: self.diagnostics.clone(),
             player_movement: self.player_movement.clone(),
-            unison_character: self.unison_character,
             allow_incomplete_scripts: self.allow_incomplete_scripts,
             entered_control: self.entered_control,
             entry_wait_ticks: self.entry_wait_ticks,
@@ -108,11 +107,14 @@ impl FieldSession {
             events: self.events.fork_for_prediction(fork),
             authored_entry: self.authored_entry.clone(),
             menu: self.menu.clone(),
-            item_statistics: self.item_statistics,
+            menu_memory: self.menu_memory.clone(),
             shop: self.shop.as_ref().map(|s| s.fork_for_prediction(fork)),
             crafting: self.crafting.as_ref().map(|s| s.fork_for_prediction(fork)),
             casino: self.casino.clone(),
-            menu_operation: self.menu_operation.as_ref().map(|op| fork.fork(op)),
+            menu_caller: self
+                .menu_caller
+                .as_ref()
+                .map(|request| request.fork_for_prediction(fork)),
             menu_resources: self.menu_resources.clone(),
             dialogue: self
                 .dialogue

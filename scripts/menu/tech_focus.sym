@@ -1,0 +1,26 @@
+script library;
+// The stock editor and the binding mod use the same paint vocabulary.
+// Keep the variant order stable for menu probes.
+pub enum Focus {
+    Character,
+    Control,
+    List,
+    BindingError,
+    ReplaceBinding,
+    Target,
+    CannotForget,
+    Forget,
+    Shortcuts,
+    AssistCharacter,
+    AssistList,
+    Closed,
+}
+pub fn assisting(focus: Focus) -> bool {
+    return focus == Focus::AssistCharacter || focus == Focus::AssistList;
+}
+pub fn underlying(focus: Focus, return_to: Focus) -> Focus {
+    if focus == Focus::Target || focus == Focus::CannotForget || focus == Focus::Forget || focus == Focus::BindingError || focus == Focus::ReplaceBinding {
+        return return_to;
+    }
+    return focus;
+}

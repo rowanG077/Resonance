@@ -1,0 +1,21 @@
+script library;
+// A position in the current formation, not a character ID. Current keeps
+// the ordinary entry behavior, including the battle editor's remembered row.
+pub enum Request {
+    Current,
+    Member(i32),
+}
+pub enum Result {
+    Unavailable,
+    Closed(i32),
+}
+pub fn restore(request: Request) -> bool {
+    match request {
+        Request::Current => {
+            return true;
+        },
+        Request::Member(slot) => {
+            return false;
+        },
+    }
+}

@@ -91,6 +91,7 @@ fn render(tokens: &[Token], scenario: bool) -> String {
     let mut indent = 0usize;
     let mut parentheses = 0usize;
     let mut brackets = 0usize;
+    let mut screen_angles = 0usize;
     let mut previous = String::new();
     let mut after_operand = false;
     let mut after_prefix = false;
@@ -133,7 +134,12 @@ fn render(tokens: &[Token], scenario: bool) -> String {
         }
         let sign = scenario && matches!(text.as_str(), "+" | "-" | "++" | "--");
         let postfix = sign && after_operand && matches!(text.as_str(), "++" | "--");
-        let tight_before = postfix
+        // The comma in a Screen<Request, Reply> declaration is part of the type.
+        let opening = !scenario && text == "<" && (previous == "Screen" || screen_angles > 0);
+        let closing = screen_angles > 0 && matches!(text.as_str(), ">" | ">>");
+        let tight_before = opening
+            || closing
+            || postfix
             || matches!(text.as_str(), ";" | "," | ")" | "]" | "::" | "." | ":")
             || text == "("
                 && !matches!(previous.as_str(), "if" | "while" | "match" | "for")
@@ -141,21 +147,32 @@ fn render(tokens: &[Token], scenario: bool) -> String {
                     || after_operand && !matches!(previous.as_str(), "if_false" | "case" | "when"))
             || text == "[" && !matches!(previous.as_str(), "=" | ":" | "return");
         // Keep adjacent unary signs separate so they cannot lex as ++ or --.
-        let tight_after = after_prefix && !sign
+        let tight_after = screen_angles > 0 && previous == "<"
+            || after_prefix && !sign
             || matches!(previous.as_str(), "(" | "[" | "::" | "." | "!" | "~" | "");
         if !tight_before && !tight_after && !output.ends_with([' ', '\n']) {
             output.push(' ');
         }
         output.push_str(&text);
         match text.as_str() {
+            "<" if opening => screen_angles += 1,
+            ">" | ">>" if closing => screen_angles = screen_angles.saturating_sub(text.len()),
             "(" => parentheses += 1,
             ")" => parentheses -= 1,
             "[" => brackets += 1,
             "]" => brackets -= 1,
             "{" => {
                 indent += 1;
-                output.push('\n');
-                line_start = true;
+                // Keep a single literal field inline unless it has a trailing comma.
+                let inline = !scenario
+                    && matches!(&tokens[index + 1..], [field, colon, value, close, ..]
+                        if matches!(field.kind, Kind::Word(_)) && colon.is(":") && close.is("}")
+                            && (matches!(value.kind, Kind::Text(_) | Kind::Number(_))
+                                || value.is("true") || value.is("false")));
+                if !inline {
+                    output.push('\n');
+                    line_start = true;
+                }
             }
             "}" => {
                 let next = tokens.get(index + 1);
@@ -168,7 +185,7 @@ fn render(tokens: &[Token], scenario: bool) -> String {
                 output.push('\n');
                 line_start = true;
             }
-            "," if parentheses == 0 && brackets == 0 => {
+            "," if parentheses == 0 && brackets == 0 && screen_angles == 0 => {
                 output.push('\n');
                 line_start = true;
             }

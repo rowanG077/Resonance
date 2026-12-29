@@ -1,0 +1,9 @@
+script menu;
+use aster::style;
+use menu::paint::status_sheet;
+use menu::paint::popup;
+pub task run() {
+    menu::skin::background();
+    status_sheet::sheet(false, 255);
+    popup::draw();
+}

@@ -1,0 +1,63 @@
+// Character sheet
+message member_name(who: text::Character) = "{who}";
+message level(n: i32) = "Lv. {n}";
+message index_of(n: i32, total: i32) = "{n} / {total}";
+message number(n: i32) = "{n}";
+message status_title = "Status";
+message draft = "Draft";
+message now_label = "Now";
+message preview = "Preview";
+message slash = "Slash";
+message thrust = "Thrust";
+message defense = "Defense";
+message accuracy = "Accuracy";
+message evasion = "Evasion";
+message intelligence = "Intelligence";
+message luck = "Luck";
+message strength = "Strength";
+
+// Equipment
+message gear_title = "Equipment";
+message weapon = "Weapon";
+message body = "Body";
+message head = "Head";
+message arm = "Arm";
+message accessory_one = "Accessory 1";
+message accessory_two = "Accessory 2";
+message doll = "Doll";
+message item_name(item: text::Item) = "{item}";
+message empty = "-";
+message quantity(n: i32) = "x{n}";
+message transfer = "Transfer";
+message equipped = "Equipped";
+message choose_gear = "Confirm   Change";
+message change_remove = "Confirm Edit  Alternate Remove";
+message remove_gear = "Alternate   Remove";
+message no_items = "No replacements";
+message incapacitated = "Knocked out";
+message equip_item = "Confirm   Equip";
+
+// Tech and strategy
+message tech_title = "Tech";
+message ai_enabled = "AI on";
+message ai_disabled = "AI off";
+message locked = "Unlearned";
+message no_artes = "No artes";
+message toggle_ai = "Confirm   Toggle AI";
+message strategy_title = "Strategy";
+message target = "Action";
+message skills = "Skills/Magic";
+message position = "Position";
+message current = "Current";
+message set_order = "Confirm   Set order";
+
+// Controls
+message change_member = "Prev/Next   Member";
+message change_section = "Left/Right   Section";
+message select_row = "Up/Down   Row";
+message turn_page = "Left/Right   Page";
+message back = "Cancel   Back";
+message unavailable = "Unavailable";
+message no_party = "Party details unavailable";
+message refused = "That change is unavailable.";
+message dismiss = "Confirm   Close";

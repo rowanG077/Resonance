@@ -1,0 +1,238 @@
+script library;
+use menu::casino_state;
+use game::paint;
+use game::paint::Button;
+use menu::layout;
+use menu::captions;
+use game::paint::Sprite;
+use game::view;
+use game::casino;
+use game::casino::Phase;
+use menu::paint::casino_shared;
+use menu::skin;
+use menu::casino_menu::Focus;
+use std::format;
+use std::math;
+use std::text;
+const Gold: i32 = 8;
+const White: i32 = 9;
+// The Slots sheet starts with the seven reel symbols.
+const Jackpot: i32 = 7;
+const Prize: i32 = 11;
+const Cabinet: i32 = 25;
+const Coins: i32 = 26;
+const Lamp: i32 = 27;
+const Wood: i32 = 47;
+const Trim: i32 = 48;
+const ButtonSide: i32 = 49;
+const ButtonWell: i32 = 51;
+const Left: i32 = 21;
+const Top: i32 = 12;
+const Width: i32 = 522;
+const Height: i32 = 348;
+const ButtonTop: i32 = 370;
+const ButtonHeight: i32 = 59;
+fn marquee(playing: bool, prize: i32, age: i32, flash: bool) {
+    let mut cycle = 0;
+    if prize == 1000 {
+        cycle = 1 + age / 3 % 3;
+    } else if prize == 0 && playing {
+        cycle = age / 8 % 4;
+    }
+    let w = Width / 3;
+    let h = f32(Height) / 8.0;
+    layout::scaled_sprite(Sprite::Slots, Jackpot + cycle, Left + w, Top, w, Height / 4);
+    let values = [25, 500, 100, 1, 5, 10, 50];
+    let columns = [2, 0, 0, 2, 1, 0, 2];
+    let rows = [1, 0, 1, 2, 2, 2, 0];
+    for i in 0 .. 7 {
+        let lit = prize == values[i] && flash;
+        let x = f32(Left + w * columns[i]);
+        let y = f32(Top) + h * f32(rows[i]);
+        layout::draw(Sprite::Slots, Prize + 2 * i + skin::flag(lit),[x, y, x + f32(w), y + h]);
+    }
+}
+// The marquee takes three eighths of the cabinet. Below it the panel
+// spans 956 source columns including a reflected strip at the right.
+fn panel_x(u: i32) -> f32 {
+    return f32(Left) + f32(u * Width) / 956.0;
+}
+fn panel_y(v: i32) -> f32 {
+    return f32(Top) +(130.5 + f32(v) * 0.5) *(f32(Height) / 348.0);
+}
+fn lamps(active: i32, lines: i32, flash: bool) {
+    let rows = [215, 97, 334, 48, 381];
+    let radii = [17, 13, 13, 11, 11];
+    for side in 0 .. 2 {
+        let x = panel_x(skin::pick(side == 0, 132, 823));
+        for line in 0 .. 5 {
+            let mut lit = line < lines;
+            if active >= 0 {
+                lit = line == active && flash;
+            }
+            let mut row = rows[line];
+            if side == 1 && line >= 3 {
+                row = 429 - row;
+            }
+            let y = panel_y(row);
+            let r = f32(radii[line]);
+            let image = Lamp + side * 10 + line * 2 + skin::flag(lit);
+            paint::sprite(Sprite::Slots, image,[x - r, y - r, x + r, y + r], paint::SpriteStyle::Ellipse([0.0, 0.0, 64.0, 64.0]));
+        }
+    }
+}
+fn cabinet(left: i32, right: i32, u0: f32, u1: f32) {
+    paint::sprite(Sprite::Slots, Cabinet,[panel_x(left), panel_y(0), panel_x(right), panel_y(435)], paint::SpriteStyle::Region([u0, 0.0, u1, 435.0],[1.0, 1.0, 1.0, 1.0],[1.0, 1.0, 1.0, 1.0]));
+}
+struct Edge {
+    y: f32,
+    light: f32,
+}
+// Project each edge around the reel and shade it by the angle to the light.
+fn edge(row: f32) -> Edge {
+    let center =(panel_y(47) + panel_y(391)) * 0.5;
+    let radius =(panel_y(391) - panel_y(47)) * 0.5;
+    let angle =(row - 1.5) * 0.52;
+    let c = math::cos(angle);
+    return Edge {
+        y: center + radius * math::sin(angle) / math::sin(0.78),
+        light: c * c * c };
+}
+fn symbol(image: i32, u: i32, start: f32, color: [f32; 3]) {
+    // Clip the texture to the three visible rows before curving the strip.
+    let mut a = start;
+    if a < 0.0 {
+        a = 0.0;
+    }
+    let b = math::min_f32(start + 1.0, 3.0);
+    if a >= b {
+        return;
+    }
+    let top = edge(a);
+    let bottom = edge(b);
+    let size = view::sprite_size(Sprite::Slots, image);
+    let h = f32(size.height);
+    paint::sprite(Sprite::Slots, image,[panel_x(u), top.y, panel_x(u + 180), bottom.y], paint::SpriteStyle::Region([0.0,(a - start) * h, f32(size.width),(b - start) * h],[color[0] * top.light, color[1] * top.light, color[2] * top.light, 1.0],[color[0] * bottom.light, color[1] * bottom.light, color[2] * bottom.light, 1.0]));
+}
+fn reels(columns: [casino::Reel; 3], active: i32, lines: i32, flash: bool, winners: [i32; 3]) {
+    cabinet(0, 790, 0.0, 790.0);
+    cabinet(790, 956, 166.0, 0.0);
+    for column in 0 .. 3 {
+        let u = 195 + 193 * column;
+        let reel = columns[column];
+        let winner = winners[column];
+        // The spinning strip has one extra symbol entering from above.
+        for i in 0 .. 4 {
+            let row = math::max(0, i - 1);
+            let mut color = [1.0, 1.0, 1.0];
+            if active >= 0 && winner != row {
+                color = [0.58, 0.58, 0.58];
+            } else if winner == row && flash {
+                color = [1.0, 0.86, 0.36];
+            }
+            symbol(reel.symbols[i], u, f32(i - 1) + reel.offset, color);
+        }
+    }
+    lamps(active, lines, flash);
+}
+fn coin(unit: i32, x: f32, y: f32, w: f32, h: f32) {
+    let mut v = 0;
+    if unit == 100 {
+        v = 171;
+    } else if unit == 10 {
+        v = 343;
+    }
+    paint::sprite(Sprite::Slots, Coins,[x - w, y - h, x + w, y + h], paint::SpriteStyle::Ellipse([1.0, f32(v), 254.0, f32(v + 168)]));
+}
+fn shower(unit: i32, age: i32) {
+    for i in 0 .. 10 {
+        let t =(f32(age) - f32(i) * 1.6) / 23.0;
+        if t >= 0.0 && t < 1.0 {
+            let x = 482.0 + f32(106 + i * 43 % 148) * t;
+            let y = 309.0 + 107.0 * t - 320.0 * t *(1.0 - t);
+            let mut h = 9.0 * math::cos(t * 13.0);
+            if h < 0.0 {
+                h = 0.0 - h;
+            }
+            coin(unit, x, y, 14.0, h);
+        }
+    }
+}
+fn buttons(playing: bool, lines: i32, maximum: i32) {
+    let raise = playing && lines < maximum;
+    let enabled = [raise, raise, playing && lines != 0];
+    // Bet, maximum bet, spin. Each has a second, disabled face.
+    let faces = [7, 5, 3];
+    let actions = [Button::Confirm, Button::Menu, Button::Alternate];
+    for i in 0 .. 3 {
+        let x = 165 + 105 * i;
+        let y = ButtonTop;
+        layout::scaled_sprite(Sprite::Slots, ButtonWell, x - 3, y, 58, ButtonHeight);
+        layout::scaled_sprite(Sprite::Slots, ButtonSide, x, y + ButtonHeight - 8, 52, 6);
+        layout::scaled_sprite(Sprite::CasinoLabels, faces[i] + skin::flag(!enabled[i]), x, y + 3, 52, ButtonHeight - 10);
+        paint::prompt(actions[i], f32(x - 35), f32(y + 17), 26.0, false);
+    }
+}
+fn expression(room: casino::View, stopped: i32) -> i32 {
+    if room.phase == Phase::Payout {
+        return skin::pick(room.payout > 0, 1, 3);
+    }
+    if room.phase == Phase::Spin && stopped == 2 {
+        return 2;
+    }
+    return 0;
+}
+pub fn draw(room: casino::View) {
+    let slots = casino::slots();
+    let phase = room.phase;
+    let focus = casino_state::view.focus;
+    let playing = phase == Phase::SlotsBet && focus != Focus::Quit;
+    let mut age = room.age;
+    if phase == Phase::SlotsBet {
+        age = casino_state::view.idle;
+    }
+    let lines = room.stake;
+    let unit = slots.unit;
+    let active = slots.active;
+    let flash = age % 12 < 7;
+    let mut amount = 0;
+    let mut winners = [- 1, - 1, - 1];
+    if active >= 0 {
+        let line = slots.paylines[active];
+        amount = line.win;
+        winners = line.rows;
+    }
+    paint::sprite(Sprite::Slots, Wood,[0.0, 0.0, 800.0, 448.0], paint::SpriteStyle::Whole([0.85, 0.45, 0.40, 1.0]));
+    let trim = [Top - 6, Top + Height, ButtonTop + ButtonHeight + 5];
+    for i in 0 .. 3 {
+        layout::scaled_sprite(Sprite::Slots, Trim, Left - 3, trim[i], Width + 6, 6);
+    }
+    paint::plane(2);
+    marquee(playing, amount / unit, age, flash);
+    reels(slots.reels, active, lines, flash, winners);
+    casino_shared::portrait(room.leader + 1, expression(room, slots.stopped), 677, 203, 124, 154);
+    paint::plane(3);
+    casino_shared::balance(view::label(captions::SlotsBet), view::label(captions::SlotsChips), room.bet, room.chips, 583, 38, 184, 60);
+    coin(unit, 637.0, 295.0, 18.0, 12.0);
+    layout::text(text::concat(text::literal("x "), format::decimal(unit)), 664, 283, 19, 23, Gold);
+    if active >= 0 {
+        layout::frame(582, 331, 185, 57);
+        layout::text(text::concat(text::literal("+"), format::decimal(amount)), 603, 344, 24, 30, skin::pick(flash, Gold, White));
+        shower(unit, age);
+    } else if playing {
+        layout::frame(577, 326, 198, 88);
+        layout::fitted(view::label(captions::SlotsSetBet), 586, 335, 20, 21, 178, Gold);
+        casino_shared::instructions(view::label(captions::SlotsInstructions), 586, 363, 180, 21, 19, White);
+    }
+    buttons(playing, lines, room.maximum);
+    if focus == Focus::Quit {
+        paint::plane(4);
+        layout::frame(238, 176, 324, 96);
+        let prompt = casino_shared::single_line(view::label(captions::SlotsContinue));
+        layout::fitted(prompt, 258, 190, 21, 24, 285, Gold);
+        casino_shared::choices(view::label(captions::SlotsYes), view::label(captions::SlotsNo), casino_state::view.row, 400, 229.0);
+    }
+    if focus == Focus::Help {
+        casino_shared::help(view::label(captions::SlotsHelp), 0);
+    }
+}

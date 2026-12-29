@@ -177,8 +177,10 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
         "crafting_vendors",
         Some("bindings/crafting-vendors.jsonc"),
     )?;
-    registry.family::<battle_enemy::document::Entry>(
+    registry.named_family::<battle_enemy::document::Entry>(
         "enemies",
+        "Enemy",
+        &["game::battle::Enemy"],
         Some(battle_enemy::document::MAPPINGS),
     )?;
     registry.family::<crate::battle_effect::document::Definition>("native_enemy_effects", None)?;
@@ -453,6 +455,12 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     registry.fixed::<menu_data::document::Presentation>(
         "menu_presentation",
         menu_data::PRESENTATION_PATH,
+    )?;
+    registry.named_family::<crate::menu_screen::Screen>(
+        "menu_screens",
+        "MenuScreen",
+        &["game::ui::Screen"],
+        None,
     )?;
     registry
         .fixed("grade_shop", menu_data::GRADE_SHOP_PATH)?

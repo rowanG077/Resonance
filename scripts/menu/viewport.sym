@@ -1,0 +1,10 @@
+script library;
+// Navigation and drawing use the same page sizes.
+pub const GradeRows: i32 = 8;
+pub const SynopsisRows: i32 = 12;
+pub const ReaderRows: i32 = 13;
+pub const SynopsisScrollTicks: i32 = 5;
+pub const TechRows: i32 = 8;
+pub const TechAutoRows: i32 = 6;
+pub const UnisonRows: i32 = 8;
+pub const CustomizeRows: i32 = 9;

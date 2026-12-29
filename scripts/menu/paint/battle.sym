@@ -1,0 +1,351 @@
+script menu;
+use menu::battle_state;
+use game::paint;
+use game::paint::Font;
+use game::paint::Texture;
+use game::view;
+use game::view::BattleCommands;
+use game::view::BattleArt;
+use game::battle::MenuPage;
+use menu::skin;
+use menu::paint::inventory_layout;
+use std;
+use std::format;
+use std::math;
+use std::text::Text;
+const Tech: i32 = 0;
+const Unison: i32 = 1;
+const Strategy: i32 = 2;
+const Equipment: i32 = 3;
+const Items: i32 = 4;
+const Escape: i32 = 5;
+const Left: i32 = 152;
+const Top: i32 = 128;
+const Pitch: i32 = 56;
+const Size: i32 = 48;
+const Focus: i32 = 8;
+const CardLeft: i32 = 12;
+const CardTop: i32 = 396;
+const CardPitch: i32 = 112;
+struct Phase {
+    tick: i32,
+    fraction: f32,
+}
+fn rgba(r: i32, g: i32, b: i32, a: i32) -> i32 {
+    return(r << 24) |(g << 16) |(b << 8) | a;
+}
+fn white(alpha: i32) -> i32 {
+    return rgba(128, 128, 128, alpha);
+}
+// Sample the two simulation ticks independently. The sprite bobs snap
+// to whole pixels before interpolation, while rotations stay smooth.
+fn wave(phase: Phase, amplitude: f32, step: i32, offset: i32, period: i32, snap: bool) -> f32 {
+    let degrees = phase.tick * step + offset;
+    let radians = 0.01745329252;
+    let mut a = math::sin(f32(degrees % period) * radians);
+    let mut b = math::sin(f32((degrees + step) % period) * radians);
+    if snap {
+        a = f32(i32(amplitude * a));
+        b = f32(i32(amplitude * b));
+    }
+    let sample = a *(1.0 - phase.fraction) + b * phase.fraction;
+    if snap {
+        return sample;
+    }
+    return amplitude * sample;
+}
+fn bob(phase: Phase, amplitude: f32, step: i32, offset: i32, period: i32) -> f32 {
+    return wave(phase, amplitude, step, offset, period, true);
+}
+fn swing(phase: Phase, amplitude: f32, step: i32, offset: i32) -> f32 {
+    return wave(phase, amplitude, step, offset, 360, false);
+}
+fn icon(command: i32, part: i32, selected: bool, phase: Phase, cell: [i32; 4], left: f32, top: f32, side: f32, color: i32, art: BattleArt) {
+    let mut x = left;
+    let mut y = top;
+    let mut rotate = false;
+    let mut angle = 0.0;
+    let mut pivot_x = 0.0;
+    let mut pivot_y = 0.0;
+    if command == Tech && selected {
+        if part == 0 {
+            rotate = true;
+            angle =(f32(phase.tick) + phase.fraction) * 8.0;
+        } else {
+            y += bob(phase, art.bob, 6, skin::pick(part == 1, 180, 0), 360);
+        }
+    } else if command == Unison && selected {
+        if part < 2 {
+            y -= bob(phase, art.bob, 6, 0, 180);
+        }
+    } else if command == Strategy {
+        if part == 3 &&(!selected ||(phase.tick + 30) / 18 % 2 != 0) {
+            return;
+        }
+        if selected && part == 0 {
+            x -= 5.0;
+            rotate = true;
+            angle = swing(phase, art.strategy_rotation, 10, 0);
+            pivot_x = 2.0;
+            pivot_y = 2.0;
+        }
+        if selected && part == 2 {
+            y += bob(phase, art.small_bob, 8, 0, 360);
+        }
+    } else if command == Equipment && selected {
+        y += bob(phase, art.lift, 6, skin::pick(part == 1, 90, 0), 180);
+    } else if command == Items && selected {
+        if part == 0 {
+            y += bob(phase, art.lift, 6, 0, 180);
+        } else if part == 1 {
+            x += 12.0;
+            y += 24.0;
+            rotate = true;
+            angle = swing(phase, art.label_bob, 5, 0);
+            pivot_x = - 14.0;
+            pivot_y = - 24.0;
+        } else {
+            x -= 10.0;
+            y += 16.0 + bob(phase, art.small_bob, 3, 0, 360);
+            rotate = true;
+            angle = swing(phase, art.item_sway, 6, 0);
+            pivot_x = 8.0;
+            pivot_y = - 16.0;
+        }
+    } else if command == Escape {
+        y -= 8.0;
+        rotate = true;
+        if selected {
+            angle = swing(phase, art.escape_rotation, 8, part * 180);
+        }
+        pivot_y = 8.0;
+    }
+    if rotate {
+        paint::texture(Texture::RotatedAtlas(cell, color, angle, art.tilt, pivot_x, pivot_y), x, y, side, side);
+    } else {
+        paint::texture(Texture::Atlas(cell, color), x, y, side, side);
+    }
+}
+fn emblems(focus: i32, time: Phase, mask: i32, art: BattleArt) {
+    let sheet = view::battle_atlas();
+    // The expanded emblem overlaps its neighbors, so draw it last.
+    for index in 0 .. 7 {
+        if index != focus {
+            let selected = index == 6;
+            let command = skin::pick(selected, focus, index);
+            let enabled =(mask &(1 << command)) != 0;
+            let expand = skin::pick(selected, Focus, 0);
+            let x = f32(Left + Pitch * command - expand);
+            let y = f32(Top - expand);
+            let size = f32(Size + 2 * expand);
+            paint::texture(Texture::Atlas(sheet.shadow, art.shadow), x, y, size + 4.0, size + 4.0);
+            paint::texture(Texture::Atlas(sheet.background, white(255)), x, y, size, size);
+            let mut phase = Phase {
+                tick: 0,
+                fraction: 0.0 };
+            if selected && enabled {
+                phase.tick = battle_state::selection_age % 360;
+                phase.fraction = time.fraction;
+            }
+            let mut shade = 128;
+            if selected {
+                shade = math::clamp(i32(art.shade + swing(time, art.pulse, 16, 0)), 0, 255);
+            }
+            let color = rgba(shade, shade, shade, 255);
+            // Unison's last layer cycles through three images. Escape uses
+            // the same image twice, swinging in opposite directions.
+            let layers = [3, 3, 4, 2, 3, 2];
+            let frames = sheet.icons[command];
+            for part in 0 .. layers[command] {
+                let mut frame = part;
+                if command == Unison && selected && part == 2 {
+                    frame += time.tick / 6 % 3;
+                } else if command == Escape {
+                    frame = 0;
+                }
+                icon(command, part, selected, phase, frames[frame], x, y, size, color, art);
+            }
+            if !enabled {
+                paint::texture(Texture::Atlas(sheet.disabled, white(255)), x, y, size, size);
+            }
+        }
+    }
+}
+fn label(text: Text, x: f32, y: f32, w: i32, h: i32, advance: i32, skew: i32, color: i32) {
+    paint::glyphs(Font::Dialogue, text, x, y, f32(w), f32(h), f32(advance), f32(skew), color, color);
+}
+fn italic(text: Text, x: i32, y: i32, w: f32, h: i32, advance: f32, skew: i32, top: i32, bottom: i32) {
+    paint::glyphs(Font::Hud, text, f32(x), f32(y), w, f32(h), advance, f32(skew), top, bottom);
+}
+fn plate(region: [i32; 4], center: i32, top: i32, width: f32, cells: i32, offset: i32, color: i32) {
+    // A replacement atlas may omit the stock pointer tiles.
+    if region[2] < 80 || region[3] < 40 {
+        return;
+    }
+    let left = f32(center - 40 + offset - math::max(cells - 2, 0) * 12) -(24.0 - width % 24.0) / 2.0;
+    let y = f32(top + offset);
+    paint::texture(Texture::Atlas([region[0], region[1], 16, 40], color), left, y, 16.0, 40.0);
+    let mut x = left + 16.0;
+    // The two middle tiles form the pointer.
+    for cell in 0 .. cells * 2 {
+        let mut u = 16;
+        if cell + 1 == cells {
+            u = 28;
+        } else if cell == cells {
+            u = 40;
+        }
+        paint::texture(Texture::Atlas([region[0] + u, region[1], 12, 40], color), x, y, 12.0, 40.0);
+        x += 12.0;
+    }
+    paint::texture(Texture::Atlas([region[0] + 64, region[1], 16, 40], color), x, y, 16.0, 40.0);
+}
+fn caption(region: [i32; 4], name: Text, center: i32, offset: f32, art: BattleArt) {
+    let top = Top - 48;
+    let width = paint::measure(name, 24.0);
+    let cells = i32(width / 24.0) + 1;
+    plate(region, center, top, width, cells, 4, art.shadow);
+    plate(region, center, top, width, cells, 0, white(255));
+    let y = f32(top - 4) - offset;
+    label(name, f32(center - cells * 12), y, 22, 32, 24, 0, art.text);
+}
+fn card_left(slot: i32) -> i32 {
+    return CardLeft + CardPitch * slot;
+}
+fn actor(disabled: [i32; 4], slot: i32, role: Text, offset: f32, art: BattleArt) {
+    let left = card_left(slot);
+    let member = view::battle_actor(slot);
+    // The label follows the page, the color follows item eligibility.
+    let mut colors = art.user_colors;
+    if !member.eligible {
+        colors = art.target_colors;
+        paint::texture(Texture::Atlas(disabled, white(255)), f32(left), f32(CardTop), 64.0, 64.0);
+    }
+    let plate = art.plate_colors;
+    paint::quad(paint::Area::Rect(f32(left + 8), f32(CardTop - 8), 96.0, 18.0), paint::Brush::Gradient(plate[0], plate[1], plate[2], plate[3]), 0.0);
+    let units = paint::half_cells(member.name) / 2;
+    let x = f32(left + 52 -(14 * units + 4) / 2);
+    let y = f32(CardTop - 16) - offset;
+    label(member.name, x + 2.0, y + 2.0, 16, 24, 16, 2, art.shadow);
+    label(member.name, x, y, 16, 24, 16, 2, art.text);
+    let scale = 7.0 / f32(math::max(7, std::text::length(role)));
+    italic(role, left + 22, CardTop + 60, 16.0 * scale, 16, 13.0 * scale, 0, art.shadow, art.shadow);
+    italic(role, left + 20, CardTop + 58, 16.0 * scale, 16, 13.0 * scale, 0, colors[0], colors[1]);
+}
+struct Point {
+    x: i32,
+    y: i32,
+}
+fn cursor_position(anchor: i32) -> Point {
+    if anchor >= 6 {
+        return Point {
+            x: card_left(anchor - 6) - 20,
+            y: CardTop + 44 };
+    }
+    return Point {
+        x: Left + Pitch * anchor + Size / 2 - 44,
+        y: Top + 44 };
+}
+// Only anchor changes leave a trail. Idle motion is applied afterwards.
+fn cursor(image: [i32; 4], shade: [i32; 4], anchor: i32, time: Phase, drift: f32, shadow: i32) {
+    let last = battle_state::anchor;
+    let mut previous = last;
+    let mut age = time.fraction;
+    if last == anchor {
+        previous = battle_state::previous;
+        age += f32(battle_state::trail_age);
+    }
+    let position = cursor_position(anchor);
+    if previous >= 0 && previous != anchor && age < 28.0 {
+        let start = cursor_position(previous);
+        let dx =(start.x - position.x) / 8;
+        let dy =(start.y - position.y) / 8;
+        for copy in 0 .. 8 {
+            let alpha = i32(f32(224 - copy * 16) - age * 8.0 + 0.5);
+            if alpha > 0 {
+                paint::texture(Texture::Atlas(image, white(alpha)), f32(position.x + copy * dx), f32(position.y + copy * dy), 32.0, 32.0);
+            }
+        }
+    }
+    let left = f32(position.x) + drift;
+    let top = f32(position.y) - drift;
+    paint::texture(Texture::Atlas(shade, shadow), left + 4.0, top + 4.0, 32.0, 32.0);
+    paint::texture(Texture::Atlas(image, white(255)), left, top, 32.0, 32.0);
+}
+fn player(center: i32, controller: i32, art: BattleArt) {
+    let number = format::decimal(controller + 1);
+    let name = std::text::replace(art.player_format, "%d", number);
+    italic(name, center - 12, Top + 58, 20.0, 20, 18.0, 2, art.shadow, art.shadow);
+    italic(name, center - 14, Top + 56, 20.0, 20, 18.0, 2, art.player_colors[0], art.player_colors[1]);
+}
+fn pending(shadow: i32, text: i32, fill: i32, faces: [[i32; 4]; 9]) {
+    let item = view::battle_item();
+    let width = f32(std::text::length(item.name)) * 9.0;
+    let x = 405.0 - width / 2.0;
+    let y = 208.0;
+    paint::quad(paint::Area::Rect(x - 34.0, y + 2.0, width + 36.0, 20.0), paint::Brush::Gradient(fill, fill, fill, fill), 0.0);
+    if item.face >= 0 {
+        paint::texture(Texture::Atlas(faces[item.face], white(255)), x - 32.0, y - 4.0, 32.0, 32.0);
+    }
+    label(item.name, x + 2.0, y + 2.0, 18, 24, 18, 0, shadow);
+    label(item.name, x, y, 18, 24, 18, 0, text);
+}
+fn strip(commands: BattleCommands, art: BattleArt, tick: i32) {
+    let selected = battle_state::selected;
+    let time = Phase {
+        tick: tick % 360,
+        fraction: commands.fraction };
+    emblems(selected, time, commands.enabled, art);
+    let sheet = view::battle_atlas();
+    let center = Left + Pitch * selected + Size / 2;
+    let name = skin::pick_text(selected == Escape && commands.escape_requested, art.cancel_escape, art.names[selected]);
+    caption(sheet.plate, name, center, bob(time, art.label_bob, 6, 0, 180), art);
+    let mut anchor = selected;
+    let ally = commands.page == MenuPage::Ally;
+    if ally || commands.page == MenuPage::User {
+        let position = cursor_position(selected);
+        paint::texture(Texture::Atlas(sheet.cursor, white(128)), f32(position.x), f32(position.y), 32.0, 32.0);
+        let slot = battle_state::actor;
+        let role = skin::pick_text(ally, art.target, art.user);
+        actor(sheet.disabled, slot, role, bob(time, art.selector_bob, 8, 0, 180), art);
+        anchor = 6 + slot;
+    }
+    cursor(sheet.cursor, sheet.cursor_shadow, anchor, time, bob(time, art.cursor_bob, 8, 0, 180), art.shadow);
+    player(center, commands.controller, art);
+    if selected == Items && commands.page == MenuPage::Strip && commands.pending {
+        pending(art.shadow, art.text, art.pending_item, sheet.faces);
+    }
+}
+fn formation(alpha: i32, reversed: bool, caption: Text) {
+    let green = skin::pick(reversed, 32, 96);
+    let blue = skin::pick(reversed, 96, 32);
+    let clear = rgba(32, green, blue, 0);
+    let fill = rgba(32, green, blue, alpha / 2);
+    paint::quad(paint::Area::Rect(0.0, 372.0, 640.0, 4.0), paint::Brush::Gradient(clear, clear, fill, fill), 0.0);
+    paint::quad(paint::Area::Rect(0.0, 376.0, 640.0, 12.0), paint::Brush::Gradient(fill, fill, fill, fill), 0.0);
+    paint::quad(paint::Area::Rect(0.0, 388.0, 640.0, 4.0), paint::Brush::Gradient(fill, fill, clear, clear), 0.0);
+    let shadow = rgba(0, 0, 0, alpha / 2);
+    italic(caption, 138, 372, 14.0, 18, 13.0, 0, shadow, shadow);
+    italic(caption, 136, 370, 14.0, 18, 13.0, 0, rgba(64, 64, 128, alpha), rgba(128, 128, 48, alpha));
+}
+pub task run() {
+    let frame = view::frame();
+    if frame.inventory_layer {
+        inventory_layout::draw();
+        return;
+    }
+    // Shared editors are translucent. Targeting enemies and casting
+    // techniques hide the strip. Formation feedback outlives the visit.
+    let commands = view::battle_commands();
+    let art = view::battle_art();
+    if commands.page != MenuPage::Closed && commands.page != MenuPage::Enemy && commands.page != MenuPage::TechTarget {
+        strip(commands, art, frame.tick);
+    }
+    if commands.formation_age >= 0 {
+        let fade_in = math::min(255,(math::min(commands.formation_age, 16) + 1) * 16);
+        let alpha = fade_in + math::clamp(commands.formation_remaining, - 16, 0) * 16;
+        if alpha > 0 {
+            let reversed = commands.formation_reversed;
+            formation(alpha, reversed, skin::pick_text(reversed, art.formation_reverse, art.formation_default));
+        }
+    }
+}

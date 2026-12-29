@@ -1,0 +1,96 @@
+script menu;
+use std::math;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::main_state;
+use menu::system_state;
+use menu::prompt;
+use game::navigation;
+use game::page;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::main_layout;
+use menu::roster;
+const SlideStep: i32 = 32;
+asset Save: ui::Screen = "menus/save";
+asset Load: ui::Screen = "menus/load";
+asset Customize: ui::Screen = "menus/customize";
+fn destination(choice: i32) -> ui::Screen {
+    let destinations = [Save, Load, Customize];
+    return destinations[choice];
+}
+fn move_choice(selected: i32, delta: i32) -> i32 {
+    for row in 0 .. 3 {
+        if main_layout::system_choice(row) == selected {
+            return main_layout::system_choice(common::wrap(row, 3, delta));
+        }
+    }
+    return selected;
+}
+fn update() -> bool {
+    let opacity = system_state::opacity;
+    if system_state::closing {
+        let next = math::max(0, opacity - SlideStep);
+        system_state::opacity = next;
+        if next == 0 {
+            // Keep the outgoing cursor for interpolation into Main's first frame.
+            system_state::last = main_state::selected;
+            common::select_parent();
+            system_state::closing = false;
+            return true;
+        } else {
+            page::defer_repeat();
+        }
+        return false;
+    }
+    // A direct opening can restore a choice. Only a new slide starts at the top.
+    if opacity == 0 {
+        main_state::selected = main_layout::system_choice(0);
+    }
+    let next = math::min(255, opacity + SlideStep);
+    system_state::opacity = next;
+    if next < 255 {
+        page::defer_repeat();
+        return false;
+    }
+    let selected = main_state::selected;
+    let action = ui::action();
+    if action == Action::Cancel || action == Action::Menu {
+        system_state::closing = true;
+        ui::cue(3);
+    } else if action == Action::Confirm {
+        if navigation::open_system(destination(selected)) {
+            system_state::closing = true;
+            ui::cue(2);
+        } else {
+            ui::cue(4);
+        }
+    } else if common::delta(action) != 0 {
+        main_state::selected = move_choice(selected, common::delta(action));
+        ui::cue(1);
+    } else if action == Action::Left || action == Action::Right {
+        ui::cue(1);
+    } else {
+        roster::details(action);
+    }
+    return false;
+}
+pub task run(request: Request) -> Result {
+    while true {
+        if await prompt::begin() {
+            if update() {
+                return Result::Closed(ui::context().character);
+            }
+        } else {
+            if game::ui::route().entering {
+                main_state::selected = 0;
+                system_state::opacity = 0;
+                system_state::closing = false;
+            }
+            system_state::last = - 1;
+            roster::present(main_state::Mode::System, system_state::opacity == 255 && !system_state::closing);
+        }
+        await ui::next_tick();
+    }
+}

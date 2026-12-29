@@ -1,0 +1,2 @@
+script library;
+pub session statistics: bool = false;

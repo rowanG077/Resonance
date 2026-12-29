@@ -6,7 +6,8 @@ use resonance_game::field::FieldInput;
 use resonance_game::overworld::travel::is_airborne;
 use std::collections::BTreeMap;
 
-use crate::test_support::{encode_field_save, field_checkpoint};
+use crate::saves::title::selector_tests;
+use crate::test_support::{asset_root, encode_field_save, field_checkpoint};
 
 mod replay_preferences;
 
@@ -28,13 +29,6 @@ fn assert_shared_definitions(session: &Session) {
         session.data().rules.as_ref().unwrap(),
         session.field().menu_data().unwrap()
     ));
-}
-
-fn asset_root() -> std::path::PathBuf {
-    std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"),
-        Into::into,
-    )
 }
 
 fn native_field(root: &Path, original: u32) -> resonance_content::field::document::Key {
@@ -244,10 +238,12 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
             session: session.data().clone(),
             data: session.field().menu_data().unwrap().clone(),
             files: session.files(),
+            scripts: Some(session.field_package().menu_scripts.clone()),
         }));
-        menu.inventory.category = original.items[&item].inventory_category().unwrap();
+        let category = original.items[&item].inventory_category().unwrap();
+        menu.ui.set("menu::items_state::category", category as i32);
         let before = serde_json::to_vec(&menu.checkpoint.as_ref().unwrap().progress().party)?;
-        assert_eq!(menu.inventory_items(), [item_ui]);
+        assert_eq!(menu.inventory_items(category as usize, false), [item_ui]);
         assert_eq!(
             menu.step(FieldInput {
                 pressed_buttons: [resonance_events::input::Button::Accept].into(),
@@ -265,7 +261,7 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
             serde_json::to_vec(&menu.checkpoint.as_ref().unwrap().progress().party)?,
             before
         );
-        assert_eq!(menu.page, Page::Items);
+        assert_eq!(menu.page(), Page::Items);
         assert!(
             diagnostics
                 .entries()
@@ -286,12 +282,12 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
             ..Default::default()
         });
         for _ in 0..60 {
-            if menu.page == Page::Main {
+            if menu.page() == Page::Main {
                 break;
             }
             menu.step(FieldInput::default());
         }
-        assert_eq!(menu.page, Page::Main);
+        assert_eq!(menu.page(), Page::Main);
 
         let invalid_gameplay = tempfile::tempdir()?;
         init_mod(invalid_gameplay.path())?;
@@ -417,13 +413,25 @@ fn authored_entries_prepare_on_loading_and_refresh_the_active_field() {
 fn checkpoint_restarts_live_session_and_rejects_invalid_loads_atomically() {
     let root = asset_root();
     let classroom = native_field(&root, 340);
-    let session = Session::load(&root).unwrap();
+    let library = resonance_content::library::Library::open(&root, &[]).unwrap();
+    let session = Session::capture_start(
+        &library,
+        None,
+        None,
+        &mut Default::default(),
+        Default::default(),
+        || false,
+    )
+    .unwrap();
     assert_shared_definitions(&session);
     let mut app = App::new();
-    app.insert_resource(crate::test_support::run_options(&root))
+    let options = crate::test_support::run_options(&root);
+    let mut resident = crate::loading::Resident::default();
+    resident.library = Some(library);
+    app.insert_resource(options)
         .insert_resource(session)
         .init_resource::<Assets<crate::field_audio::FieldSource>>()
-        .init_resource::<super::super::loading::Resident>()
+        .insert_resource(resident)
         .add_systems(Update, transition);
     for tick in 0..3000 {
         if app.world().resource::<Session>().field_key() == Some(&classroom) {
@@ -778,7 +786,7 @@ fn checkpoint_restarts_live_session_and_rejects_invalid_loads_atomically() {
 }
 
 #[test]
-#[ignore = "requires all cooked Iselia fields; registry/loader coverage, no output devices"]
+#[ignore = "requires the imported Steam Iselia fields; registry/loader coverage, no output devices"]
 fn connected_iselia_packages_preserve_locks_shop_and_both_cooking_choices() {
     use super::super::loading::Cache;
     use resonance_content::diagnostics::Diagnostics;
@@ -822,11 +830,11 @@ fn connected_iselia_packages_preserve_locks_shop_and_both_cooking_choices() {
                 session.change_field(package).unwrap();
                 assert_shared_definitions(session);
                 if neighborhood_entry {
-                    // The first view already resolves the authored entrance
-                    // orbit (336, 0, 346), distance 1661, and its X bounds.
+                    // Steam field 332 sets the entrance orbit (336, 0, 346),
+                    // distance 1661, and separate eye and target X minima.
                     assert_camera(
                         session.field(),
-                        [-511., 1550.6742, 762.5896, -146., 3023., 87.],
+                        [-249., 1550.6742, 762.5896, 115., 3023., 87.],
                     );
                 }
             }
@@ -963,7 +971,7 @@ fn connected_iselia_packages_preserve_locks_shop_and_both_cooking_choices() {
     assert_eq!(camera.current().offset, [0., 0., 87.]);
     assert_camera(
         session.field(),
-        [-152., -845., 136.5519, -152., 551., 38.892956],
+        [-212., -845., 136.5519, -212., 551., 38.892956],
     );
     assert!(session.field_mut().events.interact(501).unwrap());
     assert_eq!(
@@ -1074,12 +1082,8 @@ fn failed_entry_leaves_title_usable_in_diagnostic_mode_and_exits_in_paranoid_mod
         app.add_message::<AppExit>();
         app.insert_resource(resident);
         app.insert_resource(Request(None));
-        app.insert_resource(super::super::Menu(resonance_game::TitleState {
-            selected: 1,
-            revealed: true,
-            opacity: 255,
-            ..Default::default()
-        }));
+        app.insert_resource(super::super::Menu(Default::default()));
+        app.insert_resource(selector_tests::revealed(1));
         entry_failed(
             app.world_mut(),
             "test field entry",
@@ -1090,7 +1094,7 @@ fn failed_entry_leaves_title_usable_in_diagnostic_mode_and_exits_in_paranoid_mod
             !app.world()
                 .contains_resource::<super::super::loading::Pending>()
         );
-        assert_eq!(app.world().resource::<super::super::Menu>().0.selected, 1);
+        assert_eq!(selector_tests::sample(app.world(), "selected"), 1);
         assert_eq!(
             app.world().resource::<Messages<AppExit>>().len(),
             usize::from(paranoid)
@@ -1895,10 +1899,17 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
 #[ignore = "requires cooked setup script and menus; no window or audio device"]
 fn clear_save_runs_grade_shop_and_starts_a_fresh_story() -> Result<()> {
     use resonance_content::grade::Benefit;
-    let setup = Session::load(&asset_root())?;
-    let library = setup.data().namespace.as_ref().unwrap();
+    let library = resonance_content::library::Library::open(&asset_root(), &[])?;
+    let setup = Session::capture_start(
+        &library,
+        None,
+        None,
+        &mut Default::default(),
+        Default::default(),
+        || false,
+    )?;
     let first = Arc::new(FieldPackage::capture(
-        library,
+        &library,
         &library.native_key(340)?,
         &mut Default::default(),
         || false,
@@ -1979,31 +1990,43 @@ fn buy_grade_shop_benefit(
         }
         session.field_mut().step(accept)?;
     }
-    let menu = session
-        .field_mut()
-        .menu
-        .as_mut()
-        .context("Grade Shop did not open")?;
-    assert_eq!(menu.page, Page::GradeShop);
+    let menu = session.menu().context("Grade Shop did not open")?;
+    assert_eq!(menu.page(), Page::GradeShop);
     let shop = &menu.resources.as_ref().unwrap().data.grade_shop;
     let row = shop
         .options
         .iter()
         .position(|p| p.benefit == benefit)
         .unwrap();
-    let cost = shop.options[row].price * 100;
-    menu.grade_shop.row = row;
+    let cost = shop.options[row].price * resonance_content::grade::UNITS_PER_GRADE;
+    for _ in 0..row {
+        session.field_mut().step(FieldInput {
+            pressed_buttons: [Button::Down].into(),
+            ..Default::default()
+        })?;
+    }
     session.field_mut().step(accept)?;
     assert_eq!(
-        session.menu().unwrap().grade_shop.selected,
-        [benefit].into()
+        session
+            .menu()
+            .unwrap()
+            .ui
+            .get("menu::grade_shop_state::basket", 0),
+        1 << row
     );
     session.field_mut().step(FieldInput {
         pressed_buttons: [Button::Start].into(),
         ..Default::default()
     })?;
     session.field_mut().step(accept)?;
-    assert_eq!(session.menu().unwrap().grade_shop.confirmation, Some(false));
+    assert_eq!(
+        session
+            .menu()
+            .unwrap()
+            .ui
+            .get("menu::grade_shop_state::choice", -1),
+        0
+    );
     session.field_mut().step(FieldInput {
         direction: [-1., 0.],
         ..Default::default()
@@ -2168,8 +2191,9 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
     let root = crate::test_support::installed_assets()?;
     let mut cache = super::super::loading::Cache::default();
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    let package = Arc::new(crate::overworld::Package::prepare(
-        &root,
+    let library = resonance_content::library::Library::open(&root, &[])?;
+    let package = Arc::new(crate::overworld::Package::capture(
+        &library,
         &mut cache,
         || false,
         diagnostics.clone(),
@@ -2182,7 +2206,8 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
             .all(|p| !p.starts_with("assets/") && !p.ends_with(".preload.json"))
     );
     assert!(diagnostics.entries().is_empty());
-    let resident = crate::loading::Resident::default();
+    let mut resident = crate::loading::Resident::default();
+    resident.library = Some(library);
     let data = prepared.resources.session_data.as_ref().unwrap();
     let header = resonance_persistence::Header {
         version: resonance_persistence::VERSION,

@@ -121,6 +121,22 @@ pub(crate) struct Settings {
     pub voice: u8,
     pub stereo: bool,
 }
+use resonance_content::menu_data::CustomizeSettings;
+impl From<&CustomizeSettings> for Settings {
+    fn from(settings: &CustomizeSettings) -> Self {
+        Self {
+            music: settings.volumes.music,
+            effects: settings.volumes.effects,
+            battle_effects: settings.volumes.battle_effects,
+            voice: if settings.battle_voiceover {
+                settings.volumes.battle_voice
+            } else {
+                0
+            },
+            stereo: settings.stereo,
+        }
+    }
+}
 impl Settings {
     fn validate(self) -> Result<()> {
         ensure!(
@@ -129,6 +145,81 @@ impl Settings {
                 .all(|&v| v < 128),
             "invalid battle volume setting"
         );
+        Ok(())
+    }
+}
+
+/// Preview audio has the same cue handling as combat but its own source.
+/// Dropping the sink cuts off just this performance, including any voice tails.
+#[derive(Default)]
+pub(crate) struct Preview {
+    assets: Option<Arc<Assets>>,
+    playing: Option<Box<(Playback, crate::audio_output::Sink)>>,
+}
+
+impl Preview {
+    pub(crate) fn prepare(
+        common: &resonance_game::battle::encounter::Common,
+        selected: &resonance_content::battle_audio::Selection,
+        cache: &mut Cache,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        let files = &common.files;
+        let mut snapshot = files
+            .library()
+            .context("missing preview library")?
+            .snapshot_with(files)?;
+        let assets = Assets::capture_named(
+            &common.audio,
+            selected,
+            &mut snapshot,
+            files.diagnostics().clone(),
+            cache,
+            cancelled,
+        )?;
+        Ok(Self {
+            assets: Some(assets),
+            playing: None,
+        })
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        mixer: &crate::audio_output::OutputMixer,
+        settings: &CustomizeSettings,
+    ) -> Result<()> {
+        if self.playing.is_none()
+            && let Some(assets) = &self.assets
+        {
+            let (source, mut control) = assets.mixer.clone().session();
+            let playback = Playback::begin(&mut control, assets.clone(), settings.into(), None)?;
+            let sink = mixer
+                .0
+                .play(false, move || Ok(Box::new(source.decoder())))?;
+            self.playing = Some(Box::new((playback, crate::audio_output::Sink(sink))));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.playing = None;
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        frame: &resonance_battle::BattleFrame,
+        transform: Mat4,
+        size: Vec2,
+    ) -> Result<()> {
+        let Some((playback, sink)) = self.playing.as_deref_mut() else {
+            return Ok(());
+        };
+        playback.control.acknowledge_frames(sink.0.audible_frames());
+        playback.dispatch(&frame.cues, |p| {
+            let x = transform.transform_point3(Vec3::from_array(p)).x;
+            Some(640. * (0.5 + x / size.x).clamp(0., 1.))
+        })?;
+        playback.started_lines.clear();
         Ok(())
     }
 }

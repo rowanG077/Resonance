@@ -1,0 +1,5 @@
+{
+  "access": "scene",
+  "module": "menu::monsters",
+  "paint": "menu::paint::monsters"
+}

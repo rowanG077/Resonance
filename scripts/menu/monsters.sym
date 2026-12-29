@@ -1,0 +1,139 @@
+script menu;
+use std::math;
+use menu::prompt;
+use game::catalogue;
+use game::ui;
+use game::ui::Action;
+use menu::book;
+use menu::book_state::Book;
+use menu::book_state::view;
+use menu::book_state::DefaultYaw;
+use menu::common;
+const Jump: i32 = 10;
+const DefaultDistance: f32 = 960.0;
+// Remove the C-stick dead zone from each signed eight-bit axis.
+fn step(axis: f32) -> f32 {
+    let mut raw = axis * 128.0;
+    if raw < - 128.0 {
+        raw = - 128.0;
+    } else if raw > 127.0 {
+        raw = 127.0;
+    }
+    if raw < - 15.0 {
+        return(raw + 15.0) / 20.0;
+    }
+    if raw > 15.0 {
+        return(raw - 15.0) / 20.0;
+    }
+    return 0.0;
+}
+fn camera(before: Book) -> Book {
+    let mut info = before;
+    let stick = catalogue::direction();
+    info.yaw += step(stick[0]);
+    if info.yaw < 0.0 {
+        info.yaw += 360.0;
+    } else if info.yaw >= 360.0 {
+        info.yaw -= 360.0;
+    }
+    info.distance += step(stick[1]);
+    if info.distance < 600.0 {
+        info.distance = 600.0;
+    } else if info.distance > 1400.0 {
+        info.distance = 1400.0;
+    }
+    return info;
+}
+fn inspect(before: Book, action: Action) -> Book {
+    let mut info = before;
+    if action == Action::Alternate {
+        info.cursor = info.row;
+        info.first = book::window(info.row, info.first);
+        info.listing = true;
+        ui::cue(1);
+        return info;
+    }
+    if action != Action::Details {
+        info = camera(info);
+    }
+    let mut shift = 0;
+    if action == Action::Left {
+        shift = - 1;
+    } else if action == Action::Right {
+        shift = 1;
+    } else if action == Action::PreviousTab && info.count > Jump {
+        shift = - Jump;
+    } else if action == Action::NextTab && info.count > Jump {
+        shift = Jump;
+    }
+    if shift != 0 && info.count > 1 {
+        info.row = common::wrap(info.row, info.count, shift);
+        info.variant = 0;
+    } else {
+        info.variant = math::max(0, info.variant + common::delta(action));
+        if info.variant > 0 {
+            info.variant = math::min(info.variant, catalogue::entry(info.row).maximum);
+        }
+    }
+    if info.row != before.row || info.variant != before.variant {
+        ui::cue(1);
+    }
+    return info;
+}
+fn update(before: Book, action: Action) -> Book {
+    let mut info = book::advance(before);
+    if info.slide.fade != 0 {
+        return info;
+    }
+    if info.count > 0 {
+        info = book::preview(info);
+        if info.model_row != info.row {
+            return info;
+        }
+    }
+    if action == Action::Details {
+        info.yaw = DefaultYaw;
+        info.distance = DefaultDistance;
+    }
+    if action == Action::Cancel {
+        if info.listing {
+            info.listing = false;
+        } else {
+            info.slide.closing = true;
+        }
+        ui::cue(3);
+    } else if info.count > 0 {
+        if !info.listing {
+            return inspect(info, action);
+        }
+        if action == Action::Confirm {
+            // Moving the list cursor alone never changes the preview.
+            if info.cursor != info.row {
+                info.row = info.cursor;
+                info.variant = 0;
+            }
+            info.listing = false;
+            ui::cue(2);
+        } else {
+            return book::browse(info, action);
+        }
+    }
+    return info;
+}
+pub task run() {
+    book::open(false, DefaultDistance);
+    while true {
+        if await prompt::begin() {
+            if book::active(view.slide) {
+                view = update(view, ui::action());
+                // Monsters continue animating even at zero opacity.
+                if view.started {
+                    view.tick += 1;
+                }
+            }
+        } else {
+            book::draw(view);
+        }
+        await ui::next_tick();
+    }
+}

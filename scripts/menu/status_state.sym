@@ -1,0 +1,12 @@
+script library;
+use menu::title_list::Focus;
+pub visit closing: bool = false;
+pub visit details: bool = false;
+pub visit fade: i32 = 0;
+pub visit first: i32 = 0;
+pub visit focus: Focus = Focus::Name;
+pub visit portrait_fade: i32 = 0;
+pub visit previous: i32 = - 1;
+pub visit row: i32 = 0;
+pub visit title_closing: bool = false;
+pub visit title_opacity: i32 = 0;

@@ -5,8 +5,8 @@ use symphonia_script_compiler::{SourceResolver, check, format_modules, native_re
 
 const USAGE: &str = "usage: symphonia-script check [--messages-root DIR] ROOT MODULE...\n       symphonia-script fmt [--check] [--messages-root DIR] ROOT [MODULE...]\n       symphonia-script api\n       symphonia-script scenario decompile INPUT.ssb OUTPUT.sym [--assets ROOT] [--utf8]\n       symphonia-script scenario compile INPUT.sym OUTPUT.ssb [--assets ROOT] [--messages FILE]\n       symphonia-script scenario disassemble INPUT.ssb OUTPUT.ssasm\n       symphonia-script scenario assemble INPUT.ssasm OUTPUT.ssb";
 
-/// Shared CLI entry point. Game tools pass their actual declaration table; the
-/// standalone binary checks language-only modules with an empty native API.
+/// The standalone binary exposes the runtime standard library. Game tools
+/// supply additional host declarations for both checking and API listings.
 pub fn run(
     args: impl IntoIterator<Item = String>,
     natives: &[NativeDeclaration],

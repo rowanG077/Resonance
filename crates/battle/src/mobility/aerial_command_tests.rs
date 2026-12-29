@@ -37,7 +37,6 @@ fn fixture(mode: Control) -> Battle {
         ..crate::tests::technique(action, catalogue)
     })
     .to_vec();
-    Arc::make_mut(setup[0].control.as_mut().unwrap()).shortcuts = [Some(TechniqueId(185)); 4];
     prepared.actors[0].control = mode;
     let prepared = prepared
         .with_technique_learning_members(vec![crate::tests::counted_techniques(
@@ -68,6 +67,7 @@ fn buttons(attack: bool, technique: bool) -> BattleInput {
     BattleInput::from(ControlInput {
         attack: button(attack),
         technique: button(technique),
+        assigned_arte: technique.then_some(TechniqueId(185)),
         ..ControlInput::neutral(ActorId(0))
     })
 }

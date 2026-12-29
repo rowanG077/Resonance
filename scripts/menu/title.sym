@@ -1,0 +1,104 @@
+script menu;
+use game::page;
+use game::title;
+use game::title::Destination;
+use game::title::Sample;
+use game::ui;
+use menu::title_state;
+use menu::title_state::Reveal;
+const RevealTick: i32 = 843;
+const AcceptOpacity: i32 = 128;
+const FadeStep: i32 = 8;
+const Navigate: i32 = 1;
+struct View {
+    revealed: Reveal,
+    opacity: i32,
+    selected: i32,
+    pulse: i32,
+    growth: [i32; 4],
+}
+fn update(before: View, input: Sample) -> View {
+    let mut view = before;
+    view.pulse += 1;
+    let mut growth = before.growth;
+    for row in 0 .. 4 {
+        if growth[row] > 6 {
+            growth[row] -= 6;
+        } else {
+            growth[row] = 0;
+        }
+    }
+    if before.revealed == Reveal::Visible {
+        view.opacity += FadeStep;
+        if view.opacity > 255 {
+            view.opacity = 255;
+        }
+    }
+    if input.tick >= RevealTick || input.reveal {
+        view.revealed = Reveal::Visible;
+    }
+    if view.opacity >= AcceptOpacity &&(input.up || input.down) {
+        let mut count = 3;
+        if input.sound_test {
+            count = 4;
+        }
+        if input.up {
+            view.selected =(before.selected + count - 1) % count;
+        } else {
+            view.selected =(before.selected + 1) % count;
+        }
+        view.pulse = 90;
+        growth[view.selected] = 60;
+        ui::cue(Navigate);
+    }
+    view.growth = growth;
+    // The press that reveals the menu must never start a game. On later
+    // simultaneous presses, move first and accept the newly highlighted row.
+    if before.revealed == Reveal::Visible && before.opacity >= AcceptOpacity && input.accept {
+        if view.selected == 0 {
+            title::launch(Destination::NewGame);
+        }
+        if view.selected == 1 {
+            title::launch(Destination::Load);
+        }
+        if view.selected == 2 {
+            title::launch(Destination::Customize);
+        }
+    }
+    return view;
+}
+pub task run() {
+    let start = title::sample();
+    let mut view = View {
+        revealed: title_state::revealed,
+        opacity: title_state::opacity,
+        selected: title_state::selected,
+        pulse: title_state::pulse,
+        growth: title_state::growth,
+    };
+    if view.revealed == Reveal::Unset {
+        view.revealed = Reveal::Hidden;
+        if start.reveal_requested {
+            view.revealed = Reveal::Visible;
+        }
+    }
+    if view.selected < 0 {
+        view.selected = 0;
+        if start.has_saves {
+            view.selected = 1;
+        }
+    }
+    if start.replay && start.tick == 0 {
+        view.selected = 0;
+    }
+    while true {
+        title_state::revealed = view.revealed;
+        title_state::opacity = view.opacity;
+        title_state::selected = view.selected;
+        title_state::pulse = view.pulse;
+        title_state::growth = view.growth;
+        page::paint();
+        await ui::next_tick();
+        view = update(view, title::sample());
+    }
+}

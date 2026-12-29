@@ -460,9 +460,6 @@ impl crate::Battle {
             .and_then(|state| state.control.as_mut())
         {
             control.disabled_techniques.remove(&action);
-            if let Some(slot) = control.shortcuts.iter_mut().find(|id| id.is_none()) {
-                *slot = Some(catalogue);
-            }
         }
         self.ledger
             .technique_acquisitions

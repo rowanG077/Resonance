@@ -1,0 +1,11 @@
+{
+  "access": "unison",
+  "module": "menu::unison",
+  "paint": "menu::paint::unison",
+  "entries": {
+    "menus/main": {
+      "label": "unison",
+      "order": 20
+    }
+  }
+}

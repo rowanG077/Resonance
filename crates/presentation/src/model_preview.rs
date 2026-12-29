@@ -73,7 +73,7 @@ pub(super) fn synchronize_capture(app: &mut App) -> Result<()> {
         Some((
             session.events().tick(),
             menu.tick,
-            preview.id,
+            preview.id.clone(),
             preview.animation_tick,
         ))
     };
@@ -118,7 +118,7 @@ impl Part {
     /// Resolve the preview clock to authored 30-Hz frames for both pose evaluators.
     fn animation_sample<'a>(
         &'a self,
-        preview: &resonance_game::menu::preview::Preview<'_>,
+        preview: &resonance_game::menu::preview::Preview,
     ) -> Option<(&'a resonance_content::animation::Motion, f32)> {
         let index = self.clip?;
         let motion = &self.art.motions[index];
@@ -130,7 +130,7 @@ impl Part {
 
     fn update_visibility(
         &self,
-        preview: &resonance_game::menu::preview::Preview<'_>,
+        preview: &resonance_game::menu::preview::Preview,
         visibility: &mut Query<&mut Visibility>,
         shared: &gpu::Shared,
     ) -> Result<()> {
@@ -168,7 +168,7 @@ impl Part {
     /// coordinates, animation and behavior. The caller retains sampling storage.
     fn sample_pose(
         &self,
-        preview: &resonance_game::menu::preview::Preview<'_>,
+        preview: &resonance_game::menu::preview::Preview,
         model: &ModelPreview,
         overrides: &PoseOverrides,
         index: usize,
@@ -373,7 +373,7 @@ fn setup(
         .id();
     let composite = composites.add(Composite {
         image: target,
-        opacity: 0.,
+        ..default()
     });
     let quad = commands
         .spawn((
@@ -520,7 +520,7 @@ fn prepare(
         let selected = menu.preview().unwrap();
         if !same_selection {
             let model = selected.model.clone();
-            viewer.requested = Some(selected.id);
+            viewer.requested = Some(selected.id.clone());
             viewer.status = PreviewStatus::Loading;
             menu.busy = true;
             viewer.behavior = None;
@@ -869,7 +869,7 @@ fn animate(
         );
         *transforms
             .get_mut(viewer.camera)
-            .context("preview camera is missing")? = preview_camera(&preview);
+            .context("preview camera is missing")? = preview_camera(preview);
         // Each ready part must be sampled before dynamics initialize, even while
         // another part is still loading.
         for (index, part) in viewer
@@ -901,13 +901,13 @@ fn animate(
                 };
             }
             let root_pose = part.sample_pose(
-                &preview,
+                preview,
                 &viewer.record.as_ref().unwrap().preview,
                 &viewer.overrides,
                 index,
                 &mut poses,
             )?;
-            part.update_visibility(&preview, &mut visibility, &shared)?;
+            part.update_visibility(preview, &mut visibility, &shared)?;
             *transforms.get_mut(part.root.context("prepared preview root missing")?)? = root_pose;
             for (&(entity, rest), &pose) in part.binding.0.iter().zip(poses.iter()) {
                 let mut local = rest;
@@ -943,7 +943,7 @@ fn evaluate_behavior(
     behavior.evaluate(|flag| checkpoint.progress().event_flags.contains(&flag))
 }
 
-fn preview_camera(preview: &resonance_game::menu::preview::Preview<'_>) -> Transform {
+fn preview_camera(preview: &resonance_game::menu::preview::Preview) -> Transform {
     let distance = preview.distance;
     let slide = 16 - i32::from(preview.page_fade) * 316 / 256;
     let target = Vec3::new(
@@ -1151,7 +1151,7 @@ mod tests {
         for (tick, expected) in [(0, 0.), (1, 0.5), (21, 10.5), (60, 30.), (61, 0.5)] {
             let preview = resonance_game::menu::preview::Preview {
                 id: PreviewId::Monster(resonance_content::monster::Key::new("monsters/test")?),
-                model: &resonance_content::model_preview::Key::new("models/previews/test")?,
+                model: resonance_content::model_preview::Key::new("models/previews/test")?,
                 yaw: 90.,
                 distance: 1.,
                 animation_tick: tick,
@@ -1305,7 +1305,7 @@ mod tests {
         };
         let preview = resonance_game::menu::preview::Preview {
             id: PreviewId::Monster(resonance_content::monster::Key::new("monsters/test")?),
-            model: &resonance_content::model_preview::Key::new("models/previews/test")?,
+            model: resonance_content::model_preview::Key::new("models/previews/test")?,
             yaw: 0.,
             distance: 1.,
             animation_tick: 0,

@@ -1,0 +1,391 @@
+script library;
+use game::party::Actor;
+use std::math;
+use menu::widgets;
+use menu::item_state;
+use menu::items_state;
+use menu::popup_state;
+use menu::paint::popup;
+use game::equip;
+use game::items::Kind;
+use game::items::Wearer;
+use game::paint;
+use game::paint::Portrait;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use menu::captions;
+use game::view;
+use menu::gear;
+use menu::inventory_window;
+use menu::inventory_window::Focus;
+use menu::inventory_window::Notice;
+use menu::inventory_window::Columns;
+use menu::inventory_window::Visible;
+use menu::inventory_window::ScrollTicks;
+use menu::inventory_window::PartyRows;
+use menu::paint::items;
+use menu::paint::inventory_rows;
+use menu::skin;
+use std;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+const Top: i32 = 88;
+const Pitch: i32 = 26;
+struct Point {
+    x: i32,
+    y: i32,
+    half: bool,
+}
+fn point(x: i32, y: i32) -> Point {
+    return Point {
+        x: x,
+        y: y,
+        half: false };
+}
+fn travel(distance: i32, fade: i32) -> i32 {
+    return distance * fade / 256;
+}
+fn cell(index: i32) -> Point {
+    return point(48 + index % Columns * 296, Top + index / Columns * Pitch);
+}
+fn inactive(focus: Focus) -> bool {
+    return focus == Focus::Target || focus == Focus::DiscardNo || focus == Focus::DiscardYes;
+}
+fn grid(battle: bool, row: i32, first: i32, count: i32, focus: Focus) {
+    let selected = focus != Focus::Categories && count != 0;
+    inventory_rows::header(row, count, selected);
+    if selected {
+        let at = cell(row - first);
+        layout::highlight(at.x, at.y, 240, 24, skin::pick(inactive(focus), 127, 255));
+    }
+    let time = paint::prediction(true);
+    let other = skin::sample(time, skin::pick(battle, items_state::battle_first, items_state::first), items_state::scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, items_state::scroll, other, Visible, Columns, Pitch, ScrollTicks);
+    let start = visible_rows.first;
+    let end = math::min(count, start + visible_rows.count);
+    paint::scroll(f32(Top), f32(Top + Pitch *(Visible / Columns)), visible_rows.shift);
+    for index in start .. end {
+        let at = cell(index - start);
+        inventory_rows::entry(index, at.x, at.y - visible_rows.offset);
+    }
+    paint::end_clip();
+    if first > 0 {
+        widgets::arrow(false, 306.0, 72.0);
+    }
+    if first + Visible < count {
+        widgets::arrow(true, 306.0, 314.0);
+    }
+}
+fn transform(left: i32, opacity: i32) {
+    let alpha = items_state::target_opacity;
+    paint::offset(0.0, 0.0);
+    paint::opacity(alpha);
+    let label = view::label(captions::SelectItem);
+    let width = layout::width(label, 24);
+    let x = 320 -(width + 1) / 2;
+    let y = 20 - travel(28, 255 - alpha);
+    layout::frame(x - 4, y - 4, width + 8, 32);
+    layout::text(label, x, y, 24, 24, White);
+    paint::offset(f32(left), 0.0);
+    let count = format::decimal(game::items::owned(items_state::bottle));
+    let mut start = 176;
+    let mut index = 0;
+    while true {
+        let span = game::items::bottle_span(index);
+        let text = std::text::replace(span.text, "%d", count);
+        layout::text(text, start, 60, 16, 24, span.color);
+        start += layout::width(text, 16);
+        index += 1;
+        if index == span.count {
+            break;
+        }
+    }
+    paint::opacity(opacity);
+}
+fn discard(id: i32, yes: bool, bottom: i32) -> Point {
+    let question = std::text::replace(view::label(captions::ConfirmDiscard), "%s", game::items::info(id).name);
+    paint::offset(f32(- layout::width(question, 24)) / 2.0, f32(bottom));
+    layout::text(question, 320, 340, 24, 24, White);
+    let mut anchor = point(0, 0);
+    let choices = [view::label(captions::Yes), view::label(captions::No)];
+    for index in 0 .. 2 {
+        let label = choices[index];
+        let width = layout::width(label, 24);
+        let y = 372 + index * 28;
+        paint::offset(f32(- width) / 2.0, f32(bottom));
+        if yes ==(index == 0) {
+            layout::highlight(320, y, width, 24, 255);
+            anchor = point((640 - width) / 2, y + 8);
+            anchor.half = width % 2 != 0;
+        }
+        layout::text(label, 320, y, 24, 24, White);
+    }
+    return anchor;
+}
+fn target_stat_label(stat: i32, equipment: bool, thrust: bool) -> Text {
+    if stat == 0 {
+        if thrust {
+            return view::label(captions::ItemSlash);
+        }
+        return view::label(captions::ItemAttack);
+    }
+    if stat == 1 {
+        return view::label(captions::ItemThrust);
+    }
+    if !equipment {
+        return gear::stat_label(stat, thrust);
+    }
+    if stat == 2 {
+        return view::label(captions::ItemDefense);
+    }
+    if stat == 3 {
+        return view::label(captions::ItemAccuracy);
+    }
+    if stat == 4 {
+        return view::label(captions::ItemEvasion);
+    }
+    if stat == 5 {
+        return view::label(captions::ItemIntelligence);
+    }
+    return view::label(captions::ItemLuck);
+}
+// Show the current loadout for characters who cannot equip the selected item.
+// An empty slot still has a category icon.
+fn loadout(equipped: [i32; 7]) {
+    let icons = [19, 22, 26, 30, 34, 34];
+    for row in 0 .. 6 {
+        let x = 104 + row % 3 * 162;
+        let y = 364 + row / 3 * 28;
+        items::category_sprite(icons[row], x, y, 24);
+        let item = equipped[gear::slot(row)];
+        if item > 0 {
+            layout::text(game::items::info(item).name, x + 28, y, 13, 24, White);
+        }
+    }
+}
+fn stats(id: i32, slot: i32, alpha: i32, opacity: i32, thrust: bool, fit: game::items::Fit, before: [i32; 8]) {
+    let equipment = fit.kind != Kind::None;
+    let mut after = before;
+    if equipment {
+        let change = equip::Projection::Preview(fit.slot, equip::Operation::Wear(id));
+        after = gear::attributes(equip::stats(slot, change));
+    }
+    let order = [7, 0, 1, 2, 6, 3, 4, 5];
+    for index in skin::flag(equipment) .. 8 {
+        if index != 2 || thrust {
+            let stat = skin::pick(equipment, index - 1, order[index]);
+            let current = before[stat];
+            let value = after[stat];
+            let x = 104 + index % 4 * 128;
+            let y = 364 + index / 4 * 28;
+            let label = target_stat_label(stat, equipment, thrust);
+            let digits = format::decimal(value);
+            let right = x + 112;
+            // Consumable target labels fade independently of their values.
+            paint::opacity(alpha);
+            skin::stat_caption(label, x, y, skin::pick(equipment, 16, 24), 24, right - 16 * std::text::length(digits));
+            paint::opacity(skin::pick(equipment, alpha, opacity));
+            let color = skin::pick(value > current, 4, skin::pick(value < current, 2, White));
+            layout::digits(digits, right, y, 16, 24, color);
+        }
+    }
+}
+fn target_info(id: i32, slot: i32, alpha: i32, opacity: i32) {
+    let actor = Actor::Formation(slot);
+    let info = game::party::member(actor);
+    let equipment = game::party::equipment(actor);
+    let current = equipment.stats;
+    paint::opacity(alpha);
+    paint::portrait(Portrait::Party(slot), 32.0, 350.0);
+    layout::text(info.name, 96, 336, 24, 24, White);
+    paint::opacity(opacity);
+    widgets::gauge(false, 248.0, 336.0, 16.0, 24.0, info.hp, current.max_hp, GaugeLayout::Full);
+    widgets::gauge(true, 432.0, 336.0, 16.0, 24.0, info.tp, current.max_tp, GaugeLayout::Full);
+    let fit = game::items::fit(id, Wearer::Formation(slot));
+    if fit.kind != Kind::None && !fit.allowed {
+        loadout(equipment.equipped);
+        return;
+    }
+    let thrust = gear::show_thrust(equipment.offers_thrust, equipment.doll, fit.slot);
+    stats(id, slot, alpha, opacity, thrust, fit, gear::attributes(current));
+}
+fn target_frame(width: i32, y: i32) {
+    paint::offset(f32(- width) / 2.0, 0.0);
+    layout::frame(316, y - 4, width + 8, 32);
+}
+fn target_prompt(all: bool, alpha: i32) {
+    let y = 20 - travel(28, 255 - alpha);
+    if all {
+        let label = view::rich_text(view::RichSource::GroupPrompt);
+        target_frame(i32(paint::rich_width(label, 0, 24.0)), y);
+        paint::rich_line(label, 0, 320.0, f32(y), 24.0);
+    } else {
+        let mut caption = captions::SelectTarget;
+        if items_state::target_equipment {
+            caption = captions::EquipTarget;
+        }
+        let label = view::label(caption);
+        target_frame(layout::width(label, 24), y);
+        layout::text(label, 320, y, 24, 24, White);
+    }
+    paint::offset(0.0, 0.0);
+}
+fn panel_width() -> i32 {
+    return skin::pick(game::party::summary().members > PartyRows, 384, 192);
+}
+fn panel_left(alpha: i32) -> i32 {
+    let left = 620 - panel_width();
+    return left + travel(648 - left, 255 - alpha);
+}
+fn target_cell(left: i32, slot: i32) -> Point {
+    return point(left + slot / PartyRows * 188, 62 + slot % PartyRows * 65);
+}
+fn target_cursor(left: i32, slot: i32) -> Point {
+    let at = target_cell(left, slot);
+    return point(at.x + 16, at.y + 48);
+}
+fn target(id: i32, opacity: i32) -> Point {
+    let all = items_state::target_all;
+    let selected = items_state::target;
+    let alpha = items_state::target_opacity;
+    paint::offset(0.0, 0.0);
+    target_info(id, skin::pick(all, items_state::target_preview, selected), alpha, opacity);
+    let left = panel_left(alpha);
+    paint::opacity(alpha);
+    paint::plane(2);
+    paint::quad(paint::Area::Rect(f32(left), 60.0, f32(panel_width()), 264.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(3);
+    target_prompt(all, alpha);
+    layout::frame(left, 60, panel_width(), 264);
+    for slot in 0 .. game::party::summary().members {
+        let at = target_cell(left, slot);
+        let member = game::party::member(Actor::Formation(slot));
+        let stats = game::party::stats(Actor::Formation(slot));
+        if slot == selected || all {
+            layout::highlight(at.x + 16, at.y, 160, 64, 255);
+        }
+        layout::text(format::decimal(slot + 1), at.x, at.y + 20, 16, 24, White);
+        paint::portrait(Portrait::Party(slot), f32(at.x + 16), f32(at.y));
+        items::marker(id, Wearer::Formation(slot), at.x + 56, at.y + 40);
+        widgets::gauge(false, f32(at.x + 80), f32(at.y + 8), 16.0, 16.0, member.hp, stats.max_hp, GaugeLayout::Stacked);
+        widgets::gauge(true, f32(at.x + 80), f32(at.y + 40), 16.0, 16.0, member.tp, stats.max_tp, GaugeLayout::Stacked);
+    }
+    return target_cursor(left, selected);
+}
+fn cursors(focus: Focus, anchor: Point, at: Point, opacity: i32) {
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    let modal = popup_state::opacity != 0;
+    paint::plane(skin::pick(modal, 1, 2));
+    if inactive(focus) {
+        paint::plane(2);
+        widgets::cursor(f32(at.x), f32(at.y + 8), paint::Cursor::Fixed(127));
+        paint::plane(3);
+    }
+    if !view::frame().busy {
+        if focus == Focus::Target && items_state::target_all {
+            let left = panel_left(items_state::target_opacity);
+            for slot in 0 .. game::party::summary().members {
+                let cursor = target_cursor(left, slot);
+                widgets::cursor(f32(cursor.x), f32(cursor.y), paint::Cursor::Animated);
+            }
+        } else if anchor.half {
+            // Odd-width choices center between pixels. Trail copies still use whole positions.
+            widgets::cursor(f32(anchor.x) + 0.5, f32(anchor.y), paint::Cursor::Trail(skin::pick(modal, 127, opacity)));
+        } else {
+            widgets::cursor(f32(anchor.x), f32(anchor.y), paint::Cursor::Trail(skin::pick(modal, 127, opacity)));
+        }
+    }
+}
+fn notice_text(kind: Notice) -> Text {
+    let label = view::label(inventory_window::notice_caption(kind));
+    if kind == Notice::Discarded || kind == Notice::Transformed {
+        return std::text::replace(label, "%s", game::items::info(items_state::notice_item).name);
+    }
+    return label;
+}
+fn content() {
+    let battle = view::frame().battle;
+    let fade = items_state::page_fade;
+    let opacity = 255 - fade;
+    let left = travel(628, fade);
+    let bottom = travel(120, fade);
+    let mut focus = Focus::List;
+    let mut category = 0;
+    let mut notice = Notice::None;
+    paint::opacity(opacity);
+    if battle {
+        widgets::backdrop();
+    } else {
+        focus = items_state::focus;
+        category = items_state::category;
+        notice = items_state::notice;
+    }
+    // A battle item can disappear before this visit receives its first input.
+    let mut row = skin::pick(battle, items_state::battle_row, items_state::row);
+    let mut selected = items_state::entry(row);
+    if row != 0 && selected.id == 0 {
+        row = 0;
+        selected = items_state::entry(row);
+    }
+    let count = selected.count;
+    let first = math::min(skin::pick(battle, items_state::battle_first, items_state::first), row / Columns * Columns);
+    typography::heading(view::label(captions::Items), 16, 16 - travel(76, fade), 32);
+    paint::offset(f32(left), 0.0);
+    widgets::frame(16.0, 60.0, 604.0, 266.0, true, false, WindowStyle::Normal);
+    paint::offset(0.0, f32(bottom));
+    widgets::frame(16.0, 336.0, 604.0, 92.0, true, true, WindowStyle::Normal);
+    paint::offset(f32(left), 0.0);
+    grid(battle, row, first, count, focus);
+    let id = selected.id;
+    let current = inventory_window::caption(focus, category, id, notice);
+    if current != - 1 {
+        paint::offset(0.0, f32(bottom));
+        items::description(items_state::description_previous, current, items_state::description_opacity, opacity, !battle && item_state::statistics, Wearer::Base);
+    }
+    let at = cell(math::max(0, row - first));
+    let mut anchor = point(at.x + left, at.y + 8);
+    if battle {
+        paint::offset(0.0, 0.0);
+        if count > 0 {
+            widgets::cursor(f32(anchor.x), f32(anchor.y), paint::Cursor::Fixed(255));
+        }
+        return;
+    }
+    if focus == Focus::Categories || count == 0 {
+        anchor = point(330 + category * 32 + left, 68);
+    }
+    paint::offset(f32(left), 0.0);
+    inventory_rows::tabs(category);
+    if focus == Focus::Transform {
+        transform(left, opacity);
+    }
+    paint::offset(0.0, f32(bottom));
+    if notice != Notice::None {
+        let message = notice_text(notice);
+        let x = 320 -(layout::width(message, 24) + 1) / 2;
+        layout::text(message, x, 364, 24, 24, White);
+    } else if id > 0 {
+        if focus == Focus::Target {
+            anchor = target(id, opacity);
+        } else if focus == Focus::DiscardNo || focus == Focus::DiscardYes {
+            anchor = discard(id, focus == Focus::DiscardYes, bottom);
+        } else if focus == Focus::List && selected.discardable {
+            paint::offset(0.0, f32(- travel(56, fade)));
+            let label = view::label(captions::Discard);
+            let x = 624 - layout::width(label, 24);
+            layout::text(label, x, 24, 24, 24, White);
+            paint::button(10, f32(x - 24), 24.0);
+        }
+    }
+    cursors(focus, anchor, at, opacity);
+}
+pub fn draw() {
+    skin::background();
+    content();
+    popup::draw();
+}

@@ -1,0 +1,12 @@
+{
+  "access": "ex_skills",
+  "module": "menu::ex_skill",
+  "paint": "menu::paint::ex_skill",
+  "entries": {
+    "menus/main": {
+      "label": "ex_skill",
+      "order": 70,
+      "pick_character": true
+    }
+  }
+}

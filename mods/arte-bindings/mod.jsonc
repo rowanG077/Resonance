@@ -1,0 +1,7 @@
+{
+  "name": "arte-bindings",
+  "version": "1.0.0",
+  "resonance": "0.7",
+  "title": "Arte Bindings",
+  "description": "Record button combinations for learned artes in the Tech menu, both in the field and in battle."
+}

@@ -29,8 +29,7 @@ fn crimson_devastation_prepares_the_current_axe_and_inventory_variants() -> Resu
         .into();
         member.disabled_techniques.clear();
         member.unison_arte = None;
-        member.shortcuts = native_slots(&fixture.files, [154, 0, 0, 0])?;
-        member.assist_shortcuts = Default::default();
+        member.set_active_shortcuts(native_slots(&fixture.files, [154, 0, 0, 0])?);
         let (_, prepared) = fixture.prepare(&party)?;
         let owner = prepared.results.actors[0].0;
         for item in &axes {

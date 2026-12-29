@@ -1,0 +1,47 @@
+script menu;
+use std::math;
+use game::battle;
+use game::battle::MenuPage;
+use game::page;
+use game::ui;
+use game::ui::Action;
+use menu::battle_controls;
+use menu::common;
+use menu::battle_links;
+// Incoming links extend the strip without assigning a combat opcode.
+// Down enters the list. Up from the first row returns to the emblems.
+pub task run() {
+    battle_controls::open();
+    let count = ui::context().links;
+    let mut row = - 1;
+    while true {
+        page::paint();
+        if count > 0 && battle::sample().page == MenuPage::Strip {
+            battle_links::draw(row, count);
+        }
+        // Opening the menu paints it without consuming the open edge again.
+        await ui::next_tick();
+        let action = ui::action();
+        if count > 0 && battle::sample().page == MenuPage::Strip &&(row >= 0 || action == Action::Down) {
+            if action == Action::Cancel || action == Action::Menu {
+                row = - 1;
+                ui::cue(3);
+            } else if action == Action::Confirm {
+                if ui::link(row).enabled {
+                    ui::activate(row);
+                    ui::cue(2);
+                } else {
+                    ui::cue(4);
+                }
+            } else {
+                let next = math::clamp(row + common::delta(action), - 1, count - 1);
+                if next != row {
+                    row = next;
+                    ui::cue(1);
+                }
+            }
+        } else {
+            battle_controls::update(action);
+        }
+    }
+}

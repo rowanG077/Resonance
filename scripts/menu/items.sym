@@ -1,0 +1,457 @@
+script menu;
+use std::math;
+use menu::editor;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::item_state;
+use menu::items_state;
+use menu::world_map_state;
+use game::items;
+use game::items::Entry;
+use game::items::Link;
+use game::items::Prompt;
+use game::items::Use;
+use game::page;
+use game::party;
+use game::ui;
+use game::ui::Action;
+use menu::book;
+use menu::book_window::Slide;
+use menu::common;
+use menu::inventory_controls;
+use menu::inventory_window;
+use menu::inventory_window::Focus;
+use menu::inventory_window::Notice;
+use menu::inventory_window::Columns;
+use menu::inventory_window::PartyRows;
+use menu::prompt;
+use menu::rename_state;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const Page: i32 = 38;
+const PanelStep: i32 = 32;
+const PreviewTicks: i32 = 121;
+fn focus() -> Focus {
+    return items_state::focus;
+}
+fn category() -> i32 {
+    return items_state::category;
+}
+fn selected() -> Entry {
+    return items_state::entry(items_state::row);
+}
+fn select(row: i32, first: i32) {
+    items_state::row = row;
+    items_state::first = first;
+}
+fn clamp_selection() {
+    let cursor = inventory_controls::browse(Action::Idle, selected().count, items_state::row, items_state::first);
+    select(cursor.row, cursor.first);
+}
+fn caption() -> i32 {
+    return inventory_window::caption(focus(), category(), selected().id, items_state::notice);
+}
+fn describe(before: i32) {
+    let current = caption();
+    if current != - 1 {
+        let fade = common::description(before, current != items_state::description_previous);
+        items_state::description_fade = fade;
+        items_state::description_opacity = 255 - fade;
+    }
+}
+fn leave(id: i32, link: Link) {
+    if !items::prepare(id, link, items_state::target) {
+        ui::cue(Error);
+        return;
+    }
+    if link == Link::NameEditor {
+        rename_state::view = rename_state::opening(true);
+    } else if link == Link::SylvarantMap || link == Link::TetheallaMap {
+        world_map_state::world = common::flag(link == Link::TetheallaMap);
+    }
+    items_state::destination = id;
+    items_state::page_closing = true;
+    ui::cue(Confirm);
+}
+fn close_transform() {
+    // Restore the original grid underneath the fading prompt and notice.
+    items_state::target_closing = true;
+    select(items_state::original_row, items_state::original_first);
+    clamp_selection();
+}
+fn back() {
+    if focus() == Focus::Categories {
+        common::select_parent();
+        items_state::destination = - 1;
+        items_state::page_closing = true;
+    } else if focus() == Focus::List {
+        items_state::focus = Focus::Categories;
+    } else if focus() == Focus::Transform {
+        close_transform();
+    } else if focus() == Focus::Target {
+        items_state::target_closing = true;
+    } else {
+        items_state::focus = Focus::List;
+        clamp_selection();
+    }
+    ui::cue(Cancel);
+}
+fn target(action: Action, item: Entry) {
+    let all = items_state::target_all;
+    let slot = items_state::target;
+    if action == Action::Confirm {
+        if item.link == Link::NameEditor {
+            leave(item.id, item.link);
+            return;
+        }
+        let cue = items::apply(item.id, slot);
+        if cue == Error {
+            ui::cue(Error);
+            return;
+        }
+        clamp_selection();
+        if items::owned(item.id) == 0 {
+            items_state::target_closing = true;
+        }
+        // The group prompt uses the ordinary confirmation sound.
+        if all {
+            ui::cue(Confirm);
+        } else {
+            common::cue(cue);
+        }
+    } else if !all {
+        let mut next = slot + common::delta(action);
+        if action == Action::Left {
+            next -= PartyRows;
+        } else if action == Action::Right {
+            next += PartyRows;
+        }
+        if next >= 0 && next < party::summary().members && next != slot {
+            items_state::target = next;
+            ui::cue(Navigate);
+        }
+    }
+}
+fn check_notice(kind: Notice, id: i32) -> bool {
+    return items::check_notice(inventory_window::notice_caption(kind), id);
+}
+fn notice(kind: Notice, id: i32) {
+    items_state::notice = kind;
+    items_state::notice_item = id;
+}
+fn acknowledge(kind: Notice) {
+    // Keep the item visible until acknowledgement. The game checks ownership
+    // and inventory limits again before changing any counts.
+    let mut cue = Confirm;
+    if kind == Notice::Discarded {
+        cue = items::discard(items_state::notice_item);
+        clamp_selection();
+    } else if kind == Notice::Transformed {
+        let bottle = items_state::bottle;
+        cue = items::transform(bottle, items_state::result);
+        if cue == Error {
+            ui::cue(Error);
+            return;
+        }
+        if items::owned(bottle) == 0 || selected().count == 0 {
+            close_transform();
+            ui::cue(cue);
+            return;
+        }
+        items_state::result = - 1;
+        clamp_selection();
+    }
+    notice(Notice::None, - 1);
+    ui::cue(cue);
+}
+fn discard(action: Action, yes: bool) {
+    if action == Action::Up || action == Action::Down {
+        if yes {
+            items_state::focus = Focus::DiscardNo;
+        } else {
+            items_state::focus = Focus::DiscardYes;
+        }
+        ui::cue(Navigate);
+    } else if action == Action::Confirm {
+        items_state::focus = Focus::List;
+        if yes {
+            let id = selected().id;
+            if !check_notice(Notice::Discarded, id) {
+                ui::cue(Error);
+                return;
+            }
+            notice(Notice::Discarded, id);
+        }
+        ui::cue(Confirm);
+    }
+}
+fn activate(item: Entry) {
+    if focus() == Focus::Transform {
+        let result = item.transforms_to;
+        if result < 0 {
+            if check_notice(Notice::Full, - 1) {
+                notice(Notice::Full, - 1);
+            }
+            ui::cue(Error);
+            return;
+        }
+        if !check_notice(Notice::Transformed, result) {
+            ui::cue(Error);
+            return;
+        }
+        items_state::result = item.id;
+        notice(Notice::Transformed, result);
+    } else if item.link != Link::None && item.link != Link::NameEditor {
+        leave(item.id, item.link);
+        return;
+    } else if item.action == Use::Transform {
+        if !items::check_prompt(Prompt::BottleCount) {
+            ui::cue(Error);
+            return;
+        }
+        if items::entry(category(), true, 0).count == 0 {
+            if check_notice(Notice::Empty, - 1) {
+                notice(Notice::Empty, - 1);
+            }
+            ui::cue(Error);
+            return;
+        }
+        items_state::bottle = item.id;
+        items_state::original_row = items_state::row;
+        items_state::original_first = items_state::first;
+        items_state::focus = Focus::Transform;
+        select(0, 0);
+    } else if item.action == Use::HolyAura || item.action == Use::DarkAura {
+        let mut kind = Notice::HolyAura;
+        if item.action == Use::DarkAura {
+            kind = Notice::DarkAura;
+        }
+        if !check_notice(kind, - 1) {
+            ui::cue(Error);
+            return;
+        }
+        let cue = items::apply(item.id, ui::context().character);
+        if cue != Error {
+            notice(kind, - 1);
+            clamp_selection();
+        }
+        common::cue(cue);
+        return;
+    } else if item.action == Use::None && item.link != Link::NameEditor {
+        ui::cue(Error);
+        return;
+    } else {
+        let all = item.action == Use::Group;
+        if all && !items::check_prompt(Prompt::Group) {
+            ui::cue(Error);
+            return;
+        }
+        items_state::focus = Focus::Target;
+        items_state::target_equipment = item.action == Use::Equipment;
+        items_state::target_all = all;
+        if all {
+            items_state::target = 0;
+            items_state::target_ticks = 0;
+        }
+    }
+    ui::cue(Confirm);
+}
+fn grid(action: Action, item: Entry) {
+    let before = items_state::row;
+    let first = items_state::first;
+    if action == Action::Up && before < Columns && focus() == Focus::List {
+        items_state::focus = Focus::Categories;
+        ui::cue(Navigate);
+        return;
+    }
+    let cursor = inventory_controls::browse(action, item.count, before, first);
+    select(cursor.row, cursor.first);
+    items_state::scroll = cursor.scroll;
+    if action == Action::Alternate && focus() == Focus::List {
+        if item.discardable {
+            items_state::focus = Focus::DiscardNo;
+            ui::cue(Confirm);
+        } else {
+            ui::cue(Error);
+        }
+    } else if action == Action::Confirm && item.count > 0 {
+        activate(item);
+    } else if cursor.row != before {
+        if action == Action::PageUp || action == Action::PageDown {
+            ui::cue(Page);
+        } else {
+            ui::cue(Navigate);
+        }
+    }
+}
+fn change_tab(action: Action) -> bool {
+    if focus() == Focus::List {
+        return action == Action::PreviousTab || action == Action::NextTab;
+    }
+    return focus() == Focus::Categories &&(action == Action::Left || action == Action::Right);
+}
+fn input(action: Action) {
+    let scroll = items_state::scroll;
+    if scroll != 0 {
+        let phase = inventory_controls::advance(scroll);
+        items_state::scroll = phase;
+        if phase != 0 {
+            return;
+        }
+    }
+    let kind = items_state::notice;
+    if action == Action::Idle {
+        return;
+    }
+    if action == Action::Details {
+        item_state::statistics = !item_state::statistics;
+        ui::cue(Navigate);
+    } else if kind != Notice::None {
+        if action == Action::Confirm || action == Action::Cancel {
+            acknowledge(kind);
+        }
+    } else if action == Action::Cancel || action == Action::Menu {
+        back();
+    } else if change_tab(action) {
+        let mut step = 1;
+        if action == Action::Left || action == Action::PreviousTab {
+            step = - 1;
+        }
+        items_state::category = common::wrap(category(), inventory_window::TabCount, step);
+        select(0, 0);
+        ui::cue(Navigate);
+    } else if focus() == Focus::Categories {
+        if action == Action::Down || action == Action::Confirm {
+            select(0, 0);
+            items_state::focus = Focus::List;
+            ui::cue(Confirm);
+        }
+    } else if focus() == Focus::Target {
+        target(action, selected());
+    } else if focus() == Focus::DiscardYes || focus() == Focus::DiscardNo {
+        discard(action, focus() == Focus::DiscardYes);
+    } else {
+        grid(action, selected());
+    }
+}
+fn preview() {
+    // Display the current member through the final tick of a group preview.
+    let slot = items_state::target;
+    items_state::target_preview = slot;
+    if focus() == Focus::Target && items_state::target_all {
+        let ticks =(items_state::target_ticks + 1) % PreviewTicks;
+        items_state::target_ticks = ticks;
+        if ticks == 0 {
+            items_state::target = common::wrap(slot, party::summary().members, 1);
+        }
+    }
+}
+fn panel() -> bool {
+    return focus() == Focus::Target || focus() == Focus::Transform;
+}
+fn advance_panel() {
+    if !panel() {
+        return;
+    }
+    let opacity = items_state::target_opacity;
+    if !items_state::target_closing {
+        items_state::target_opacity = math::min(255, opacity + PanelStep);
+        return;
+    }
+    items_state::target_opacity = math::max(0, opacity - PanelStep);
+    if opacity <= PanelStep {
+        if focus() == Focus::Transform {
+            notice(Notice::None, - 1);
+            items_state::result = - 1;
+            items_state::bottle = - 1;
+        }
+        items_state::target_closing = false;
+        items_state::focus = Focus::List;
+    }
+}
+fn settled() -> bool {
+    let active = items_state::page_fade == 0 && !items_state::page_closing;
+    return active && !items_state::target_closing &&(!panel() || items_state::target_opacity == 255);
+}
+fn slide(motion: Slide) {
+    items_state::page_fade = motion.fade;
+    items_state::page_closing = motion.closing;
+}
+fn update(action: Action) -> bool {
+    let before = items_state::description_fade;
+    if before == 0 {
+        items_state::description_previous = caption();
+    }
+    // Show one fully closed frame before switching to the admitted page.
+    let fade = items_state::page_fade;
+    if fade == 255 {
+        page::defer_repeat();
+        return true;
+    }
+    advance_panel();
+    if !items_state::target_closing {
+        slide(book::advance_slide(Slide {
+            fade: fade, closing: items_state::page_closing }));
+    }
+    // The restored item list can accept input on this tick.
+    if settled() {
+        input(action);
+    }
+    describe(before);
+    preview();
+    return false;
+}
+fn open() {
+    slide(book::open_slide());
+    if focus() == Focus::Categories {
+        items_state::focus = Focus::List;
+    }
+    items_state::scroll = 0;
+    items_state::target_opacity = 0;
+    items_state::target_closing = false;
+    items_state::description_previous = - 1;
+    items_state::description_fade = 240;
+    clamp_selection();
+    describe(240);
+}
+pub task run(request: Request) -> Result {
+    // Cycling a group preview must not change the reply to the caller.
+    let mut member = ui::context().character;
+    let mut returning = false;
+    if !editor::restore(request) {
+        items_state::target = member;
+    }
+    while true {
+        if await prompt::begin() {
+            if update(ui::action()) {
+                let destination = items_state::destination;
+                if destination < 0 {
+                    return Result::Closed(member);
+                }
+                items_state::destination = - 1;
+                rename_state::view.pending = false;
+                items::open(destination, items_state::target);
+                returning = true;
+            }
+            if focus() == Focus::Target && !items_state::target_all {
+                member = items_state::target;
+            }
+        } else {
+            if returning || game::ui::route().entering {
+                returning = false;
+                open();
+            }
+            let scroll = items_state::scroll;
+            page::motion(0, 0, settled() && scroll == 0);
+            page::paint();
+            let mut id = - 1;
+            if focus() == Focus::List {
+                id = selected().id;
+            }
+            items_state::selected = id;
+        }
+        await ui::next_tick();
+    }
+}

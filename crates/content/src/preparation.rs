@@ -107,6 +107,7 @@ pub fn ui(
 ) -> Result<()> {
     ensure!(!cancelled(), "UI preparation cancelled");
     crate::input_prompts::capture(snapshot)?;
+    crate::menu_screen::capture_images(snapshot, diagnostics, cancelled)?;
     let dialogue = snapshot.document_arc::<DialogueArt>(DialogueArt::PATH)?;
     font(snapshot, &dialogue.font)?;
     dialogue.prepare_images(|path| {

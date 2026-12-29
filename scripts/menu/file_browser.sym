@@ -1,0 +1,149 @@
+script library;
+use std::math;
+use menu::popup_state;
+use menu::prompt;
+use menu::slots_state;
+use game::page;
+use game::slots;
+use game::slots::Status;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::file_list;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const Page: i32 = 38;
+const Save: i32 = 1;
+const Overwrite: i32 = 2;
+const Load: i32 = 3;
+// Save and Load share the last bank, row and scroll position. A page jump
+// retains the cursor's visible row until it reaches the end of the bank.
+fn move_cursor(action: Action, before: i32, origin: i32, count: i32) {
+    let previous = action == Action::PageUp || action == Action::PreviousTab;
+    let next = action == Action::PageDown || action == Action::NextTab;
+    let mut row = before;
+    let mut first = origin;
+    let visible = file_list::rows();
+    if previous {
+        let shift = math::min(first, visible);
+        first -= shift;
+        row -= shift;
+    } else if next && first + visible < count {
+        first = math::min(first + visible, count - visible);
+        row = math::min(row + visible, count - 1);
+    } else if action == Action::Up || action == Action::Down {
+        row = math::clamp(row + common::delta(action), 0, count - 1);
+        first = file_list::first(first, row, count);
+    }
+    if row != before {
+        slots_state::row = row;
+        slots_state::first = first;
+        if previous || next {
+            ui::cue(Page);
+        } else {
+            ui::cue(Navigate);
+        }
+    }
+}
+// The prompt keeps its caption and answer while fading out, even if the
+// cursor moves to another file. Only a Yes arms a persistence request.
+fn choose(bank: i32, row: i32, yes: bool) -> bool {
+    if yes {
+        if !slots::prepare(bank, row) {
+            return false;
+        }
+    } else {
+        slots::withdraw();
+    }
+    slots_state::answer = common::flag(yes);
+    popup_state::yes = yes;
+    return true;
+}
+fn open_prompt(saving: bool, bank: i32, row: i32) {
+    let mut kind = Load;
+    if saving {
+        kind = Overwrite;
+        if slots::entry(bank, row).status == Status::Empty {
+            kind = Save;
+        }
+    }
+    if choose(bank, row, kind != Overwrite) {
+        popup_state::kind = kind;
+        popup_state::bank = bank;
+        ui::cue(Confirm);
+    } else {
+        ui::cue(Error);
+    }
+}
+fn answer(action: Action, bank: i32, row: i32, yes: bool) {
+    if action == Action::Cancel ||(action == Action::Confirm && !yes) {
+        slots::withdraw();
+        slots_state::answer = - 1;
+        ui::cue(Cancel);
+    } else if action == Action::Confirm {
+        slots::submit(bank, row);
+        slots_state::answer = - 1;
+        ui::cue(Confirm);
+    } else if (action == Action::Up && !yes) ||(action == Action::Down && yes) {
+        if choose(bank, row, !yes) {
+            ui::cue(Navigate);
+        }
+    }
+}
+fn update(action: Action) {
+    let bank = slots_state::bank;
+    let row = slots_state::row;
+    let choice = slots_state::answer;
+    if choice >= 0 {
+        answer(action, bank, row, choice == 1);
+        return;
+    }
+    let info = slots::directory();
+    let count = info.count;
+    let listed = slots_state::listed;
+    let mut first = slots_state::first;
+    // A previous layout may have shown more rows than this one.
+    if count > 0 {
+        first = file_list::first(first, row, count);
+        slots_state::first = first;
+    }
+    if action == Action::Cancel || action == Action::Menu {
+        if listed {
+            slots_state::listed = false;
+        } else {
+            page::leave();
+        }
+        ui::cue(Cancel);
+    } else if count == 0 {
+        if action == Action::Confirm {
+            slots::retry();
+            ui::cue(Confirm);
+        }
+    } else if !listed {
+        if action == Action::Confirm {
+            slots_state::listed = true;
+            ui::cue(Confirm);
+        } else if (action == Action::Left && bank == 1) ||(action == Action::Right && bank == 0) {
+            slots_state::bank = 1 - bank;
+            ui::cue(Navigate);
+        }
+    } else if action == Action::Confirm {
+        open_prompt(info.saving, bank, row);
+    } else {
+        move_cursor(action, row, first, count);
+    }
+}
+pub task browse() {
+    while true {
+        if await prompt::begin() {
+            update(ui::action());
+        } else {
+            let opacity = popup_state::opacity;
+            page::motion(0, 0, opacity == 0 || opacity == 255);
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

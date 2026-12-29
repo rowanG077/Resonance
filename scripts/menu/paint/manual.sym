@@ -1,0 +1,68 @@
+script menu;
+use menu::widgets;
+use menu::popup_state;
+use menu::paint::popup;
+use game::manual;
+use game::paint;
+use menu::captions;
+use game::paint::WindowStyle;
+use menu::layout;
+use game::view;
+use menu::manual_state;
+use menu::paint::book;
+use menu::skin;
+const Pitch: i32 = 26;
+const White: i32 = 9;
+fn paragraph(bottom: i32, chapter: i32, topic: i32, count: i32) {
+    let current = manual_state::view.paragraph;
+    layout::rich(view::rich_text(view::RichSource::Manual(chapter, topic, current)), 32, bottom + 8);
+    if current > 0 {
+        widgets::arrow(false, 306.0, f32(bottom - 8));
+    }
+    if current + 1 < count {
+        widgets::arrow(true, 306.0, f32(bottom + 108));
+    }
+}
+pub task run() {
+    skin::background();
+    let fade = manual_state::view.slide.fade;
+    let left = 16 - fade * 240 / 256;
+    let right = 282 + fade * 620 / 256;
+    let bottom = 312 + fade * 144 / 256;
+    book::heading(view::label(captions::ManualTitle), fade);
+    widgets::frame(16.0, f32(bottom), 604.0, 116.0, true, false, WindowStyle::Normal);
+    layout::frame(left, 60, 256, 242);
+    layout::frame(right, 60, 338, 242);
+    let chapter = manual_state::view.chapter;
+    let topic = manual_state::view.topic;
+    let index = manual::index(chapter);
+    let reading = manual_state::view.reading;
+    let x = left + 16;
+    let y = 66 + chapter * Pitch;
+    layout::highlight(x, y, 216, 24, skin::pick(reading, 127, 255));
+    for row in 0 .. index.chapter_count {
+        layout::text(index.chapters[row], x, 66 + row * Pitch, 20, 24, White);
+    }
+    let mut cursor_x = x;
+    let mut cursor_y = y + 8;
+    if index.topic_count > 0 {
+        let topic_x = right + 16;
+        if reading {
+            let topic_y = 66 + topic * Pitch;
+            layout::highlight(topic_x, topic_y, 308, 24, 255);
+            widgets::cursor(f32(x), f32(cursor_y), paint::Cursor::Fixed(127));
+            paragraph(bottom, chapter, topic, index.topics[topic].paragraphs);
+            cursor_x = topic_x;
+            cursor_y = topic_y + 6;
+        }
+        for row in 0 .. index.topic_count {
+            layout::text(index.topics[row].name, topic_x, 66 + row * Pitch, 20, 24, White);
+        }
+    }
+    paint::opacity(255);
+    paint::plane(skin::pick(popup_state::opacity != 0, 1, 2));
+    if menu::skin::cursor_visible() {
+        widgets::cursor(f32(cursor_x), f32(cursor_y), paint::Cursor::Trail(255 - fade));
+    }
+    popup::draw();
+}

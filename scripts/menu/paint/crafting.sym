@@ -1,0 +1,149 @@
+script menu;
+use game::items::Wearer;
+use std::math;
+use menu::widgets;
+use menu::crafting_state;
+use menu::item_state;
+use game::paint;
+use game::paint::Portrait;
+use menu::captions;
+use game::paint::WindowStyle;
+use menu::layout;
+use game::view;
+use game::service;
+use game::crafting;
+use menu::crafting_list;
+use menu::crafting_list::Focus;
+use menu::paint::items;
+use menu::paint::vendor;
+use menu::skin;
+use std::format;
+use std::text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Disabled: i32 = 7;
+const ListX: i32 = 40;
+const Top: i32 = 78;
+const Pitch: i32 = 27;
+fn item(id: i32, x: i32, y: i32, height: i32, color: i32) {
+    let info = game::items::info(id);
+    items::category_sprite(info.icon, x, y, height);
+    layout::text(info.name, x + 24, y, 16, height, color);
+}
+fn recipes(left: i32, opacity: i32, browsing: bool, count: i32) -> i32 {
+    let row = crafting_state::view.row;
+    let first = crafting_state::view.first;
+    let visible = crafting_list::Recipes;
+    let selected = Top +(row - first) * Pitch;
+    paint::offset(f32(left), 0.0);
+    layout::frame(16, 60, 286, 266);
+    if count == 0 {
+        layout::text(text::literal("-"), 32, 60, 16, 16, White);
+    } else {
+        layout::text(format::decimal(row + 1), 32, 60, 16, 16, White);
+        layout::highlight(ListX, selected, 248, 24, skin::pick(browsing, 255, 127));
+        if !browsing {
+            widgets::cursor(f32(ListX), f32(selected + 8), paint::Cursor::Fixed(opacity / 2));
+        }
+    }
+    let time = paint::prediction(true);
+    let other = skin::sample(time, crafting_state::view.first, crafting_state::view.scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, crafting_state::view.scroll, other, visible, 1, Pitch, crafting_list::ScrollTicks);
+    paint::scroll(f32(Top), f32(Top + visible * Pitch), visible_rows.shift);
+    let start = visible_rows.first;
+    let end = math::min(count, start + visible_rows.count);
+    let mut y = Top - visible_rows.offset;
+    for index in start .. end {
+        let id = crafting::recipe(index).result;
+        item(id, ListX, y, 24, White);
+        layout::text(vendor::quantity(game::items::owned(id)), 256, y, 16, 24, 5);
+        y += Pitch;
+    }
+    paint::end_clip();
+    if first > 0 {
+        widgets::arrow(false, 150.0, 62.0);
+    }
+    if first + visible < count {
+        widgets::arrow(true, 150.0, 313.0);
+    }
+    return selected + 8;
+}
+fn ingredients() {
+    let row = crafting_state::view.row;
+    let count = crafting::recipe(row).ingredients;
+    let pages = crafting_list::pages(count);
+    if pages == 0 {
+        return;
+    }
+    let page = math::min(crafting_state::view.ingredient_page, pages - 1);
+    // Compact the ingredient rows to leave room for the page number.
+    let height = skin::pick(pages > 1, 20, 24);
+    let start = page * crafting_list::Ingredients;
+    let end = math::min(count, start + crafting_list::Ingredients);
+    let mut y = 200;
+    for index in start .. end {
+        let ingredient = crafting::ingredient(row, index);
+        let owned = game::items::owned(ingredient.id);
+        let color = skin::pick(owned >= ingredient.required, White, Disabled);
+        item(ingredient.id, 324, y, height, color);
+        let prefix = text::concat(vendor::quantity(owned), text::literal("/"));
+        let amount = text::concat(prefix, vendor::quantity(ingredient.required));
+        layout::text(amount, 520, y, 16, height, color);
+        y += height;
+    }
+    if pages > 1 {
+        let prefix = text::concat(text::literal("< "), format::ratio(page + 1, pages));
+        let label = text::concat(prefix, text::literal(" >"));
+        layout::text(label, 466 -(layout::width(label, 16) + 1) / 2, 302, 16, 16, Gold);
+    }
+}
+fn preview(right: i32, current: i32, count: i32) {
+    paint::offset(f32(right), 0.0);
+    layout::frame(312, 60, 308, 266);
+    let members = math::min(8, count);
+    for slot in 0 .. members {
+        let x = 320 + slot % 4 * 76;
+        let y = 64 + slot / 4 * 66;
+        paint::portrait(Portrait::Party(slot), f32(x), f32(y));
+        if current >= 0 {
+            items::marker(current, Wearer::Formation(slot), x + 40, y + 40);
+        }
+    }
+    if current >= 0 {
+        ingredients();
+    }
+}
+pub task run() {
+    let fade = crafting_state::view.fade;
+    let opacity = 255 - fade;
+    let left = -(fade * 310 / 256);
+    let bottom = fade * 120 / 256;
+    let focus = crafting_state::view.focus;
+    let browsing = focus == Focus::Recipes;
+    let current = crafting_state::view.current;
+    paint::plane(0);
+    paint::opacity(opacity);
+    widgets::backdrop();
+    paint::plane(1);
+    let vendor_info = service::summary();
+    vendor::heading(vendor_info.name, fade);
+    let mut x = ListX + left;
+    let mut y = recipes(left, opacity, browsing, vendor_info.count);
+    preview(fade * 320 / 256, current, game::party::summary().members);
+    paint::offset(0.0, f32(bottom));
+    widgets::frame(16.0, 336.0, 604.0, 92.0, true, true, WindowStyle::Normal);
+    if browsing {
+        items::description(crafting_state::view.previous, current, 255 - crafting_state::view.description_fade, opacity, item_state::statistics, Wearer::Base);
+    } else if focus == Focus::Confirm {
+        x = vendor::cursor_x();
+        y = bottom + vendor::confirmation(view::label(captions::CraftingConfirmation), view::label(captions::CraftingYes), view::label(captions::CraftingNo), crafting_state::view.yes);
+    } else {
+        let label = skin::pick_text(focus == Focus::MissingMaterials, view::label(captions::CraftingMissingMaterials), view::label(captions::CraftingInventoryFull));
+        layout::text(label, 320 -(layout::width(label, 24) + 1) / 2, 366, 24, 24, White);
+    }
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    paint::plane(4);
+    widgets::cursor(f32(x), f32(y), paint::Cursor::Trail(opacity));
+}

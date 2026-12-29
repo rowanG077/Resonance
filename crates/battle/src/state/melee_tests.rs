@@ -580,7 +580,6 @@ fn combo_commits_after_final_contacts_and_loses_to_interruption() {
         prepared.actors[0].equipment.normal_combo_limit = 2;
         prepared.resources.actor_setup[0].control = Some(Arc::new(crate::ControlDefinition {
             normals,
-            shortcuts: [None; 4],
             walk_speed: 5.,
             run_speed: 10.,
             turn_ticks: 1,

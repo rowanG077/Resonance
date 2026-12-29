@@ -1,0 +1,19 @@
+script library;
+use menu::book_window::Slide;
+pub struct Cursor {
+    chapter: i32,
+    topic: i32,
+    paragraph: i32,
+    reading: bool,
+    slide: Slide,
+}
+pub instance view: Cursor = Cursor {
+    chapter: 0,
+    topic: 0,
+    paragraph: 0,
+    reading: false,
+    slide: Slide {
+        fade: 0,
+        closing: false,
+    },
+};

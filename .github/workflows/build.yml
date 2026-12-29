@@ -155,7 +155,7 @@ jobs:
         env:
           RESONANCE_TEST_SAVES: ${{ github.workspace }}/target/save-archive
         run: |
-          python -m zipfile -e tests/save-archive/v31.zip "$RESONANCE_TEST_SAVES"
+          python -m zipfile -e tests/save-archive/v32.zip "$RESONANCE_TEST_SAVES"
           cargo test --locked --profile release-fast -p resonance-presentation --lib -- \
             --ignored --exact saves::menu::archive::load_save_archive | tee target/save-archive.log
           # A stale --exact filter also exits successfully.

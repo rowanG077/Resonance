@@ -210,21 +210,12 @@ impl Battle {
         {
             return Ok(());
         }
-        let slot = self.actors[index].control_slot;
-        let Some(input) = inputs.iter().find(|input| {
-            input.actor == actor && input.assigned_arte.is_some()
-                || self.actors[input.actor.index()].control_slot == slot && input.technique.pressed
-        }) else {
-            return Ok(());
-        };
-        let direction = crate::ShortcutSlot::from_input(input.stick);
-        let catalogue = input.assigned_arte.or_else(|| {
-            self.runtime[index]
-                .control
-                .as_ref()
-                .and_then(|control| control.shortcuts[direction.index()])
-        });
-        let Some(action) = catalogue.and_then(|id| self.shortcut_action(actor, id)) else {
+        let Some(action) = inputs
+            .iter()
+            .find(|input| input.actor == actor)
+            .and_then(|input| input.assigned_arte)
+            .and_then(|id| self.assigned_action(actor, id))
+        else {
             return Ok(());
         };
         let Some(command) = self.prepared.technique(actor, action) else {

@@ -77,17 +77,32 @@ fn purchase(
         resources.clone(),
         events.world.party.as_mut().unwrap(),
         request.operation,
+        Default::default(),
+        false,
     )?;
     let staged = events.world.party.as_mut().unwrap();
     for _ in 0..16 {
         page.step(FieldInput::default(), staged)?;
     }
     page.step(press(), staged)?;
-    page.row = page
+    let index = page
         .rows
         .iter()
         .position(|row| &row.id == item)
         .context("example absent from real shop rows")?;
+    for _ in 0..index {
+        page.step(
+            FieldInput {
+                pressed_buttons: [Button::Down].into(),
+                ..Default::default()
+            },
+            staged,
+        )?;
+        // Let any one-row scroll finish before the next button tap.
+        for _ in 0..4 {
+            page.step(FieldInput::default(), staged)?;
+        }
+    }
     let price = page.unit_price(item, staged);
     let before = staged.gald;
     page.step(press(), staged)?;

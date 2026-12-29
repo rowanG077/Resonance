@@ -20,8 +20,6 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
         ..Default::default()
     };
     command.catalogue = TechniqueId(213);
-    Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).shortcuts[1] =
-        Some(TechniqueId(213));
     prepared = prepared
         .with_technique_learning_members(vec![crate::tests::counted_techniques(
             ActorId(0),
@@ -75,8 +73,12 @@ fn aerial_normal(battle: &mut Battle) -> Result<ActionId> {
     Ok(id)
 }
 
+fn spell_input(pressed: bool) -> BattleInput {
+    player_arte(pressed.then_some(TechniqueId(213)), [0, 80])
+}
+
 fn queue_spell(battle: &mut Battle) -> Result<()> {
-    battle.step(player_buttons(false, true, false, [0, 80]))?;
+    battle.step(spell_input(true))?;
 
     until_age(battle, 15)
 }
@@ -135,7 +137,7 @@ fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Re
         let tp = battle.actors[0].tp;
         battle.actors[0].position[1] = 1.;
         battle.actors[0].movement.vertical = -2.;
-        let frame = battle.step(player_buttons(false, !buffered, false, [0, 80]))?;
+        let frame = battle.step(spell_input(!buffered))?;
         assert_eq!(frame.actors[0].activity, Activity::Recovering);
         assert!(frame.cues.iter().any(|cue| matches!(cue,
             Cue::Released { parent: Some(owner), slot: crate::SpellSlot::Secondary, .. }
@@ -332,21 +334,20 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
             vec![Some(Arc::new(model)), None, None],
         )?);
         let parent = aerial_normal(&mut battle)?;
-        battle.step(player_buttons(false, input_at == -1, false, [0, 80]))?;
+        battle.step(spell_input(input_at == -1))?;
         assert_eq!(
             battle.action_recovery_remaining(parent).is_some(),
             finishes_airborne
         );
         battle.actors[0].position[1] = 1.;
         battle.actors[0].movement.vertical = -2.;
-        let mut frame = battle.step(player_buttons(false, input_at == 0, false, [0, 80]))?;
+        let mut frame = battle.step(spell_input(input_at == 0))?;
         battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
         assert_eq!(frame.actors[0].activity, Activity::Recovering);
         assert_eq!(battle.action_definition(parent), Some(crate::ActionKey(5)));
         let mut started = None;
         for update in 1..=34 {
-            let mut frame =
-                battle.step(player_buttons(false, update == input_at, false, [0, 80]))?;
+            let mut frame = battle.step(spell_input(update == input_at))?;
             battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
             if frame.cues.iter().any(|cue| {
                 matches!(

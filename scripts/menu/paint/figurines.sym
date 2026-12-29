@@ -1,0 +1,21 @@
+script menu;
+use menu::book_state;
+use menu::paint::popup;
+use game::catalogue;
+use game::paint;
+use menu::widgets;
+use menu::captions;
+use game::paint::WindowStyle;
+use menu::paint::book;
+use menu::skin;
+use game::view;
+pub task run() {
+    skin::background();
+    let fade = book_state::view.slide.fade;
+    book::heading(view::label(captions::FigurinesTitle), fade);
+    let x = 32 - fade * 383 / 256;
+    widgets::frame(f32(x), 60.0, 320.0, 368.0, true, false, WindowStyle::Normal);
+    let y = book::list(x + 16, book_state::view.row, book_state::view.first, book_state::view.scroll, catalogue::directory().count);
+    book::preview(x + 16, y, fade);
+    popup::draw();
+}

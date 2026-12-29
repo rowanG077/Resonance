@@ -1,0 +1,7 @@
+{
+  "name": "battle-menu",
+  "version": "1.0.0",
+  "resonance": "0.7",
+  "title": "Battle Menu",
+  "description": "A small window shows the selected battle command and whether you can use it."
+}

@@ -214,7 +214,7 @@ fn main() -> Result<()> {
         bail!("changing the field requires observed --camera-settings");
     }
     resonance_presentation::prepare_checkpoint_fixture(
-        Path::new(&root),
+        &Library::open(Path::new(&root), &[])?,
         checkpoint,
         Path::new(&output),
     )

@@ -1,6 +1,6 @@
 //! Apply Strategy page edits to the suspended battle candidate.
 use super::*;
-use crate::menu::strategy::{Input, Page, Strategy, Visit};
+use crate::menu::strategy::Page as StrategyPage;
 use resonance_battle::StrategyRefresh;
 
 impl Candidate {
@@ -18,30 +18,12 @@ impl Candidate {
         self.active_order
     }
 
-    pub fn strategy_page<'a>(&'a self, state: &'a Strategy) -> Page<'a> {
-        state.page(self.menu_party(), &self.menus)
-    }
-
-    pub(in crate::battle) fn begin_strategy(&mut self, battle: &Battle) -> Result<()> {
-        self.begin_menu(battle)
-    }
-
-    pub(in crate::battle) fn step_strategy(
-        &mut self,
-        state: &mut Strategy,
-        input: Input,
-    ) -> Result<Visit> {
-        let visit = state.step(
-            input,
-            self.menu_party
-                .as_mut()
-                .context("Strategy page has no party")?,
-            &self.menus,
-        )?;
-        if visit.changed {
-            self.publish_menu_edits();
+    pub fn strategy_page(&self) -> StrategyPage<'_> {
+        StrategyPage {
+            party: self.menu_party(),
+            data: &self.menus,
+            draft_name: self.editor().map_or("", |m| &m.drafts().strategy_name),
         }
-        Ok(visit)
     }
 
     pub(in crate::battle) fn finish_strategy(&mut self, battle: &mut Battle) -> Result<()> {

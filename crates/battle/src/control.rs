@@ -46,9 +46,7 @@ const AERIAL_COMBO_LIFT: f32 = 8.;
 const NORMAL_LANDING_TICKS: u32 = 16;
 const RUN_REVERSE_ANGLE: f32 = 135.;
 
-pub use resonance_content::{
-    battle_normal::document::Role as NormalAttack, characters::Direction as ShortcutSlot,
-};
+pub use resonance_content::battle_normal::document::Role as NormalAttack;
 
 /// Mapped buttons for one simulation update, after the user's button mapping.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -67,16 +65,18 @@ pub struct ControlInput {
     /// Fresh vertical direction edge: down -1, neutral 0, up 1.
     pub vertical_pressed: i8,
     pub attack: ButtonInput,
+    /// The held Tech button still participates in cast delay and finishers.
     pub technique: ButtonInput,
-    /// A physical arte assignment, independent of the legacy direction slots.
+    /// A fresh assignment for this actor, resolved before the simulation step.
     pub assigned_arte: Option<TechniqueId>,
+    /// A fresh command issued by this actor to an Auto-controlled teammate.
+    pub assigned_assist: Option<(ActorId, TechniqueId)>,
     /// Mapped logical action 4 (Delay Spell), sampled by the caster's
     /// controller slot even when that caster is Auto-controlled.
     pub delay_spell: ButtonInput,
     pub taunt: ButtonInput,
     pub guard: ButtonInput,
     pub target: ButtonInput,
-    pub assist: [ButtonInput; 2],
     /// One mapped navigation repeat while the target selector is open: -1/0/1.
     pub target_step: i8,
     /// Horizontal stick edge while choosing the recipient of a support spell.
@@ -93,11 +93,11 @@ impl ControlInput {
             attack: Default::default(),
             technique: Default::default(),
             assigned_arte: None,
+            assigned_assist: None,
             delay_spell: Default::default(),
             taunt: Default::default(),
             guard: Default::default(),
             target: Default::default(),
-            assist: Default::default(),
             target_step: 0,
             cast_target_step: 0,
         }
@@ -152,8 +152,6 @@ pub struct ControlMotions {
 #[derive(Debug, Clone)]
 pub struct ControlDefinition {
     pub normals: [NormalControl; 7],
-    /// Initial values only. The existing live controller owns later page edits.
-    pub shortcuts: [Option<TechniqueId>; 4],
     pub walk_speed: f32,
     pub run_speed: f32,
     pub turn_ticks: u8,
@@ -213,11 +211,9 @@ pub(crate) struct Controller {
     combo_input: ControlInput,
     /// Technique selected from the Tech page, independent of buffered combo input.
     pub(crate) queued_technique: Option<PendingTechnique>,
-    pub(crate) shortcuts: [Option<TechniqueId>; 4],
     /// Live Tech-page policy state. Prepared actions remain immutable; these
     /// flags only affect future autonomous admissions.
     pub(crate) disabled_techniques: std::collections::BTreeSet<crate::ActionKey>,
-    pub(crate) assist_shortcuts: crate::AssistShortcuts,
     pub(crate) attack_target: ActorId,
     pub(crate) jump_charge: crate::mobility::JumpCharge,
     last_horizontal: i8,
@@ -245,13 +241,11 @@ impl Controller {
         setup: &mut crate::ActorSetup,
         target: ActorId,
     ) -> Option<Self> {
-        let definition = setup.control.as_deref()?;
+        setup.control.as_ref()?;
         Some(Self {
             combo_input: ControlInput::neutral(actor),
             queued_technique: None,
-            shortcuts: definition.shortcuts,
             disabled_techniques: std::mem::take(&mut setup.disabled_techniques),
-            assist_shortcuts: setup.assist_shortcuts,
             attack_target: target,
             jump_charge: Default::default(),
             last_horizontal: 0,
@@ -333,40 +327,9 @@ impl PreparedBattle {
                     .all(|action| setup.techniques.iter().any(|row| row.action == *action)),
                 "disabled technique is outside the actor's prepared capacity"
             );
-            for catalogue in definition.shortcuts.into_iter().flatten() {
-                let learned = self
-                    .technique_learning_members
-                    .iter()
-                    .find(|member| member.actor.index() == index)
-                    .map_or_else(
-                        || {
-                            setup
-                                .techniques
-                                .iter()
-                                .any(|row| row.catalogue == catalogue)
-                        },
-                        |member| member.member.current().contains(&catalogue),
-                    );
-                ensure!(learned, "initial shortcut technique is not learned");
-            }
         }
 
         Ok(())
-    }
-}
-
-/// One validated edit to the existing controller slot. Dropping it changes
-/// nothing; the caller may first complete its matching persistent assignment.
-#[must_use]
-pub struct ShortcutEdit<'a, T> {
-    slot: &'a mut T,
-    value: T,
-}
-
-impl<T> ShortcutEdit<'_, T> {
-    /// All fallible work precedes this synchronous assignment.
-    pub fn commit(self) {
-        *self.slot = self.value;
     }
 }
 
@@ -397,6 +360,15 @@ impl Battle {
         });
     }
 
+    /// Validate an actor handle supplied by the battle command script.
+    pub fn command_target_eligible(&self, actor: ActorId, target: ActorId) -> bool {
+        self.actors
+            .get(actor.index())
+            .is_some_and(|actor| actor.side == crate::Side::Party)
+            && self.actors.get(target.index()).is_some()
+            && self.target_available(actor, target)
+    }
+
     /// Project a command page's selected target without consuming navigation.
     pub fn project_command_target(&mut self, selected: Option<(ActorId, ActorId)>) -> Result<()> {
         if let Some((actor, target)) = selected {
@@ -405,13 +377,7 @@ impl Battle {
                 "command target requires combat"
             );
             ensure!(
-                self.actors
-                    .get(actor.index())
-                    .is_some_and(|actor| actor.side == crate::Side::Party),
-                "command target owner is not a party member"
-            );
-            ensure!(
-                self.actors.get(target.index()).is_some() && self.target_available(actor, target),
+                self.command_target_eligible(actor, target),
                 "command target is unavailable"
             );
         }
@@ -419,16 +385,7 @@ impl Battle {
         Ok(())
     }
 
-    /// The four live technique assignments.
-    pub fn shortcuts(&self, actor: ActorId) -> Option<&[Option<TechniqueId>; 4]> {
-        self.runtime
-            .get(actor.index())?
-            .control
-            .as_ref()
-            .map(|control| &control.shortcuts)
-    }
-
-    pub(crate) fn shortcut_action(
+    pub(crate) fn assigned_action(
         &self,
         actor: ActorId,
         catalogue: TechniqueId,
@@ -436,37 +393,6 @@ impl Battle {
         self.prepared_technique(actor, catalogue)
             .filter(|row| self.learned_technique(actor, row.action).is_some())
             .map(|row| row.action)
-    }
-
-    pub fn prepare_shortcut(
-        &mut self,
-        actor: ActorId,
-        slot: ShortcutSlot,
-        selected: Option<crate::ActionKey>,
-    ) -> Result<ShortcutEdit<'_, Option<TechniqueId>>> {
-        ensure!(
-            self.phase() == crate::BattlePhase::Combat,
-            "shortcut assignment requires active combat"
-        );
-        ensure!(
-            self.actor(actor)?.side == crate::Side::Party,
-            "shortcut assignment requires a party actor"
-        );
-        let catalogue = selected
-            .map(|action| {
-                self.learned_technique(actor, action)
-                    .map(|row| row.catalogue)
-                    .context("shortcut differs from its prepared player technique")
-            })
-            .transpose()?;
-        let control = self.runtime[actor.index()]
-            .control
-            .as_mut()
-            .context("actor has no live shortcut controller")?;
-        Ok(ShortcutEdit {
-            slot: &mut control.shortcuts[slot.index()],
-            value: catalogue,
-        })
     }
 
     /// Start reveals the current mode. Another press before expiry also changes it.
@@ -629,50 +555,6 @@ impl Battle {
         Ok(changed)
     }
 
-    /// Store an assist owner binding in the live controller. The current
-    /// companion policy reads the same prepared action catalogue; this
-    /// edit therefore never clones or reloads an action resource.
-    pub fn prepare_assist_shortcut(
-        &mut self,
-        owner: ActorId,
-        slot: usize,
-        selected: Option<(ActorId, crate::ActionKey)>,
-    ) -> Result<ShortcutEdit<'_, Option<(ActorId, crate::ActionKey)>>> {
-        ensure!(slot < 2, "invalid Tech assist slot");
-        let index = owner.index();
-        ensure!(
-            self.phase() == crate::BattlePhase::Combat,
-            "Tech assist edit requires active combat"
-        );
-        ensure!(
-            self.actors
-                .get(index)
-                .is_some_and(|actor| actor.side == crate::Side::Party),
-            "Tech assist owner is not a party member"
-        );
-        if let Some((target, binding)) = selected {
-            ensure!(
-                self.actors
-                    .get(target.index())
-                    .is_some_and(|actor| actor.side == crate::Side::Party),
-                "Tech assist target is not a party member"
-            );
-            ensure!(
-                self.learned_technique(target, binding).is_some(),
-                "Tech assist action is not prepared"
-            );
-        }
-        let control = self
-            .runtime
-            .get_mut(index)
-            .and_then(|state| state.control.as_mut())
-            .context("Tech assist owner has no live controller")?;
-        Ok(ShortcutEdit {
-            slot: &mut control.assist_shortcuts[slot],
-            value: selected,
-        })
-    }
-
     pub fn forget_technique(&mut self, actor: ActorId, action: crate::ActionKey) -> Result<()> {
         self.validate_forget_technique(actor, action)?;
         let catalogue = self
@@ -691,26 +573,7 @@ impl Battle {
             .get_mut(actor.index())
             .and_then(|state| state.control.as_mut())
             .context("Tech actor has no live controller")?;
-        for shortcut in &mut control.shortcuts {
-            if *shortcut == Some(catalogue) {
-                *shortcut = None;
-            }
-        }
         control.disabled_techniques.insert(action);
-        // Assist owners retain bindings independently of the recipient's
-        // four shortcuts. Forgetting the recipient invalidates every such
-        // live edge so a later assist input cannot queue a forgotten action.
-        for owner in self
-            .runtime
-            .iter_mut()
-            .filter_map(|state| state.control.as_mut())
-        {
-            for shortcut in &mut owner.assist_shortcuts {
-                if shortcut.is_some_and(|(target, binding)| target == actor && binding == action) {
-                    *shortcut = None;
-                }
-            }
-        }
         Ok(())
     }
 
@@ -986,7 +849,7 @@ impl Battle {
         if self.actors[index].control == Control::Auto {
             if !escape_targeting
                 && let Some(id) = input.assigned_arte
-                && let Some(action) = self.shortcut_action(actor, id)
+                && let Some(action) = self.assigned_action(actor, id)
             {
                 self.with_command_cues(cues, |battle| battle.queue_technique(actor, action))?;
             }
@@ -1002,11 +865,13 @@ impl Battle {
         } else if stopping || ordinary {
             self.project_ground_command(&definition, input, stopping, cues);
         } else if moving {
-            self.project_moving_command(&definition, input, cues);
+            self.project_moving_command(input, cues);
         } else if !normal_active {
             self.player_control(&definition, input, cues)?;
         }
-        self.consume_assist_input(actor, input, cues)?;
+        if let Some((caster, technique)) = input.assigned_assist {
+            self.consume_assist_input(actor, caster, technique, cues)?;
+        }
         if input.target.released
             && let Some(target) = self.nearest_target(actor, Some(self.runtime[index].target))
         {
@@ -1156,12 +1021,12 @@ impl Battle {
             && matches!(sequence.normal, Some(NormalState::Attack(_)))
             && sequence.age == 0
             && owner.hit_stop == 0
-            && (input.attack.pressed || input.technique.pressed || input.assigned_arte.is_some())
+            && (input.attack.pressed || input.assigned_arte.is_some())
         {
             return;
         }
         let buffered = if let Some(id) = input.assigned_arte {
-            self.shortcut_action(actor, id)
+            self.assigned_action(actor, id)
                 .map(BufferedAction::Technique)
         } else if input.attack.pressed {
             let Some(normal) = &sequence.normal else {
@@ -1182,20 +1047,8 @@ impl Battle {
                 .then_some(direction)
                 .or(continuation.fallback);
             next.map(BufferedAction::Normal)
-        } else if input.technique.pressed {
-            let direction = ShortcutSlot::from_input(input.stick).index();
-            control.shortcuts[direction]
-                .and_then(|id| self.shortcut_action(actor, id))
-                .map(BufferedAction::Technique)
         } else {
-            (0..2).rev().find_map(|slot| {
-                input.assist[slot]
-                    .pressed
-                    .then_some(control.assist_shortcuts[slot])
-                    .flatten()
-                    .filter(|(owner, _)| *owner == actor)
-                    .map(|(_, action)| BufferedAction::Technique(action))
-            })
+            None
         };
         if let Some(buffered) = buffered {
             self.runtime[index].combo.buffered = Some(buffered);
@@ -1759,16 +1612,13 @@ impl Battle {
         Ok(())
     }
 
-    /// Choose among live opponents in screen order. The caller owns the selected target.
-    pub fn select_target_step(
-        &self,
-        actor: ActorId,
-        previous: Option<ActorId>,
-        step: i8,
-    ) -> Option<ActorId> {
-        self.actors.get(actor.index())?;
-        let mut candidates: Vec<_> = (0..self.actors.len())
-            .map(|index| ActorId(index as u8))
+    /// Live opponents in the order they appear on screen.
+    pub fn targets_in_screen_order(&self, actor: ActorId) -> Vec<ActorId> {
+        if self.actors.get(actor.index()).is_none() {
+            return Vec::new();
+        }
+        let mut candidates: Vec<_> = self
+            .actor_ids()
             .filter(|&target| self.target_available(actor, target))
             .collect();
         candidates.sort_by(|a, b| {
@@ -1776,6 +1626,17 @@ impl Battle {
                 .total_cmp(&self.target_screen_x(*b))
                 .then(a.index().cmp(&b.index()))
         });
+        candidates
+    }
+
+    /// Choose among live opponents in screen order. The caller owns the selected target.
+    pub fn select_target_step(
+        &self,
+        actor: ActorId,
+        previous: Option<ActorId>,
+        step: i8,
+    ) -> Option<ActorId> {
+        let candidates = self.targets_in_screen_order(actor);
         let index =
             previous.and_then(|selected| candidates.iter().position(|&target| target == selected));
         let Some(index) = index else {

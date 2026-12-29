@@ -1,0 +1,28 @@
+script library;
+use menu::crafting_list::Focus;
+pub struct Cursor {
+    row: i32,
+    first: i32,
+    scroll: i32,
+    ingredient_page: i32,
+    focus: Focus,
+    yes: bool,
+    closing: bool,
+    fade: i32,
+    previous: i32,
+    current: i32,
+    description_fade: i32,
+}
+pub instance view: Cursor = Cursor {
+    row: 0,
+    first: 0,
+    scroll: 0,
+    ingredient_page: 0,
+    focus: Focus::Recipes,
+    yes: true,
+    closing: false,
+    fade: 231,
+    previous: - 1,
+    current: - 1,
+    description_fade: 240,
+};

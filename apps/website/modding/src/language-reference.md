@@ -6,6 +6,7 @@ example, follow the [trail log](symphonia-script.md).
 | Header | Entry point | Where to look |
 | --- | --- | --- |
 | `script field;` | A named task, or a hook selected by the overworld | [Field entries](#running-authored-field-entries) and [world rules](world.md#change-travel-music) |
+| `script menu;` | `pub task run()` for painters and plain controllers, `pub task run(request: Request) -> Reply` for typed controllers | [Menu screens](#menu-screens) |
 | `script library;` | Public declarations imported by another module | [Modules](#modules-and-imports) |
 | `script model;` | A function selected by the model's `behavior` | [Model behavior](#model-behavior) |
 | `script assets;` | A `patch` function taking and returning a document or `Library` | [Typed patches](resources.md#patch-maps-and-lists) |
@@ -23,7 +24,7 @@ Under `scripts/`, the file `trail_log/milestones.sym` defines the module
 and call `listed(visit)`. Only `pub` declarations are visible to importers.
 The compiler follows imports and rejects cycles.
 
-Field and model modules can import their own kind and libraries. Libraries
+Field, menu and model modules can import their own kind and libraries. Libraries
 can import other libraries. A helper that uses game operations needs an
 entry whose host provides them. Look in the installed `scripts/std/` for
 named IDs such as `std::items::ItemId::MemoryGem`. A named ID still goes
@@ -54,6 +55,10 @@ and negative durations stop execution. Compare with `==`, `!=`, `<`, `<=`,
 `>` and `>=`. On `bool`, `!` negates and `&&` and `||` skip the right side
 when the left decides the result. On integers `!` and `~` flip bits.
 Use `&`, `|`, `^`, `<<` and `>>` for bit operations.
+
+Compare asset references of the same type with `==` or `!=`. For example,
+`party::formation_at(index) == Lloyd` compares the member's character
+key with a declared `Character` asset, even if the player renamed Lloyd.
 
 Use `if` and `else` with a Boolean condition. Loop with `while`,
 `for i in 0..3` (0, 1, 2) or `for stop in stops`. Use `continue` to skip
@@ -92,6 +97,39 @@ Assignment and function calls copy records and arrays. To edit `rows[i][j]`
 with two variable indices, copy `rows[i]` into a mutable local, edit element
 `j` and assign the row back. Gameplay modules lack growable lists, string
 concatenation, closures and recursion.
+
+## Menu state
+
+Declare menu state in a library imported by the controller and its painter.
+For example, save this as `scripts/guide/cursor.sym`.
+
+```text
+script library;
+pub struct Cursor { row: i32, first: i32 }
+pub instance view: Cursor = Cursor { row: 0, first: 0 };
+pub visit filter: i32 = 0;
+pub session show_details: bool = false;
+pub encounter target: i32 = - 1;
+```
+
+Add `use guide::cursor;` to each program. The controller can assign
+`cursor::view.row = 2;`. The painter reads `cursor::view.row` from the
+last completed layout. Assigning to menu state in a painter is a compile
+error. Each declaration gives the value a type, a default and a lifetime.
+
+| Declaration | Lifetime |
+| --- | --- |
+| `instance` | Each copy of the screen starts with its own cursor. Pushing a child suspends the parent's cursor along with its task. |
+| `visit` | Screens sharing the declaration see the same filter until the menu closes. |
+| `session` | The details preference survives closing and reopening the menu within the current session. |
+| `encounter` | The target survives reopening the battle menu until combat ends. Only a battle menu can write it. |
+
+Menu state supports numbers, booleans, ticks, enums without payloads,
+records and fixed arrays. The four lifetimes share a limit of 1,024
+scalar slots per program. Across all screens in a visit, the menu can
+store up to 1,024 shared slots, including up to 128 retained by
+`session` and `encounter` combined. None of these values go into save files.
+See [how the stock screens share state](interface.md#share-values-with-a-paint-script).
 
 ## Saved state
 
@@ -196,6 +234,31 @@ arguments display as signed decimal numbers without grouping or padding.
   Use [separate translations](scripts.md#translate-a-task-you-wrote) for
   different languages.
 
+### Work with plain text and numbers
+
+Field and overworld tasks, model behaviors, menu controllers and painters
+share `std::text`, `std::format` and `std::math`. Use `std::text::literal`
+to turn a `string` into `std::text::Text`. Join it to a number formatted
+with `std::format::decimal(count)` using `std::text::concat`. For unsigned
+32-bit values use `std::format::unsigned_decimal(bits)`. Use
+`std::format::padded(value, width)` to right-align a decimal in spaces
+or `std::format::ratio(current, total)` for a counter like `3/12`.
+
+`std::math::min`, `max` and `clamp` work on integers. For a floating-point
+minimum use `std::math::min_f32`. Both
+`std::math::sin` and `std::math::cos` take `f32` angles in radians.
+
+A menu controller or painter can resolve a `Message` with
+`game::text::resolve(line)` to [measure and draw](interface.md#drawing-calls)
+the translated text. Check `std::text::is_present` before using an
+optional label such as `game::ex_skill::gems().form_name`. An empty
+string still counts as present. `==` and `!=` compare the contents of
+`Text` values. Two absent labels compare equal. Use `std::text::length`
+to count Unicode scalar values.
+
+Keep `Text` in locals. A value survives a wait in the same task.
+Build it again in a spawned task, another screen or a fresh paint pass.
+
 ## Running authored field entries
 
 To show the hint above, adapt the [trail log's entry patch](symphonia-script.md#connect-the-task-to-ossa-trail).
@@ -235,6 +298,289 @@ The default `arrival` runs after arriving from another field. Use `entry`
 to run on save restoration too. The field's single optional task starts
 on the first player-controlled update once the field is ready. Saving
 is disabled while the task is queued or running.
+
+## Menu screens
+
+Add a Notes command to the main menu. The screen has two pages of travel
+advice and borrows the Apple Gel icon from the player's installation.
+Start with a [working installation](first-mod.md#start-with-a-working-installation).
+Keep the menu scripts in sync with your game build. Run a full Steam
+import when the library format or script definitions change. For a
+complete, compatible library, the importer's
+[`--category menu-scripts`](https://github.com/rowanG077/Resonance/blob/main/crates/steam-importer/README.md#update-individual-categories)
+refreshes the stock screen documents and scripts. The game resolves
+each program from the library and its mods. A missing program is an error.
+
+Copy the [complete example folder](https://github.com/rowanG077/Resonance/tree/main/apps/website/modding/src/examples/notes)
+to `workshop/notes`, including `mod.jsonc` and `README.md`. To start from
+scratch, run `./resonance mod init workshop/notes` to create those
+[two required files](first-mod.md#start-a-mod), then add the screen and
+controller below.
+
+### Register the command
+
+Save [screen.jsonc](examples/notes/menus/guide/notes/screen.jsonc) as
+`workshop/notes/menus/guide/notes/screen.jsonc`. The directory gives
+the screen its key, `menus/guide/notes`. Each entry names a parent
+screen. Commands sort by `order`, then by screen key for ties.
+
+```json
+{{#include examples/notes/menus/guide/notes/screen.jsonc}}
+```
+
+The name `gel` selects a [rectangle on a shared sheet](interface.md#repaint-one-icon-on-a-shared-sheet).
+You can replace it with a KTX2 file of your own. Keep the name and update
+the image path, size and rectangle.
+
+`module` names the controller. Notes reads input with `game::ui`, draws
+with [`game::paint`](interface.md#drawing-calls) and resolves the localized
+messages in its `line` helper.
+A screen can also supply a [paint script](interface.md#edit-a-paint-script)
+in the optional `paint` field. Both are `script menu;` modules. A controller
+requests its paint script for a frame with `page::paint()`. Each redraw
+runs that script to completion. The painter can query the frame with
+`view::frame()` and use the same drawing calls for windows and messages.
+The [controller decides which values to share](interface.md#share-values-with-a-paint-script)
+with the paint script and other screens.
+
+### Handle input and draw the screen
+
+Save [notes.sym](examples/notes/scripts/guide/notes.sym) as
+`workshop/notes/scripts/guide/notes.sym`.
+
+```text
+{{#include examples/notes/scripts/guide/notes.sym}}
+```
+
+Each iteration handles input and draws the screen. The window starts at
+x 24, y 128 and measures 592 × 192. The image call scales the 64 × 64
+icon to 48 × 48. `await ui::next_tick()` publishes those drawing commands
+and waits for fresh input. The local `page` survives the wait because
+it's declared outside the loop. The controller can read saved `state`. The
+compiler rejects writes to it and `spawn` in the screen and its imports.
+
+### Try the menu
+
+Inspect the Notes definition, check the enabled mods together and launch
+the game.
+
+```sh
+./resonance --no-default-mods --mod workshop/notes --check-mods menus/guide/notes/screen.jsonc
+./resonance --no-default-mods --mod workshop/notes --check-mods
+./resonance --no-default-mods --mod workshop/notes --save-directory local/modding-player
+```
+
+In the field, open the main menu and choose **Notes**. Press Right to
+see the reminder about the shop and Left to return to the first page.
+Confirm or Cancel closes the screen by returning from `run`.
+
+From a source checkout, check the script and list the available menu calls.
+
+```sh
+cargo run -p resonance-script -- check --assets local/steam-assets workshop/notes/scripts guide::notes
+cargo run -p resonance-script -- api menu
+```
+
+### Return a choice to another screen or a field
+
+A [typed submenu](interface.md#call-a-typed-submenu) declares
+`pub task run(request: Request) -> Reply`. Define the types in a library
+that both programs import. A caller declares a screen asset with
+`ui::Screen<Request, Reply>`. Pass one request to `await ui::push(screen, request)`
+from a menu or `await ui::open(screen, request)` from a field or overworld
+landmark task. Both expressions return a `Reply`. Give cancellation an
+explicit result, such as an enum variant. The installed controller must
+match both types, including their module names. A typed screen with
+script access must omit `entries`. Its caller supplies the request.
+
+For a screen with submenus, `ui::context().links` counts the ordered entries.
+Read `let link = ui::link(index);` to get the translated `link.label`
+as [plain text](#work-with-plain-text-and-numbers). Check `link.enabled`
+and use `ui::activate(index)` to open an entry without collecting a result.
+For a plain child, use `let answer = await ui::push(link.screen);`.
+The caller keeps its locals while waiting and receives the integer the
+child passed to `ui::set_result`. The default is zero. A link's `screen` has type
+`ui::Screen`. You can compare it with another `ui::Screen` using `==`
+or `!=`. To pass a request, import the typed screen asset instead.
+
+A [field task](#running-authored-field-entries) or an overworld landmark
+task can open Notes directly by key. The optional
+[caller.sym](examples/notes/scripts/guide/caller.sym) goes in
+`workshop/notes/scripts/guide/`. Notes uses script access. Saving stays
+disabled during the event. A fault or an emergency close cancels the
+waiting task and its callers. Only a normal return can deliver a choice,
+including the default zero.
+
+```text
+{{#include examples/notes/scripts/guide/caller.sym}}
+```
+
+In this example, `choice` is the current page number on Confirm and 0 on Cancel.
+
+### Stock editor requests
+
+Import a public asset from `menu::screens` to call a stock editor directly.
+Each has type `ui::Screen<Request, Result>` with both enums from
+`menu::editor`. For example, this event opens Tech for the first member.
+
+```text
+script field;
+use game::field;
+use game::ui;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::screens::Tech;
+
+pub task show_tech() {
+    let reply = await ui::open(Tech, Request::Member(0));
+    match reply {
+        Result::Closed(last) => { return; },
+        Result::Unavailable => { await field::notice("Tech is unavailable."); },
+    }
+}
+```
+
+In a menu use `await ui::push(Tech, Request::Member(0))`. The caller's
+`ui::context().character` is restored when the editor closes. See the
+[wearer picker](interface.md#open-a-stock-editor-from-a-picker) for an
+example of using the reply to move the caller's cursor.
+
+| Value | Meaning |
+| --- | --- |
+| `Request::Current` | Use the editor's normal starting selection, including any remembered row. |
+| `Request::Member(position)` | Use a zero-based position in the editor's roster. Field Unison accepts only the first four formation slots. Battle Tech and Unison require an actor present in the encounter. All unlock and eligibility checks still apply. |
+| `Result::Closed(position)` | The editor closed normally with this formation position selected. |
+| `Result::Unavailable` | The game rejected the request before opening the editor. |
+
+| Asset in `menu::screens` | Screen key | Required `access` |
+| --- | --- | --- |
+| `Tech` | `menus/tech` | `tech` |
+| `Unison` | `menus/unison` | `unison` |
+| `Strategy` | `menus/strategy` | `strategy` |
+| `Items` | `menus/items` | `items` |
+| `Status` | `menus/status` | `status` |
+| `Cooking` | `menus/cooking` | `cooking` |
+| `ExSkills` | `menus/ex-skill` | `ex_skills` |
+| `Equip` | `menus/equip` | `equip` |
+| `Synopsis` | `menus/synopsis` | `synopsis` |
+| `System` | `menus/system` | `system` |
+
+Keep the listed access on replacement controllers. Every screen using
+one of these access values must implement `pub task run(request: Request) -> Result`,
+including aliases under another key. Automatic entries such as Main supply
+`Request::Current`. The stock battle strip supplies `Request::Current` to
+Tech, Strategy, Equip and Unison. A replacement strip can await these
+four editors directly. Combat checks the enabled commands, phase, story
+and the selected editor's filtered roster before entry. A nested battle
+screen receives `Unavailable` if it tries to open another editor.
+The other stock controllers and all painters take no
+arguments. Screens with `"access": "scene"` require their owning scene
+or a validated operation. Go through System for Save, Load and
+Customize in the field. Event calls do not enable saving.
+
+### Follow the party cursor
+
+When replacing `scripts/menu/party_panel.sym`, import `game::ui`,
+`game::party` and `menu::main_state`. Read `main_state::first` for the zero-based
+formation index at the start of the four-member window. Add the visible
+slot number before calling `party::formation_at(index)` for a character
+asset. Stop at `party::summary().members`. In the field, indices below
+`party::summary().active` are active members. Later slots hold reserves.
+This count is the formation size capped at four. In battle, Unison can
+show a reserve on the fourth row when only three actors are present.
+The cursor can clear that reserve's assignment, but opening Unison with
+`Request::Member(3)` returns `Result::Unavailable` in that encounter.
+To find a character's slot, call `party::position(who)`. It returns −1
+when the character is outside the formation.
+
+Both controllers and painters pass a `party::Actor` to `party::member`
+and `party::stats`. Choose the variant that matches your index.
+
+| Actor | When to use it |
+|---|---|
+| `party::Actor::Formation(index)` | Follow the current formation, as in the [party rows](interface.md#change-main-and-the-party-panel). |
+| `party::Actor::Member(index)` | Follow a particular member by the full roster index returned in `party::member(actor).index`. A Tech shortcut can name someone outside the formation. |
+| `party::Actor::BattleActor(slot)` | Read a battle roster slot. In combat, `scripts/menu/tech_layout.sym` uses this variant for stats from the encounter's equipment. |
+
+Return page actions unchanged from `party_panel::navigation` to keep
+the scrolling rules in `scripts/menu/roster.sym`.
+The shoulder buttons and mouse wheel move up to four slots at once, keeping
+the cursor in the same position on screen. Moving past an edge one member
+at a time scrolls by one slot. The following layout pass sees the new window.
+`ui::context().character` gives the selected formation index and
+`party::formation_at(ui::context().character)` identifies that member.
+Read `main_state::swap` for the index marked for exchange, even when
+it scrolls out of view. A value of −1 means no swap is pending.
+
+In a field menu, pass a formation index to `items::apply(item_id, slot)`
+to use an item during an update. For an item asset, convert it to an
+ID with `items::id(item)`. Pass the result of `items::apply` to `ui::cue`
+for success or error feedback.
+
+### Draw a party member
+
+The `mods/animated-party` example uses the same window and
+selection preferences as the rest of the menu. Import `game::paint`,
+`menu::widgets` and `menu::pixels` for these calls in the controller.
+
+| Call | Effect |
+|---|---|
+| `paint::frame(x, y, w, h, false, false, paint::WindowStyle::Dim)` | Draw a darker reserve window at `f32` coordinates. |
+| `widgets::arrow(down, x, y)` | Show a blinking down arrow when `down` is true or an up arrow otherwise. Use `f32` coordinates. |
+| `pixels::gauge(x, y, digit_width, height, tp, value, max)` | Draw a TP or HP gauge with numbers. Allow eleven digit widths. |
+| `paint::status_portrait(who, x, y, w, h, start, end, alpha)` | Scale the character's Status artwork to the rectangle. Hold opacity `alpha` (0–255) until `start` units below the top, then fade to zero at `end`. Use `0 <= start < end <= h`. Characters without Status artwork skip this draw. |
+| `paint::member(who, x, y, z, pose, paint::Facing::Camera)` | Place the actor's feet relative to the viewport. The average direction of the equipped costume's idle head motion faces the camera. Models without a head bone keep their original orientation. |
+| `paint::preload_member(who)` | Keep a formation member ready for scrolling without displaying them or reserving space. |
+
+Draw the portrait before the scene so it appears behind the animated model.
+Wrap the portrait in `paint::clip(x, y, w, h)` and `paint::end_clip()` to crop it.
+Place the two member calls inside `paint::begin_scene(name, x, y, width, height)`
+and `paint::end_scene()`. Only one unclipped scene is available per frame.
+
+### Replace the opening title menu
+
+The title selector runs `menus/title` before a save has been loaded. Override
+`scripts/menu/title.sym` to change it. The stock script reads
+`title::sample()` for the title clock, save availability, launch options and
+input. Buttons are neutral during the opening layout. Up, Down and Confirm
+use the title's repeat timing. Custom selectors also receive Left, Right,
+Cancel, Menu, Alternate and tab presses.
+
+The script owns the reveal, selection and highlight animation. Both programs
+import `menu::title_state` to share values such as `title_state::selected`.
+If you replace only the controller, keep updating `selected`, `opacity`,
+`pulse` and `growth` for the stock painter. The four entries in `growth`
+measure each command's expansion in tenths of a pixel.
+
+After the opening layout, call `title::launch` once per update at most.
+Pass `Destination::NewGame`, `Destination::Load` or `Destination::Customize`.
+The action starts when the update succeeds. Load and Customize run
+`menus/load` and `menus/customize` without a party checkpoint.
+
+To open Load and start the selector again with fresh locals, use
+`title::launch(Destination::Load); return;`. To resume with the same locals
+when the submenu closes, use `await ui::next_tick();` after launching.
+Changing language, returning from `run` or holding Menu and Cancel together
+for 120 ticks restarts the selector with neutral input and fresh locals.
+The title clock continues and the selector keeps its `visit` and `session`
+values. Load, Customize and gameplay menus share `session` values with the selector.
+
+`scripts/menu/paint/title.sym` imports `game::view` to place the artwork
+on redraw. It reads the completed opacity from `title_state::opacity` and
+reads the same field again after `let alpha = paint::prediction(true).alpha;`.
+This switches typed state reads to the adjacent tick when available.
+Call `paint::prediction(false)` to return to the completed frame.
+The title uses `alpha` to blend these samples. For menus that draw
+both endpoints, see [scrolling lists](interface.md#animate-a-scrolling-list).
+Loop over `0 .. view::title_slot(0).count` and read each slot with
+`let art = view::title_slot(slot);`. Its `row` gives the choice index
+or −1 for decorative art. Read
+`art.images[variant]` and `art.sizes[variant]` with the same variant
+(0 for normal, 1 for selected). The script sets the tint and draws the image
+with `paint::texture(Texture::Layer(slot, image, opacity, glow), 320.0, y, w, h)`.
+Edit the horizontal center of 320 to shift the whole group. To move just the logo,
+[change its top edge](interface.md#move-the-title-logo). For a complete
+paint script, try the [steady glow example](interface.md#give-the-selected-title-command-a-steady-glow).
 
 ## Model behavior
 
@@ -437,11 +783,15 @@ cargo run -p resonance-script -- check --assets local/steam-assets mods/moonlit-
 cargo run -p resonance-script -- nodes local/steam-assets/meshes/monsters/sword-dancer-0191/meshes/body.glb
 ```
 
-- `api field`, `api world` and `api model` list the host's available calls.
+- `api field`, `api world`, `api menu`, `api paint` and `api model` list the host's available calls.
   `nodes` prints a reference module for the GLB's joint labels.
 - `check` follows imports and scenario includes. Without `--assets` the
   checker generates `std` from the checkout. Use
   [`--messages-root`](scripts.md#translate-a-task-you-wrote) for split text.
+  It recognizes `menu::paint::` entry modules as paint scripts. Pass
+  `--host paint` for a paint program in another namespace. When checking
+  a library on its own, pass `--host` to check its calls and state access
+  against the host that will import it.
 - `fmt --check ROOT` reports formatting differences. Omit `--check`
   to rewrite files. Limit the root to your own scripts.
 - Use [`--check-mods`](scripts.md#choose-a-script-tool) for patches and

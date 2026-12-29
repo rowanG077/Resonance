@@ -26,6 +26,7 @@ pub(super) struct Prepared {
     ui: crate::field_ui::Language,
     overlays: Vec<crate::field_ui::OverlayChange>,
     title: (Arc<Files>, Option<audio::PlaybackAssets>),
+    title_menus: Arc<resonance_game::menu::script::Catalog>,
     title_art: Option<crate::Art>,
     scene: Scene,
 }
@@ -130,10 +131,9 @@ pub(super) fn update(world: &mut World) {
     }
 }
 
-/// A script can open the menu itself. Let that script finish before pausing
-/// simulation so a suspended call keeps its original compiled templates.
+/// Wait for scene scripts and nested menus to return before replacing their
+/// compiled templates.
 fn busy(world: &World) -> bool {
-    use resonance_game::menu::Page;
     if world.contains_resource::<saves::title::TitleMenu>()
         || world.contains_resource::<new_game::Request>()
         || world.contains_resource::<crate::overworld::warm::Candidate>()
@@ -165,9 +165,9 @@ fn busy(world: &World) -> bool {
         }
     };
     active
-        || session.menu().is_some_and(|menu| {
-            menu.main_animating() || !matches!(menu.page, Page::Main | Page::System)
-        })
+        || session
+            .menu()
+            .is_some_and(|menu| !menu.can_change_language())
         || session.media_capturing()
         || events.world.blocked_by_movie()
         || events.battle_pending()
@@ -373,6 +373,7 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
             }
             Ok(audio)
         })?;
+        let title_menus = loading::startup::Common::menu_scripts(Some(&common), &title.0)?;
         let mut overlays = Vec::new();
         let scene = if let Some((files, key, banks, previous)) = field {
             let (files, bank) = recapture(capture.view(), &files, &cancelled, |snapshot| {
@@ -426,6 +427,7 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
             ui,
             overlays,
             title,
+            title_menus,
             title_art,
             scene,
         })
@@ -441,6 +443,7 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
         ui,
         overlays,
         title: (title, title_audio),
+        title_menus,
         title_art,
         scene,
     } = prepared;
@@ -448,6 +451,19 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
         matches!(scene, Scene::Title) != world.contains_resource::<new_game::Session>(),
         "scene changed during language switch"
     );
+    let selector = matches!(scene, Scene::Title)
+        .then(|| {
+            let session = world
+                .get_resource::<crate::Menu>()
+                .map(|m| m.0)
+                .unwrap_or_default();
+            let ui = world
+                .get_resource::<saves::title::Selector>()
+                .map(|s| s.ui().clone())
+                .unwrap_or_default();
+            saves::title::Selector::open(title_menus.clone(), session, ui)
+        })
+        .transpose()?;
     // Returning to the title starts a fresh VM. The visible title, if any,
     // keeps its current clock and background animation.
     let mut title_events = world
@@ -508,7 +524,11 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
     let mut retained = world.resource_mut::<session_screen::Title>();
     retained.audio = title_audio;
     retained.files = Some(title);
+    retained.menu_scripts = title_menus;
     retained.events = title_events;
+    if let Some(selector) = selector {
+        world.insert_resource(selector);
+    }
     if let Some(art) = title_art {
         let visibility = if world.contains_resource::<new_game::Session>() {
             Visibility::Hidden
@@ -783,6 +803,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     });
     world.insert_resource(session_screen::Title {
         files: Some(title.files),
+        menu_scripts: title.menu_scripts,
         events: Some(title.events),
         audio: Some(title.audio),
     });
@@ -865,7 +886,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
         Some(resonance_game::Checkpoint::Field(saved)),
         true,
     );
-    menu.selected = 3;
+    menu.ui.set("menu::main_state::selected", 3);
     session.field_mut().menu = Some(menu);
     let previous = session.events().program().clone();
     let tick = session.events().world.tick;
@@ -1024,7 +1045,7 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
         "title texture is still English"
     );
     let menu = session.menu().unwrap();
-    assert_eq!(menu.selected, 3);
+    assert_eq!(menu.ui.get("menu::main_state::selected", 0), 3);
     let resources = menu.resources.as_ref().unwrap();
     let active = resources.files.library().unwrap();
     assert_eq!(active.language(), "french");

@@ -1850,12 +1850,15 @@ fn script_collection_and_character_changes_survive_save_without_stale_shortcuts(
     party.members[index]
         .disabled_techniques
         .insert(arte.clone());
-    party.members[index].shortcuts[0] = Some(arte.clone());
+    party.members[index].set_active_shortcuts([Some(arte.clone()), None, None, None]);
     let first_index = party.member_index(&first).unwrap();
-    party.members[first_index].assist_shortcuts[0] = Some(party::TechniqueShortcut {
-        character: owner.clone(),
-        technique: arte.clone(),
-    });
+    party.members[first_index]
+        .arte_bindings
+        .push(resonance_content::input::ArteBinding {
+            chord: resonance_content::input::InputChord::shortcut(4).unwrap(),
+            caster: Some(owner.clone()),
+            technique: arte.clone(),
+        });
     let setup = script(&[
         (Call::ConfigureFigurine, &[0, 50]),
         (Call::RecipeProficiency, &[1, 0, 3]),
@@ -1886,7 +1889,7 @@ fn script_collection_and_character_changes_survive_save_without_stale_shortcuts(
     assert_eq!(party.member(&first).unwrap().cooking[&recipe], 8);
     assert_eq!(party.member(&second).unwrap().title, title);
     assert!(!party.member(&second).unwrap().titles.contains(&title));
-    assert_eq!(party.member(&owner).unwrap().shortcuts[0], None);
+    assert_eq!(party.member(&owner).unwrap().active_shortcuts()[0], None);
     assert!(
         !party
             .member(&owner)
@@ -1894,7 +1897,7 @@ fn script_collection_and_character_changes_survive_save_without_stale_shortcuts(
             .disabled_techniques
             .contains(&arte)
     );
-    assert!(party.member(&first).unwrap().assist_shortcuts[0].is_none());
+    assert!(party.member(&first).unwrap().assist_shortcuts()[0].is_none());
 }
 
 #[test]

@@ -1,0 +1,14 @@
+script library;
+// Use the launch context for the first layout only. A selector restart
+// keeps the current reveal and selection, including a hidden menu or row 0.
+pub enum Reveal {
+    Hidden,
+    Visible,
+    Unset,
+}
+pub visit revealed: Reveal = Reveal::Unset;
+pub visit selected: i32 = - 1;
+pub visit pulse: i32 = 90;
+// Tenths of a pixel, snapped to whole pixels before interpolation.
+pub visit growth: [i32; 4] = [0, 0, 0, 0];
+pub session opacity: i32 = 0;

@@ -25,18 +25,13 @@ pub(crate) fn native_item_id(session: &SessionData, original: u16) -> Result<u16
         .item_ui_handle(&native_item(session, original)?)
 }
 
-pub(super) fn close_equipment(
-    candidate: &mut Candidate,
-    battle: &mut Battle,
-    page: &mut crate::menu::equipment::Equipment,
-    character: &mut usize,
-) -> Result<()> {
+pub(super) fn close_equipment(candidate: &mut Candidate, battle: &mut Battle) -> Result<()> {
     for _ in 0..12 {
-        candidate.step_equipment(battle, page, character, Default::default())?;
+        candidate.update_editor(battle, Default::default())?;
     }
     for _ in 0..20 {
         if candidate
-            .step_equipment(battle, page, character, Some(MenuAction::Cancel))?
+            .update_editor(battle, Some(MenuAction::Cancel))?
             .closed
         {
             return Ok(());
@@ -46,8 +41,8 @@ pub(super) fn close_equipment(
 }
 
 pub(super) fn refresh_equipment(candidate: &mut Candidate, battle: &mut Battle) -> Result<()> {
-    let (mut page, mut character) = candidate.begin_equipment(battle, 0)?;
-    close_equipment(candidate, battle, &mut page, &mut character)
+    candidate.open_editor(battle, crate::menu::Page::Equip, 0)?;
+    close_equipment(candidate, battle)
 }
 
 pub(crate) fn release(
@@ -378,40 +373,38 @@ fn synchronous_item_release_spends_once_and_finish_maps_usage_to_character() -> 
 #[ignore = "requires current Items/profile/script publications; CPU only"]
 fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_release()
 -> Result<()> {
-    use crate::battle::command::{self, ActorSelection, InputKind, View};
+    use crate::battle::command::{self, Input, InputKind, View};
 
     fn visit(
         owner: &mut command::Owner,
-        candidate: &mut Candidate,
-        battle: &mut Battle,
-        input: command::Input,
+        f: &mut PreparedFixture,
+        input: Input,
     ) -> Result<command::Step> {
-        owner.step_with_candidate(input, None, battle, candidate)
+        owner.step_with_candidate(input, None, &mut f.battle, &mut f.candidate)
     }
 
+    let pad = |input| Input {
+        controller: ControllerPort::Three,
+        ..input
+    };
     for item in [38, 39] {
-        let PreparedFixture {
-            mut candidate,
-            mut battle,
-            field,
-            ..
-        } = prepared_fixture_with_party(&[4, 1], 2, &[], |party, session, _| {
+        let mut f = prepared_fixture_with_party(&[4, 1], 2, &[], |party, session, _| {
             party.items.clear();
             party
                 .change_item(session, &native_item(session, item)?, 2)
                 .map_err(anyhow::Error::msg)?;
             Ok(())
         })?;
-        let item_key = native_item(&candidate.session, item)?;
-        let ui_item = candidate.menus.item_ui_handle(&item_key)?;
-        enter_battle(&mut candidate, &mut battle)?;
-        let user = candidate.setup.actors[0].0;
-        let menu_actor = candidate.setup.actors[1].0;
+        let item_key = native_item(&f.candidate.session, item)?;
+        let ui_item = f.candidate.menus.item_ui_handle(&item_key)?;
+        enter_battle(&mut f.candidate, &mut f.battle)?;
+        let user = f.candidate.setup.actors[0].0;
+        let menu_actor = f.candidate.setup.actors[1].0;
         assert_ne!(user, menu_actor);
-        assert!(battle.can_queue_item(user)?);
-        let random = battle.random_state();
-        let grade = battle.ledger().grade();
-        let party_before = serde_json::to_value(&candidate.party)?;
+        assert!(f.battle.can_queue_item(user)?);
+        let random = f.battle.random_state();
+        let grade = f.battle.ledger().grade();
+        let party_before = serde_json::to_value(&f.candidate.party)?;
         let mut owner = command::Owner::default();
         let admission = command::Admission {
             actor: menu_actor,
@@ -419,105 +412,59 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
             enabled: 0xff,
         };
         let opened = owner.step_with_candidate(
-            command::Input {
-                controller: ControllerPort::Three,
-                open: edge(),
-                ..Default::default()
-            },
+            pad(Input::open()),
             Some(admission),
-            &mut battle,
-            &mut candidate,
+            &mut f.battle,
+            &mut f.candidate,
         )?;
         assert!(opened.paused);
         assert_eq!(owner.controller(), Some(ControllerPort::Three));
         assert!(matches!(owner.frame().unwrap().view, View::Strip));
         for _ in 0..2 {
-            visit(
-                &mut owner,
-                &mut candidate,
-                &mut battle,
-                command::Input {
-                    controller: ControllerPort::Three,
-                    step: -1,
-                    ..Default::default()
-                },
-            )?;
+            visit(&mut owner, &mut f, pad(Input::step(-1)))?;
         }
-        visit(
-            &mut owner,
-            &mut candidate,
-            &mut battle,
-            command::Input {
-                controller: ControllerPort::Three,
-                confirm_a: edge(),
-                ..Default::default()
-            },
-        )?;
+        let confirm = pad(Input::confirm());
+        visit(&mut owner, &mut f, confirm)?;
         let frame = owner.frame().unwrap();
         assert_eq!(frame.actor, menu_actor);
         assert!(matches!(
             frame.view,
-            View::User(ActorSelection { actor, slot: 0, eligible: true, .. }) if actor == user
+            View::User(actors) if actors[0].actor == user && actors[0].eligible
         ));
-        let entered = visit(
-            &mut owner,
-            &mut candidate,
-            &mut battle,
-            command::Input {
-                controller: ControllerPort::Three,
-                confirm_a: edge(),
-                ..Default::default()
-            },
-        )?;
+        let strip = f.candidate.command_script().unwrap();
+        assert_eq!(strip.ui.get("menu::battle_state::actor", 0), 0);
+        let entered = visit(&mut owner, &mut f, confirm)?;
         assert!(entered.events.contains(&command::Event::Cue(2)));
         assert!(entered.paused);
         assert_eq!(owner.input_kind(), InputKind::SharedMenu);
         assert!(matches!(owner.frame().unwrap().view, View::Inventory(_)));
-        assert_eq!(battle.pending_item(), None);
+        assert_eq!(f.battle.pending_item(), None);
 
         let mut ready = false;
         for _ in 0..20 {
-            let opened = visit(
-                &mut owner,
-                &mut candidate,
-                &mut battle,
-                command::Input::default(),
-            )?;
+            let opened = visit(&mut owner, &mut f, Input::default())?;
             assert!(opened.paused);
             let View::Inventory(list) = owner.frame().unwrap().view else {
                 panic!("item{item} lost inventory during opening");
             };
             assert_eq!(list.rows.len(), 1);
             assert_eq!(list.rows[0].id, ui_item);
-            assert_eq!(battle.pending_item(), None);
-            if list.fade == 0 {
+            assert_eq!(f.battle.pending_item(), None);
+            let strip = f.candidate.command_script().unwrap();
+            if strip.ui.get("menu::items_state::page_fade", 255) == 0 {
                 ready = true;
                 break;
             }
         }
         assert!(ready, "item inventory should finish opening");
-        let accepted = visit(
-            &mut owner,
-            &mut candidate,
-            &mut battle,
-            command::Input {
-                // Shared inventory accepts the merged menu action from another pad.
-                controller: ControllerPort::One,
-                shared_menu: Some(MenuAction::Confirm),
-                ..Default::default()
-            },
-        )?;
+        // Shared inventory accepts the merged menu action from another pad.
+        let accepted = visit(&mut owner, &mut f, Input::shared(MenuAction::Confirm))?;
         assert!(accepted.events.contains(&command::Event::Cue(2)));
         assert!(accepted.paused);
-        assert_eq!(battle.pending_item(), None);
+        assert_eq!(f.battle.pending_item(), None);
         let mut closed = false;
         for _ in 0..20 {
-            let returned = visit(
-                &mut owner,
-                &mut candidate,
-                &mut battle,
-                command::Input::default(),
-            )?;
+            let returned = visit(&mut owner, &mut f, Input::default())?;
             if owner.controller().is_none() {
                 assert!(returned.paused);
                 assert_eq!(returned.events, [command::Event::VoiceStreamsPaused(false)]);
@@ -527,7 +474,7 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
             }
             assert!(returned.paused);
             assert!(matches!(owner.frame().unwrap().view, View::Inventory(_)));
-            assert_eq!(battle.pending_item(), None);
+            assert_eq!(f.battle.pending_item(), None);
         }
         assert!(closed, "item selection should finish its transition");
         let request = Release {
@@ -535,43 +482,38 @@ fn all_divide_and_hourglass_inventory_return_queues_selected_user_and_spends_at_
             target: user,
             item: ui_item,
         };
-        assert_eq!(battle.pending_item(), Some(request));
-        assert_eq!(battle.random_state(), random);
-        assert_eq!(battle.ledger().grade(), grade);
-        assert_eq!(serde_json::to_value(&candidate.party)?, party_before);
-        assert!(!battle.all_divide_active());
-        assert_eq!(battle.hourglass_remaining(), 0);
+        assert_eq!(f.battle.pending_item(), Some(request));
+        assert_eq!(f.battle.random_state(), random);
+        assert_eq!(f.battle.ledger().grade(), grade);
+        assert_eq!(serde_json::to_value(&f.candidate.party)?, party_before);
+        assert!(!f.battle.all_divide_active());
+        assert_eq!(f.battle.hourglass_remaining(), 0);
 
-        let resumed = visit(
-            &mut owner,
-            &mut candidate,
-            &mut battle,
-            command::Input::default(),
-        )?;
+        let resumed = visit(&mut owner, &mut f, Input::default())?;
         assert!(!resumed.paused);
         assert!(owner.frame().is_none());
-        assert_eq!(battle.pending_item(), Some(request));
+        assert_eq!(f.battle.pending_item(), Some(request));
         for _ in 0..300 {
-            step(&mut candidate, &mut battle)?;
-            if battle.pending_item().is_none() {
+            step(&mut f.candidate, &mut f.battle)?;
+            if f.battle.pending_item().is_none() {
                 break;
             }
         }
-        assert_eq!(battle.pending_item(), None);
-        assert_eq!(candidate.party.items[&item_key], 1);
-        assert_eq!(field.items[&item_key], 2);
-        assert_eq!(candidate.party.battles.items, field.battles.items);
-        assert_eq!(battle.ledger().items[user.index()], 1);
-        assert_eq!(battle.ledger().items[menu_actor.index()], 0);
-        assert_eq!(battle.ledger().grade(), grade - 5);
-        assert_eq!(battle.all_divide_active(), item == 38);
-        assert_eq!(battle.hourglass_remaining() > 0, item == 39);
-        assert!(!battle.is_diagnostic());
+        assert_eq!(f.battle.pending_item(), None);
+        assert_eq!(f.candidate.party.items[&item_key], 1);
+        assert_eq!(f.field.items[&item_key], 2);
+        assert_eq!(f.candidate.party.battles.items, f.field.battles.items);
+        assert_eq!(f.battle.ledger().items[user.index()], 1);
+        assert_eq!(f.battle.ledger().items[menu_actor.index()], 0);
+        assert_eq!(f.battle.ledger().grade(), grade - 5);
+        assert_eq!(f.battle.all_divide_active(), item == 38);
+        assert_eq!(f.battle.hourglass_remaining() > 0, item == 39);
+        assert!(!f.battle.is_diagnostic());
         for _ in 0..10 {
-            step(&mut candidate, &mut battle)?;
+            step(&mut f.candidate, &mut f.battle)?;
         }
-        assert_eq!(candidate.party.items[&item_key], 1);
-        assert_eq!(battle.ledger().items[user.index()], 1);
+        assert_eq!(f.candidate.party.items[&item_key], 1);
+        assert_eq!(f.battle.ledger().items[user.index()], 1);
     }
     Ok(())
 }

@@ -3,12 +3,15 @@
 //! combat damage and field-script execution have separate integration coverage.
 //! These tests make no image/audio-fidelity claim.
 use super::*;
-use crate::test_support::field_checkpoint;
+use crate::battle_audio::Playback;
+use crate::test_support::{await_preparation, encode_field_save, field_checkpoint, run_options};
 use crate::{field_audio::validation, game_over, loading, new_game, saves};
-use resonance_game::{
-    battle::encounter::fixtures::native_formation, field::FieldCheckpoint, menu::SlotFocus,
-};
-use resonance_persistence::{Header, SlotId, Store};
+use bevy::prelude::KeyCode::{ArrowDown, ArrowLeft, ArrowRight, Enter, Escape};
+use resonance_game::battle::command::{InputKind, View};
+use resonance_game::menu::Page;
+use resonance_game::{battle::encounter::fixtures::native_formation, field::FieldCheckpoint};
+use resonance_persistence::{SlotId, Store};
+use saves::title::TitleMenu;
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, Weak},
@@ -48,24 +51,11 @@ struct Fixture {
     completions: u8,
 }
 
-fn root() -> PathBuf {
-    std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-        Into::into,
-    )
-}
-fn finish<T: Send + 'static>(task: loading::Task<T>) -> Result<T> {
-    let start = Instant::now();
-    loop {
-        if let Some(result) = task.poll()? {
-            return result;
-        }
-        ensure!(
-            start.elapsed() < Duration::from_secs(120),
-            "fatal fixture preparation timed out"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+fn scene_mut(world: &mut World) -> &mut Scene {
+    let Phase::Scene(scene) = &mut world.resource_mut::<Owner>().into_inner().phase else {
+        panic!("fixture has no battle scene");
+    };
+    scene
 }
 
 impl Fixture {
@@ -74,19 +64,22 @@ impl Fixture {
     }
 
     fn with_package(label: &str, configure: impl FnOnce(&mut Package)) -> Result<Self> {
-        Self::configured(label, |_| {}, |_, package| configure(package))
+        Self::configured(label, &[], |_| {}, |_, package| configure(package))
     }
 
     fn configured(
         label: &str,
+        overlays: &[PathBuf],
         configure_session: impl FnOnce(&mut new_game::Session),
         configure_scene: impl FnOnce(&mut World, &mut Package),
     ) -> Result<Self> {
-        let root = root();
-        let mods = std::env::var_os("RESONANCE_NAMED_TITLE_FIELDS")
-            .map(PathBuf::from)
-            .into_iter()
-            .collect::<Vec<_>>();
+        let root = crate::test_support::asset_root();
+        let directory = tempfile::Builder::new()
+            .prefix(&format!("resonance-host-{label}-"))
+            .tempdir()?;
+        let mut mods = Vec::new();
+        mods.extend(std::env::var_os("RESONANCE_NAMED_TITLE_FIELDS").map(PathBuf::from));
+        mods.extend_from_slice(overlays);
         let library = resonance_content::library::Library::open_paths(&root, &mods)?;
         let field = new_game::FieldPackage::capture(
             &library,
@@ -98,18 +91,9 @@ impl Fixture {
         let files = field.files;
         let saved = field_checkpoint(&files)?;
         let resident = loading::Resident::default();
-        *resident.files.write().unwrap() = Some(files.clone());
-        let bytes = resonance_persistence::encode(
-            &Header {
-                version: resonance_persistence::VERSION,
-                label: "Fatal host fixture".into(),
-                location: "Iselia".into(),
-                played_ticks: saved.played_ticks,
-                saved_unix_seconds: 0,
-            },
-            &saves::SceneCheckpoint::Field(saved.clone()),
-        )?;
-        let mut session = finish(loading::Pending::start(
+        *resident.files.write().unwrap() = Some(files);
+        let bytes = encode_field_save("Fatal host fixture", "Iselia", saved.clone())?;
+        let mut session = await_preparation(&loading::Pending::start(
             root.clone(),
             Some(bytes.clone()),
             None,
@@ -120,9 +104,8 @@ impl Fixture {
             session.field_mut(),
         );
         configure_session(&mut session);
-        session
-            .field_mut()
-            .events
+        let events = session.events_mut();
+        events
             .world
             .request_battle(native_formation(
                 &library,
@@ -131,111 +114,77 @@ impl Fixture {
                 resonance_events::battle::DefeatPolicy::GameOver,
             )?)
             .map_err(anyhow::Error::msg)?;
-        let request = session
-            .field_mut()
-            .events
-            .world
-            .battle_request
-            .take()
-            .unwrap();
-        let field_tick = session.field().events.tick();
-        let party = serde_json::to_value(&session.field().events.world.party)?;
+        let request = events.world.battle_request.take().unwrap();
+        let field_tick = events.tick();
+        let party = serde_json::to_value(&events.world.party)?;
         let entry = Entry::capture(&session, &request, &resident)?;
-        let mut package = finish(loading::BattlePending::battle(entry, &resident)?)?;
-        let directory = tempfile::Builder::new()
-            .prefix(&format!("resonance-host-{label}-"))
-            .tempdir()?;
+        let mut package = await_preparation(&loading::BattlePending::battle(entry, &resident)?)?;
         let store = Store::new(directory.path());
         store.write(&SlotId::new("a-001")?, &bytes)?;
         let title = crate::title_field::prepare(&library, false, resident.diagnostics.clone())?;
-        let manifest = title.art;
-        let title_scene = title.scene;
-        let title_events = title.events;
         let mut app = App::new();
-        crate::texture::decoded_files(&mut app, &root);
-        app.add_plugins((
-            MinimalPlugins,
-            AssetPlugin {
-                file_path: root.to_string_lossy().into_owned(),
-                ..Default::default()
-            },
-        ))
-        .register_asset_loader(crate::texture::Loader(
-            bevy::image::CompressedImageFormats::NONE,
-        ))
-        .init_asset::<Image>()
-        .init_asset::<Mesh>()
-        .init_asset::<bevy::gltf::Gltf>()
-        .init_asset::<WorldAsset>()
-        .init_asset::<crate::field_ui::Surface>()
-        .init_resource::<crate::field_ui::Resident>()
-        .init_asset::<crate::materials::TitleSurface>()
-        .init_asset::<crate::materials::TitleOutput>()
-        .init_asset::<crate::audio::GameAudio>()
-        .init_asset::<crate::field_audio::FieldSource>()
-        .init_resource::<crate::scene::FieldAssets>()
-        .init_resource::<crate::scene::SampledImages>()
-        .insert_resource(title_scene)
-        .insert_resource(crate::session_screen::Title {
-            events: Some(title_events),
-            audio: None,
-            files: Some(title.files),
-        })
-        .init_resource::<crate::field_view::Controls>()
-        .init_resource::<crate::field_view::Prediction>()
-        .init_resource::<input::Controls>()
-        .init_resource::<crate::input_icons::DeviceTracker>()
-        .insert_resource(MenuMemory {
-            character: 2,
-            unison_character: 3,
-            ..Default::default()
-        })
-        .init_resource::<ButtonInput<KeyCode>>()
-        .init_resource::<crate::PendingInput>()
-        .init_resource::<crate::display::Display>()
-        .insert_resource(crate::display::OutputStage::Framebuffer)
-        .init_resource::<crate::audio::MenuSounds>()
-        .insert_resource(crate::Clock(Default::default()))
-        .insert_resource(crate::timing::Ready(true))
-        .insert_resource(crate::PendingAudio(None))
-        .insert_resource(crate::Menu(resonance_game::TitleState {
-            opacity: 137,
-            ..Default::default()
-        }))
-        .insert_resource(crate::Art {
-            manifest,
-            images: vec![],
-        })
-        .insert_resource(crate::RunOptions {
-            speculative: false,
-            assets: root.clone(),
-            mods,
-            saves: Default::default(),
-            capture: None,
-            presentation_start: None,
-            replay: None,
-            capture_at: None,
-            reveal: false,
-            silent: true,
-            paranoid: true,
-            skip_intro: true,
-            record_playthrough: None,
-            record_title_ticks: 0,
-            skip_battles: false,
-            allow_incomplete_scripts: false,
-        })
-        .insert_resource(resident.clone())
-        .insert_resource(audio.control())
-        .insert_resource(session)
-        .add_systems(
-            PreUpdate,
-            (input::gather, crate::field_view::gather_controls),
-        )
-        .add_systems(
-            FixedUpdate,
-            crate::field_view::advance_live.run_if(field_running),
-        )
-        .add_systems(FixedUpdate, advance.after(crate::field_view::advance_live));
+        loading::resident_source(&mut app, &resident);
+        crate::test_support::image_plugins(&mut app);
+        app.init_asset::<Mesh>()
+            .init_asset::<bevy::gltf::Gltf>()
+            .init_asset::<WorldAsset>()
+            .init_asset::<crate::field_ui::Surface>()
+            .init_resource::<crate::field_ui::Resident>()
+            .init_asset::<crate::materials::TitleSurface>()
+            .init_asset::<crate::materials::TitleOutput>()
+            .init_asset::<crate::audio::GameAudio>()
+            .init_asset::<crate::field_audio::FieldSource>()
+            .init_resource::<crate::scene::FieldAssets>()
+            .init_resource::<crate::scene::SampledImages>()
+            .insert_resource(title.scene)
+            .insert_resource(crate::session_screen::Title {
+                events: Some(title.events),
+                audio: None,
+                files: Some(title.files),
+                menu_scripts: title.menu_scripts,
+            })
+            .init_resource::<crate::field_view::Controls>()
+            .init_resource::<crate::field_view::Prediction>()
+            .init_resource::<input::Controls>()
+            .init_resource::<crate::input_icons::DeviceTracker>()
+            .insert_resource(MenuMemory(resonance_game::battle::command::Memory {
+                ui: {
+                    let mut ui = resonance_game::menu::script::UiState::default();
+                    ui.retain("menu::title_state::opacity", 137);
+                    ui.retain("menu::battle_state::character", 2);
+                    ui.retain("menu::unison_state::slot", 3);
+                    ui
+                },
+            }))
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::PendingInput>()
+            .init_resource::<crate::display::Display>()
+            .insert_resource(crate::display::OutputStage::Framebuffer)
+            .init_resource::<crate::audio::MenuSounds>()
+            .insert_resource(crate::Clock(Default::default()))
+            .insert_resource(crate::timing::Ready(true))
+            .insert_resource(crate::PendingAudio(None))
+            .insert_resource(crate::Menu(Default::default()))
+            .insert_resource(crate::Art {
+                manifest: title.art,
+                images: vec![],
+            })
+            .insert_resource(crate::RunOptions {
+                mods,
+                ..run_options(root)
+            })
+            .insert_resource(resident.clone())
+            .insert_resource(audio.control())
+            .insert_resource(session)
+            .add_systems(
+                PreUpdate,
+                (input::gather, crate::field_view::gather_controls),
+            )
+            .add_systems(
+                FixedUpdate,
+                crate::field_view::advance_live.run_if(field_running),
+            )
+            .add_systems(FixedUpdate, advance.after(crate::field_view::advance_live));
         saves::install(
             &mut app,
             &saves::SaveOptions {
@@ -319,6 +268,77 @@ impl Fixture {
         scene
     }
 
+    fn candidate(&self) -> &results::Candidate {
+        self.scene().candidate.as_ref().unwrap()
+    }
+
+    fn view(&self) -> View {
+        self.scene().lifecycle.command_frame().unwrap().view
+    }
+
+    fn command_script(&self) -> Option<&resonance_game::menu::script::Frame> {
+        self.candidate().command_script()
+    }
+
+    fn session(&self) -> &new_game::Session {
+        self.app.world().resource()
+    }
+
+    fn idle(&mut self, ticks: u32) -> Result<()> {
+        (0..ticks).try_for_each(|_| self.step(None))
+    }
+
+    fn wait_for(&mut self, name: &str, ready: impl Fn(&World) -> bool) -> Result<()> {
+        let start = Instant::now();
+        while !ready(self.app.world()) {
+            ensure!(
+                start.elapsed() < Duration::from_secs(120),
+                "{name} timed out"
+            );
+            self.step(None)?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    // Only GPU completion is simulated. Images use the real loader.
+    fn finish_draws(world: &World) {
+        if let Some(draws) = world.get_resource::<crate::field_ui::MenuDraws>() {
+            let report = draws.0.lock().unwrap();
+            report.completed.store(true, Ordering::Release);
+        }
+    }
+
+    fn visible(&self, entity: Entity) -> bool {
+        self.app.world().get::<Visibility>(entity) == Some(&Visibility::Inherited)
+    }
+
+    fn visible_layers(&self) -> Vec<Entity> {
+        self.scene()
+            .hud
+            .entities()
+            .filter(|&entity| self.visible(entity))
+            .collect()
+    }
+
+    fn assert_hidden(&self, layers: &[Entity]) {
+        assert!(!layers.is_empty());
+        for &entity in layers {
+            assert_eq!(
+                self.app.world().get::<Visibility>(entity),
+                Some(&Visibility::Hidden)
+            );
+        }
+    }
+
+    fn assert_strip(&self) {
+        assert_eq!(self.view(), View::Strip);
+        assert_eq!(
+            self.scene().lifecycle.command_input_kind(),
+            InputKind::Command
+        );
+    }
+
     fn step(&mut self, key: Option<KeyCode>) -> Result<()> {
         let world = self.app.world_mut();
         let mut keys = ButtonInput::<KeyCode>::default();
@@ -343,15 +363,7 @@ impl Fixture {
         saves::update(world);
         world.run_schedule(Update);
         world.flush();
-        // These CPU scenarios replace GPU completion, while images use the real loader.
-        if let Some(draws) = world.get_resource::<crate::field_ui::MenuDraws>() {
-            draws
-                .0
-                .lock()
-                .unwrap()
-                .completed
-                .store(true, Ordering::Release);
-        }
+        Self::finish_draws(world);
         ensure!(
             world
                 .get_resource::<Owner>()
@@ -421,15 +433,20 @@ impl Fixture {
         Ok(())
     }
 
+    fn install_menu_script(&mut self, source: &str) -> Result<()> {
+        let scene = scene_mut(self.app.world_mut());
+        scene
+            .candidate
+            .as_mut()
+            .unwrap()
+            .set_menu_scripts(menu_script::fixture("scripts/menu/battle.sym", source)?);
+        Ok(())
+    }
+
     fn open_commands(&mut self, paranoid: bool) -> Result<()> {
         self.enter_combat()?;
-        {
-            let mut owner = self.app.world_mut().resource_mut::<Owner>();
-            let Phase::Scene(scene) = &mut owner.phase else {
-                unreachable!()
-            };
-            scene.diagnostics = resonance_content::diagnostics::Diagnostics::new(paranoid);
-        }
+        scene_mut(self.app.world_mut()).diagnostics =
+            resonance_content::diagnostics::Diagnostics::new(paranoid);
         self.press(KeyCode::Tab)
     }
 
@@ -444,18 +461,14 @@ impl Fixture {
             .context("fixture namespace absent")?
             .native_key::<resonance_content::music::Definition>(96)?;
         world
-            .resource::<crate::battle_audio::Playback>()
+            .resource::<Playback>()
             .music(Some(defeat_music.clone()), 0)?;
         let gameplay_random = world
             .resource::<new_game::Session>()
-            .field()
-            .events
+            .events()
             .world
             .gameplay_random;
-        let mut owner = world.resource_mut::<Owner>();
-        let Phase::Scene(scene) = &mut owner.phase else {
-            unreachable!()
-        };
+        let scene = scene_mut(world);
         let mut party = scene.candidate.take().unwrap().persistent_party().clone();
         for member in &mut party.members {
             member.hp = 0;
@@ -470,23 +483,16 @@ impl Fixture {
             self.app.world().contains_resource::<game_over::Active>(),
             "fatal transfer did not finish"
         );
-        let session = self.app.world().resource::<new_game::Session>();
-        assert_eq!(session.field().events.tick(), self.field_tick);
-        assert_eq!(
-            serde_json::to_value(&session.field().events.world.party)?,
-            self.party
-        );
+        let world = self.app.world();
+        let field = self.session().field();
+        assert_eq!(field.events.tick(), self.field_tick);
+        assert_eq!(serde_json::to_value(&field.events.world.party)?, self.party);
         assert!(self.request.is_pending());
-        assert!(!self.app.world().contains_resource::<Owner>());
+        assert!(!world.contains_resource::<Owner>());
         assert_eq!(self.completions, 1);
+        assert!(world.contains_resource::<Playback>());
         assert!(
-            self.app
-                .world()
-                .contains_resource::<crate::battle_audio::Playback>()
-        );
-        assert!(
-            self.app
-                .world()
+            world
                 .resource::<loading::Resident>()
                 .battle
                 .load(Ordering::Acquire)
@@ -494,54 +500,29 @@ impl Fixture {
         assert_eq!(
             self.sample_battle(1)?,
             (true, Some(defeat_music)),
-            "fatal transfer stopped defeat music"
+            "defeat music"
         );
-        let played = self
-            .app
-            .world()
-            .resource::<new_game::Session>()
-            .field()
-            .play_time
-            .session();
-        for _ in 0..40 {
-            self.step(None)?;
-        }
+        let played = self.session().field().play_time.session();
+        self.idle(40)?;
         assert!(self.request.is_pending());
-        assert_eq!(
-            self.app
-                .world()
-                .resource::<new_game::Session>()
-                .field()
-                .events
-                .tick(),
-            self.field_tick
-        );
-        assert_eq!(
-            self.app
-                .world()
-                .resource::<new_game::Session>()
-                .field()
-                .play_time
-                .session(),
-            played
-        );
+        let field = self.session().field();
+        assert_eq!(field.events.tick(), self.field_tick);
+        assert_eq!(field.play_time.session(), played);
         Ok(())
     }
 
     fn choose(&mut self, title: bool) -> Result<()> {
         if title {
-            self.step(Some(KeyCode::ArrowDown))?;
+            self.step(Some(ArrowDown))?;
             self.step(None)?;
         }
-        self.step(Some(KeyCode::Enter))?;
+        self.step(Some(Enter))?;
         assert_eq!(
             self.sample_battle(1)?.1,
             None,
             "confirmation did not stop music"
         );
-        for _ in 0..33 {
-            self.step(None)?;
-        }
+        self.idle(33)?;
         assert!(!self.request.is_pending());
         assert!(
             self.request
@@ -553,34 +534,29 @@ impl Fixture {
     }
 
     fn wait_slots(&mut self) -> Result<()> {
-        let start = Instant::now();
-        while self
-            .app
-            .world()
-            .resource::<saves::title::TitleMenu>()
-            .0
-            .busy
-            || self
-                .app
-                .world()
-                .get_resource::<crate::field_ui::MenuOverlay>()
-                .is_none_or(|art| !art.ready(self.app.world().resource::<Assets<Image>>()))
-        {
-            ensure!(
-                start.elapsed() < Duration::from_secs(30),
-                "load slot scan timed out"
-            );
-            self.step(None)?;
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        self.wait_for("load slot scan", |world| {
+            !world.resource::<TitleMenu>().0.busy
+                && world
+                    .get_resource::<crate::field_ui::MenuOverlay>()
+                    .is_some_and(|art| art.ready(world.resource()))
+        })
+    }
+
+    fn select_load(&mut self) -> Result<()> {
+        self.enter_game_over()?;
+        self.choose(false)?;
+        self.wait_slots()?;
+        let menu = &self.app.world().resource::<TitleMenu>().0;
+        assert_eq!(menu.ui.get("menu::slots_state::listed", 0), 0);
         Ok(())
     }
+
+    fn press_each(&mut self, keys: &[KeyCode]) -> Result<()> {
+        keys.iter().try_for_each(|&key| self.press(key))
+    }
+
     fn press(&mut self, key: KeyCode) -> Result<()> {
-        if self
-            .app
-            .world()
-            .contains_resource::<saves::title::TitleMenu>()
-        {
+        if self.app.world().contains_resource::<TitleMenu>() {
             self.wait_slots()?;
         }
         self.step(Some(key))?;
@@ -631,14 +607,7 @@ impl Fixture {
                 world.resource::<AssetServer>(),
             );
             queue.apply(world);
-            if let Some(draws) = world.get_resource::<crate::field_ui::MenuDraws>() {
-                draws
-                    .0
-                    .lock()
-                    .unwrap()
-                    .completed
-                    .store(true, Ordering::Release);
-            }
+            Self::finish_draws(world);
             let ready = scene.menu_ready;
             world.insert_resource(owner);
             let visible = result?;
@@ -654,55 +623,35 @@ impl Fixture {
     }
 
     fn draw_commands(&mut self) -> Result<()> {
-        let world = self.app.world_mut();
-        let mut owner = world.remove_resource::<Owner>().unwrap();
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        let Phase::Scene(scene) = &mut owner.phase else {
-            unreachable!()
-        };
-        scene
-            .hud
-            .prepare(&mut Commands::new(&mut queue, world), Default::default());
-        // This selector-only draw replaces any shared page.
-        scene.hud.clear_menu(&mut Commands::new(&mut queue, world));
-        queue.apply(world);
-        let command = scene.lifecycle.command_frame();
-        let result = render_command_strip(
-            scene,
-            command.as_ref(),
-            Default::default(),
-            &mut Commands::new(&mut queue, world),
-        );
-        queue.apply(world);
-        world.insert_resource(owner);
-        result
+        self.draw_menu_frame(|scene, _, commands, _, _| {
+            scene.hud.clear_menu(commands);
+            let command = scene.lifecycle.command_frame();
+            render_command_strip(scene, command.as_ref(), Default::default(), commands)?;
+            Ok(false)
+        })?;
+        Ok(())
+    }
+
+    fn assert_menu_memory(&self) {
+        let memory = self.app.world().resource::<MenuMemory>();
+        assert_eq!(memory.ui.get("menu::battle_state::character", -1), 2);
+        assert_eq!(memory.ui.get("menu::unison_state::slot", -1), 3);
     }
 
     fn assert_title(&mut self, selected: usize) -> Result<()> {
+        self.assert_menu_memory();
         let world = self.app.world_mut();
         assert!(!world.contains_resource::<game_over::Active>());
-        assert!(!world.contains_resource::<saves::title::TitleMenu>());
-        assert!(!world.contains_resource::<crate::battle_audio::Playback>());
+        assert!(!world.contains_resource::<TitleMenu>());
+        assert!(!world.contains_resource::<Playback>());
         assert!(!world.contains_resource::<new_game::Session>());
-        let memory = world.resource::<MenuMemory>();
-        assert_eq!((memory.character, memory.unison_character), (2, 3));
-        assert!(
-            world.contains_resource::<crate::Events>(),
-            "title script was not restarted"
-        );
         assert_eq!(world.resource::<crate::Events>().0.tick(), 0);
         assert_eq!(
             world.get::<Visibility>(self.title_root),
             Some(&Visibility::Inherited)
         );
-        assert_eq!(
-            world
-                .query_filtered::<Entity, With<crate::scene::PartRoot>>()
-                .iter(world)
-                .count(),
-            1,
-            "title return must reuse the retained scene"
-        );
+        let mut roots = world.query_filtered::<Entity, With<crate::scene::PartRoot>>();
+        assert_eq!(roots.iter(world).collect::<Vec<_>>(), [self.title_root]);
         assert!(world.contains_resource::<game_over::Returning>());
         assert!(
             !world
@@ -711,12 +660,12 @@ impl Fixture {
                 .load(Ordering::Acquire)
         );
         assert!(!world.resource::<crate::timing::Ready>().0);
-        let menu = &world.resource::<crate::Menu>().0;
-        assert_eq!((menu.selected, menu.opacity, menu.tick), (selected, 137, 0));
+        let ui = world.resource::<saves::title::Selector>().ui();
+        assert_eq!(ui.get("menu::title_state::selected", -1), selected as i32);
+        assert_eq!(ui.get("menu::title_state::opacity", -1), 137);
+        assert_eq!(world.resource::<crate::Menu>().0.tick, 0);
         world.resource_mut::<crate::Menu>().0.tick = 17;
-        for _ in 0..5 {
-            self.step(None)?;
-        }
+        self.idle(5)?;
         assert_eq!(
             self.app.world().resource::<crate::Menu>().0.tick,
             17,
@@ -735,19 +684,10 @@ fn translucent_battle_pages_preserve_the_hud_and_pause_without_a_capture() -> Re
     assert!(!fixture.draw_hud_and_menu()?);
     let ordinary_hud: Vec<_> = fixture.scene().hud.entities().collect();
     // Record combat layers before opening commands adds blinking menu ornaments.
-    let underlay: Vec<_> = ordinary_hud
-        .iter()
-        .copied()
-        .filter(|&entity| {
-            fixture.app.world().get::<Visibility>(entity) == Some(&Visibility::Inherited)
-        })
-        .collect();
+    let underlay = fixture.visible_layers();
     assert!(!underlay.is_empty(), "combat HUD must be visible");
     {
-        let mut owner = fixture.app.world_mut().resource_mut::<Owner>();
-        let Phase::Scene(scene) = &mut owner.phase else {
-            unreachable!()
-        };
+        let scene = scene_mut(fixture.app.world_mut());
         let mut frame = scene.frame.clone().unwrap();
         let target = frame
             .actors
@@ -769,57 +709,39 @@ fn translucent_battle_pages_preserve_the_hud_and_pause_without_a_capture() -> Re
         .filter(|entity| !ordinary_hud.contains(entity))
         .collect();
     assert!(!scan_panel.is_empty());
-    assert!(scan_panel.iter().all(|&entity| {
-        fixture.app.world().get::<Visibility>(entity) == Some(&Visibility::Inherited)
-    }));
+    assert!(scan_panel.iter().all(|&entity| fixture.visible(entity)));
     fixture.open_commands(true)?;
+    assert!(fixture.command_script().unwrap().themed());
+    let editor_tick = |fixture: &Fixture| {
+        let owner = fixture.app.world().resource::<Owner>();
+        owner.menu_editor().map(|(_, _, tick)| tick)
+    };
     for right_presses in [0, 2] {
         for _ in 0..right_presses {
-            fixture.press(KeyCode::ArrowRight)?;
+            fixture.press(ArrowRight)?;
         }
         assert!(!fixture.draw_hud_and_menu()?);
-        fixture.press(KeyCode::Enter)?;
+        fixture.press(Enter)?;
         assert!(fixture.draw_hud_and_menu()?);
+        let tick = editor_tick(&fixture).context("missing battle editor clock")?;
         let combat_tick = fixture.scene().core.ledger().combat_ticks;
         let actors = fixture.scene().frame.as_ref().unwrap().actors.clone();
         // Several fixed updates can run without drawing. No capture fence may
         // block input, and the paused battle poses remain the menu background.
-        for _ in 0..60 {
-            fixture.step(None)?;
-        }
+        fixture.idle(60)?;
         assert!(fixture.draw_hud_and_menu()?);
+        assert!(editor_tick(&fixture).is_some_and(|next| next > tick));
         assert_eq!(fixture.scene().core.ledger().combat_ticks, combat_tick);
         assert_eq!(fixture.scene().frame.as_ref().unwrap().actors, actors);
-        assert!(underlay.iter().all(|&entity| {
-            fixture.app.world().get::<Visibility>(entity) == Some(&Visibility::Inherited)
-        }));
-        let menu_layers: Vec<_> = fixture
-            .scene()
-            .hud
-            .entities()
-            .filter(|entity| !ordinary_hud.contains(entity))
-            .filter(|&entity| {
-                fixture.app.world().get::<Visibility>(entity) == Some(&Visibility::Inherited)
-            })
-            .collect();
-        assert!(
-            !menu_layers.is_empty(),
-            "shared page must have visible layers"
-        );
-        fixture.press(KeyCode::Escape)?;
-        for _ in 0..40 {
-            fixture.step(None)?;
-        }
-        assert!(
-            !fixture.draw_hud_and_menu()?,
-            "closing must hide the shared page"
-        );
-        assert!(
-            menu_layers.iter().all(|&entity| {
-                fixture.app.world().get::<Visibility>(entity) == Some(&Visibility::Hidden)
-            }),
-            "closing must hide the previously visible shared-page geometry"
-        );
+        assert!(underlay.iter().all(|&entity| fixture.visible(entity)));
+        let mut menu_layers = fixture.visible_layers();
+        menu_layers.retain(|entity| !ordinary_hud.contains(entity));
+        assert!(!menu_layers.is_empty());
+        fixture.press(Escape)?;
+        fixture.idle(40)?;
+        assert!(!fixture.draw_hud_and_menu()?);
+        assert!(editor_tick(&fixture).is_none());
+        fixture.assert_hidden(&menu_layers);
     }
     Ok(())
 }
@@ -827,18 +749,30 @@ fn translucent_battle_pages_preserve_the_hud_and_pause_without_a_capture() -> Re
 #[test]
 #[ignore = "requires cooked battle assets; CPU battle recorder and host shortcut ownership"]
 fn battle_arte_recorder_owns_function_key_down_and_release_before_host_actions() -> Result<()> {
+    for example in ["arte-bindings", "aster"] {
+        check_recorder(example).with_context(|| format!("battle recorder in {example}"))?;
+    }
+    Ok(())
+}
+
+fn check_recorder(example: &str) -> Result<()> {
     use bevy::input::{
         ButtonState,
         keyboard::{Key, KeyboardInput},
     };
     use resonance_content::input::StandardAction;
 
+    use crate::{input::HostInput, testing::Controls};
+    use bevy::prelude::KeyCode::{F1, F3, F4, F6, F7, F8, F10};
+
+    let mut learned = None;
     let mut fixture = Fixture::configured(
         "recorder-host-controls",
+        &[Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mods")
+            .join(example)],
         |session| {
-            // The shared fixture starts with no learned artes. Its remembered
-            // Artes character is Genis; teach a valid entry before preparing
-            // the battle so Confirm can open the recorder through normal UI.
+            // Teach the remembered character an arte before opening the recorder.
             let owner = session
                 .files()
                 .library()
@@ -848,66 +782,45 @@ fn battle_arte_recorder_owns_function_key_down_and_release_before_host_actions()
             let technique = session.data().characters[&owner]
                 .allowed_techniques
                 .first()
-                .cloned()
-                .expect("Genis has an allowed arte");
-            session
-                .events_mut()
-                .world
-                .party
-                .as_mut()
                 .unwrap()
-                .members
-                .iter_mut()
-                .find(|member| member.character == owner)
-                .unwrap()
-                .techniques
-                .insert(technique);
+                .clone();
+            let party = session.events_mut().world.party.as_mut().unwrap();
+            let index = party.member_index(&owner).unwrap();
+            party.members[index].techniques.insert(technique.clone());
+            learned = Some(technique);
         },
         |_, _| {},
     )?;
-    let genis = fixture
-        .app
-        .world()
-        .resource::<new_game::Session>()
-        .files()
-        .library()
-        .context("fixture namespace absent")?
-        .native_key::<resonance_content::characters::Entry>(3)?;
-    let learned = fixture
-        .scene()
-        .candidate
-        .as_ref()
-        .unwrap()
-        .persistent_party()
-        .members
-        .iter()
-        .find(|member| member.character == genis)
-        .unwrap()
-        .techniques
-        .iter()
-        .next()
-        .cloned()
-        .expect("fixture taught an arte");
     fixture.open_commands(true)?;
     fixture.draw_hud_and_menu()?;
-    fixture.press(KeyCode::Enter)?; // Open the real battle Artes page.
+    fixture.press(Enter)?;
     fixture.draw_menu()?;
-    fixture.press(KeyCode::Enter)?; // Record the first learned arte.
-    assert!(
-        fixture
-            .app
-            .world()
-            .resource::<Owner>()
-            .capturing_arte_binding()
-    );
-    let Some(resonance_game::battle::command::Frame {
-        view: resonance_game::battle::command::View::Tech(recording),
-        ..
-    }) = fixture.scene().lifecycle.command_frame()
-    else {
-        anyhow::bail!("battle Artes page was not opened");
+    if example == "aster" {
+        let paused = fixture.scene().core.ledger().combat_ticks;
+        fixture.idle(181)?;
+        fixture.draw_menu()?;
+        let editor = fixture
+            .candidate()
+            .editor()
+            .unwrap()
+            .script_frame()
+            .unwrap();
+        assert!(matches!(editor.panel.as_deref(),
+            Some([resonance_game::menu::script::Draw::Scene(scene)]) if scene.rect[2] >= 640.
+        ));
+        assert_eq!(fixture.scene().core.ledger().combat_ticks, paused);
+        fixture.press(Escape)?;
+        assert_eq!(fixture.view(), View::Editor(Page::Tech));
+    }
+    fixture.press(Enter)?;
+    assert_eq!(fixture.view(), View::Editor(Page::Tech));
+    let page = fixture
+        .candidate()
+        .editor_roster(&[false; 4], &fixture.scene().core)?;
+    let resonance_game::menu::techniques::Recording::Capturing { target, .. } = page.binding else {
+        panic!("expected chord capture");
     };
-    assert_eq!(recording.binding_technique, Some(learned));
+    assert_eq!(target.technique, learned.unwrap());
 
     let window = fixture
         .app
@@ -924,48 +837,39 @@ fn battle_arte_recorder_owns_function_key_down_and_release_before_host_actions()
             crate::testing::controls.in_set(crate::input::HostActions),
         );
     crate::input::install(&mut fixture.app);
-    for (index, key_code) in [
-        KeyCode::F1,
-        KeyCode::F3,
-        KeyCode::F4,
-        KeyCode::F6,
-        KeyCode::F7,
-        KeyCode::F8,
-        KeyCode::F10,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index != 0 {
-            fixture.press(KeyCode::Enter)?; // Dismiss the prior protected-input error.
+    let send = |fixture: &mut Fixture, key_code, logical_key, state| {
+        fixture.app.world_mut().write_message(KeyboardInput {
+            key_code,
+            logical_key,
+            state,
+            window,
+            text: None,
+            repeat: false,
+        });
+        fixture.step((state == ButtonState::Pressed).then_some(key_code))
+    };
+    let capturing = |fixture: &Fixture| {
+        fixture
+            .app
+            .world()
+            .resource::<Owner>()
+            .capturing_arte_binding()
+    };
+    for key_code in [F1, F3, F4, F6, F7, F8, F10] {
+        if key_code != F1 {
+            fixture.press(Enter)?; // Dismiss the previous protected-input error.
             fixture.draw_menu()?;
-            fixture.press(KeyCode::Enter)?;
+            fixture.press(Enter)?;
         }
-        assert!(
-            fixture
-                .app
-                .world()
-                .resource::<Owner>()
-                .capturing_arte_binding()
-        );
+        assert!(capturing(&fixture));
         for state in [ButtonState::Pressed, ButtonState::Released] {
-            fixture.app.world_mut().write_message(KeyboardInput {
-                key_code,
-                logical_key: Key::Character("test".into()),
-                state,
-                text: None,
-                repeat: false,
-                window,
-            });
-            fixture.step((state == ButtonState::Pressed).then_some(key_code))?;
-            let controls = fixture.app.world().resource::<crate::testing::Controls>();
-            assert!(
-                !controls.paused
-                    && controls.speed == resonance_playback::Speed::Normal
-                    && !controls.skipping
-            );
-            assert!(!fixture.app.world().resource::<Time<Virtual>>().is_paused());
-            let host = fixture.app.world().resource::<crate::input::HostInput>();
+            send(&mut fixture, key_code, Key::Character("test".into()), state)?;
+            let world = fixture.app.world();
+            let controls = world.resource::<Controls>();
+            assert!(!controls.paused && !controls.skipping);
+            assert_eq!(controls.speed, resonance_playback::Speed::Normal);
+            assert!(!world.resource::<Time<Virtual>>().is_paused());
+            let host = world.resource::<HostInput>();
             assert!(!host.slow_motion);
             assert!(
                 StandardAction::HOST
@@ -973,88 +877,234 @@ fn battle_arte_recorder_owns_function_key_down_and_release_before_host_actions()
                     .all(|action| !host.pressed(action))
             );
         }
-        assert!(
-            !fixture
-                .app
-                .world()
-                .resource::<Owner>()
-                .capturing_arte_binding()
-        );
-        let Some(resonance_game::battle::command::Frame {
-            view: resonance_game::battle::command::View::Tech(state),
-            ..
-        }) = fixture.scene().lifecycle.command_frame()
-        else {
-            anyhow::bail!("recorder lost the battle Artes page");
-        };
+        assert!(!capturing(&fixture));
+        assert_eq!(fixture.view(), View::Editor(Page::Tech));
+        let editor = fixture
+            .candidate()
+            .editor_frame()
+            .context("missing Tech layout")?;
         assert_eq!(
-            state.focus,
-            if key_code == KeyCode::F10 {
-                resonance_game::menu::techniques::Focus::List
-            } else {
-                resonance_game::menu::techniques::Focus::BindingError
-            }
+            editor.value("menu::tech_state::focus"),
+            Some(if key_code == F10 { 2 } else { 3 })
         );
-        eprintln!("recorder retained ownership for {key_code:?} down/release");
         fixture.draw_menu()?;
     }
-    // The newly recorded arte is owned by the battle's candidate party until
-    // commit; it must take precedence over the inspection shortcut immediately.
+    // The candidate's newly recorded arte overrides inspection even before commit.
     for state in [ButtonState::Pressed, ButtonState::Released] {
-        fixture.app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::F10,
-            logical_key: Key::F10,
-            state,
-            text: None,
-            repeat: false,
-            window,
-        });
-        fixture.step((state == ButtonState::Pressed).then_some(KeyCode::F10))?;
-        assert!(
-            !fixture
-                .app
-                .world()
-                .resource::<crate::input::HostInput>()
-                .slow_motion
-        );
+        send(&mut fixture, F10, Key::F10, state)?;
+        let world = fixture.app.world();
+        assert!(!world.resource::<HostInput>().slow_motion);
         assert_eq!(
-            fixture
-                .app
-                .world()
-                .resource::<crate::testing::Controls>()
-                .speed,
+            world.resource::<Controls>().speed,
             resonance_playback::Speed::Normal
         );
     }
-    // The guard ends with the recorder; the same production Pause handler then
-    // pauses and resumes on new presses while the battle page remains open.
+    // Once capture ends the same host handler can pause and resume.
     for paused in [true, false] {
-        fixture.app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::F7,
-            logical_key: Key::F7,
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window,
-        });
-        fixture.step(Some(KeyCode::F7))?;
-        assert_eq!(
-            fixture
-                .app
-                .world()
-                .resource::<crate::testing::Controls>()
-                .paused,
-            paused
-        );
+        send(&mut fixture, F7, Key::F7, ButtonState::Pressed)?;
+        assert_eq!(fixture.app.world().resource::<Controls>().paused, paused);
         fixture.step(None)?;
     }
     Ok(())
 }
 
 #[test]
+#[ignore = "requires cooked field and battle assets; CPU menu composition and input only"]
+fn linked_painter_uses_the_same_menu_canvas_from_main_and_battle() -> Result<()> {
+    use crate::field_ui::{MenuDraws, MenuOverlay, UiGeometry};
+    use resonance_events::input::Button;
+    use resonance_game::menu::Menu;
+
+    let layer = tempfile::tempdir()?;
+    resonance_content::library::init_mod(layer.path())?;
+    std::fs::create_dir_all(layer.path().join("menus/kit"))?;
+    std::fs::create_dir_all(layer.path().join("scripts"))?;
+    std::fs::write(
+        layer.path().join("menus/kit/screen.jsonc"),
+        r#"{"module":"kit","paint":"kit_paint","entries":{
+            "menus/main":{"label":"tech","order":1},
+            "menus/battle":{"label":"Kit","order":1}
+        }}"#,
+    )?;
+    std::fs::write(
+        layer.path().join("scripts/kit.sym"),
+        r#"script menu;
+        use game::page;
+        use game::paint;
+        use game::ui;
+        pub task run() {
+            while true {
+                if !page::begin() {
+                    page::paint();
+                    paint::begin_scene("preview", 32, 32, 128, 128);
+                    paint::member(game::party::formation_at(0), 64, 110, 0, paint::Pose::Idle, paint::Facing::Camera);
+                    paint::end_scene();
+                }
+                await ui::next_tick();
+            }
+        }"#,
+    )?;
+    std::fs::write(
+        layer.path().join("scripts/kit_paint.sym"),
+        r#"script menu;
+        use game::paint;
+        use game::view;
+        pub task run() {
+            let mut x = 0;
+            let context = game::ui::context();
+            if view::frame().battle {
+                let names = game::strategy::presets();
+                let roster = game::tech::roster(0);
+                let gear = game::party::equipment(game::party::Actor::BattleActor(0));
+                if context.battle && context.has_party && context.has_data && std::text::length(names[0]) > 0
+                    && roster.members == game::party::summary().members && gear.stats.max_hp > 0 {
+                    x = 140;
+                }
+            } else {
+                let link = game::ui::root_link(context.parent);
+                let gems = game::ex_skill::gems();
+                let info = view::ex_description(gems.skills[0]);
+                if link.translated && std::text::length(info.name) > 0 {
+                    x = 120;
+                }
+            }
+            paint::quad(paint::Area::Rect(f32(x), 112.0, 16.0, 16.0), paint::Brush::Solid(1.0, 0.0, 0.0, 1.0), 0.0);
+        }"#,
+    )?;
+
+    // Check geometry produced entirely by the linked paint program.
+    let check = |world: &World, x: f32| {
+        let report = world.resource::<MenuDraws>().0.lock().unwrap();
+        let mut frame = crate::materials::GeometryFrame::default();
+        for entity in &report.expected {
+            world
+                .get::<UiGeometry>(entity.id())
+                .unwrap()
+                .append_to(&mut frame);
+        }
+        frame.finish();
+        assert!(
+            frame
+                .vertices
+                .iter()
+                .any(|v| v.position == [x - 320., 120., 0.] && v.color == [1., 0., 0., 1.])
+        );
+    };
+
+    let mut fixture =
+        Fixture::configured("linked-paint", &[layer.path().into()], |_| {}, |_, _| {})?;
+    fixture.open_commands(true)?;
+    fixture.press_each(&[ArrowDown, Enter])?;
+    let candidate = fixture.candidate();
+    let linked = candidate.linked_menu().context("missing battle link")?;
+    let mut main = Menu::new(
+        Page::Main,
+        Some(resonance_game::Checkpoint::Field(fixture.saved.clone())),
+        false,
+    );
+    main.resources = linked.resources.clone();
+    let gem = main.resources.as_ref().unwrap().data.ex_skills.gem_items[0].clone();
+    main.checkpoint
+        .as_mut()
+        .unwrap()
+        .progress_mut()
+        .party
+        .items
+        .insert(gem, 1);
+    assert!(candidate.replaces_command_page());
+    let owner = fixture.app.world().resource::<Owner>();
+    let (editor, party, tick) = owner.menu_editor().context("missing editor preview")?;
+    assert_eq!(tick, owner.input_tick);
+    assert!(editor.checkpoint.is_none());
+    let [resonance_game::menu::script::Draw::Scene(scene)] =
+        editor.script_frame().unwrap().commands.as_slice()
+    else {
+        anyhow::bail!("missing scene in battle editor");
+    };
+    assert_eq!(scene.members[0].who, party.formation[0]);
+    assert!(fixture.draw_hud_and_menu()?);
+    check(fixture.app.world(), 140.);
+    main.prime_page()?;
+    let row = main
+        .main_entry_index("menus/kit")
+        .context("missing Main link")?;
+    main.ui.set("menu::main_state::selected", row as i32);
+    main.step(resonance_game::field::FieldInput {
+        pressed_buttons: [Button::Accept].into(),
+        held_buttons: [Button::Accept].into(),
+        ..Default::default()
+    });
+    if let Some(error) = main.take_failure() {
+        return Err(error);
+    }
+    assert_eq!(main.script_key().unwrap().as_str(), "menus/kit");
+    let world = fixture.app.world_mut();
+    let files = world.resource::<new_game::Session>().files();
+    let mut menu = MenuOverlay::load_with(
+        |path| Ok(files.read(path)?.to_vec()),
+        files.library().unwrap(),
+        world.resource(),
+        &mut Assets::default(),
+        files.diagnostics(),
+        world.resource(),
+    )?;
+    menu.render(
+        Some(&main),
+        0,
+        Default::default(),
+        None,
+        &mut world.commands(),
+    )?;
+    world.flush();
+    check(world, 120.);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires current cooked opening/title assets; CPU menu publication and input only"]
+fn battle_menu_script_replaces_the_strip_and_reports_errors_once() -> Result<()> {
+    let mut fixture = Fixture::new("battle-menu-script")?;
+    fixture.install_menu_script(
+        r#"script menu;
+               use game::paint;
+               use game::ui;
+               use game::ui::Action;
+               pub task run() {
+                   while ui::action() != Action::Cancel {
+                       if ui::action() == Action::Left {
+                           paint::frame(0.0, 0.0, -1.0, 32.0, false, false, paint::WindowStyle::Normal);
+                       }
+                       paint::frame(48.0, 48.0, 144.0, 96.0, false, false, paint::WindowStyle::Normal);
+                       await ui::next_tick();
+                   }
+               }"#,
+    )?;
+    fixture.open_commands(true)?;
+    let command = fixture.scene().lifecycle.command_frame().unwrap();
+    assert!(fixture.candidate().replaces_command_page());
+    assert!(fixture.draw_hud_and_menu()?);
+    fixture.press_each(&[ArrowRight, Enter])?;
+    assert_eq!(fixture.scene().lifecycle.command_frame(), Some(command));
+    fixture.press(Escape)?;
+    assert!(fixture.scene().lifecycle.command_frame().is_none());
+    assert!(fixture.command_script().is_none());
+
+    // A runtime error closes this visit and is reported once by the live scene.
+    fixture.open_commands(false)?;
+    fixture.press(ArrowLeft)?;
+    assert!(fixture.scene().lifecycle.command_frame().is_none());
+    assert!(fixture.command_script().is_none());
+    assert!(fixture.scene().diagnostics.entries().iter().any(|entry| {
+        entry.scope == "battle menu script"
+            && entry.message.contains("menu dimensions")
+            && entry.occurrences == 1
+    }));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires current cooked opening/title assets; CPU menu publication and input only"]
 fn failed_battle_page_hides_stale_geometry_and_returns_input_to_commands() -> Result<()> {
-    use resonance_game::battle::command::{InputKind, View};
     for paranoid in [false, true] {
         let mut fixture = Fixture::with_package(&format!("menu-{paranoid}"), |package| {
             for caption in Arc::make_mut(&mut package.menus)
@@ -1071,44 +1121,15 @@ fn failed_battle_page_hides_stale_geometry_and_returns_input_to_commands() -> Re
             }
         })?;
         fixture.open_commands(paranoid)?;
-        fixture.press(KeyCode::ArrowRight)?;
-        fixture.press(KeyCode::ArrowRight)?;
-        fixture.press(KeyCode::Enter)?;
+        fixture.press_each(&[ArrowRight, ArrowRight, Enter])?;
         assert!(fixture.draw_menu()?);
-        for _ in 0..20 {
-            fixture.step(None)?;
-        }
+        fixture.idle(20)?;
         assert!(fixture.draw_menu()?);
-        let (visible, before) = {
-            let world = fixture.app.world();
-            let scene = fixture.scene();
-            assert!(matches!(
-                scene.lifecycle.command_frame().unwrap().view,
-                View::Strategy(_)
-            ));
-            let visible: Vec<_> = scene
-                .hud
-                .entities()
-                .filter(|&entity| {
-                    world
-                        .get::<Visibility>(entity)
-                        .is_some_and(|visibility| *visibility != Visibility::Hidden)
-                })
-                .collect();
-            let before = serde_json::to_value(
-                scene
-                    .candidate
-                    .as_ref()
-                    .unwrap()
-                    .strategy_page(&Default::default())
-                    .party,
-            )?;
-            (visible, before)
-        };
-        assert!(!visible.is_empty());
-        // Entering the selected character's settings reveals an uncooked
-        // description after a successful page draw retained visible geometry.
-        fixture.press(KeyCode::Enter)?;
+        assert_eq!(fixture.view(), View::Editor(Page::Strategy));
+        let visible = fixture.visible_layers();
+        let before = serde_json::to_value(fixture.candidate().strategy_page().party)?;
+        // Opening settings reveals an uncooked description.
+        fixture.press(Enter)?;
         let result = fixture.draw_menu();
         assert_eq!(result.is_err(), paranoid);
         assert!(
@@ -1116,39 +1137,17 @@ fn failed_battle_page_hides_stale_geometry_and_returns_input_to_commands() -> Re
                 entry.scope == "battle menu page" && entry.message.contains("glyph")
             })
         );
-        assert!(
-            visible
-                .iter()
-                .all(|&entity| fixture.app.world().get::<Visibility>(entity)
-                    == Some(&Visibility::Hidden))
-        );
-        if paranoid {
-            continue;
+        fixture.assert_hidden(&visible);
+        if !paranoid {
+            assert!(!result?);
+            fixture.assert_strip();
+            fixture.press_each(&[ArrowRight, Escape])?;
+            assert!(fixture.scene().lifecycle.command_frame().is_none());
+            assert_eq!(
+                serde_json::to_value(fixture.candidate().strategy_page().party)?,
+                before
+            );
         }
-        assert!(!result?);
-        {
-            let scene = fixture.scene();
-            assert!(matches!(
-                scene.lifecycle.command_frame().unwrap().view,
-                View::Strip
-            ));
-            assert_eq!(scene.lifecycle.command_input_kind(), InputKind::Command);
-        }
-        fixture.press(KeyCode::ArrowRight)?;
-        fixture.press(KeyCode::Escape)?;
-        let scene = fixture.scene();
-        assert!(scene.lifecycle.command_frame().is_none());
-        assert_eq!(
-            serde_json::to_value(
-                scene
-                    .candidate
-                    .as_ref()
-                    .unwrap()
-                    .strategy_page(&Default::default())
-                    .party
-            )?,
-            before
-        );
     }
     Ok(())
 }
@@ -1156,29 +1155,29 @@ fn failed_battle_page_hides_stale_geometry_and_returns_input_to_commands() -> Re
 #[test]
 #[ignore = "requires current cooked opening/title assets; CPU selector geometry and input only"]
 fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> Result<()> {
-    use resonance_game::battle::command::{InputKind, View};
+    let selection = |fixture: &Fixture| {
+        let View::Ally(actors) = fixture.view() else {
+            panic!("expected ally picker")
+        };
+        let row = fixture
+            .command_script()
+            .unwrap()
+            .value("menu::battle_state::actor")
+            .unwrap_or(0);
+        actors[row as usize].clone()
+    };
+    let party = |fixture: &Fixture| serde_json::to_value(fixture.candidate().persistent_party());
     for paranoid in [false, true] {
         let mut fixture = Fixture::with_package(&format!("selector-{paranoid}"), |package| {
-            let first = package.party.formation[0].clone();
-            let second = package.party.formation[1].clone();
-            package
-                .party
-                .members
-                .iter_mut()
-                .find(|member| member.character == first)
-                .unwrap()
-                .name = Some("Actor A".into());
-            package
-                .party
-                .members
-                .iter_mut()
-                .find(|member| member.character == second)
-                .unwrap()
-                .name = None;
+            let party = &mut package.party;
+            for (slot, name) in [Some("Actor A".into()), None].into_iter().enumerate() {
+                let index = party.member_index(&party.formation[slot]).unwrap();
+                party.members[index].name = name;
+            }
             // Unsupported saved names get a fallback glyph. Authored names stay strict.
             Arc::make_mut(&mut package.menus)
                 .initial_names
-                .insert(second, "B\u{10ffff}".into());
+                .insert(party.formation[1].clone(), "B\u{10ffff}".into());
             let item = package
                 .assets
                 .files
@@ -1189,109 +1188,43 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
             package.party.items = [(item, 5)].into();
         })?;
         fixture.open_commands(paranoid)?;
-        for _ in 0..4 {
-            fixture.press(KeyCode::ArrowRight)?;
-        }
-        fixture.press(KeyCode::Enter)?;
-        fixture.press(KeyCode::Enter)?;
+        fixture.press_each(&[ArrowRight; 4])?;
+        fixture.press_each(&[Enter; 2])?;
         assert!(fixture.draw_menu()?);
-        for _ in 0..30 {
-            fixture.step(None)?;
-        }
-        fixture.press(KeyCode::Enter)?;
-        for _ in 0..30 {
-            fixture.step(None)?;
-        }
+        fixture.idle(30)?;
+        fixture.press(Enter)?;
+        fixture.idle(30)?;
         fixture.draw_commands()?;
-        let (selected, visible, before) = {
-            let world = fixture.app.world();
-            let scene = fixture.scene();
-            let command = scene.lifecycle.command_frame().unwrap();
-            let selection = match &command.view {
-                View::Ally(selection) => selection,
-                view => panic!("unexpected item selector: {view:?}"),
-            };
-            assert_eq!(selection.name, "Actor A");
-            let visible: Vec<_> = scene
-                .hud
-                .entities()
-                .filter(|&entity| {
-                    world
-                        .get::<Visibility>(entity)
-                        .is_some_and(|visibility| *visibility != Visibility::Hidden)
-                })
-                .collect();
-            (
-                selection.actor,
-                visible,
-                serde_json::to_value(scene.candidate.as_ref().unwrap().persistent_party())?,
-            )
-        };
-        assert!(!visible.is_empty(), "actor A must have published geometry");
-        fixture.press(KeyCode::ArrowRight)?;
-        {
-            let scene = fixture.scene();
-            let command = scene.lifecycle.command_frame().unwrap();
-            let (View::User(selection) | View::Ally(selection)) = &command.view else {
-                unreachable!()
-            };
-            assert_ne!(selection.actor, selected);
-            assert_eq!(selection.name, "B\u{10ffff}");
-        }
+        let first = selection(&fixture);
+        assert_eq!(first.name, "Actor A");
+        let visible = fixture.visible_layers();
+        let before = party(&fixture)?;
+        fixture.press(ArrowRight)?;
+        let second = selection(&fixture);
+        assert_ne!(second.actor, first.actor);
+        assert_eq!(second.name, "B\u{10ffff}");
         let result = fixture.draw_commands();
         assert_eq!(result.is_err(), paranoid);
-        assert!(
-            visible
-                .iter()
-                .all(|&entity| fixture.app.world().get::<Visibility>(entity)
-                    == Some(&Visibility::Hidden)),
-            "failed actor B drawing retained actor A geometry"
-        );
-        {
-            let scene = fixture.scene();
-            assert_eq!(scene.diagnostics.entries().len(), 1);
-            assert_eq!(scene.diagnostics.entries()[0].scope, "battle command strip");
-            assert!(scene.core.pending_item().is_none());
-            assert_eq!(
-                serde_json::to_value(scene.candidate.as_ref().unwrap().persistent_party())?,
-                before
-            );
-            if !paranoid {
-                assert!(matches!(
-                    scene.lifecycle.command_frame().unwrap().view,
-                    View::Strip
-                ));
-                assert_eq!(scene.lifecycle.command_input_kind(), InputKind::Command);
-            }
+        fixture.assert_hidden(&visible);
+        let entries = fixture.scene().diagnostics.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].scope, "battle command strip");
+        assert!(fixture.scene().core.pending_item().is_none());
+        assert_eq!(party(&fixture)?, before);
+        if !paranoid {
+            result?;
+            fixture.assert_strip();
+            fixture.draw_commands()?;
+            // A new confirmation must reopen user selection, never consume a stale target.
+            fixture.press(Enter)?;
+            assert!(matches!(fixture.view(), View::User(_)));
+            assert!(fixture.scene().core.pending_item().is_none());
+            fixture.press(ArrowLeft)?;
+            fixture.draw_commands()?;
+            fixture.press(Enter)?;
+            assert!(matches!(fixture.view(), View::Inventory(_)));
+            assert_eq!(party(&fixture)?, before);
         }
-        if paranoid {
-            continue;
-        }
-        result?;
-        fixture.draw_commands()?;
-        // Confirmation reopens Item's user selection; it cannot consume the
-        // stale target. A healthy actor then redraws and accepts input.
-        fixture.press(KeyCode::Enter)?;
-        {
-            let scene = fixture.scene();
-            assert!(matches!(
-                scene.lifecycle.command_frame().unwrap().view,
-                View::User(_)
-            ));
-            assert!(scene.core.pending_item().is_none());
-        }
-        fixture.press(KeyCode::ArrowLeft)?;
-        fixture.draw_commands()?;
-        fixture.press(KeyCode::Enter)?;
-        let scene = fixture.scene();
-        assert!(matches!(
-            scene.lifecycle.command_frame().unwrap().view,
-            View::Inventory(_)
-        ));
-        assert_eq!(
-            serde_json::to_value(scene.candidate.as_ref().unwrap().persistent_party())?,
-            before
-        );
     }
     Ok(())
 }
@@ -1300,34 +1233,15 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
 #[ignore = "requires current cooked opening/title assets; no GPU or audio device"]
 fn fatal_completion_keeps_request_and_music_then_loads_a_new_field_once() -> Result<()> {
     let mut fixture = Fixture::new("load")?;
-    fixture.enter_game_over()?;
-    fixture.choose(false)?;
-    fixture.wait_slots()?;
-    assert_eq!(
-        fixture
-            .app
-            .world()
-            .resource::<saves::title::TitleMenu>()
-            .0
-            .focus,
-        SlotFocus::Bank
-    );
-    fixture.press(KeyCode::Enter)?;
-    fixture.press(KeyCode::Enter)?;
-    fixture.press(KeyCode::Enter)?;
-    let start = Instant::now();
-    while !fixture.app.world().contains_resource::<new_game::Session>() {
-        ensure!(
-            start.elapsed() < Duration::from_secs(120),
-            "saved field load timed out"
-        );
-        fixture.step(None)?;
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    fixture.select_load()?;
+    fixture.press_each(&[Enter; 3])?;
+    fixture.wait_for("saved field load", |world| {
+        world.contains_resource::<new_game::Session>()
+    })?;
     let world = fixture.app.world();
     assert!(!world.contains_resource::<game_over::Active>());
-    assert!(!world.contains_resource::<saves::title::TitleMenu>());
-    assert!(!world.contains_resource::<crate::battle_audio::Playback>());
+    assert!(!world.contains_resource::<TitleMenu>());
+    assert!(!world.contains_resource::<Playback>());
     fixture.assert_audio_retired();
     assert!(
         !world
@@ -1343,19 +1257,8 @@ fn fatal_completion_keeps_request_and_music_then_loads_a_new_field_once() -> Res
         "loaded party differs from saved party"
     );
     let tick = session.field().events.tick();
-    for _ in 0..5 {
-        fixture.step(None)?;
-    }
-    assert_eq!(
-        fixture
-            .app
-            .world()
-            .resource::<new_game::Session>()
-            .field()
-            .events
-            .tick(),
-        tick
-    );
+    fixture.idle(5)?;
+    assert_eq!(fixture.session().events().tick(), tick);
     assert!(
         !fixture
             .app
@@ -1363,8 +1266,7 @@ fn fatal_completion_keeps_request_and_music_then_loads_a_new_field_once() -> Res
             .contains_resource::<game_over::Returning>()
     );
     assert!(!fixture.request.is_pending());
-    let memory = fixture.app.world().resource::<MenuMemory>();
-    assert_eq!((memory.character, memory.unison_character), (2, 3));
+    fixture.assert_menu_memory();
     Ok(())
 }
 
@@ -1372,48 +1274,25 @@ fn fatal_completion_keeps_request_and_music_then_loads_a_new_field_once() -> Res
 #[ignore = "requires current cooked opening/title assets; no GPU or audio device"]
 fn failed_fatal_load_stays_in_menu_and_cancel_restarts_title_once() -> Result<()> {
     let mut fixture = Fixture::new("failure")?;
-    fixture.enter_game_over()?;
-    fixture.choose(false)?;
-    fixture.wait_slots()?;
+    fixture.select_load()?;
     // The actual load re-reads and validates a file changed after slot scanning.
     std::fs::write(
         fixture.store.path(&SlotId::new("a-001")?),
         b"invalid checkpoint",
     )?;
-    fixture.press(KeyCode::Enter)?;
-    fixture.press(KeyCode::Enter)?;
-    fixture.press(KeyCode::Enter)?;
-    let start = Instant::now();
-    while fixture
-        .app
-        .world()
-        .resource::<saves::title::TitleMenu>()
-        .0
-        .notice
-        .is_none()
-    {
-        ensure!(
-            start.elapsed() < Duration::from_secs(30),
-            "invalid load did not report failure"
-        );
-        fixture.step(None)?;
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(fixture.app.world().contains_resource::<game_over::Active>());
-    assert!(!fixture.app.world().contains_resource::<new_game::Session>());
-    assert!(
-        !fixture
-            .app
-            .world()
-            .resource::<saves::title::TitleMenu>()
-            .0
-            .busy
-    );
+    fixture.press_each(&[Enter; 3])?;
+    fixture.wait_for("invalid load notice", |world| {
+        world.resource::<TitleMenu>().0.notice.is_some()
+    })?;
+    let world = fixture.app.world();
+    assert!(world.contains_resource::<game_over::Active>());
+    assert!(!world.contains_resource::<new_game::Session>());
+    assert!(!world.resource::<TitleMenu>().0.busy);
     for tick in 0..120 {
         if !fixture.app.world().contains_resource::<game_over::Active>() {
             break;
         }
-        fixture.step((tick % 12 == 0).then_some(KeyCode::Escape))?;
+        fixture.step((tick % 12 == 0).then_some(Escape))?;
     }
     fixture.assert_title(1)
 }
@@ -1446,7 +1325,7 @@ fn completed_white_fade(session: &mut new_game::Session) {
 #[test]
 #[ignore = "requires current cooked opening/title assets; no GPU or audio device"]
 fn battle_activation_retains_the_white_field_cover_without_a_shatter() -> Result<()> {
-    let fixture = Fixture::configured("white-entry", completed_white_fade, |_, _| {})?;
+    let fixture = Fixture::configured("white-entry", &[], completed_white_fade, |_, _| {})?;
     let scene = fixture.scene();
     let mut frame = scene.core.snapshot();
     scene.lifecycle.apply_view(&mut frame)?;
@@ -1468,9 +1347,10 @@ fn shatter_releases_the_camera_on_a_fixed_update_without_a_render() -> Result<()
 }
 
 fn check_camera_release(ready_on: u32) -> Result<()> {
-    let mut fixture = Fixture::configured("shatter-reveal", completed_white_fade, |world, _| {
-        world.insert_resource(transition::State::captured_for_test());
-    })?;
+    let mut fixture =
+        Fixture::configured("shatter-reveal", &[], completed_white_fade, |world, _| {
+            world.insert_resource(transition::State::captured_for_test());
+        })?;
     transition::install(&mut fixture.app);
     fixture
         .app
@@ -1483,10 +1363,7 @@ fn check_camera_release(ready_on: u32) -> Result<()> {
         .active
         .store(false, Ordering::Release);
     {
-        let mut owner = world.resource_mut::<Owner>();
-        let Phase::Scene(scene) = &mut owner.phase else {
-            unreachable!()
-        };
+        let scene = scene_mut(world);
         scene.state = SceneState::Activating;
         let mut frame = scene.core.snapshot();
         scene.lifecycle.apply_view(&mut frame)?;
@@ -1511,11 +1388,7 @@ fn check_camera_release(ready_on: u32) -> Result<()> {
         };
         if tick == ready_on {
             world.resource_scope(|world, mut shatter: Mut<transition::State>| {
-                let mut owner = world.resource_mut::<Owner>();
-                let Phase::Scene(scene) = &mut owner.phase else {
-                    unreachable!()
-                };
-                shatter.start_shatter(scene);
+                shatter.start_shatter(scene_mut(world));
             });
         }
         world.run_schedule(FixedUpdate);
@@ -1568,19 +1441,12 @@ fn check_camera_release(ready_on: u32) -> Result<()> {
 #[ignore = "requires current cooked opening/title assets; no GPU or audio device"]
 fn invalid_battle_music_keeps_field_audio_and_state() -> Result<()> {
     let mut fixture = Fixture::new("music-failure")?;
-    let random_before = fixture
-        .app
-        .world()
-        .resource::<new_game::Session>()
-        .field()
-        .events
-        .world
-        .gameplay_random;
+    let random_before = fixture.session().field().events.world.gameplay_random;
     let mut owner = fixture.app.world_mut().remove_resource::<Owner>().unwrap();
     let mut playback = fixture
         .app
         .world_mut()
-        .remove_resource::<crate::battle_audio::Playback>()
+        .remove_resource::<Playback>()
         .unwrap();
     assert!(playback.finish(&mut fixture.app.world_mut().resource_mut(), true)?);
     let field_music = fixture.sample_battle(1)?;
@@ -1590,21 +1456,11 @@ fn invalid_battle_music_keeps_field_audio_and_state() -> Result<()> {
     };
     scene.music = resonance_content::music::Key::new("audio/music/missing")?;
     assert!(begin_audio(fixture.app.world_mut(), scene).is_err());
-    assert!(
-        !fixture
-            .app
-            .world()
-            .contains_resource::<crate::battle_audio::Playback>()
-    );
+    assert!(!fixture.app.world().contains_resource::<Playback>());
     retire(fixture.app.world_mut(), owner, true);
-    assert!(
-        !fixture
-            .app
-            .world()
-            .contains_resource::<crate::battle_audio::Playback>()
-    );
+    assert!(!fixture.app.world().contains_resource::<Playback>());
     assert_eq!(fixture.sample_battle(1)?, field_music);
-    let session = fixture.app.world().resource::<new_game::Session>();
+    let session = fixture.session();
     assert_eq!(session.field().events.tick(), fixture.field_tick);
     assert_eq!(session.field().events.world.gameplay_random, random_before);
     assert_eq!(
@@ -1621,15 +1477,12 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
     let mut fixture = Fixture::new("demon-fang-attachment")?;
     fixture.enter_combat()?;
     let demon_fang = native_technique(
-        &fixture.app.world().resource::<new_game::Session>().files(),
+        &fixture.session().files(),
         symphonia_constants::TechniqueId::DemonFangLloyd,
     )?;
     let actor = ActorId::from_index(0)?;
     {
-        let mut owner = fixture.app.world_mut().resource_mut::<Owner>();
-        let Phase::Scene(scene) = &mut owner.phase else {
-            unreachable!()
-        };
+        let scene = scene_mut(fixture.app.world_mut());
         scene.core.record_technique_acquisition(actor, demon_fang)?;
         let action = scene
             .core

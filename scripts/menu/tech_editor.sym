@@ -1,0 +1,315 @@
+script library;
+use game::party::Actor;
+use std::math;
+use menu::battle_state;
+use menu::editor;
+use menu::editor::Request;
+use menu::tech_state;
+use game::ui;
+use game::ui::Action;
+use game::party;
+use game::tech;
+use game::tech::Cast;
+use game::tech::Recording;
+use menu::common;
+use menu::tech_focus;
+use menu::tech_focus::Focus;
+use menu::viewport::TechRows;
+use menu::viewport::TechAutoRows;
+const Active: i32 = 4;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const TurnPage: i32 = 38;
+const Assigned: i32 = 1;
+const Cleared: i32 = 2;
+pub fn owner() -> i32 {
+    return tech_state::character;
+}
+pub fn row() -> i32 {
+    return tech_state::row;
+}
+pub fn focus() -> Focus {
+    return tech_state::focus;
+}
+fn previous() -> Focus {
+    return tech_state::return_to;
+}
+pub fn caster() -> i32 {
+    if tech_focus::assisting(tech_focus::underlying(focus(), previous())) {
+        return tech_state::assist;
+    }
+    return owner();
+}
+pub fn select(next: Focus) {
+    tech_state::focus = next;
+    if next == Focus::Character {
+        tech_state::directions_only = false;
+    }
+}
+pub fn position(index: i32, first: i32) {
+    tech_state::row = index;
+    tech_state::first = first;
+}
+pub fn open(request: Request) {
+    if ui::context().battle && editor::restore(request) {
+        let mut slot = battle_state::character;
+        if slot < 0 || slot >= tech::roster(0).members {
+            slot = 0;
+        }
+        common::select_character(slot);
+    }
+    tech_state::character = ui::context().character;
+    tech_state::assist = 0;
+    tech_state::slot = 0;
+    tech_state::target = 0;
+    tech_state::all = false;
+    tech_state::return_to = Focus::Shortcuts;
+    tech_state::directions_only = false;
+    tech_state::yes = false;
+    tech_state::message = 0;
+    position(0, 0);
+}
+pub fn leave() {
+    select(Focus::Closed);
+}
+pub fn tab(action: Action) -> bool {
+    return action == Action::PreviousTab || action == Action::NextTab;
+}
+pub fn direction(action: Action) -> i32 {
+    if action == Action::Left || action == Action::PreviousTab {
+        return - 1;
+    }
+    return 1;
+}
+// The header skips knocked-out members. Direct tab changes still allow
+// managing an unconscious character's shortcuts.
+pub fn cycle(action: Action, skip_ko: bool) {
+    let count = tech::roster(owner()).members;
+    let mut slot = owner();
+    for index in 0 .. count {
+        slot = common::wrap(slot, count, direction(action));
+        if !skip_ko || party::member(Actor::Member(tech::roster(slot).member)).hp > 0 {
+            if slot != owner() {
+                common::select_character(slot);
+                tech_state::character = slot;
+                tech_state::message = 0;
+                tech_state::slot = 0;
+                position(0, 0);
+            }
+            return;
+        }
+    }
+}
+pub fn control(action: Action) {
+    let mode = common::wrap(tech::roster(owner()).mode, 3, direction(action));
+    if tech::control(owner(), mode) {
+        tech_state::first = 0;
+        ui::cue(Navigate);
+    } else {
+        ui::cue(Error);
+    }
+}
+pub fn scroll(action: Action, count: i32, automatic: bool) {
+    if count == 0 {
+        return;
+    }
+    let columns = tech_state::columns;
+    let mut visible = TechRows * columns;
+    if automatic {
+        visible = TechAutoRows * columns;
+        if action == Action::Up && row() < columns {
+            if focus() == Focus::List {
+                select(Focus::Character);
+            }
+            ui::cue(Navigate);
+            return;
+        }
+    }
+    let mut delta = common::delta(action) * columns;
+    let mut sound = Navigate;
+    if action == Action::PageUp {
+        delta = - visible;
+        sound = TurnPage;
+    } else if action == Action::PageDown {
+        delta = visible;
+        sound = TurnPage;
+    } else if action == Action::Left || action == Action::Right {
+        delta = direction(action);
+    }
+    if delta == 0 ||(sound == Navigate && row() + delta >= count) {
+        return;
+    }
+    let next = math::clamp(row() + delta, 0, count - 1);
+    let line = next / columns * columns;
+    let first = math::clamp(tech_state::first, line + columns - visible, line);
+    if next != row() {
+        ui::cue(sound);
+    }
+    position(next, first);
+}
+fn edit(operation: tech::Operation) -> bool {
+    let slot = caster();
+    return tech::edit(slot, tech::arte(slot, row()).id, operation);
+}
+pub fn toggle_ai() {
+    if edit(tech::Operation::ToggleAi) {
+        ui::cue(Navigate);
+    } else {
+        ui::cue(Error);
+    }
+}
+pub fn execute() {
+    let slot = caster();
+    let arte = tech::arte(slot, row());
+    if arte.cast == Cast::Unavailable {
+        ui::cue(Error);
+    } else if arte.cast == Cast::Immediate {
+        common::cue(tech::cast(slot, arte.id, - 1));
+    } else {
+        tech_state::return_to = focus();
+        tech_state::all = arte.cast == Cast::Party;
+        if arte.cast == Cast::Party {
+            tech_state::target = 0;
+        }
+        select(Focus::Target);
+        ui::cue(Confirm);
+    }
+}
+pub fn target(action: Action) {
+    let slot = tech_state::target;
+    if action == Action::Cancel {
+        select(previous());
+        ui::cue(Cancel);
+    } else if action == Action::Confirm {
+        let member = caster();
+        let sound = tech::cast(member, tech::arte(member, row()).id, slot);
+        common::cue(sound);
+        if !ui::context().battle && sound != Error && tech::arte(member, row()).cast == Cast::Unavailable {
+            select(previous());
+        }
+    } else if !tech_state::all {
+        let mut next = slot + common::delta(action);
+        if action == Action::Left {
+            next -= Active;
+        } else if action == Action::Right {
+            next += Active;
+        }
+        if next != slot && next >= 0 && next < tech::roster(owner()).members {
+            tech_state::target = next;
+            ui::cue(Navigate);
+        }
+    }
+}
+pub fn ask_forget() {
+    let arte = tech::arte(caster(), row());
+    if !arte.learned {
+        ui::cue(Error);
+        return;
+    }
+    tech_state::return_to = focus();
+    tech_state::yes = false;
+    if arte.can_forget {
+        select(Focus::Forget);
+        ui::cue(Confirm);
+    } else {
+        select(Focus::CannotForget);
+        ui::cue(Error);
+    }
+}
+fn forget() {
+    if !edit(tech::Operation::Forget) {
+        ui::cue(Error);
+        return;
+    }
+    // Forgetting a path may remove several rows, including the current row.
+    let columns = tech_state::columns;
+    let next = math::clamp(row(), 0, tech::roster(caster()).count - 1);
+    position(next, math::min(tech_state::first, next / columns * columns));
+    select(previous());
+    ui::cue(Confirm);
+}
+pub fn bind() {
+    tech_state::return_to = focus();
+    tech_state::message = 0;
+    if edit(tech::Operation::Record(owner())) {
+        ui::cue(Confirm);
+    } else {
+        select(Focus::BindingError);
+        ui::cue(Error);
+    }
+}
+pub fn clear_binding() {
+    if edit(tech::Operation::ClearBinding(owner())) {
+        tech_state::message = Cleared;
+        ui::cue(Navigate);
+    } else {
+        ui::cue(Error);
+    }
+}
+// The physical recorder runs between menu ticks. Handle its result before
+// admitting a button, including the first response to a collision.
+pub fn recording() -> bool {
+    match tech::recording() {
+        Recording::Capturing => {
+            return true;
+        },
+        Recording::Recorded => {
+            tech::finish_binding(false);
+            tech_state::message = Assigned;
+        },
+        Recording::Conflict(member, arte) => {
+            if focus() != Focus::ReplaceBinding {
+                select(Focus::ReplaceBinding);
+                tech_state::yes = false;
+            }
+        },
+        Recording::Rejected(reason) => {
+            select(Focus::BindingError);
+        },
+        Recording::Idle => {
+        },
+    }
+    return false;
+}
+pub fn prompt(action: Action, confirm_no: bool) {
+    let current = focus();
+    let yes = tech_state::yes;
+    let replacing = current == Focus::ReplaceBinding;
+    if action == Action::Cancel || action == Action::Confirm {
+        if current == Focus::CannotForget {
+            select(previous());
+            ui::cue(Navigate);
+        } else if current == Focus::BindingError || replacing {
+            let transfer = replacing && action == Action::Confirm && yes;
+            if tech::finish_binding(transfer) {
+                select(previous());
+                if transfer {
+                    tech_state::message = Assigned;
+                    ui::cue(Confirm);
+                } else {
+                    ui::cue(Cancel);
+                }
+            } else {
+                select(Focus::BindingError);
+                ui::cue(Error);
+            }
+        } else if action == Action::Confirm && yes {
+            forget();
+        } else {
+            select(previous());
+            if action == Action::Confirm && confirm_no {
+                ui::cue(Confirm);
+            } else {
+                ui::cue(Cancel);
+            }
+        }
+    } else if current == Focus::Forget || replacing {
+        let vertical = replacing && common::delta(action) != 0;
+        if vertical || action == Action::Left || action == Action::Right {
+            tech_state::yes = !yes;
+            ui::cue(Navigate);
+        }
+    }
+}

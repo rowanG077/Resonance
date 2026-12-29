@@ -83,7 +83,6 @@ fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
                 control: (side == Side::Party).then(|| {
                     Arc::new(crate::ControlDefinition {
                         normals,
-                        shortcuts: [Some(TechniqueId(1)), None, None, None],
                         walk_speed: 1.,
                         run_speed: 2.,
                         turn_ticks: 1,
@@ -1263,10 +1262,6 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
                     vertical: None,
                 },
             ));
-        battle
-            .prepare_shortcut(ActorId(1), crate::ShortcutSlot::Neutral, None)
-            .unwrap()
-            .commit();
         assert!(
             battle.unison.definition.as_ref().unwrap().members[1]
                 .selected_arte(&battle)

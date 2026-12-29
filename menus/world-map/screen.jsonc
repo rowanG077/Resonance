@@ -1,0 +1,5 @@
+{
+  "access": "scene",
+  "module": "menu::world_map",
+  "paint": "menu::paint::world_map"
+}

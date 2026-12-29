@@ -1,0 +1,199 @@
+script menu;
+use game::items::Wearer;
+use std::math;
+use std::format;
+use menu::widgets;
+use menu::item_state;
+use menu::popup_state;
+use menu::world_map_state;
+use menu::world_map_state::List;
+use menu::paint::popup;
+use game::paint;
+use game::paint::WindowStyle;
+use menu::layout;
+use game::paint::Texture;
+use game::view;
+use game::world_map;
+use game::world_map::Source;
+use game::world_map::Target;
+use menu::book_window::ScrollTicks;
+use menu::map_rows;
+use menu::paint::book;
+use menu::paint::items;
+use menu::skin;
+use menu::map_rows::Focus;
+const White: i32 = 9;
+const Disabled: i32 = 7;
+const Pitch: i32 = 26;
+const MapWidth: i32 = 384;
+const MapHeight: i32 = 288;
+struct Window {
+    list: List,
+    count: i32,
+    visible: i32,
+}
+struct Cursor {
+    x: i32,
+    y: i32,
+    alpha: i32,
+}
+fn description(slide: i32, opacity: i32) {
+    widgets::frame(16.0, f32(336 + slide), 604.0, 92.0, true, true, WindowStyle::Normal);
+    paint::offset(0.0, f32(slide));
+    let previous = world_map_state::view.description_previous;
+    let current = world_map_state::view.description;
+    let blend = world_map_state::view.description_opacity;
+    items::description(previous, current, blend, opacity, item_state::statistics, Wearer::Base);
+    paint::offset(0.0, 0.0);
+}
+fn crosshair(left: i32, top: i32, x: i32, y: i32, tint: f32, alpha: f32) {
+    let px = f32(left) + f32(x) *(f32(MapWidth) / 384.0);
+    let py = f32(top) + f32(y) *(f32(MapHeight) / 288.0);
+    paint::quad(paint::Area::Rect(px - 1.0, f32(top), 2.0, f32(MapHeight)), paint::Brush::Solid(1.0, tint, tint, alpha), 0.0);
+    paint::quad(paint::Area::Rect(f32(left), py - 1.0, f32(MapWidth), 2.0), paint::Brush::Solid(1.0, tint, tint, alpha), 0.0);
+}
+fn map(left: i32, top: i32, world: i32, locations: Window, current: world_map::Overview) {
+    paint::plane(0);
+    paint::texture(Texture::Map(world), f32(left), f32(top), f32(MapWidth), f32(MapHeight));
+    // The party and selected landmark pulse in opposite phases, even during the slide.
+    paint::plane(1);
+    paint::opacity(255);
+    let phase = view::frame().tick % 60 * 512 / 60;
+    let alpha = f32(math::min(phase, 511 - phase)) / 255.0;
+    if current.x >= 0 {
+        crosshair(left, top, current.x, current.y, 128.0 / 255.0, 1.0 - alpha);
+    }
+    if locations.list.row < locations.count {
+        let location = world_map::point(world, Target::Location(locations.list.row));
+        crosshair(left, top, location.x, location.y, 1.0, alpha);
+    }
+}
+fn directory(world: i32, item: i32) -> world_map::Directory {
+    return world_map::directory(Source::Map(world), world_map_state::view.locations.row, world_map_state::view.shops.row, item);
+}
+fn entry(kind: Focus, index: i32, x: i32, y: i32) {
+    let world = math::max(0, world_map_state::world);
+    if kind == Focus::Locations {
+        layout::text(world_map::point(world, Target::Location(index)).name, x, y, 16, 24, White);
+    } else if kind == Focus::Shops {
+        let shop = world_map::point(world, Target::Shop(world_map_state::view.locations.row, index));
+        layout::text(shop.name, x, y, 16, 24, skin::pick(shop.visited, White, Disabled));
+    } else {
+        let item = game::items::info(directory(world, index).item);
+        items::icon(item.icon, x, y, false);
+        layout::text(item.name, x + 24, y, 16, 24, White);
+    }
+}
+fn entries(kind: Focus, window: Window, x: i32, top: i32) {
+    // Shops jump between rows. Locations and stock scroll independently.
+    if kind == Focus::Shops {
+        let end = math::min(window.count, window.list.first + window.visible);
+        for i in window.list.first .. end {
+            entry(kind, i, x, top +(i - window.list.first) * Pitch);
+        }
+        return;
+    }
+    let time = paint::prediction(true);
+    let mut list = world_map_state::view.locations;
+    if kind == Focus::Items {
+        list = world_map_state::view.items;
+    }
+    let other = skin::sample(time, list.first, list.scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(window.list.first, window.list.scroll, other, window.visible, 1, Pitch, ScrollTicks);
+    let first = visible_rows.first;
+    let end = math::min(window.count, first + visible_rows.count);
+    let y = top - visible_rows.offset;
+    paint::scroll(f32(top - 2), f32(top + window.visible * Pitch - 2), visible_rows.shift);
+    for i in first .. end {
+        entry(kind, i, x, y +(i - first) * Pitch);
+    }
+    paint::end_clip();
+}
+fn panel(kind: Focus, window: Window, x: i32, y: i32, opacity: i32, focus: Focus) -> Cursor {
+    paint::opacity(opacity);
+    let counter = format::ratio(window.list.row + 1, window.count);
+    if kind == Focus::Locations {
+        layout::text(counter, x + 12, y, 16, 16, White);
+    } else {
+        let rows = skin::pick(kind == Focus::Shops, math::min(window.visible, window.count), window.visible);
+        let height = 28 + rows * Pitch;
+        paint::quad(paint::Area::Rect(f32(x), f32(y), 208.0, f32(height)), paint::Brush::Shade(false), 0.0);
+        paint::plane(skin::pick(kind == Focus::Shops, 2, 3));
+        layout::frame(x, y, 208, height);
+    }
+    let top = y + 26;
+    let selected = top +(window.list.row - window.list.first) * Pitch;
+    let alpha = skin::pick(kind == focus || kind == Focus::Items, 255, 127);
+    layout::highlight(x + 8, selected, skin::pick(kind == Focus::Shops, 192, 184), Pitch - 2, alpha);
+    if kind != Focus::Locations {
+        layout::text(counter, x + 8, y, 16, 16, White);
+    }
+    entries(kind, window, x + 8, top);
+    if window.list.first > 0 {
+        widgets::arrow(false, f32(x + 92), f32(y + 8));
+    }
+    if window.list.first + window.visible < window.count {
+        widgets::arrow(true, f32(x + 92), f32(y + window.visible * Pitch + 16));
+    }
+    if focus != kind {
+        widgets::cursor(f32(x + 8), f32(selected + 8), paint::Cursor::Fixed(alpha));
+    }
+    return Cursor {
+        x: x + 8,
+        y: selected + 8,
+        alpha: opacity };
+}
+pub task run() {
+    skin::background();
+    let world = math::max(0, world_map_state::world);
+    let fade = world_map_state::view.slide.fade;
+    let opacity = 255 - fade;
+    let x = 16 - fade * 224 / 256;
+    let y = 60;
+    let current = world_map::overview(world);
+    let data = directory(world, world_map_state::view.items.row);
+    let locations = Window {
+        list: world_map_state::view.locations,
+        count: data.locations,
+        visible: map_rows::LocationRows,
+    };
+    book::heading(current.title, fade);
+    layout::frame(x, y, 212, 32 + locations.visible * Pitch);
+    description(fade * 120 / 256, opacity);
+    map(236 + fade * 404 / 256, 40, world, locations, current);
+    let focus = world_map_state::view.focus;
+    let mut cursor = panel(Focus::Locations, locations, x, y, opacity, focus);
+    let shops_alpha = world_map_state::view.shops_opacity;
+    if focus != Focus::Locations || shops_alpha != 0 {
+        let shops = Window {
+            list: world_map_state::view.shops,
+            count: data.shops,
+            visible: map_rows::ShopRows,
+        };
+        let shop_cursor = panel(Focus::Shops, shops, x + 64, y + 16, shops_alpha, focus);
+        if focus == Focus::Shops {
+            cursor = shop_cursor;
+        }
+    }
+    let items_alpha = world_map_state::view.items_opacity;
+    let show_stock = focus == Focus::Items || items_alpha != 0;
+    if show_stock {
+        let window = Window {
+            list: world_map_state::view.items,
+            count: data.items,
+            visible: map_rows::ItemRows,
+        };
+        let item_cursor = panel(Focus::Items, window, x + 128, y + 32, items_alpha, focus);
+        if focus == Focus::Items {
+            cursor = item_cursor;
+        }
+    }
+    // Keep the active cursor above the last fading panel after backing out.
+    paint::opacity(255);
+    paint::plane(skin::pick(popup_state::opacity != 0, 1, skin::pick(show_stock, 3, 2)));
+    if menu::skin::cursor_visible() {
+        widgets::cursor(f32(cursor.x), f32(cursor.y), paint::Cursor::Trail(cursor.alpha));
+    }
+    popup::draw();
+}

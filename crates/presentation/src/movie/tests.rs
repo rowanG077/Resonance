@@ -1,9 +1,9 @@
 //! Exercise the actual movie systems and native mixer without an output device.
 use super::*;
 use crate::native::MeshMaterial2d;
+use crate::saves::title::selector_tests;
 use crate::{Art, Clock, FieldAssets, Menu};
 use resonance_events::input::{Button, Buttons};
-use resonance_game::TitleState;
 use std::{fs, path::PathBuf, thread};
 
 #[test]
@@ -189,7 +189,8 @@ pub(crate) fn fixture() -> App {
         .init_resource::<crate::audio::MenuSounds>()
         .insert_resource(options)
         .insert_resource(movie)
-        .insert_resource(Menu(TitleState::default()))
+        .insert_resource(Menu(Default::default()))
+        .insert_resource(selector_tests::selector(None).unwrap())
         .insert_resource(field)
         .insert_resource(crate::PendingAudio(Some(audio)))
         .insert_resource(Art {
@@ -332,7 +333,7 @@ fn skip_cancels_the_decoder_and_does_not_reveal_the_next_menu() {
     assert_eq!(menu.tick, 0);
     assert_eq!(app.world().resource::<Clock>().0.tick(), 2364);
     assert!(
-        !menu.revealed,
+        selector_tests::sample(app.world(), "revealed") == 0,
         "movie skip leaked into the title controller"
     );
     let pending = app.world().resource::<PendingInput>();
@@ -340,7 +341,7 @@ fn skip_cancels_the_decoder_and_does_not_reveal_the_next_menu() {
     assert!(app.should_exit().is_none());
     app.update();
     assert_eq!(app.world().resource::<Menu>().0.tick, 1);
-    assert!(!app.world().resource::<Menu>().0.revealed);
+    assert_eq!(selector_tests::sample(app.world(), "revealed"), 0);
     verify_title_source(&mut app);
 }
 
@@ -399,11 +400,7 @@ fn script_movie_fixture() -> (App, resonance_events::Operation) {
     let mut app = fixture();
     // An already completed startup movie leaves its reusable surface behind.
     app.world_mut().resource_mut::<Playback>().active = false;
-    {
-        let mut menu = app.world_mut().resource_mut::<Menu>();
-        menu.0.revealed = true;
-        menu.0.opacity = 255;
-    }
+    app.insert_resource(selector_tests::revealed(0));
     app.world_mut()
         .resource_mut::<PendingInput>()
         .pressed

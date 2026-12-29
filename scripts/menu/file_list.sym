@@ -1,0 +1,20 @@
+script library;
+// Save and Load use one window for navigation and drawing, including
+// the frame when a directory read restores a different layout's cursor.
+pub fn rows() -> i32 {
+    return 6;
+}
+pub fn first(origin: i32, row: i32, count: i32) -> i32 {
+    let visible = rows();
+    let mut start = origin;
+    if start > count - visible {
+        start = count - visible;
+    }
+    if start > row {
+        return row;
+    }
+    if start + visible <= row {
+        return row + 1 - visible;
+    }
+    return start;
+}

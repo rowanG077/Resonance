@@ -1,4 +1,5 @@
 use super::*;
+use crate::saves::title::selector_tests;
 
 fn fixture() -> App {
     let mut app = App::new();
@@ -20,7 +21,8 @@ fn fixture() -> App {
         .init_resource::<Assets<GameAudio>>()
         .insert_resource(PendingAudio(None))
         .insert_resource(Clock(PresentationClock::new(2365)))
-        .insert_resource(Menu(TitleState::default()))
+        .insert_resource(Menu(TitleSession::default()))
+        .insert_resource(selector_tests::selector(None).unwrap())
         .insert_resource(Replay(Some(
             serde_json::from_str(include_str!(
                 "../../../../tools/oracle/cases/native-navigation.json"
@@ -32,22 +34,9 @@ fn fixture() -> App {
             images: Vec::new(),
         })
         .insert_resource(RunOptions {
-            mods: Vec::new(),
-            saves: Default::default(),
-            assets: PathBuf::new(),
-            capture_at: None,
-            paranoid: true,
             presentation_start: Some(2365),
-            capture: None,
-            reveal: false,
-            silent: true,
-            replay: None,
-            skip_intro: true,
-            skip_battles: false,
-            allow_incomplete_scripts: false,
-            record_playthrough: None,
             record_title_ticks: 1000,
-            speculative: false,
+            ..crate::test_support::run_options("")
         })
         .add_systems(
             FixedUpdate,
@@ -106,10 +95,10 @@ fn loading_duration_does_not_change_replay_or_presentation_clock() {
         assert_eq!(app.world().resource::<Clock>().0.tick(), 2365);
         let mut changes = Vec::new();
         for tick in 1..=968 {
-            let selected = app.world().resource::<Menu>().0.selected;
+            let selected = selector_tests::sample(app.world(), "selected");
             app.world_mut().run_schedule(FixedUpdate);
             let state = &app.world().resource::<Menu>().0;
-            if state.selected != selected {
+            if selector_tests::sample(app.world(), "selected") != selected {
                 changes.push(tick);
             }
             assert_eq!(state.tick, tick);
@@ -118,12 +107,44 @@ fn loading_duration_does_not_change_replay_or_presentation_clock() {
         }
         // These changes and final state are independently observed in Dolphin.
         assert_eq!(changes, [912, 943, 947]);
-        let state = &app.world().resource::<Menu>().0;
-        assert_eq!((state.selected, state.pulse_tick), (0, 111));
+        assert_eq!(selector_tests::sample(app.world(), "selected"), 0);
+        assert_eq!(selector_tests::sample(app.world(), "pulse"), 111);
         // An interactive title can request New Game before loading can start.
         app.insert_resource(new_game::Request(None));
         assert_frozen(&mut app, delay);
     }
+}
+
+#[test]
+fn title_repeats_down_without_another_button_press() -> Result<()> {
+    let mut app = fixture();
+    app.insert_resource(selector_tests::selector(Some(
+        r#"
+        script menu;
+        use game::title;
+        use game::ui;
+        use game::ui::Action;
+        use menu::title_state;
+        pub task run() {
+            while true {
+                await ui::next_tick();
+                let down = ui::button(Action::Down);
+                if ui::action() == Action::Down && title::sample().down && down.held {
+                    title_state::selected = title::sample().tick;
+                }
+                if down.pressed { title_state::pulse = title::sample().tick; }
+            }
+        }
+        "#,
+    ))?);
+    app.world_mut().resource_mut::<Ready>().0 = true;
+    for _ in 1..=947 {
+        app.world_mut().run_schedule(FixedUpdate);
+    }
+    // The navigation replay holds Down from tick 912 through tick 947.
+    assert_eq!(selector_tests::sample(app.world(), "selected"), 947);
+    assert_eq!(selector_tests::sample(app.world(), "pulse"), 912);
+    Ok(())
 }
 
 #[test]
@@ -161,13 +182,11 @@ fn startup_counts_authored_frames_and_releases_title_input_after_completion() {
     assert_frozen(&mut app, 100); // Movie has not prebuffered yet.
     app.world_mut().resource_mut::<movie::Playback>().active = false;
     app.world_mut().resource_mut::<Replay>().0 = None;
-    let mut menu = app.world_mut().resource_mut::<Menu>();
-    menu.0.revealed = true;
-    menu.0.opacity = 255;
+    app.insert_resource(selector_tests::revealed(0));
     app.world_mut().resource_mut::<PendingInput>().pressed.down = true;
     app.world_mut().run_schedule(FixedUpdate);
     assert_eq!(
-        app.world().resource::<Menu>().0.selected,
+        selector_tests::sample(app.world(), "selected"),
         1,
         "completed startup consumed the title's navigation press"
     );

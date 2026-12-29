@@ -1,20 +1,7 @@
 //! Escape commands and result commits through a prepared CPU encounter.
-use super::item_tests::{Display, PreparedFixture, edge, prepared_fixture};
+use super::test_support::{PreparedFixture, command_visit as visit, edge, prepared_fixture};
 use super::*;
-use crate::battle::{command, lifecycle};
-use resonance_battle::BattleFrame;
-
-fn visit(f: &mut PreparedFixture, command: command::Input) -> Result<BattleFrame> {
-    f.lifecycle.step(
-        &mut f.battle,
-        lifecycle::Input {
-            command,
-            ..Default::default()
-        },
-        &mut f.candidate,
-        &mut Display,
-    )
-}
+use crate::battle::command::{Command, Event, Input, View};
 
 fn ready(f: &mut PreparedFixture) -> Result<()> {
     for _ in 0..600 {
@@ -33,55 +20,34 @@ fn escape_command_exports_before_toggle_and_keeps_the_closing_visit_held() -> Re
     ready(&mut f)?;
     let suspended = serde_json::to_value(&f.field)?;
     let owner = f.candidate.setup.actors[0].0;
-    visit(
-        &mut f,
-        command::Input {
-            open: edge(),
-            ..Default::default()
-        },
-    )?;
-    assert!(matches!(
-        f.lifecycle.command_frame().unwrap().view,
-        command::View::Strip
-    ));
-    visit(
-        &mut f,
-        command::Input {
-            step: -1,
-            ..Default::default()
-        },
-    )?;
+    visit(&mut f, Input::open())?;
+    assert_eq!(f.view(), View::Strip);
+    visit(&mut f, Input::step(-1))?;
+    let strip = f.candidate.command_script().unwrap();
     assert_eq!(
-        f.lifecycle.command_frame().unwrap().selected,
-        command::Command::Escape
+        strip.ui.get("menu::battle_state::selected", 0),
+        Command::Escape as i32
     );
     f.candidate.party.members[4].hp = 1; // Stale candidate snapshot must refresh when the page opens.
     let live_hp = f.battle.actors()[owner.index()].hp as u16;
     let before = f.battle.escape_frame().unwrap();
-    f.lifecycle.take_command_events();
-    let frame = visit(
-        &mut f,
-        command::Input {
-            confirm_a: edge(),
-            cancel_b: edge(),
-            ..Default::default()
-        },
-    )?;
+    let mut confirm = Input::confirm();
+    confirm.cancel_b = edge();
+    let (frame, events) = visit(&mut f, confirm)?;
     assert!(f.lifecycle.command_frame().is_none());
     assert_eq!(f.candidate.party.members[4].hp, live_hp);
     let after = frame.escape.unwrap();
     assert!(after.requested);
     assert_eq!(after.gauge, before.gauge);
     assert_eq!(f.battle.ledger().escape_cancellations, 0);
-    let events = f.lifecycle.take_command_events();
     assert_eq!(
         events
             .iter()
-            .filter(|&&event| event == command::Event::Cue(2))
+            .filter(|&&event| event == Event::Cue(2))
             .count(),
         1
     );
-    assert!(!events.contains(&command::Event::Cue(3)));
+    assert!(!events.contains(&Event::Cue(3)));
     assert_eq!(serde_json::to_value(&f.field)?, suspended);
     assert!(!f.candidate.party.battles.ordinary_escape_used);
     assert_eq!(f.candidate.party.battles.escaped, 0);
@@ -101,7 +67,7 @@ fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards
         let mut observed_prefix = false;
         let mut outcome = None;
         for _ in 0..1800 {
-            let frame = visit(&mut f, Default::default())?;
+            let (frame, _) = visit(&mut f, Default::default())?;
             if f.battle.ledger().ordinary_escape.is_some() && !observed_prefix {
                 observed_prefix = true;
                 assert_eq!(f.battle.ledger().ordinary_escape, Some(actor));

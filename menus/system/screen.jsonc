@@ -1,0 +1,12 @@
+{
+  "access": "system",
+  "paint": "menu::paint::main",
+  "module": "menu::system",
+  "entries": {
+    "menus/main": {
+      "label": "system",
+      "overlay": true,
+      "order": 100
+    }
+  }
+}

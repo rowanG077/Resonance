@@ -1,0 +1,78 @@
+script menu;
+use std::math;
+use menu::status_state;
+use menu::prompt;
+use game::navigation;
+use game::navigation::Return;
+use game::status;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::profile;
+use menu::title_list::Focus;
+use menu::title_list::Visible;
+fn select(action: Action) -> bool {
+    if action == Action::Cancel || action == Action::Menu {
+        ui::cue(3);
+        return true;
+    }
+    let mut delta = common::delta(action);
+    if action == Action::PreviousTab || action == Action::PageUp {
+        delta = - Visible;
+    } else if action == Action::NextTab || action == Action::PageDown {
+        delta = Visible;
+    } else if delta == 0 && action != Action::Confirm {
+        return false;
+    }
+    let costumes = status_state::focus == Focus::Costume;
+    let options = status::choices(costumes);
+    if options.count == 0 {
+        return false;
+    }
+    let before = status_state::row;
+    let row = math::clamp(before + delta, 0, options.count - 1);
+    let mut first = status_state::first;
+    if delta == Visible || delta == - Visible {
+        first = math::clamp(first + delta, 0, math::max(0, options.count - Visible));
+    }
+    status_state::row = row;
+    status_state::first = math::clamp(first, math::max(0, row + 1 - Visible), row);
+    if action == Action::Confirm {
+        if status::apply_choice(costumes, row) {
+            ui::cue(2);
+            return true;
+        }
+    } else if row != before {
+        ui::cue(1);
+    }
+    return false;
+}
+pub task run() {
+    let mut opacity = status_state::title_opacity;
+    let mut closing = status_state::title_closing;
+    while true {
+        if await prompt::begin() {
+            profile::remember();
+            if closing {
+                opacity = math::max(0, opacity - 32);
+            } else {
+                opacity = math::min(255, opacity + 32);
+                let action = ui::action();
+                if opacity == 255 && action != Action::Idle {
+                    closing = select(action);
+                }
+            }
+            status_state::title_opacity = opacity;
+            status_state::title_closing = closing && opacity != 0;
+            if closing && opacity == 0 {
+                // Status handles this tick's action and portrait, exactly once.
+                navigation::back(Return::ForwardInput);
+            } else {
+                profile::portrait();
+            }
+        } else {
+            profile::paint(!closing &&(opacity == 0 || opacity == 255));
+        }
+        await ui::next_tick();
+    }
+}

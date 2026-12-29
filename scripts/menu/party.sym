@@ -1,0 +1,55 @@
+script menu;
+use menu::main_state;
+use menu::prompt;
+use game::navigation;
+use game::navigation::Return;
+use game::party;
+use game::ui;
+use game::ui::Action;
+use menu::party_panel;
+use menu::roster;
+fn update(action: Action) {
+    if roster::details(action) {
+        return;
+    }
+    let origin = main_state::swap;
+    if action == Action::Cancel {
+        if origin >= 0 {
+            main_state::swap = - 1;
+            ui::cue(3);
+        } else {
+            roster::back();
+        }
+    } else if action == Action::Menu && origin < 0 {
+        main_state::swap = ui::context().character;
+        ui::cue(2);
+    } else if action == Action::Confirm || action == Action::Menu {
+        let mut ok = false;
+        if origin >= 0 {
+            ok = origin == ui::context().character || party::exchange(origin, ui::context().character);
+            main_state::swap = - 1;
+        } else {
+            ok = party::set_leader(ui::context().character);
+        }
+        if ok {
+            ui::cue(2);
+        } else {
+            ui::cue(4);
+        }
+    } else if action == Action::Up && ui::context().character == 0 && origin < 0 {
+        navigation::back(Return::Resume);
+        ui::cue(1);
+    } else {
+        roster::move_cursor(action);
+    }
+}
+pub task run() {
+    while true {
+        if await prompt::begin() {
+            update(party_panel::navigation(ui::action()));
+        } else {
+            roster::present(main_state::Mode::Formation, true);
+        }
+        await ui::next_tick();
+    }
+}

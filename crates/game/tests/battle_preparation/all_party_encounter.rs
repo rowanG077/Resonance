@@ -353,8 +353,7 @@ fn prepare(fixture: &mut ColdEncounter, formation: &[u8], controls: [u8; 4]) -> 
     for member in &mut party.members {
         member.techniques.clear();
         member.disabled_techniques.clear();
-        member.shortcuts = Default::default();
-        member.assist_shortcuts = Default::default();
+        member.arte_bindings.clear();
         member.ex_skills = Default::default();
         member.compound_ex_skills.clear();
         member.recent_compound_ex_skills.clear();
@@ -497,11 +496,8 @@ fn learned_ray_thrust_uses_its_prepared_projectile_and_feedback() -> Result<()> 
         resonance_battle::BattleClock::Running
     );
     const RAY_THRUST: u16 = 35;
-    let action =
-        battle.record_technique_acquisition(owner, technique_id(&fixture.files, RAY_THRUST)?)?;
-    battle
-        .prepare_shortcut(owner, resonance_battle::ShortcutSlot::Neutral, Some(action))?
-        .commit();
+    let technique = technique_id(&fixture.files, RAY_THRUST)?;
+    let action = battle.record_technique_acquisition(owner, technique)?;
     let mut requested = false;
     let mut projectile = None;
     let mut ring_birth = false;
@@ -511,11 +507,8 @@ fn learned_ray_thrust_uses_its_prepared_projectile_and_feedback() -> Result<()> 
         let attack = !requested && battle.activity(owner) == Activity::Idle;
         requested |= attack;
         let mut control = ControlInput::neutral(owner);
-        control.technique = ButtonInput {
-            pressed: attack,
-            held: attack,
-            released: false,
-        };
+        control.assigned_arte = attack.then_some(technique);
+        control.technique.held = attack;
         let frame = battle.step(BattleInput::from(control))?;
         for cue in &frame.cues {
             match cue {
@@ -583,7 +576,7 @@ fn both_arte_paths_learn_the_missing_branch_on_use() -> Result<()> {
         member.level = 60;
         member.techniques = [base_key.clone(), known_key.clone()].into();
         member.technique_uses = [(base_key.clone(), 200), (known_key, 200)].into();
-        member.shortcuts = [Some(base_key), None, None, None];
+        member.set_active_shortcuts([Some(base_key), None, None, None]);
         member.technique_balance = balance;
         member.base_stats[1] = 999;
         member.tp = 999;
@@ -700,12 +693,13 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
         party.settings.preferences.learn_elemental_artes = true;
         let index = party.member_index(&owner_key).map_err(anyhow::Error::msg)?;
         let member = &mut party.members[index];
+        let original = if learned { variant.id } else { variant.base };
         let selected = native_key::<resonance_content::arte::document::Entry>(
             &fixture.files,
-            u32::from(if learned { variant.id } else { variant.base }),
+            u32::from(original),
         )?;
         member.techniques.insert(selected.clone());
-        member.shortcuts[0] = Some(selected);
+        member.set_active_shortcuts([Some(selected.clone()), None, None, None]);
         member
             .technique_uses
             .insert(native_key(&fixture.files, u32::from(variant.base))?, 200);
@@ -747,6 +741,8 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
         let mut party: Party = serde_json::from_slice(&serde_json::to_vec(&party)?)?;
         party.bind_rules(&fixture.session);
         party.settings = settings;
+        assert_eq!(party.members[index].active_shortcuts()[0], Some(selected));
+        let assignment = technique_id(&fixture.files, original)?;
         let (assets, prepared) = fixture.prepare_formation(&party, 1)?;
         let owner = prepared.results.actors[0].0;
         let mut effects =
@@ -818,7 +814,7 @@ fn elemental_variants_execute_from_equipment_and_permanent_learning() -> Result<
         let mut dive_sounds = Vec::new();
         for tick in 0..240 {
             let mut control = ControlInput::neutral(owner);
-            control.technique.pressed = tick == 0;
+            control.assigned_arte = (tick == 0).then_some(assignment);
             control.technique.held = tick == 0;
             let age = handle.and_then(|id| battle.action_age(id)).unwrap_or(0);
             let mut frame = battle.step(BattleInput::from(control))?;
@@ -1066,7 +1062,7 @@ fn execute_combination(
         let index = party.member_index(character).map_err(anyhow::Error::msg)?;
         let member = &mut party.members[index];
         member.techniques = [arte.clone()].into();
-        member.shortcuts = std::array::from_fn(|_| Some(arte.clone()));
+        member.set_active_shortcuts(std::array::from_fn(|_| Some(arte.clone())));
         member.unison_arte = Some(arte.clone());
     }
     let slots = participants.each_ref().map(|(character, _)| {

@@ -1,0 +1,16 @@
+script library;
+pub enum Focus {
+    Character,
+    Slots,
+    List,
+    Slash,
+    Thrust,
+}
+// Navigation and both character sheets share the same row order. The
+// native slot numbers place the arm after the two accessories.
+pub fn slot(row: i32) -> i32 {
+    let order = [0, 1, 2, 5, 3, 4, 6];
+    return order[row];
+}
+pub const Visible: i32 = 9;
+pub const ScrollTicks: i32 = 5;

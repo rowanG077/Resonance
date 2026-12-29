@@ -1,0 +1,84 @@
+script library;
+use game::tech;
+use menu::tech_state;
+use std::math;
+// At 60 Hz the list stays visible for two and a half seconds.
+pub const DemoDelay: i32 = 150;
+pub const ExpandTicks: i32 = 24;
+pub instance hover: i32 = 0;
+pub fn demo() -> bool {
+    return hover >= DemoDelay;
+}
+pub instance option: i32 = - 1;
+pub instance shortcut: i32 = - 1;
+// The scene and its painted backdrop use the same eased rectangle.
+pub struct Stage {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    amount: i32,
+}
+pub fn mix(a: i32, b: i32, amount: i32) -> i32 {
+    return a +(b - a) * amount / 1000;
+}
+pub fn stage() -> Stage {
+    let t = math::clamp(hover - DemoDelay, 0, ExpandTicks);
+    let amount = 1000 * t * t *(3 * ExpandTicks - 2 * t) /(ExpandTicks * ExpandTicks * ExpandTicks);
+    return Stage {
+        x: mix(386, - 107, amount),
+        y: mix(8, 0, amount),
+        width: mix(236, 854, amount),
+        height: mix(195, 448, amount),
+        amount: amount,
+    };
+}
+pub enum Command {
+    Ai,
+    Mode,
+    Shortcuts,
+    Forget,
+}
+pub struct Options {
+    count: i32,
+    rows: [Command; 4],
+}
+pub fn assignable(arte: tech::Arte) -> bool {
+    return arte.learned && arte.available;
+}
+// Only the two assist slots can command a teammate.
+pub fn first_slot(caster: i32) -> i32 {
+    if caster == tech_state::character {
+        return 0;
+    }
+    return 4;
+}
+pub fn end_slot(caster: i32) -> i32 {
+    let count = tech::roster(tech_state::character).shortcut_count;
+    if caster >= 4 {
+        return math::min(count, 4);
+    }
+    return count;
+}
+pub fn options(caster: i32, arte: tech::Arte) -> Options {
+    let mut list = Options {
+        count: 0,
+        rows: [Command::Ai, Command::Ai, Command::Ai, Command::Ai] };
+    if assignable(arte) {
+        list.count += 1;
+    }
+    let self = caster == tech_state::character;
+    if self && caster < 4 {
+        list.rows[list.count] = Command::Mode;
+        list.count += 1;
+    }
+    if first_slot(caster) < end_slot(caster) {
+        list.rows[list.count] = Command::Shortcuts;
+        list.count += 1;
+    }
+    if arte.can_forget {
+        list.rows[list.count] = Command::Forget;
+        list.count += 1;
+    }
+    return list;
+}

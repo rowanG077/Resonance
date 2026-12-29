@@ -90,6 +90,7 @@ fn title_pose_cache_reuses_endpoints_and_invalidates_for_new_predictions_and_com
             p.predict(
                 Key::Title {
                     events: Tick::new(1),
+                    selector: Tick::new(1),
                     menu: Tick::new(1),
                     clock: tick,
                     input: Default::default(),

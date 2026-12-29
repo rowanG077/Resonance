@@ -42,6 +42,13 @@ impl NativeHost<'_> {
             },
             _ => return Err("resource is not a shop or crafting vendor".into()),
         };
+        self.queue_menu(target)
+    }
+
+    pub(crate) fn queue_menu(
+        &mut self,
+        target: crate::menu::Target,
+    ) -> Result<NativeResult, String> {
         require(self.world.menu_request.is_none(), "nested menu request")?;
         require(self.world.party.is_some(), "script menu requires a party")?;
         let data = self
@@ -58,8 +65,17 @@ impl NativeHost<'_> {
                 "crafting vendor is not cooked",
             )?;
         }
-        let operation = self.world.operations.begin()?;
-        *self.wait = Some(Wait::Menu(operation.clone()));
+        // A cancelled authored task should dismiss its screen. Original menus
+        // belong to the scene and resume with the original menu register ABI.
+        let operation = if matches!(target, crate::menu::Target::Script { .. }) {
+            let operation = self.operations.begin()?;
+            *self.wait = Some(Wait::Result(operation.clone()));
+            operation
+        } else {
+            let operation = self.world.operations.begin()?;
+            *self.wait = Some(Wait::Menu(operation.clone()));
+            operation
+        };
         self.world.menu_request = Some(crate::menu::Request { target, operation });
         Ok(NativeResult::Suspend)
     }

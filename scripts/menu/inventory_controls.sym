@@ -1,0 +1,67 @@
+script library;
+use std::math;
+use game::ui;
+use game::ui::Action;
+use menu::inventory_window::Columns;
+use menu::inventory_window::Visible;
+use menu::inventory_window::ScrollTicks;
+pub struct Cursor {
+    row: i32,
+    first: i32,
+    scroll: i32,
+}
+pub fn scroll_tick(phase: i32, ticks: i32) -> i32 {
+    return(phase + math::clamp(phase, - 1, 1)) % ticks;
+}
+pub fn advance(scroll: i32) -> i32 {
+    return scroll_tick(scroll, ScrollTicks);
+}
+// The field and battle lists page by the same number of whole lines.
+pub fn browse(action: Action, count: i32, row: i32, first: i32) -> Cursor {
+    return browse_grid(action, count, row, first, Columns, Visible);
+}
+// Books play the same navigation cues. Inventory callers choose their own
+// cue after checking for item actions and target selection.
+pub fn navigate(action: Action, count: i32, row: i32, first: i32, columns: i32, visible: i32) -> Cursor {
+    let list = browse_grid(action, count, row, first, columns, visible);
+    if list.row != row {
+        if action == Action::PageUp || action == Action::PageDown {
+            ui::cue(38);
+        } else {
+            ui::cue(1);
+        }
+    }
+    return list;
+}
+// A jump keeps the same visible slot unless the last page is short.
+// Callers handle Up from the top line when it leaves the grid.
+fn browse_grid(action: Action, count: i32, row: i32, first: i32, columns: i32, visible: i32) -> Cursor {
+    let mut list = Cursor {
+        row: row,
+        first: first,
+        scroll: 0 };
+    if action == Action::PageDown && first + visible < count {
+        list.first += visible;
+        list.row = math::min(row + visible, count - 1);
+    } else if action == Action::PageUp && first > 0 {
+        let step = math::min(first, visible);
+        list.first -= step;
+        list.row -= step;
+    } else {
+        // Horizontal movement wraps across row boundaries. Down stays in its column.
+        if columns > 1 && action == Action::Left {
+            list.row -= 1;
+        } else if columns > 1 && action == Action::Right {
+            list.row += 1;
+        } else if action == Action::Up {
+            list.row -= columns;
+        } else if action == Action::Down && row + columns < count {
+            list.row += columns;
+        }
+        list.row = math::clamp(list.row, 0, count - 1);
+        let line = list.row / columns * columns;
+        list.first = math::clamp(first, line + columns - visible, line);
+        list.scroll = math::clamp(list.first - first, - 1, 1);
+    }
+    return list;
+}

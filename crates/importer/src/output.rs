@@ -400,10 +400,15 @@ mod tests {
         assert!(Destination::new(directory.path(), &[&source]).is_err());
         assert!(Destination::new(&source.join("output"), &[&source]).is_err());
         check_layout(&output)?;
-        // A standalone script refresh owns just the scripts directory.
+        // A script refresh replaces scripts and the stock menu declarations.
         write(&output.join("scripts/obsolete.script"), b"previous")?;
+        write(&output.join("menus/extra/screen.jsonc"), b"custom")?;
         crate::scripts::cook(&output)?;
         assert!(!output.join("scripts/obsolete.script").exists());
+        assert_eq!(
+            fs::read(output.join("menus/extra/screen.jsonc"))?,
+            b"custom"
+        );
         for path in ["items/old/item.jsonc", "audio/old.flac", "movies/old.m1v"] {
             assert_eq!(fs::read(output.join(path))?, b"previous output");
         }

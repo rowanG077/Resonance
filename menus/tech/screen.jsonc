@@ -1,0 +1,12 @@
+{
+  "access": "tech",
+  "module": "menu::tech",
+  "paint": "menu::paint::tech",
+  "entries": {
+    "menus/main": {
+      "label": "tech",
+      "order": 10,
+      "pick_character": true
+    }
+  }
+}

@@ -1,0 +1,33 @@
+script library;
+use menu::name_input::Focus;
+pub struct Cursor {
+    focus: Focus,
+    position: i32,
+    column: i32,
+    row: i32,
+    command: i32,
+    closing: bool,
+    from_items: bool,
+    pending: bool,
+    fade: i32,
+}
+const Start: Cursor = Cursor {
+    focus: Focus::Name,
+    position: 0,
+    column: 0,
+    row: 0,
+    command: 0,
+    closing: false,
+    from_items: false,
+    pending: false,
+    fade: 0,
+};
+// Status and Items prepare the editor before the Rename screen opens.
+pub visit view: Cursor = Start;
+pub fn opening(from_items: bool) -> Cursor {
+    let mut cursor = Start;
+    cursor.from_items = from_items;
+    cursor.pending = true;
+    cursor.fade = 231;
+    return cursor;
+}

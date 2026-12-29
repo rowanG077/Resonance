@@ -1,0 +1,101 @@
+script library;
+use menu::widgets;
+use game::paint;
+use game::paint::Button;
+use game::paint::RichText;
+use game::paint::Sprite;
+use game::paint::WindowStyle;
+use game::view;
+use std;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+// Stock menus lay out rows on a pixel grid. Keep subpixel font fitting and
+// animation in the canvas coordinate system until a row needs a pixel count.
+pub fn text(label: Text, x: i32, y: i32, w: i32, h: i32, color: i32) {
+    paint::text(label, f32(x), f32(y), f32(w), f32(h), color);
+}
+pub fn width(label: Text, cell: i32) -> i32 {
+    return i32(paint::measure(label, f32(cell)));
+}
+pub fn fitted_width(label: Text, cell: f32, maximum: f32) -> f32 {
+    let mut measured = paint::measure(label, cell) + cell;
+    if measured < 1.0 {
+        measured = 1.0;
+    }
+    if measured > maximum {
+        return cell *(maximum / measured);
+    }
+    return cell;
+}
+pub fn fitted_length(label: Text, cell: i32, maximum: i32) -> i32 {
+    return i32(paint::measure(label, fitted_width(label, f32(cell), f32(maximum))));
+}
+pub fn fitted(label: Text, x: i32, y: i32, w: i32, h: i32, maximum: i32, color: i32) {
+    paint::text(label, f32(x), f32(y), fitted_width(label, f32(w), f32(maximum)), f32(h), color);
+}
+pub fn centered(label: Text, cx: i32, y: i32, w: i32, h: i32, maximum: i32, pitch: i32, color: i32) {
+    let cell = fitted_width(label, f32(w), f32(maximum));
+    let mut top = f32(y) - f32(std::text::parts(label, "\n") - 1) * f32(pitch) / 2.0;
+    for row in 0 .. std::text::lines(label) {
+        let line = std::text::trim(std::text::line(label, row));
+        let x = f32(cx) - paint::measure(line, cell) / 2.0;
+        let mut left = i32(x);
+        if f32(left) > x {
+            left -= 1;
+        }
+        paint::text(line, f32(left), top, cell, f32(h), color);
+        top += f32(pitch);
+    }
+}
+pub fn wrap(label: Text, x: i32, y: i32, w: i32, h: i32, maximum: i32, pitch: i32, limit: i32, color: i32) {
+    let body = paint::wrapped(label, f32(w), f32(maximum));
+    for row in 0 .. std::text::lines(body) {
+        if limit > 0 && row >= limit {
+            return;
+        }
+        text(std::text::line(body, row), x, y + row * pitch, w, h, color);
+    }
+}
+pub fn rich(body: RichText, x: i32, y: i32) {
+    for row in 0 .. paint::rich_lines(body) {
+        paint::rich_line(body, row, f32(x), f32(y + row * 26), 20.0);
+    }
+}
+pub fn digits(label: Text, right: i32, y: i32, w: i32, h: i32, color: i32) {
+    let count = std::text::length(label);
+    for i in 0 .. count {
+        text(std::text::char_at(label, count - i - 1), right -(i + 1) * w, y, w, h, color);
+    }
+}
+pub fn number(value: i32, right: i32, y: i32, w: i32, h: i32, color: i32) {
+    digits(format::decimal(value), right, y, w, h, color);
+}
+pub fn hint(action: Button, label: Text, x: i32, y: i32, right: i32, default_keys: bool) {
+    paint::prompt(action, f32(x), f32(y), 24.0, default_keys);
+    fitted(label, x + 26, y + 2, 14, 20, right - x - 26, Gold);
+}
+pub fn frame(x: i32, y: i32, w: i32, h: i32) {
+    widgets::frame(f32(x), f32(y), f32(w), f32(h), false, false, WindowStyle::Normal);
+}
+pub fn member_frame(x: i32, y: i32, w: i32, h: i32, active: bool) {
+    let mut style = WindowStyle::Dim;
+    if active {
+        style = WindowStyle::Normal;
+    }
+    widgets::frame(f32(x), f32(y), f32(w), f32(h), false, false, style);
+}
+pub fn highlight(x: i32, y: i32, w: i32, h: i32, alpha: i32) {
+    widgets::highlight(f32(x), f32(y), f32(w), f32(h), alpha);
+}
+pub fn sprite(kind: Sprite, id: i32, x: i32, y: i32) {
+    let size = view::sprite_size(kind, id);
+    scaled_sprite(kind, id, x, y, size.display_width, size.display_height);
+}
+pub fn scaled_sprite(kind: Sprite, id: i32, x: i32, y: i32, w: i32, h: i32) {
+    draw(kind, id,[f32(x), f32(y), f32(x + w), f32(y + h)]);
+}
+pub fn draw(kind: Sprite, id: i32, bounds: [f32; 4]) {
+    paint::sprite(kind, id, bounds, paint::SpriteStyle::Whole([1.0, 1.0, 1.0, 1.0]));
+}

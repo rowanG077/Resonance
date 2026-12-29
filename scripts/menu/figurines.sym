@@ -1,0 +1,43 @@
+script menu;
+use menu::prompt;
+use game::ui;
+use game::ui::Action;
+use menu::book;
+use menu::book_state::Book;
+use menu::book_state::view;
+fn update(before: Book, action: Action) -> Book {
+    let mut info = book::advance(before);
+    // Each figurine is a live preview. Wait for the list to settle before
+    // starting the next model, even when a direction is held.
+    if info.slide.fade != 0 || info.scroll != 0 {
+        return info;
+    }
+    info = book::preview(info);
+    if info.model_row != info.row {
+        return info;
+    }
+    if action == Action::Cancel {
+        info.slide.closing = true;
+        ui::cue(3);
+    } else if info.count > 0 {
+        info = book::browse(info, action);
+        info.row = info.cursor;
+    }
+    return info;
+}
+pub task run() {
+    book::open(true, 1200.0);
+    while true {
+        if await prompt::begin() {
+            if book::active(view.slide) {
+                view = update(view, ui::action());
+                if view.opacity != 0 {
+                    view.tick += 1;
+                }
+            }
+        } else {
+            book::draw(view);
+        }
+        await ui::next_tick();
+    }
+}

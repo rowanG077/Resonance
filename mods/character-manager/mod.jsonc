@@ -1,0 +1,7 @@
+{
+  "name": "character-manager",
+  "version": "1.0.0",
+  "resonance": "0.7",
+  "title": "Character Manager",
+  "description": "Open Characters in the field or in battle to compare equipment, toggle AI use of artes and change strategy on one screen."
+}

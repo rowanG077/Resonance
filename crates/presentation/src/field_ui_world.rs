@@ -54,6 +54,7 @@ impl Artwork {
     pub fn render(
         &mut self,
         session: &resonance_game::overworld::Session,
+        viewer: Option<&crate::menu_scene::Viewer>,
         mut prediction: Option<&mut crate::field_view::Prediction>,
         text: &resonance_content::session::GameText,
         resolution: crate::Resolution,
@@ -248,6 +249,7 @@ impl Artwork {
                 .as_ref()
                 .map_or(session.events.tick(), |m| m.tick),
             resolution,
+            viewer,
             prediction,
             commands,
         )

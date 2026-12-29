@@ -1,0 +1,15 @@
+script library;
+use game::paint;
+use game::view;
+use std::text::Text;
+pub fn shadow(label: Text, x: i32, y: i32, w: i32, h: i32, offset: i32) {
+    let opacity = view::frame().opacity;
+    paint::opacity(opacity / 2);
+    paint::text(label, f32(x + offset), f32(y + offset), f32(w), f32(h), 0);
+    paint::opacity(opacity);
+    paint::text(label, f32(x), f32(y), f32(w), f32(h), 9);
+}
+pub fn heading(label: Text, x: i32, y: i32, w: i32) {
+    let advance = paint::heading_mark(f32(x), f32(y), paint::measure(label, f32(w)));
+    shadow(label, x + i32(advance), y, w, 32, 4);
+}

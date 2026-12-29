@@ -1,9 +1,11 @@
 //! Device edges are latched between renders and sampled once per fixed update.
+use crate::input::{ArteRoster, PhysicalState};
 use bevy::prelude::*;
 use resonance_battle::ControllerPort;
 use resonance_battle::{Actor, ActorId, ButtonInput as BattleButton, Control, ControlInput, Side};
-use resonance_content::input::{PhysicalInput, StandardAction};
-use resonance_game::battle::command::{Input as CommandInput, InputKind};
+use resonance_content::input::{Keymap, PhysicalInput, StandardAction};
+use resonance_events::input::Button;
+use resonance_game::battle::command::Input as CommandInput;
 use resonance_game::battle::lifecycle::QuickOrder;
 use resonance_game::menu::{Input as SharedMenuInput, MenuAction};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +34,7 @@ struct DirectionRepeat {
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Direction {
+    held: i8,
     pressed: i8,
     step: i8,
 }
@@ -52,21 +55,20 @@ impl DirectionRepeat {
 
     fn sample(&mut self, held: i8) -> Direction {
         self.gather(held);
-        let mut sample = Direction {
-            pressed: self.pressed,
-            step: 0,
-        };
-        if self.pressed != 0 {
-            sample.step = self.pressed;
-        } else if held != 0 {
+        let pressed = std::mem::take(&mut self.pressed);
+        let mut step = pressed;
+        if pressed == 0 && held != 0 {
             self.remaining = self.remaining.saturating_sub(1);
             if self.remaining == 0 {
-                sample.step = held;
+                step = held;
                 self.remaining = NAVIGATION.repeat_interval;
             }
         }
-        self.clear();
-        sample
+        Direction {
+            held,
+            pressed,
+            step,
+        }
     }
 }
 fn direction(value: i8) -> i8 {
@@ -100,18 +102,17 @@ impl LocalControls {
     }
 
     fn held_directions(&self) -> [i8; 6] {
-        let digital = [
-            i8::from(self.extra[1].held) - i8::from(self.extra[0].held),
-            i8::from(self.extra[3].held) - i8::from(self.extra[2].held),
-        ];
+        let [x, y] = self.stick.map(direction);
+        let [cx, cy] = self.c_stick.map(direction);
+        let [left, right, down, up, _] = self.extra.map(|b| i8::from(b.held));
         // Battle reads sticks only; shared menu navigation also accepts the D-pad.
         [
-            direction(self.stick[0]),
-            direction(self.stick[1]),
-            direction(self.c_stick[0]),
-            direction(self.c_stick[1]),
-            (direction(self.stick[0]) + digital[0]).signum(),
-            (direction(self.stick[1]) + digital[1]).signum(),
+            x,
+            y,
+            cx,
+            cy,
+            (x + right - left).signum(),
+            (y + up - down).signum(),
         ]
     }
 
@@ -124,6 +125,7 @@ impl LocalControls {
         let directions = self.directions();
         let [attack, cancel, guard, open, delay_spell, target, unison] = self.buttons;
         let sample = ControllerSample {
+            directions,
             attack,
             cancel,
             guard,
@@ -139,11 +141,9 @@ impl LocalControls {
             ]
             .into_iter()
             .find_map(|(button, order)| self.extra[button].pressed.then_some(order)),
-            start: self.extra[4].pressed,
+            start: self.extra[4],
             menu: menu_input(&self.buttons, &self.extra, directions),
             stick: self.stick,
-            pressed_direction: [directions[0].pressed, directions[1].pressed],
-            step: directions[0].step,
             cast_target_step: [directions[0].pressed, directions[2].pressed]
                 .into_iter()
                 .zip(self.consumed_cast_edges)
@@ -203,32 +203,25 @@ fn menu_input(
     directions: [Direction; 6],
 ) -> SharedMenuInput {
     use MenuAction::*;
-    let [
-        confirm,
-        cancel,
-        secondary,
-        menu,
-        left_shoulder,
-        right_shoulder,
-        _,
-    ] = buttons;
+    let [confirm, cancel, secondary, menu, prev, next, _] = buttons.map(|b| b.pressed);
+    let [_, _, position, scroll, x, y] = directions.map(|axis| axis.step);
     // Cancel wins; battle Details has priority over confirmation and navigation.
     [
-        (cancel.pressed, Cancel),
+        (cancel, Cancel),
         (extra[4].pressed, Details),
-        (confirm.pressed, Confirm),
-        (secondary.pressed, Alternate),
-        (menu.pressed, Menu),
-        (left_shoulder.pressed, PreviousTab),
-        (right_shoulder.pressed, NextTab),
-        (directions[2].step < 0, PreviousPosition),
-        (directions[2].step > 0, NextPosition),
-        (directions[3].step > 0, PageUp),
-        (directions[3].step < 0, PageDown),
-        (directions[5].step > 0, Up),
-        (directions[5].step < 0, Down),
-        (directions[4].step < 0, Left),
-        (directions[4].step > 0, Right),
+        (confirm, Confirm),
+        (secondary, Alternate),
+        (menu, Menu),
+        (prev, PreviousTab),
+        (next, NextTab),
+        (position < 0, PreviousPosition),
+        (position > 0, NextPosition),
+        (scroll > 0, PageUp),
+        (scroll < 0, PageDown),
+        (y > 0, Up),
+        (y < 0, Down),
+        (x < 0, Left),
+        (x > 0, Right),
     ]
     .into_iter()
     .find_map(|(active, action)| active.then_some(action))
@@ -236,6 +229,7 @@ fn menu_input(
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct ControllerSample {
+    directions: [Direction; 6],
     attack: BattleButton,
     cancel: BattleButton,
     guard: BattleButton,
@@ -244,14 +238,47 @@ struct ControllerSample {
     target: BattleButton,
     unison: BattleButton,
     order: Option<QuickOrder>,
-    start: bool,
+    start: BattleButton,
     menu: SharedMenuInput,
     stick: [i8; 2],
-    pressed_direction: [i8; 2],
-    step: i8,
     cast_target_step: i8,
 }
 impl ControllerSample {
+    /// Keep battle's priority and repeat clock, including stick position changes.
+    /// Never merge another controller's buttons into a script's held state.
+    fn raw_menu(&self) -> resonance_game::field::FieldInput {
+        let pressed = [
+            (Button::Accept, self.attack),
+            (Button::Cancel, self.cancel),
+            (Button::Ring, self.guard),
+            (Button::Menu, self.open),
+            (Button::PreviousPage, self.delay_spell),
+            (Button::NextPage, self.target),
+            (Button::Start, self.start),
+        ];
+        let [_, _, position, scroll, x, y] = self.directions;
+        resonance_game::field::FieldInput {
+            held_buttons: pressed
+                .into_iter()
+                .filter_map(|(button, state)| state.held.then_some(button))
+                .collect(),
+            pressed_buttons: pressed
+                .into_iter()
+                .filter_map(|(button, state)| state.pressed.then_some(button))
+                .chain((x.pressed > 0).then_some(Button::Right))
+                .chain((x.pressed < 0).then_some(Button::Left))
+                .chain((y.pressed > 0).then_some(Button::Up))
+                .chain((y.pressed < 0).then_some(Button::Down))
+                .collect(),
+            direction: [x.held.into(), y.held.into()],
+            preview_direction: [position.held.into(), scroll.held.into()],
+            position_pressed: [position.pressed < 0, position.pressed > 0],
+            scroll_direction: scroll.held,
+            scroll_pressed: [scroll.pressed > 0, scroll.pressed < 0],
+            ..Default::default()
+        }
+    }
+
     fn selection(&self) -> [BattleButton; 4] {
         [self.attack, self.cancel, self.guard, self.open]
     }
@@ -268,11 +295,11 @@ impl ControllerSample {
         if actor.control != Control::Auto {
             return Some(ControlInput {
                 stick: self.stick,
-                horizontal_pressed: self.pressed_direction[0],
-                vertical_pressed: self.pressed_direction[1],
+                horizontal_pressed: self.directions[0].pressed,
+                vertical_pressed: self.directions[1].pressed,
                 attack: self.attack,
-                // A held Techs button delays a manual cast. Only physical arte
-                // bindings can start an arte from the player controls.
+                // Casting delay and finishers still use the held button.
+                // All technique edges have already been resolved as bindings.
                 technique: BattleButton {
                     held: self.cancel.held,
                     ..Default::default()
@@ -283,7 +310,7 @@ impl ControllerSample {
                 taunt: self.unison,
                 guard: self.guard,
                 target: self.target,
-                target_step: self.step,
+                target_step: self.directions[0].step,
                 cast_target_step: self.cast_target_step,
                 ..ControlInput::neutral(id)
             });
@@ -293,7 +320,7 @@ impl ControllerSample {
         let charge = actor.equipment.control_ex.charge;
         let jump = actor.equipment.control_ex.double_jump
             && activity == resonance_battle::Activity::Jumping
-            && self.pressed_direction[1] > 0;
+            && self.directions[1].pressed > 0;
         if self.delay_spell == BattleButton::default()
             && !(rhythm && self.attack.pressed || charge || jump)
         {
@@ -304,10 +331,17 @@ impl ControllerSample {
         input.attack.pressed = rhythm && self.attack.pressed;
         input.attack.held = charge && self.attack.held;
         if jump {
-            input.vertical_pressed = self.pressed_direction[1];
+            input.vertical_pressed = self.directions[1].pressed;
         }
         Some(input)
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Assignment {
+    issuer: ActorId,
+    caster: ActorId,
+    technique: resonance_content::arte::document::Key,
 }
 
 /// One immutable sample is shared by command, results and actor readers.
@@ -315,7 +349,7 @@ impl ControllerSample {
 pub(crate) struct Frame {
     slots: [ControllerSample; 4],
     connected: [bool; 4],
-    assigned_artes: Vec<(ActorId, resonance_content::arte::document::Key)>,
+    assigned_artes: Vec<Assignment>,
 }
 impl Frame {
     pub fn unison_input(
@@ -358,12 +392,7 @@ impl Frame {
         self.slots.iter().find_map(|sample| sample.order)
     }
 
-    pub fn command_input(
-        &self,
-        owner: Option<ControllerPort>,
-        actors: &[Actor],
-        kind: InputKind,
-    ) -> CommandInput {
+    pub fn command_input(&self, owner: Option<ControllerPort>, actors: &[Actor]) -> CommandInput {
         let controller = owner.or_else(|| {
             actors.iter().find_map(|actor| {
                 let slot = actor.control_slot;
@@ -381,6 +410,7 @@ impl Frame {
             };
         };
         let sample = self.slots[controller.index()];
+        let step = sample.directions[0].step;
         CommandInput {
             controller,
             connected: self.connected,
@@ -388,20 +418,17 @@ impl Frame {
             confirm_a: sample.attack,
             cancel_b: sample.cancel,
             cancel_y: sample.open,
-            control_mode: sample.start,
+            control_mode: sample.start.pressed,
             change_character: sample.unison.pressed,
             formation: sample.delay_spell.pressed || sample.target.pressed,
-            picker_directions: match sample.step {
+            picker_directions: match step {
                 -1 => 1,
                 1 => 2,
                 _ => 0,
             },
-            shared_menu: if kind == InputKind::SharedMenu {
-                sample.menu
-            } else {
-                SharedMenuInput::default()
-            },
-            step: sample.step,
+            raw_menu: sample.raw_menu(),
+            shared_menu: sample.menu,
+            step,
         }
     }
 
@@ -412,28 +439,23 @@ impl Frame {
             &resonance_content::arte::document::Key,
         ) -> anyhow::Result<resonance_battle::TechniqueId>,
     ) -> anyhow::Result<Vec<ControlInput>> {
-        actors
-            .into_iter()
-            .map(
-                |(id, actor, activity)| -> anyhow::Result<Option<ControlInput>> {
-                    let assigned = self
-                        .assigned_artes
-                        .iter()
-                        .find(|(target, _)| *target == id)
-                        .map(|(_, arte)| resolve(arte))
-                        .transpose()?;
-                    let Some(mut input) = self.slots[actor.control_slot.index()]
-                        .actor_input(id, actor, activity)
-                        .or_else(|| assigned.map(|_| ControlInput::neutral(id)))
-                    else {
-                        return Ok(None);
-                    };
-                    input.assigned_arte = assigned;
-                    Ok(Some(input))
-                },
-            )
-            .collect::<anyhow::Result<Vec<_>>>()
-            .map(|rows| rows.into_iter().flatten().collect())
+        let mut inputs = Vec::new();
+        for (id, actor, activity) in actors {
+            let mut input = self.slots[actor.control_slot.index()].actor_input(id, actor, activity);
+            if let Some(input) = &mut input
+                && matches!(actor.control, Control::Manual | Control::SemiAuto)
+                && let Some(assignment) = self.assigned_artes.iter().find(|a| a.issuer == id)
+            {
+                let technique = resolve(&assignment.technique)?;
+                if assignment.caster == id {
+                    input.assigned_arte = Some(technique);
+                } else {
+                    input.assigned_assist = Some((assignment.caster, technique));
+                }
+            }
+            inputs.extend(input);
+        }
+        Ok(inputs)
     }
 }
 
@@ -446,8 +468,8 @@ pub(super) struct Controls {
     slots: [LocalControls; 4],
     pads: [Option<Entity>; 4],
     keyboard: LocalControls,
-    assigned_artes: Vec<(ActorId, resonance_content::arte::document::Key)>,
-    held_bindings: BTreeSet<(usize, usize)>,
+    assigned_artes: Vec<Assignment>,
+    held_bindings: crate::input::HeldBindings,
     consumed_inputs: [BTreeSet<PhysicalInput>; 4],
     keyboard_presses: BTreeMap<PhysicalInput, bool>,
     pad_presses: BTreeMap<Entity, BTreeMap<PhysicalInput, bool>>,
@@ -499,11 +521,11 @@ impl Controls {
     fn route_artes(
         &mut self,
         port: usize,
-        physical: crate::input::PhysicalState,
-        map: &resonance_content::input::Keymap,
+        physical: PhysicalState,
+        map: &Keymap,
         resolution: crate::input::ArteResolution<'_>,
         accepting: bool,
-    ) -> crate::input::PhysicalState {
+    ) -> PhysicalState {
         if !accepting {
             self.assigned_artes.clear();
         }
@@ -512,18 +534,18 @@ impl Controls {
         if accepting {
             consumed.extend(resolution.consumed);
         }
-        for selected in resolution.selected.into_iter().filter(|_| accepting) {
-            if !self
-                .held_bindings
-                .contains(&(selected.member, selected.index))
-                && !self
-                    .assigned_artes
-                    .iter()
-                    .any(|(target, _)| *target == selected.actor)
-            {
-                self.assigned_artes
-                    .push((selected.actor, selected.binding.technique.clone()));
-            }
+        if accepting
+            && let Some(selected) = resolution.selected
+            && !self
+                .assigned_artes
+                .iter()
+                .any(|a| a.issuer == selected.actor || a.caster == selected.caster)
+        {
+            self.assigned_artes.push(Assignment {
+                issuer: selected.actor,
+                caster: selected.caster,
+                technique: selected.binding.technique.clone(),
+            });
         }
         // Arte chords use the dominant direction of each stick. A diagonal
         // that triggers an Up shortcut also claims that stick's sideways tilt.
@@ -541,9 +563,8 @@ impl Controls {
         let mut filtered = physical.without(&cast_consumed);
         let slot = &mut self.slots[port];
         if !consumed.is_empty() || slot.consumed_cast_edges != [0; 2] {
-            let horizontal = |state: &crate::input::PhysicalState| {
-                Vec2::new(state.movement(map).x, state.camera(map).x)
-            };
+            let horizontal =
+                |state: &PhysicalState| Vec2::new(state.movement(map).x, state.camera(map).x);
             let held = horizontal(&physical);
             let unbound = horizontal(&filtered);
             // The inputs claimed by the chord still own a latched edge when the
@@ -575,29 +596,13 @@ impl Controls {
         }
         // An earlier render can have latched a normal-action edge before the
         // complete chord arrived. Cancel that pending edge too.
-        for (button, action) in StandardAction::BATTLE.into_iter().enumerate() {
+        let buttons = slot.buttons.iter_mut().zip(StandardAction::BATTLE);
+        for (button, action) in buttons.chain(slot.extra.iter_mut().zip(EXTRA_ACTIONS)) {
             if map.get(action).iter().any(|i| consumed.contains(i))
                 && !filtered.down(map, action)
                 && !filtered.edge(map, action)
             {
-                self.slots[port].buttons[button].pressed = false;
-            }
-        }
-        for (button, action) in [
-            StandardAction::OrderLeft,
-            StandardAction::OrderRight,
-            StandardAction::OrderCancel,
-            StandardAction::OrderUp,
-            StandardAction::Start,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if map.get(action).iter().any(|i| consumed.contains(i))
-                && !filtered.down(map, action)
-                && !filtered.edge(map, action)
-            {
-                self.slots[port].extra[button].pressed = false;
+                button.pressed = false;
             }
         }
         filtered
@@ -632,6 +637,14 @@ impl Controls {
     }
 }
 
+const EXTRA_ACTIONS: [StandardAction; 5] = [
+    StandardAction::OrderLeft,
+    StandardAction::OrderRight,
+    StandardAction::OrderCancel,
+    StandardAction::OrderUp,
+    StandardAction::Start,
+];
+
 #[derive(Clone, Copy, Default)]
 struct Sample {
     held: [bool; 7],
@@ -642,23 +655,12 @@ struct Sample {
     c_stick: Vec2,
 }
 impl Sample {
-    fn physical(
-        physical: &crate::input::PhysicalState,
-        map: &resonance_content::input::Keymap,
-    ) -> Self {
-        use StandardAction as A;
-        let extra = [
-            A::OrderLeft,
-            A::OrderRight,
-            A::OrderCancel,
-            A::OrderUp,
-            A::Start,
-        ];
+    fn physical(physical: &PhysicalState, map: &Keymap) -> Self {
         Sample {
             held: StandardAction::BATTLE.map(|a| physical.down(map, a)),
             pressed: StandardAction::BATTLE.map(|a| physical.edge(map, a)),
-            extra_held: extra.map(|a| physical.down(map, a)),
-            extra_pressed: extra.map(|a| physical.edge(map, a)),
+            extra_held: EXTRA_ACTIONS.map(|a| physical.down(map, a)),
+            extra_pressed: EXTRA_ACTIONS.map(|a| physical.edge(map, a)),
             stick: physical.movement(map),
             c_stick: physical.camera(map),
         }
@@ -678,6 +680,29 @@ fn quantize(stick: Vec2) -> [i8; 2] {
         })
 }
 
+/// Name the controls in the same signed units used by movement and menu
+/// navigation. Vertical movement wins diagonals as on the original controller.
+pub(crate) fn arte_actions(
+    physical: &PhysicalState,
+    map: &Keymap,
+) -> [Option<resonance_content::input::ArteAction>; 3] {
+    use resonance_content::{characters::Direction, input::ArteAction::*};
+    let movement = match Direction::from_input(quantize(physical.movement(map))) {
+        Direction::Neutral => None,
+        Direction::Up => Some(MoveUp),
+        Direction::Down => Some(MoveDown),
+        Direction::Side => Some(MoveHorizontal),
+    };
+    let camera = match direction(quantize(physical.camera(map))[1]) {
+        1 => Some(CameraUp),
+        -1 => Some(CameraDown),
+        _ => None,
+    };
+    let tech =
+        physical.down(map, StandardAction::Cancel) || physical.edge(map, StandardAction::Cancel);
+    [tech.then_some(Tech), movement, camera]
+}
+
 pub(super) fn gather(
     keys: Res<ButtonInput<KeyCode>>,
     pads: Query<(Entity, &Gamepad)>,
@@ -688,7 +713,7 @@ pub(super) fn gather(
 ) {
     let settings = crate::input::settings(session.as_deref(), preferences.as_deref());
     let map = &settings.keymap;
-    let keyboard_physical = crate::input::PhysicalState::keyboard(&keys);
+    let keyboard_physical = PhysicalState::keyboard(&keys);
     controls
         .keyboard
         .gather(Sample::physical(&keyboard_physical, map));
@@ -715,15 +740,14 @@ pub(super) fn gather(
             }
         })
         .map(|port| port.index());
-    let mut physical_ports: [_; 4] =
-        std::array::from_fn(|_| crate::input::PhysicalState::default());
+    let mut physical_ports: [_; 4] = std::array::from_fn(|_| PhysicalState::default());
     keyboard_physical.track_menu_presses(&mut controls.keyboard_presses, menu_port.is_some());
     physical_ports[0] = keyboard_physical;
     // A pad can begin a partial tilt before its first button press claims a
     // port. Track every device even while the Tech recorder owns the menu.
     controls.pad_presses.retain(|pad, _| pads.contains(*pad));
     for (entity, pad) in &pads {
-        let physical = crate::input::PhysicalState::gamepad(pad);
+        let physical = PhysicalState::gamepad(pad);
         physical.track_menu_presses(
             controls.pad_presses.entry(entity).or_default(),
             menu_port.is_some(),
@@ -735,10 +759,9 @@ pub(super) fn gather(
     if let Some(owner) = &mut owner
         && let super::Phase::Scene(scene) = &mut owner.phase
         && let Some(candidate) = &mut scene.candidate
-        && scene.lifecycle.capture_arte_binding(
-            candidate,
-            &physical_ports[menu_port.unwrap_or(0)].capture_inputs(map),
-        )
+        && candidate.capturing_arte_binding()
+        && candidate
+            .capture_arte_binding(&physical_ports[menu_port.unwrap_or(0)].capture_inputs(map))
     {
         controls.discard();
         // Discard recorder buttons as well as their pending edges.
@@ -754,37 +777,34 @@ pub(super) fn gather(
             && let super::Phase::Scene(scene) = &owner.phase
             && let Some(candidate) = &scene.candidate
         {
-            // Regular arte assignments replace the fixed technique and assist slots.
-            // The logical arte button still serves casting EX interactions.
             let party = candidate.persistent_party();
-            let resolution = crate::input::resolve_arte_bindings(
+            let member = |id: ActorId| party.member(scene.characters.get(id.index())?);
+            let mut resolution = crate::input::resolve_arte_bindings(
                 index,
                 &physical,
                 controls.menu_inputs(index),
                 &controls.held_bindings,
                 map,
-                scene
-                    .core
-                    .actors()
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(actor_index, actor)| {
-                        let character = scene.characters.get(actor_index)?;
-                        let member = party.member_index(character).ok()?;
-                        Some((
-                            ActorId::from_index(actor_index).ok()?,
-                            actor,
-                            member,
-                            party.members[member]
-                                .arte_bindings
-                                .iter()
-                                .filter(move |binding| {
-                                    party.members[member].active_arte(&binding.technique)
-                                }),
-                        ))
-                    }),
+                ArteRoster {
+                    actors: scene.core.actors(),
+                    characters: &scene.characters,
+                },
+                |id| {
+                    let owner = member(id)?;
+                    Some(owner.active_bindings().filter(move |binding| {
+                        party.active_binding_caster(owner, binding).is_some()
+                    }))
+                },
             );
-            held_bindings.extend(resolution.active.iter().copied());
+            // A movement remap can make two recordings match. Keep the
+            // inputs latched, but never choose a command by insertion order.
+            resolution.selected = resolution.selected.filter(|cast| {
+                let chord = &cast.binding.chord;
+                chord.is_logical()
+                    || member(cast.actor)
+                        .is_some_and(|owner| owner.recording_for_chord(chord, map).is_ok())
+            });
+            held_bindings.append(&mut resolution.active);
             let accepting = menu_port.is_none()
                 && scene.lifecycle.event().is_none()
                 && scene.state == super::SceneState::Active
@@ -804,13 +824,29 @@ pub(super) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::input::{ArteBinding, InputChord};
 
-    #[test]
-    fn consumer_hid_does_not_reserve_a_battle_controller_port() {
+    fn input_app() -> App {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<Controls>()
             .add_systems(Update, gather);
+        app
+    }
+
+    fn key_frame(app: &mut App, keys: &[KeyCode]) -> Frame {
+        let mut input = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        input.reset_all();
+        for &key in keys {
+            input.press(key);
+        }
+        app.update();
+        app.world_mut().resource_mut::<Controls>().sample()
+    }
+
+    #[test]
+    fn consumer_hid_does_not_reserve_a_battle_controller_port() {
+        let mut app = input_app();
         let hid = app.world_mut().spawn(Gamepad::default()).id();
         let controller = app.world_mut().spawn(Gamepad::default()).id();
         app.update();
@@ -833,16 +869,7 @@ mod tests {
         assert_eq!(controls.devices(), [Some(controller), None, None, None]);
         let frame = controls.sample();
         let leader = actor(ControllerPort::One, Control::Manual);
-        let inputs = frame
-            .actor_inputs(
-                [(
-                    ActorId::from_index(0).unwrap(),
-                    &leader,
-                    resonance_battle::Activity::Idle,
-                )],
-                resolve_arte,
-            )
-            .unwrap();
+        let inputs = inputs(&frame, &[leader]);
         assert_eq!(inputs[0].stick, [70, 0]);
         assert!(inputs[0].attack.pressed);
 
@@ -902,10 +929,10 @@ mod tests {
     fn routed_frame(
         controls: &mut Controls,
         keys: &mut ButtonInput<KeyCode>,
-        bindings: &[resonance_content::input::ArteBinding],
+        bindings: &[ArteBinding],
         accepting: bool,
     ) -> Frame {
-        let physical = crate::input::PhysicalState::keyboard(keys);
+        let physical = PhysicalState::keyboard(keys);
         keys.clear();
         routed_sample(
             controls,
@@ -919,9 +946,9 @@ mod tests {
 
     fn routed_sample(
         controls: &mut Controls,
-        physical: crate::input::PhysicalState,
-        map: &resonance_content::input::Keymap,
-        bindings: &[resonance_content::input::ArteBinding],
+        physical: PhysicalState,
+        map: &Keymap,
+        bindings: &[ArteBinding],
         menu_open: bool,
         accepting: bool,
     ) -> Frame {
@@ -930,7 +957,8 @@ mod tests {
             controls,
             physical,
             map,
-            (0, &actor, bindings),
+            (std::slice::from_ref(&actor), bindings),
+            &[],
             menu_open,
             accepting,
         );
@@ -939,9 +967,10 @@ mod tests {
 
     fn gather_routed_sample(
         controls: &mut Controls,
-        physical: crate::input::PhysicalState,
-        map: &resonance_content::input::Keymap,
-        (member, actor, bindings): (usize, &Actor, &[resonance_content::input::ArteBinding]),
+        physical: PhysicalState,
+        map: &Keymap,
+        (actors, bindings): (&[Actor], &[ArteBinding]),
+        roster: &[resonance_content::characters::Key],
         menu_open: bool,
         accepting: bool,
     ) {
@@ -952,21 +981,20 @@ mod tests {
             controls.menu_inputs(0),
             &controls.held_bindings,
             map,
-            [(
-                ActorId::from_index(member).unwrap(),
-                actor,
-                member,
-                bindings,
-            )],
+            ArteRoster {
+                actors,
+                characters: roster,
+            },
+            |_| Some(bindings),
         );
         let active = resolution.active.clone();
         let filtered = controls.route_artes(0, physical, map, resolution, accepting);
         controls.slots[0].gather(Sample::physical(&filtered, map));
         controls.held_bindings = active;
     }
-    fn binding(keys: &[&str]) -> resonance_content::input::ArteBinding {
-        use resonance_content::input::{ArteBinding, InputChord, PhysicalInput};
+    fn binding(keys: &[&str]) -> ArteBinding {
         ArteBinding {
+            caster: None,
             technique: resonance_content::arte::document::Key::new("battle/artes/assigned")
                 .unwrap(),
             chord: InputChord(
@@ -1073,8 +1101,7 @@ mod tests {
 
     #[test]
     fn a_fresh_arte_button_uses_a_stick_held_across_menu_close() {
-        use crate::input::PhysicalState;
-        use resonance_content::input::{ArteBinding, AxisDirection, InputChord, Keymap};
+        use resonance_content::input::AxisDirection;
 
         let map = Keymap::default();
         let right = PhysicalInput::Axis(AxisDirection::LeftRight);
@@ -1082,6 +1109,7 @@ mod tests {
         let bindings =
             [(66, vec![button.clone()]), (67, vec![button, right])].map(|(technique, inputs)| {
                 ArteBinding {
+                    caster: None,
                     technique: resonance_content::arte::document::Key::new(format!(
                         "battle/artes/test-{technique}"
                     ))
@@ -1126,16 +1154,13 @@ mod tests {
             if owns_menu && button_down {
                 assert!(
                     frame
-                        .command_input(Some(ControllerPort::One), &[], InputKind::Command)
+                        .command_input(Some(ControllerPort::One), &[])
                         .cancel_b
                         .pressed
                 );
             }
             assert_eq!(
-                frame
-                    .assigned_artes
-                    .first()
-                    .map(|(_, technique)| technique.clone()),
+                frame.assigned_artes.first().map(|a| a.technique.clone()),
                 expected.map(|id| resonance_content::arte::document::Key::new(format!(
                     "battle/artes/test-{id}"
                 ))
@@ -1193,7 +1218,7 @@ mod tests {
         let mut controls = Controls::default();
         let mut keys = ButtonInput::default();
         let bindings = [binding(&["Space", "KeyD"])];
-        let mut map = resonance_content::input::Keymap::default();
+        let mut map = Keymap::default();
         map.assign(StandardAction::MoveRight, PhysicalInput::Key("KeyD".into()));
         map.assign(
             StandardAction::Alternate,
@@ -1201,7 +1226,7 @@ mod tests {
         );
         map.validate().unwrap();
         let route = |controls: &mut Controls, keys: &mut ButtonInput<KeyCode>, accepting: bool| {
-            let physical = crate::input::PhysicalState::keyboard(keys);
+            let physical = PhysicalState::keyboard(keys);
             keys.clear();
             routed_sample(controls, physical, &map, &bindings, !accepting, accepting)
         };
@@ -1211,10 +1236,7 @@ mod tests {
         route(&mut controls, &mut keys, false);
         keys.press(KeyCode::Space);
         // Simulate multiple renders before a fixed update: Attack is already latched.
-        controls.slots[0].gather(Sample::physical(
-            &crate::input::PhysicalState::keyboard(&keys),
-            &map,
-        ));
+        controls.slots[0].gather(Sample::physical(&PhysicalState::keyboard(&keys), &map));
         keys.clear();
         // D is still held from the menu. A supplies the horizontal direction.
         keys.press(KeyCode::KeyA);
@@ -1255,13 +1277,16 @@ mod tests {
     #[test]
     fn a_bound_stick_orders_an_arte_without_moving_the_cast_cursor() {
         use GamepadAxis::{LeftStickX, LeftStickY, RightStickX, RightStickY};
-        use resonance_content::input::{ArteBinding, AxisDirection::*, InputChord};
+        use resonance_content::input::AxisDirection::*;
 
         let map = Default::default();
         let party = [
             actor(ControllerPort::One, Control::Manual),
             actor(ControllerPort::Two, Control::Auto),
         ];
+        let names = ["lloyd", "genis"].map(|name| {
+            resonance_content::characters::Key::new(format!("characters/{name}")).unwrap()
+        });
         for (axis, vertical, direction, final_tilt, other_tap) in [
             (LeftStickX, None, LeftRight, 0.75, 0),
             (RightStickX, None, RightRight, 0.75, 0),
@@ -1272,6 +1297,7 @@ mod tests {
             (RightStickX, None, RightRight, 0.4, -1),
         ] {
             let bindings = [ArteBinding {
+                caster: Some(names[1].clone()),
                 technique: resonance_content::arte::document::Key::new("battle/artes/assigned")
                     .unwrap(),
                 chord: InputChord(vec![
@@ -1298,9 +1324,10 @@ mod tests {
                 }
                 gather_routed_sample(
                     &mut controls,
-                    crate::input::PhysicalState::gamepad(&pad),
+                    PhysicalState::gamepad(&pad),
                     &map,
-                    (1, &party[1], &bindings),
+                    (&party, &bindings),
+                    &names,
                     false,
                     true,
                 );
@@ -1308,8 +1335,11 @@ mod tests {
             let frame = controls.sample();
             let inputs = inputs(&frame, &party);
             assert_eq!(
-                inputs[1].assigned_arte,
-                Some(resonance_battle::TechniqueId(0))
+                inputs[0].assigned_assist,
+                Some((
+                    ActorId::from_index(1).unwrap(),
+                    resonance_battle::TechniqueId(0)
+                ))
             );
             assert_eq!(
                 inputs[0].cast_target_step, other_tap,
@@ -1331,13 +1361,17 @@ mod tests {
         let accepting = false;
         let frame = routed_sample(
             &mut controls,
-            crate::input::PhysicalState::keyboard(&keys),
+            PhysicalState::keyboard(&keys),
             &Default::default(),
             &[binding(&["Space", "KeyD"])],
             menu_open,
             accepting,
         );
-        assert!(controls.held_bindings.contains(&(0, 0)));
+        assert!(
+            controls
+                .held_bindings
+                .contains(&(0, binding(&["Space", "KeyD"]).chord.0))
+        );
         assert!(frame.assigned_artes.is_empty());
         assert!(frame.slots[0].attack.pressed);
         assert!(frame.slots[0].selection()[0].pressed);
@@ -1346,43 +1380,19 @@ mod tests {
 
     #[test]
     fn battle_direction_taps_survive_until_fixed_update() {
-        for (sample, expected) in [
-            (
-                Sample {
-                    stick: Vec2::NEG_X,
-                    ..Default::default()
-                },
-                MenuAction::Left,
-            ),
-            (
-                Sample {
-                    stick: Vec2::Y,
-                    ..Default::default()
-                },
-                MenuAction::Up,
-            ),
-            (
-                Sample {
-                    c_stick: Vec2::X,
-                    ..Default::default()
-                },
-                MenuAction::NextPosition,
-            ),
-            (
-                Sample {
-                    c_stick: Vec2::NEG_Y,
-                    ..Default::default()
-                },
-                MenuAction::PageDown,
-            ),
-            (
-                Sample {
-                    extra_held: [true, false, false, false, false],
-                    ..Default::default()
-                },
-                MenuAction::Left,
-            ),
+        for (stick, c_stick, left, expected) in [
+            (Vec2::NEG_X, Vec2::ZERO, false, MenuAction::Left),
+            (Vec2::Y, Vec2::ZERO, false, MenuAction::Up),
+            (Vec2::ZERO, Vec2::X, false, MenuAction::NextPosition),
+            (Vec2::ZERO, Vec2::NEG_Y, false, MenuAction::PageDown),
+            (Vec2::ZERO, Vec2::ZERO, true, MenuAction::Left),
         ] {
+            let mut sample = Sample {
+                stick,
+                c_stick,
+                ..default()
+            };
+            sample.extra_held[0] = left;
             let mut controls = LocalControls::default();
             controls.gather(sample);
             let predicted = controls.clone().sample();
@@ -1393,7 +1403,10 @@ mod tests {
             }
             let actual = controls.sample();
             assert_eq!(actual.menu, predicted.menu);
-            assert_eq!(actual.pressed_direction, predicted.pressed_direction);
+            assert_eq!(
+                actual.directions.map(|d| d.pressed),
+                predicted.directions.map(|d| d.pressed)
+            );
             for _ in 0..60 {
                 assert_eq!(controls.sample().menu, None);
             }
@@ -1405,34 +1418,40 @@ mod tests {
     }
 
     #[test]
-    fn shift_tab_does_not_open_battle_commands() {
-        let mut app = App::new();
-        app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<Controls>()
-            .add_systems(Update, gather);
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.press(KeyCode::ShiftLeft);
-            keys.press(KeyCode::Tab);
+    fn position_taps_survive_higher_priority_actions_but_do_not_repeat() {
+        for (stick, action, pressed) in [
+            (Vec2::NEG_X, MenuAction::PreviousPosition, [true, false]),
+            (Vec2::X, MenuAction::NextPosition, [false, true]),
+        ] {
+            let mut controls = LocalControls::default();
+            controls.gather(Sample {
+                c_stick: stick,
+                ..Default::default()
+            });
+            let mut tap = controls.clone();
+            tap.gather(Sample::default());
+            tap.buttons[0].pressed = true;
+            let first = tap.sample();
+            assert_eq!(first.menu, Some(MenuAction::Confirm));
+            assert_eq!(first.raw_menu().position_pressed, pressed);
+            assert_eq!(tap.sample().raw_menu().position_pressed, [false; 2]);
+
+            assert_eq!(controls.sample().raw_menu().position_pressed, pressed);
+            for _ in 1..NAVIGATION.initial_delay {
+                controls.sample();
+            }
+            let repeat = controls.sample();
+            assert_eq!(repeat.menu, Some(action));
+            assert_eq!(repeat.raw_menu().position_pressed, [false; 2]);
         }
-        app.update();
-        assert!(
-            !app.world_mut().resource_mut::<Controls>().sample().slots[0]
-                .open
-                .pressed
-        );
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .reset_all();
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::Tab);
-        app.update();
-        assert!(
-            app.world_mut().resource_mut::<Controls>().sample().slots[0]
-                .open
-                .pressed
-        );
+    }
+
+    #[test]
+    fn shift_tab_does_not_open_battle_commands() {
+        let mut app = input_app();
+        let shifted = key_frame(&mut app, &[KeyCode::ShiftLeft, KeyCode::Tab]);
+        assert!(!shifted.slots[0].open.pressed);
+        assert!(key_frame(&mut app, &[KeyCode::Tab]).slots[0].open.pressed);
     }
 
     #[test]
@@ -1507,14 +1526,12 @@ mod tests {
         }
         let frame = controls.sample();
         assert_eq!(
-            frame
-                .command_input(None, &actors, InputKind::Command)
-                .controller,
+            frame.command_input(None, &actors).controller,
             ControllerPort::Four
         );
         assert_eq!(
             frame
-                .command_input(Some(ControllerPort::Two), &actors, InputKind::Command)
+                .command_input(Some(ControllerPort::Two), &actors)
                 .controller,
             ControllerPort::Two
         );
@@ -1551,18 +1568,18 @@ mod tests {
         let mut digital = LocalControls::default();
         analog.stick[0] = STICK_RANGE as i8;
         digital.extra[1].held = true;
-        assert_eq!(analog.sample().step, 1);
+        assert_eq!(analog.sample().directions[0].step, 1);
         let first = digital.sample();
-        assert_eq!(first.step, 0);
+        assert_eq!(first.directions[0].step, 0);
         assert_eq!(first.menu, Some(MenuAction::Right));
         let events: Vec<_> = (0..60)
             .map(|_| {
                 let a = analog.sample();
                 let b = digital.sample();
-                assert_eq!(a.step == 1, b.menu == Some(MenuAction::Right));
-                assert_eq!(b.step, 0);
-                assert_eq!(a.pressed_direction, [0; 2]);
-                a.step
+                assert_eq!(a.directions[0].step == 1, b.menu == Some(MenuAction::Right));
+                assert_eq!(b.directions[0].step, 0);
+                assert_eq!([a.directions[0].pressed, a.directions[1].pressed], [0; 2]);
+                a.directions[0].step
             })
             .collect();
         assert!(events.contains(&0));
@@ -1575,44 +1592,28 @@ mod tests {
         assert_eq!(analog.sample().menu, None);
         analog.stick[0] = 0;
         let digital_only = analog.sample();
-        assert_eq!(digital_only.step, 0);
+        assert_eq!(digital_only.directions[0].step, 0);
         assert_eq!(digital_only.menu, Some(MenuAction::Left));
     }
 
     #[test]
     fn quick_orders_latch_once_without_battle_navigation_or_hold_repeat() {
-        let mut app = App::new();
-        app.init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<Controls>()
-            .add_systems(Update, gather);
+        let mut app = input_app();
         for (key, order) in [
             (KeyCode::Digit1, QuickOrder::LeftPreset),
             (KeyCode::Digit2, QuickOrder::UpperPreset),
             (KeyCode::Digit3, QuickOrder::RightPreset),
             (KeyCode::Digit0, QuickOrder::Cancel),
         ] {
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .reset_all();
-            app.update();
-            app.world_mut().resource_mut::<Controls>().sample();
-            app.world_mut()
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .press(key);
-            app.update();
-            let frame = app.world_mut().resource_mut::<Controls>().sample();
+            key_frame(&mut app, &[]);
+            let frame = key_frame(&mut app, &[key]);
             assert_eq!(frame.order(), Some(order));
             let actor_input = inputs(&frame, &[actor(ControllerPort::One, Control::Manual)])[0];
             assert_eq!(actor_input.stick, [0; 2]);
             assert_eq!(actor_input.horizontal_pressed, 0);
             assert_eq!(actor_input.vertical_pressed, 0);
             assert_eq!(actor_input.target_step, 0);
-            assert_eq!(
-                frame
-                    .command_input(Some(ControllerPort::One), &[], InputKind::Command)
-                    .step,
-                0
-            );
+            assert_eq!(frame.command_input(Some(ControllerPort::One), &[]).step, 0);
             for _ in 0..60 {
                 assert_eq!(
                     app.world_mut().resource_mut::<Controls>().sample().order(),
@@ -1631,7 +1632,245 @@ mod tests {
     }
 
     #[test]
-    fn loading_keeps_navigation_edges_quiet_and_never_uses_fixed_assists() {
+    fn directional_assignments_follow_the_keymap_and_only_fire_on_a_fresh_press() {
+        let mut map = Keymap::default();
+        map.assign(StandardAction::Cancel, PhysicalInput::Key("KeyT".into()));
+        let mut choices = (0..6)
+            .map(|slot| {
+                let mut b = binding(&[]);
+                b.chord = InputChord::shortcut(slot).unwrap();
+                b.technique = resonance_content::arte::document::Key::new(format!(
+                    "battle/artes/slot-{slot}"
+                ))
+                .unwrap();
+                b
+            })
+            .collect::<Vec<_>>();
+        choices.push(binding(&["F11"]));
+        for (movement, button, slot) in [
+            (None, KeyCode::KeyT, 0),
+            (Some(KeyCode::KeyW), KeyCode::KeyT, 1),
+            (Some(KeyCode::KeyS), KeyCode::KeyT, 2),
+            (Some(KeyCode::ArrowRight), KeyCode::KeyT, 3),
+            (Some(KeyCode::KeyA), KeyCode::KeyT, 3),
+            (Some(KeyCode::KeyA), KeyCode::PageUp, 4),
+            (Some(KeyCode::KeyW), KeyCode::PageDown, 5),
+            (None, KeyCode::F11, 6),
+        ] {
+            let mut controls = Controls::default();
+            let mut keys = ButtonInput::default();
+            if let Some(direction) = movement {
+                keys.press(direction);
+            }
+            keys.press(button);
+            let mut sample = |keys: &mut ButtonInput<KeyCode>| {
+                let physical = PhysicalState::keyboard(keys);
+                keys.clear();
+                routed_sample(&mut controls, physical, &map, &choices, false, true)
+            };
+            let frame = sample(&mut keys);
+            assert_eq!(frame.assigned_artes.len(), 1);
+            assert_eq!(frame.assigned_artes[0].technique, choices[slot].technique);
+            assert_eq!(frame.slots[0].cancel.held, button == KeyCode::KeyT);
+            assert!(sample(&mut keys).assigned_artes.is_empty());
+            if let Some(direction) = movement {
+                keys.release(direction);
+            }
+            assert!(sample(&mut keys).assigned_artes.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_same_pad_button_can_cast_or_order_an_ally_on_different_players() {
+        use resonance_content::characters::Key;
+        let names = ["lloyd", "colette", "genis"]
+            .map(|name| Key::new(format!("characters/{name}")).unwrap());
+        // The players have swapped places since battle preparation.
+        let party = [
+            actor(ControllerPort::Two, Control::SemiAuto),
+            actor(ControllerPort::One, Control::Manual),
+            actor(ControllerPort::Three, Control::Auto),
+        ];
+        let mut direct = binding(&[]);
+        direct.chord = InputChord(vec![PhysicalInput::Button("East".into())]);
+        let mut order = direct.clone();
+        order.caster = Some(names[2].clone());
+        let bindings = [[direct], [order]];
+        let map = Keymap::default();
+        let mut controls = Controls::default();
+        let mut pad = Gamepad::default();
+        pad.digital_mut().press(GamepadButton::East);
+        for (port, issuer) in [Some(1), Some(0), None].into_iter().enumerate() {
+            let physical = PhysicalState::gamepad(&pad);
+            let resolution = crate::input::resolve_arte_bindings(
+                port,
+                &physical,
+                std::iter::empty(),
+                &controls.held_bindings,
+                &map,
+                ArteRoster {
+                    actors: &party,
+                    characters: &names,
+                },
+                |id| bindings.get(id.index()),
+            );
+            assert_eq!(
+                resolution.selected.as_ref().map(|m| m.actor.index()),
+                issuer
+            );
+            controls
+                .held_bindings
+                .extend(resolution.active.iter().cloned());
+            let filtered = controls.route_artes(port, physical, &map, resolution, true);
+            controls.slots[port].gather(Sample::physical(&filtered, &map));
+        }
+        let frame = controls.sample();
+        assert!(!frame.slots[0].cancel.pressed && !frame.slots[1].cancel.pressed);
+        assert!(frame.slots[2].cancel.pressed);
+        let inputs = inputs(&frame, &party);
+        assert_eq!(inputs.len(), 2);
+        let arte = resonance_battle::TechniqueId(0);
+        assert_eq!(inputs[0].assigned_arte, Some(arte));
+        assert_eq!(inputs[0].assigned_assist, None);
+        assert_eq!(inputs[1].assigned_arte, None);
+        assert_eq!(
+            inputs[1].assigned_assist,
+            Some((ActorId::from_index(2).unwrap(), arte))
+        );
+    }
+
+    #[test]
+    fn an_unavailable_or_player_controlled_ally_cannot_consume_a_recorded_button() {
+        use resonance_battle::ActorAvailability::{Absent, Active, Dead, Petrified};
+        use resonance_content::characters::Key;
+        let names = ["lloyd", "genis"].map(|name| Key::new(format!("characters/{name}")).unwrap());
+        let mut order = binding(&["Escape"]);
+        order.caster = Some(names[1].clone());
+        let mut keys = ButtonInput::default();
+        keys.press(KeyCode::Escape);
+        for (mode, availability) in [
+            (Control::Manual, Active),
+            (Control::SemiAuto, Active),
+            (Control::Auto, Absent),
+            (Control::Auto, Dead),
+            (Control::Auto, Petrified),
+        ] {
+            let mut ally = actor(ControllerPort::Two, mode);
+            ally.availability = availability;
+            let party = [actor(ControllerPort::One, Control::Manual), ally];
+            let mut controls = Controls::default();
+            gather_routed_sample(
+                &mut controls,
+                PhysicalState::keyboard(&keys),
+                &Keymap::default(),
+                (&party, std::slice::from_ref(&order)),
+                &names,
+                false,
+                true,
+            );
+            let frame = controls.sample();
+            assert!(frame.assigned_artes.is_empty());
+            assert!(frame.slots[0].cancel.pressed);
+        }
+    }
+
+    #[test]
+    fn camera_assists_resolve_the_current_roster_even_while_a_tech_is_held() {
+        use resonance_content::characters::Key;
+        let names = ["lloyd", "genis"].map(|name| Key::new(format!("characters/{name}")).unwrap());
+        let party = [
+            actor(ControllerPort::One, Control::Manual),
+            actor(ControllerPort::Two, Control::Auto),
+        ];
+        let mut map = Keymap::default();
+        map.assign(StandardAction::CameraUp, PhysicalInput::Key("KeyV".into()));
+        let mut tech = binding(&[]);
+        tech.chord = InputChord::shortcut(1).unwrap();
+        let mut assist = binding(&[]);
+        assist.chord = InputChord::shortcut(4).unwrap();
+        let id = resonance_battle::TechniqueId(0);
+        for (roster, target, direct, ally) in [
+            (
+                &names[..],
+                1,
+                None,
+                Some((ActorId::from_index(1).unwrap(), id)),
+            ),
+            (&names[..], 0, Some(id), None),
+            (&names[..1], 1, None, None),
+        ] {
+            assist.caster = Some(names[target].clone());
+            let bindings = [tech.clone(), assist.clone()];
+            let mut controls = Controls::default();
+            let mut sample = |keys: &mut ButtonInput<KeyCode>| {
+                let physical = PhysicalState::keyboard(keys);
+                keys.clear();
+                gather_routed_sample(
+                    &mut controls,
+                    physical,
+                    &map,
+                    (&party, &bindings),
+                    roster,
+                    false,
+                    true,
+                );
+                inputs(&controls.sample(), &party)[0]
+            };
+            let mut keys = ButtonInput::default();
+            if ally.is_some() {
+                keys.press(KeyCode::ArrowUp);
+                keys.press(KeyCode::Escape);
+                assert_eq!(sample(&mut keys).assigned_arte, Some(id));
+            }
+            keys.press(KeyCode::KeyV);
+            let input = sample(&mut keys);
+            assert_eq!(input.assigned_arte, direct);
+            assert_eq!(input.assigned_assist, ally);
+            if ally.is_some() {
+                assert!(input.technique.held);
+            }
+            let held = sample(&mut keys);
+            assert!(held.assigned_arte.is_none() && held.assigned_assist.is_none());
+        }
+    }
+
+    #[test]
+    fn removing_an_earlier_assignment_cannot_repeat_a_held_command() {
+        let mut controls = Controls::default();
+        let mut keys = ButtonInput::default();
+        let choices = [binding(&["F12"]), binding(&["F11"])];
+        keys.press(KeyCode::F11);
+        let sample = routed_frame(&mut controls, &mut keys, &choices, true);
+        assert_eq!(sample.assigned_artes.len(), 1);
+        let next = routed_frame(&mut controls, &mut keys, &choices[1..], true);
+        assert!(next.assigned_artes.is_empty());
+    }
+
+    #[test]
+    fn recorded_chord_and_shortcut_compete_for_one_command() {
+        let mut controls = Controls::default();
+        let mut keys = ButtonInput::default();
+        let mut shortcut = binding(&[]);
+        shortcut.chord = InputChord::shortcut(1).unwrap();
+        let mut recorded = binding(&["Escape", "ArrowUp"]);
+        recorded.technique =
+            resonance_content::arte::document::Key::new("battle/artes/override").unwrap();
+        let choices = [shortcut, recorded];
+        keys.press(KeyCode::ArrowUp);
+        keys.press(KeyCode::Escape);
+        let frame = routed_frame(&mut controls, &mut keys, &choices, true);
+        assert_eq!(frame.assigned_artes.len(), 1);
+        assert_eq!(frame.assigned_artes[0].technique, choices[1].technique);
+        keys.release(KeyCode::ArrowUp);
+        assert!(
+            routed_frame(&mut controls, &mut keys, &choices, true)
+                .assigned_artes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn loading_and_auto_control_do_not_retrigger_held_directions() {
         let mut controls = Controls::default();
         controls.slots[2].gather(Sample {
             stick: Vec2::ONE,
@@ -1645,16 +1884,7 @@ mod tests {
         actors[0].control = Control::Manual;
         let manual = inputs(&frame, &actors)[0];
         assert_eq!([manual.horizontal_pressed, manual.vertical_pressed], [0; 2]);
-        assert_eq!(manual.assist, [BattleButton::default(); 2]);
-        controls.slots[2].gather(Sample::default());
-        let released = inputs(&controls.sample(), &actors)[0];
-        assert_eq!(released.assist, [BattleButton::default(); 2]);
-        controls.slots[2].gather(Sample {
-            c_stick: Vec2::NEG_Y,
-            ..Default::default()
-        });
-        let pressed = inputs(&controls.sample(), &actors)[0];
-        assert_eq!(pressed.assist, [BattleButton::default(); 2]);
+        assert!(manual.assigned_assist.is_none());
     }
 
     #[test]
@@ -1667,29 +1897,36 @@ mod tests {
         });
         controls.slots[0].buttons[1].pressed = true;
         let frame = controls.sample();
-        let input = frame.command_input(Some(ControllerPort::Three), &[], InputKind::SharedMenu);
+        let input = frame.command_input(Some(ControllerPort::Three), &[]);
         assert_eq!(input.shared_menu, Some(MenuAction::Confirm));
         assert!(input.confirm_a.pressed && !input.cancel_b.pressed);
+        let held = input.raw_menu;
+        assert_eq!(held.direction, [1., 1.]);
+        assert!(held.pressed(Button::Up));
+        assert!(held.pressed(Button::Right));
+        assert!(held.held_buttons.contains(Button::Accept));
+        assert!(!held.pressed(Button::Cancel));
         // Simultaneous actions have a deterministic priority instead of an invalid combination.
         controls.slots[2].buttons[0].pressed = true;
         controls.slots[2].buttons[1].pressed = true;
         controls.slots[2].extra[4].pressed = true;
         let frame = controls.sample();
         assert_eq!(frame.slots[2].menu, Some(MenuAction::Cancel));
-        let strip = frame.command_input(Some(ControllerPort::Three), &[], InputKind::Command);
+        let strip = frame.command_input(Some(ControllerPort::Three), &[]);
         assert!(strip.control_mode && strip.cancel_b.pressed);
+        assert_eq!(strip.shared_menu, Some(MenuAction::Cancel));
         controls.slots[2].buttons[0].pressed = true;
         controls.slots[2].extra[4].pressed = true;
         let frame = controls.sample();
         assert_eq!(frame.slots[2].menu, Some(MenuAction::Details));
         assert!(
             frame
-                .command_input(Some(ControllerPort::Three), &[], InputKind::Command)
+                .command_input(Some(ControllerPort::Three), &[])
                 .control_mode
         );
         assert!(
             !frame
-                .command_input(Some(ControllerPort::One), &[], InputKind::Command)
+                .command_input(Some(ControllerPort::One), &[])
                 .control_mode
         );
     }
@@ -1697,30 +1934,18 @@ mod tests {
     #[test]
     fn character_switch_uses_the_owners_mapped_unison_button_and_latches_once() {
         let mut controls = Controls::default();
-        let mut map = resonance_content::input::Keymap::default();
+        let mut map = Keymap::default();
         map.assign(StandardAction::Skit, PhysicalInput::Key("KeyX".into()));
         let mut keys = ButtonInput::default();
         keys.press(KeyCode::KeyX);
-        let sample = Sample::physical(&crate::input::PhysicalState::keyboard(&keys), &map);
+        let sample = Sample::physical(&PhysicalState::keyboard(&keys), &map);
         controls.slots[0].gather(sample);
         controls.slots[0].gather(Sample::default());
+        let changed = |frame: &Frame, port| frame.command_input(Some(port), &[]).change_character;
         let frame = controls.sample();
-        assert!(
-            frame
-                .command_input(Some(ControllerPort::One), &[], InputKind::Command)
-                .change_character
-        );
-        assert!(
-            !frame
-                .command_input(Some(ControllerPort::Two), &[], InputKind::Command)
-                .change_character
-        );
-        assert!(
-            !controls
-                .sample()
-                .command_input(Some(ControllerPort::One), &[], InputKind::Command)
-                .change_character
-        );
+        assert!(changed(&frame, ControllerPort::One));
+        assert!(!changed(&frame, ControllerPort::Two));
+        assert!(!changed(&controls.sample(), ControllerPort::One));
     }
 
     #[test]

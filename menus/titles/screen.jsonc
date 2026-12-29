@@ -1,0 +1,5 @@
+{
+  "access": "scene",
+  "paint": "menu::paint::titles",
+  "module": "menu::titles"
+}

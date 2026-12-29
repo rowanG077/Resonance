@@ -204,6 +204,7 @@ pub(crate) struct TransitionPrediction<'a> {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct HudTime<'a> {
     pub tick: u32,
+    pub viewer: Option<&'a crate::menu_scene::Viewer>,
     pub next: Option<&'a crate::battle::prediction::Endpoint>,
     pub visit: f32,
     pub update: f32,
@@ -654,44 +655,78 @@ impl Artwork {
         Ok(())
     }
 
+    pub(crate) fn render_command_script(
+        &mut self,
+        frame: &resonance_game::menu::script::Frame,
+        time: HudTime,
+        commands: &mut Commands,
+    ) -> Result<()> {
+        self.windows.render_script(
+            Some(frame),
+            &self.font,
+            &self.dialogue,
+            Some(&self.settings),
+            time.tick,
+            commands,
+        )
+    }
+
     pub(crate) fn render_command_page(
         &mut self,
         candidate: &resonance_game::battle::results::Candidate,
         core: &resonance_battle::Battle,
         command: &resonance_game::battle::command::Frame,
-        character: usize,
         time: HudTime,
+        script: &resonance_game::menu::script::Frame,
         commands: &mut Commands,
     ) -> Result<()> {
-        use resonance_game::battle::command::View;
+        use resonance_game::{battle::command::View, menu::Page};
         let future = time
             .next
             .and_then(|n| n.menu.as_deref())
             .filter(|n| n.actor == command.actor);
-        let [current, next] = [Some(command), future].map(|command| {
-            let command = command?;
-            Some(match &command.view {
-                View::Inventory(list) => menu::BattlePage::Items(list, &self.menu_data),
-                View::Strategy(state) => menu::BattlePage::Strategy(candidate.strategy_page(state)),
-                View::Tech(state) => menu::BattlePage::Tech(candidate.battle_tech_view(
-                    state,
-                    &command.connected,
-                    core,
-                )),
-                View::Unison(state) => menu::BattlePage::Unison(candidate.unison_page(state)),
-                View::Equipment(state) => {
-                    menu::BattlePage::Equipment(candidate.equipment_page(core, state, character))
+        let [current, next] = [Some(command), future].map(|command| -> Result<_> {
+            let Some(command) = command else {
+                return Ok(None);
+            };
+            let page = match &command.view {
+                View::Inventory(list) => {
+                    return Ok(Some(menu::BattlePage::Items(list, &self.menu_data)));
                 }
-                _ => return None,
-            })
+                View::Strip => Page::Main,
+                View::Editor(page) => *page,
+                _ => return Ok(None),
+            };
+            let Some(menu) = candidate.editor().filter(|m| m.page() == page) else {
+                return Ok(None);
+            };
+            Ok(Some(menu::BattlePage::Editor(
+                menu,
+                candidate.editor_roster(&command.connected, core)?,
+            )))
         });
-        self.windows.render_battle_page(
-            current.context("missing shared battle page")?,
-            next.map(|p| (p, time.visit)),
+        // A suspended strip cannot publish an overlay. Its called editor
+        // supplies the full frame, just like inventory or a strip link.
+        let (command, editor) = if candidate.awaiting_editor()
+            || matches!(command.view, View::Inventory(_) | View::Strip)
+        {
+            (None, Some(script))
+        } else {
+            (Some(script), candidate.editor_frame())
+        };
+        self.windows.render_battle_page_with_script(
+            current?.context("missing shared battle page")?,
+            next?.map(|p| (p, time.visit)),
             &self.font,
             &self.dialogue,
             &self.settings,
             time.tick,
+            menu::BattleScripts {
+                viewer: time.viewer,
+                command,
+                editor,
+                next_editor: time.next.and_then(|n| n.editor.as_deref()),
+            },
             commands,
         )
     }
@@ -1173,19 +1208,7 @@ fn test_artwork_with(
         .as_ref()
         .context("missing session rules")?
         .clone();
-    let mut app = App::new();
-    crate::texture::decoded_files(&mut app, &root);
-    app.add_plugins((
-        MinimalPlugins,
-        AssetPlugin {
-            file_path: root.to_string_lossy().into_owned(),
-            ..default()
-        },
-    ))
-    .init_asset::<Image>()
-    .register_asset_loader(crate::texture::Loader(
-        bevy::image::CompressedImageFormats::NONE,
-    ));
+    let mut app = crate::test_support::image_app(&root);
     let server = app.world().resource::<AssetServer>().clone();
     let mut materials = Assets::<Surface>::default();
     let mut artwork = Artwork::load(

@@ -1,57 +1,57 @@
 //! Prepared bitmap menu layers. Coordinates use the authored 640×448 canvas.
-use super::bitmap_text::{LINE_SPACING, Spacing};
+use super::bitmap_text::Spacing;
 use super::*;
-use GaugeLayout::{Compact, Full, Stacked, Unlabelled};
 use bevy::camera::visibility::RenderLayers;
 use resonance_content::{
     HEIGHT, SCENE_HEIGHT,
     menu::{MenuArt, MenuTexture, Sprite},
     menu_data::{MenuSpan, MenuText},
 };
+use resonance_game::menu::script::paint::{art as paint_art, menu_label};
 use resonance_game::menu::{
-    ConfirmationKind, MAIN_COLUMNS, MAIN_ENTRIES, Menu, Mode, Page, PopupContent, SLOTS_PER_BANK,
-    Slot, SlotFocus, VISIBLE_SLOTS, cooking::Focus as CookingFocus,
-    customize::Focus as CustomizeFocus, equipment::Focus as EquipmentFocus,
-    ex_skills::Focus as ExFocus, items::Focus as ItemFocus, strategy::Focus as StrategyFocus,
-    techniques::Focus as TechFocus, world_map::Focus as WorldMapFocus,
+    Menu, Page,
+    script::{Frame as ScriptFrame, paint::Interpolation},
 };
+
+#[path = "field_ui_menu/blit.rs"]
+mod blit;
+#[path = "field_ui_menu/canvas.rs"]
+mod canvas;
+use canvas::Canvas;
+#[cfg(test)]
 #[path = "field_ui_menu/casino.rs"]
 mod casino;
-#[path = "field_ui_menu/collection.rs"]
-mod collection;
-#[path = "field_ui_menu/cooking.rs"]
-mod cooking;
-#[path = "field_ui_menu/crafting.rs"]
-mod crafting;
+#[cfg(test)]
 #[path = "field_ui_menu/customize.rs"]
 mod customize;
-#[path = "field_ui_menu/equipment.rs"]
-mod equipment;
+#[cfg(test)]
 #[path = "field_ui_menu/ex_skills.rs"]
 mod ex_skills;
-#[path = "field_ui_menu/figurines.rs"]
-mod figurines;
-#[path = "field_ui_menu/grade_shop.rs"]
-mod grade_shop;
+#[cfg(test)]
 #[path = "field_ui_menu/items.rs"]
 mod items;
-#[path = "field_ui_menu/manual.rs"]
-mod manual;
-#[path = "field_ui_menu/monsters.rs"]
-mod monsters;
-#[path = "field_ui_menu/rename.rs"]
-mod rename;
-#[path = "field_ui_menu/scroll.rs"]
-mod scroll;
-use scroll::{ListScroll, ScrollMotion};
+#[path = "field_ui_menu/lettering.rs"]
+mod lettering;
+#[path = "field_ui_menu/script.rs"]
+pub(super) mod script;
+#[cfg(test)]
+#[path = "field_ui_menu/script_equivalence.rs"]
+mod script_equivalence;
+#[cfg(test)]
+#[path = "field_ui_menu/script_external.rs"]
+mod script_external;
+#[path = "field_ui_menu/shapes.rs"]
+mod shapes;
+#[cfg(test)]
 #[path = "field_ui_menu/shop.rs"]
 mod shop;
+#[path = "field_ui_menu/slots.rs"]
+mod slots;
 #[path = "field_ui_menu/status.rs"]
 mod status;
-#[path = "field_ui_menu/strategy.rs"]
-mod strategy;
-#[path = "field_ui_menu/synopsis.rs"]
-mod synopsis;
+#[cfg(test)]
+#[path = "field_ui_menu/strategy_tests.rs"]
+mod strategy_tests;
 #[path = "field_ui_menu/techniques.rs"]
 mod techniques;
 #[cfg(test)]
@@ -60,8 +60,9 @@ mod test_support;
 #[cfg(test)]
 #[path = "field_ui_menu/tests.rs"]
 mod tests;
-#[path = "field_ui_menu/unison.rs"]
-mod unison;
+#[cfg(test)]
+#[path = "field_ui_menu/unison_tests.rs"]
+mod unison_tests;
 #[path = "field_ui_menu/world_map.rs"]
 mod world_map;
 
@@ -90,7 +91,9 @@ pub(super) enum DrawRole {
     Frame(u8),
     Scroll,
     Text,
+    MenuGlyph,
     Content,
+    Script(u16),
     Cursor,
 }
 impl DrawRole {
@@ -100,7 +103,10 @@ impl DrawRole {
             Self::Frame(piece) => 1. + f32::from(piece),
             Self::Scroll => 16.,
             Self::Text => 18.,
+            // Text also contains solid panels. Keep the second atlas above them.
+            Self::MenuGlyph => 18.5,
             Self::Content => 19.,
+            Self::Script(step) => 20. + f32::from(step) / 8192.,
             Self::Cursor => 31.,
         }
     }
@@ -121,8 +127,6 @@ impl DepthBand {
 }
 const WHITE: usize = 9;
 const GOLD: usize = 8;
-const DISABLED: usize = 7;
-const TICKS_PER_MINUTE: u64 = 60 * 60;
 
 #[derive(Clone, Copy)]
 pub(super) enum Source<'a> {
@@ -140,6 +144,23 @@ impl<'a> Source<'a> {
         }
     }
 
+    fn script(self) -> Option<&'a ScriptFrame> {
+        if let Some(menu) = self.menu() {
+            return menu.script_frame();
+        }
+        let Self::Field(field) = self else {
+            return None;
+        };
+        field.events.world.party.as_ref()?;
+        field
+            .shop
+            .as_ref()
+            .and_then(|s| s.scripts.as_ref())
+            .or_else(|| field.crafting.as_ref()?.scripts.as_ref())
+            .or_else(|| field.casino.as_ref()?.scripts.as_ref())?
+            .frame()
+    }
+
     fn at_endpoint(self, endpoint: &'a crate::field_view::prediction::Endpoint) -> Option<Self> {
         match self {
             Self::Field(_) => endpoint.field().map(Self::Field),
@@ -149,33 +170,10 @@ impl<'a> Source<'a> {
     }
 }
 
-fn menu_label<'a>(labels: &'a BTreeMap<String, String>, key: &str) -> Result<&'a str> {
-    labels
-        .get(key)
-        .map(String::as_str)
-        .with_context(|| format!("menu label {key:?} was not prepared"))
-}
-
-/// Lloyd and doll wearers can use both attack stats. Show both sides of a doll preview.
-fn show_thrust(
-    lloyd: bool,
-    member: &resonance_events::party::Member,
-    preview_slot: Option<usize>,
-) -> bool {
-    lloyd
-        || member.narikiri_doll.is_some()
-        || preview_slot == Some(resonance_content::session::NARIKIRI_SLOT)
-}
-
-/// Once the retained content has faded out, the current content follows its page.
-fn crossfade_opacity(blend: u8, page: u8) -> u8 {
-    if blend == 255 { page } else { blend }
-}
-
 fn blink_opacity(tick: u32, period: u32, duration: u32) -> f32 {
     let phase = tick % period;
     let mut fade = if phase < duration {
-        phase * 512 / duration
+        u64::from(phase) * 512 / u64::from(duration)
     } else {
         0
     };
@@ -185,21 +183,25 @@ fn blink_opacity(tick: u32, period: u32, duration: u32) -> f32 {
     (255 - fade) as f32 / 255.
 }
 
-#[derive(PartialEq, Eq)]
-enum GaugeLayout {
-    Unlabelled,
-    Compact,
-    Full,
-    Stacked,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivePage {
     Menu(Page),
+    Script(u64),
+    External,
     Shop,
     Crafting,
     Casino,
     WorldNotice,
+}
+
+impl ActivePage {
+    fn for_menu(menu: &Menu) -> Self {
+        if menu.script_frame().is_some_and(|frame| !frame.themed()) {
+            Self::Script(menu.script_instance())
+        } else {
+            Self::Menu(menu.page())
+        }
+    }
 }
 
 pub(super) fn menu_image(server: &AssetServer, path: String, repeat: bool) -> Handle<Image> {
@@ -381,26 +383,30 @@ impl super::Artwork {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(super) enum BattlePage<'a> {
+    // The controller has returned its draft to the battle. All editor reads
+    // borrow that same roster, regardless of which script is painting it.
+    Editor(&'a Menu, resonance_game::menu::techniques::Page<'a>),
     Items(
         &'a resonance_game::battle::command::ListFrame,
         &'a resonance_content::menu_data::MenuData,
     ),
-    Strategy(resonance_game::menu::strategy::Page<'a>),
-    Tech(resonance_game::menu::techniques::Page<'a>),
-    Equipment(resonance_game::menu::equipment::Page<'a>),
-    Unison(resonance_game::menu::unison::Page<'a>),
+}
+
+#[derive(Default)]
+pub(super) struct BattleScripts<'a> {
+    pub viewer: Option<&'a crate::menu_scene::Viewer>,
+    pub command: Option<&'a ScriptFrame>,
+    pub editor: Option<&'a ScriptFrame>,
+    pub next_editor: Option<&'a ScriptFrame>,
 }
 
 impl BattlePage<'_> {
-    fn viewport(&self) -> (Page, (usize, i8)) {
+    fn kind(&self) -> Page {
         match self {
-            Self::Items(list, _) => (Page::Items, (list.first, list.scroll)),
-            Self::Strategy(p) => (Page::Strategy, (p.state.first, p.state.scroll)),
-            Self::Equipment(p) => (Page::Equip, (p.state.first, p.state.scroll)),
-            Self::Tech(_) => (Page::Tech, (0, 0)),
-            Self::Unison(_) => (Page::Unison, (0, 0)),
+            Self::Editor(menu, _) => menu.page(),
+            Self::Items(..) => Page::Items,
         }
     }
 }
@@ -413,14 +419,40 @@ fn interpolate_batches(batches: &mut DrawBatches, next: &DrawBatches, alpha: f32
     }
 }
 
-#[derive(Clone, Copy)]
-struct MenuFrame {
+fn interpolation<'a, 'b>(
+    from: Option<&'a ScriptFrame>,
+    to: Option<&'b ScriptFrame>,
+    alpha: f32,
+) -> (Option<Interpolation<'b>>, Option<Interpolation<'a>>) {
+    let Some((a, b)) = from
+        .zip(to)
+        .filter(|(a, b)| a.instance == b.instance && a.paint.is_some() && a.paint == b.paint)
+    else {
+        return (None, None);
+    };
+    (
+        Some(Interpolation {
+            other: &b.ui,
+            alpha,
+            reverse: false,
+        }),
+        Some(Interpolation {
+            other: &a.ui,
+            alpha,
+            reverse: true,
+        }),
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct MenuFrame<'a> {
+    viewer: Option<&'a crate::menu_scene::Viewer>,
     previous_page: Option<ActivePage>,
     interpolating: bool,
     tick: u32,
-    scroll: ScrollMotion,
+    prediction: Option<Interpolation<'a>>,
     // The last System tick closes its panel as the shared main page starts sliding.
-    closing_system: Option<usize>,
+    closing_system: bool,
 }
 
 #[derive(Clone, Default)]
@@ -674,6 +706,9 @@ impl MenuArtwork {
             (DrawRole::Frame(0), FONT),
             (DrawRole::Cursor, MaterialKey::Cursor),
         ]);
+        if let Some((slot, _)) = &self.spec.font {
+            roles.insert((DrawRole::MenuGlyph, MaterialKey::Texture(*slot)));
+        }
         for texture in [SCROLL_DOWN, SCROLL_UP] {
             roles.insert((DrawRole::Scroll, MaterialKey::Texture(texture)));
         }
@@ -969,6 +1004,10 @@ impl MenuArtwork {
     pub(super) fn published(&self, session: &FieldSession) -> bool {
         if session.menu.as_ref().is_some_and(|menu| menu.closed)
             || session.shop.as_ref().is_some_and(|shop| shop.closed)
+            || session
+                .crafting
+                .as_ref()
+                .is_some_and(|crafting| crafting.closed)
         {
             return true;
         }
@@ -977,7 +1016,7 @@ impl MenuArtwork {
                 == session
                     .menu
                     .as_ref()
-                    .map(|menu| ActivePage::Menu(menu.page))
+                    .map(ActivePage::for_menu)
                     .or_else(|| session.shop.as_ref().map(|_| ActivePage::Shop))
                     .or_else(|| session.crafting.as_ref().map(|_| ActivePage::Crafting))
                     .or_else(|| session.casino.as_ref().map(|_| ActivePage::Casino))
@@ -1002,66 +1041,14 @@ impl MenuArtwork {
 
     /// Entrance, panel and selection motion is complete; decorative pulses may continue.
     pub(super) fn visually_settled(&self, menu: &Menu, _tick: u32) -> bool {
-        if self.active_page != Some(ActivePage::Menu(menu.page))
-            || !self.draws.ready().unwrap_or(false)
-            || menu.busy
-            || menu.main_animating()
-        {
+        let page = ActivePage::for_menu(menu);
+        if self.active_page != Some(page) || !self.draws.ready().unwrap_or(false) {
             return false;
         }
-        match menu.page {
-            Page::Items => {
-                !menu.inventory.page_closing
-                    && menu.inventory.page_fade == 0
-                    && menu.inventory.scroll == 0
-                    && !menu.inventory.target_closing
-                    && (!matches!(
-                        menu.inventory.focus,
-                        resonance_game::menu::items::Focus::Target
-                            | resonance_game::menu::items::Focus::Transform(_)
-                    ) || menu.inventory.target_opacity == 255)
-            }
-            Page::Equip => {
-                !menu.equipment.transition.animating()
-                    && menu.equipment.scroll == 0
-                    && menu.equipment.description_opacity == 255
-            }
-            Page::Strategy => {
-                let state = &menu.strategy;
-                !state.transition.animating()
-                    && state.scroll == 0
-                    && !state.preset_closing
-                    && state.preset_opacity == if state.focus.preset() { 255 } else { 0 }
-                    && state.rename_opacity
-                        == if state.focus == StrategyFocus::Rename {
-                            255
-                        } else {
-                            0
-                        }
-                    && (menu.strategy_page().description().is_none()
-                        || state.description_opacity == 255)
-            }
-            Page::Status | Page::Titles => {
-                !menu.status.animating() && menu.status.portrait_fade == 0
-            }
-            Page::Cooking => {
-                let state = &menu.cooking;
-                !state.transition.animating()
-                    && state.scroll == 0
-                    && state.description_fade == 0
-                    && state
-                        .popup
-                        .as_ref()
-                        .is_none_or(|popup| popup.active && popup.opacity == 255)
-            }
-            Page::Customize => {
-                !menu.customize.transition.animating()
-                    && menu.customize.scroll == 0
-                    && menu.customize.color_scroll == 0
-            }
-            Page::Slots(_) => menu.popup.as_ref().is_none_or(|popup| popup.opacity == 255),
-            _ => menu.foreground_fade() == 0,
+        if matches!(page, ActivePage::Script(_)) {
+            return true;
         }
+        menu.settled()
     }
 
     pub(super) fn prepare_windows(&mut self, resolution: super::super::Resolution) {
@@ -1128,6 +1115,7 @@ impl MenuArtwork {
         let [left, top, right, bottom] = self.resolution.ui_rect();
         let y_scale = SCENE_HEIGHT as f32 / HEIGHT as f32;
         Ok(Drawing {
+            viewer: None,
             library: &self.library,
             screen: [left, top * y_scale, right, bottom * y_scale],
             spec: &self.spec,
@@ -1146,7 +1134,7 @@ impl MenuArtwork {
             opacity: 255,
             offset: [0.; 2],
             batches: BTreeMap::new(),
-            scroll: Default::default(),
+            prediction: None,
         })
     }
 
@@ -1166,14 +1154,21 @@ impl MenuArtwork {
     }
 
     fn submit_drawing(&mut self, batches: DrawBatches, commands: &mut Commands) -> Result<()> {
-        for (key, layer) in &mut self.layers {
+        self.layers.retain(|key, layer| {
             if batches
                 .get(key)
                 .is_none_or(|batch| batch.indices.is_empty())
             {
+                // Script runs are allocated on demand. A changing command list
+                // must not accumulate a canvas per historical material/position.
+                if matches!(key.1, DrawRole::Script(_)) {
+                    commands.entity(layer.entity).try_despawn();
+                    return false;
+                }
                 layer.show(false, commands);
             }
-        }
+            true
+        });
         for ((plane, role, texture), batch) in batches
             .into_iter()
             .filter(|(_, batch)| !batch.indices.is_empty())
@@ -1241,6 +1236,9 @@ impl MenuArtwork {
                 && self.visible_canvases_resident();
             *report = crate::gpu_prepare::Report {
                 armed: true,
+                // A script may intentionally submit no UI geometry, including
+                // on a service screen that retains its own page identity.
+                direct: expected.is_empty() && self.active_page.is_some(),
                 expected,
                 ..Default::default()
             };
@@ -1295,7 +1293,7 @@ impl MenuArtwork {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_battle_page(
+    pub(super) fn render_battle_page_with_script(
         &mut self,
         page: BattlePage<'_>,
         future: Option<(BattlePage<'_>, f32)>,
@@ -1303,32 +1301,58 @@ impl MenuArtwork {
         dialogue: &DialogueArt,
         preferences: &resonance_content::menu_data::CustomizeSettings,
         tick: u32,
+        scripts: BattleScripts<'_>,
         commands: &mut Commands,
     ) -> Result<()> {
-        let (kind, position) = page.viewport();
-        self.set_page(Some(ActivePage::Menu(kind)));
-        let future = future.filter(|(p, _)| p.viewport().0 == kind);
+        if scripts.command.is_some_and(|frame| !frame.themed()) {
+            return self.render_script(
+                scripts.command,
+                font,
+                dialogue,
+                Some(preferences),
+                tick,
+                commands,
+            );
+        }
+        let kind = page.kind();
+        self.set_page(Some(match &page {
+            BattlePage::Editor(menu, _) if kind == Page::Main => {
+                ActivePage::Script(menu.script_instance())
+            }
+            _ => ActivePage::Menu(kind),
+        }));
+        let future = future.filter(|(p, _)| p.kind() == kind);
         let interpolating = future.is_some();
-        let scroll = future.as_ref().map_or_default(|(next, alpha)| {
-            ListScroll::between(position, next.viewport().1, *alpha)
+        let (forward, backward) = future.as_ref().map_or((None, None), |(_, alpha)| {
+            interpolation(scripts.editor, scripts.next_editor, *alpha)
         });
-        let sample = |page: BattlePage, tick, trail| -> Result<_> {
+        let sample = |page: BattlePage,
+                      editor: Option<&ScriptFrame>,
+                      tick,
+                      trail,
+                      prediction|
+         -> Result<_> {
             let mut draw = self.begin_drawing(font, dialogue, Some(preferences), tick)?;
+            draw.viewer = scripts.viewer;
             draw.trail = trail;
             draw.interpolating = interpolating;
-            draw.scroll.primary = scroll;
-            match page {
-                BattlePage::Items(list, data) => draw.battle_items(list, data)?,
-                BattlePage::Strategy(page) => draw.battle_strategy(page)?,
-                BattlePage::Tech(page) => draw.battle_tech(page)?,
-                BattlePage::Equipment(page) => draw.battle_equipment(page)?,
-                BattlePage::Unison(page) => draw.battle_unison(page)?,
+            draw.prediction = prediction;
+            if let Some(frame) = editor.filter(|f| f.paint.is_some()) {
+                Canvas::new(&mut draw, frame).battle(page).run()?;
             }
+            draw.battle_overlays(editor, scripts.command)?;
             Ok((draw.batches, draw.trail))
         };
-        let (mut batches, trail) = sample(page, tick, self.animation.trail)?;
+        let (mut batches, trail) =
+            sample(page, scripts.editor, tick, self.animation.trail, forward)?;
         if let Some((next, alpha)) = future
-            && let Ok((next, _)) = sample(next, tick.wrapping_add(1), trail)
+            && let Ok((next, _)) = sample(
+                next,
+                scripts.next_editor,
+                tick.wrapping_add(1),
+                trail,
+                backward,
+            )
         {
             interpolate_batches(&mut batches, &next, alpha);
         }
@@ -1341,357 +1365,87 @@ impl MenuArtwork {
         source: Source<'_>,
         font: &BitmapFont,
         dialogue: &DialogueArt,
-        frame: MenuFrame,
+        frame: MenuFrame<'_>,
         animation: &MenuAnimation,
     ) -> Result<PageDrawing> {
         let menu = source.menu();
-        let casino = match source {
-            Source::Field(session) => session
-                .casino
-                .as_ref()
-                .zip(session.events.world.party.as_ref()),
-            _ => None,
+        let (field, world, state) = match source {
+            Source::Field(s) => (Some(s), None, Some(&s.events.world)),
+            Source::World(s, _) => (None, Some(s), Some(&s.events.world)),
+            Source::Title(_) => (None, None, None),
         };
-        let shop = match source {
-            Source::Field(session) => session
-                .shop
-                .as_ref()
-                .zip(session.events.world.party.as_ref()),
-            _ => None,
-        };
-        let crafting = match source {
-            Source::Field(session) => session
-                .crafting
-                .as_ref()
-                .zip(session.events.world.party.as_ref()),
-            _ => None,
-        };
-        let notice = if let Source::World(session, _) = source {
-            animation
-                .world_notice
-                .value()
-                .filter(|_| session.active_skit.is_none() && session.menu.is_none())
-        } else {
-            None
-        };
-        let ship_notice = if let Source::World(session, _) = source {
-            animation
-                .ship_notice
-                .value()
-                .filter(|_| session.player_has_control())
-        } else {
-            None
-        };
-        if menu.is_none()
-            && casino.is_none()
-            && shop.is_none()
-            && crafting.is_none()
-            && notice.is_none()
-            && ship_notice.is_none()
-        {
-            return Ok((None, DrawBatches::new(), animation.trail));
-        }
-        let system = menu.and_then(|m| match m.page {
-            Page::System => Some(m.selected),
-            Page::Main => frame.closing_system,
-            _ => None,
+        let party = state.and_then(|s| s.party.as_ref());
+        // A shop stays alive under Equip, but only the active script owns the canvas.
+        let field = field.filter(|_| menu.is_none());
+        let casino = field.and_then(|s| s.casino.as_ref()).zip(party);
+        let shop = field.and_then(|s| s.shop.as_ref()).zip(party);
+        let crafting = field.and_then(|s| s.crafting.as_ref()).zip(party);
+        let notice = world
+            .filter(|s| s.active_skit.is_none() && s.menu.is_none())
+            .and_then(|_| animation.world_notice.value());
+        let ship_notice = animation
+            .ship_notice
+            .value()
+            .filter(|_| world.is_some_and(|s| s.player_has_control()));
+        let system = menu.is_some_and(|m| {
+            m.page() == Page::System || m.page() == Page::Main && frame.closing_system
         });
         let page = menu
-            .map(|menu| {
-                ActivePage::Menu(if system.is_some() {
-                    Page::System
-                } else {
-                    menu.page
-                })
+            .map(|menu| match ActivePage::for_menu(menu) {
+                ActivePage::Menu(_) if system => ActivePage::Menu(Page::System),
+                page => page,
             })
             .or_else(|| shop.map(|_| ActivePage::Shop))
             .or_else(|| crafting.map(|_| ActivePage::Crafting))
             .or_else(|| casino.map(|_| ActivePage::Casino))
-            .or_else(|| {
-                notice
-                    .as_ref()
-                    .or(ship_notice.as_ref())
-                    .map(|_| ActivePage::WorldNotice)
-            });
-        let item_visual = menu
-            .filter(|menu| menu.page == Page::Items)
-            .map(items::Visual::from_menu);
-        let preferences = menu
-            .and_then(Menu::preferences)
-            .or_else(|| shop.map(|(_, party)| &party.settings.preferences))
-            .or_else(|| crafting.map(|(_, party)| &party.settings.preferences))
-            .or_else(|| casino.map(|(_, party)| &party.settings.preferences))
-            .or_else(|| match source {
-                Source::World(session, _) => session
-                    .events
-                    .world
-                    .party
-                    .as_ref()
-                    .map(|party| &party.settings.preferences),
-                _ => None,
-            });
+            .or_else(|| notice.or(ship_notice).map(|_| ActivePage::WorldNotice));
+        if page.is_none() {
+            return Ok((None, DrawBatches::new(), animation.trail));
+        }
+        let preferences = menu.and_then(Menu::preferences).or_else(|| {
+            party
+                .filter(|_| {
+                    world.is_some() || shop.is_some() || crafting.is_some() || casino.is_some()
+                })
+                .map(|p| &p.settings.preferences)
+        });
         let mut draw = self.begin_drawing(font, dialogue, preferences, frame.tick)?;
+        draw.viewer = frame.viewer;
         draw.trail = if page == frame.previous_page {
             animation.trail
         } else {
             Default::default()
         };
-        draw.scroll = frame.scroll;
+        draw.prediction = frame.prediction;
         draw.interpolating = frame.interpolating;
+        let script = source.script();
+        if let Some(script) = script.filter(|script| !script.themed()) {
+            draw.script_overlay(&script.commands)?;
+            return Ok((page, draw.batches, draw.trail));
+        }
         let stat_source = menu
             .and_then(|menu| menu.checkpoint.as_ref())
             .map(|checkpoint| {
                 let progress = checkpoint.progress();
                 (&progress.party, &progress.event_flags)
             })
-            .or_else(|| match source {
-                Source::Field(session) => session
-                    .events
-                    .world
-                    .party
-                    .as_ref()
-                    .map(|party| (party, &session.events.world.event_flags)),
-                Source::World(session, _) => session
-                    .events
-                    .world
-                    .party
-                    .as_ref()
-                    .map(|party| (party, &session.events.world.event_flags)),
-                Source::Title(_) => None,
-            });
+            .or_else(|| party.zip(state.map(|s| &s.event_flags)));
         if let Some((party, flags)) = stat_source {
             draw.stats = resonance_game::menu::stats::Projection::new(
-                flags.contains(&0x3fa),
+                resonance_game::menu::stats::Projection::scaling_unlocked(flags),
                 &party.battles.kills,
             );
         }
 
-        draw.opacity = menu.map_or_else(
-            || {
-                shop.map(|(s, _)| 255 - s.fade)
-                    .or_else(|| crafting.map(|(c, _)| 255 - c.fade))
-                    .unwrap_or(255)
-            },
-            |m| 255 - m.background_fade(),
-        );
-        if let Some(menu) = menu {
-            if menu.checkpoint.is_none() {
-                draw.quad_role(
-                    DrawRole::Background,
-                    FONT,
-                    draw.screen,
-                    [0.5; 4],
-                    [0., 0., 0., 1.],
-                );
-            }
-            draw.shade(draw.screen);
-            draw.opacity = 255 - menu.foreground_fade();
-            draw.plane = 1;
-            let anchor = match menu.page {
-                Page::Slots(mode) => draw.slots(menu, mode)?,
-                Page::Main | Page::Party | Page::System | Page::Character(_) => {
-                    draw.main(menu, system)?
-                }
-                Page::Status | Page::Titles => draw.status(menu)?,
-                Page::Rename => draw.rename(menu)?,
-                Page::Items => draw.items(menu, item_visual.unwrap())?,
-                Page::Collection => draw.collection(menu)?,
-                Page::WorldMap => draw.world_map(menu)?,
-                Page::Monsters => draw.monsters(menu)?,
-                Page::Figurines => draw.figurines(menu)?,
-                Page::Manual => draw.manual(menu)?,
-                Page::Equip => draw.equipment(menu)?,
-                Page::Tech => draw.techniques(menu)?,
-                Page::Unison => draw.unison(menu.unison_page(), menu.at_save_point)?,
-                Page::ExSkills => draw.ex_skills(menu)?,
-                Page::Strategy => draw.strategy(menu.strategy_page())?,
-                Page::Synopsis => draw.synopsis(menu)?,
-                Page::Cooking => draw.cooking(menu)?,
-                Page::Customize => draw.customize(menu)?,
-                Page::GradeShop => draw.grade_shop(menu)?,
-            };
-            let modal = menu.popup.is_some()
-                || match menu.page {
-                    Page::ExSkills => matches!(menu.ex_skills.focus, ExFocus::Confirm { .. }),
-                    Page::Cooking => menu.cooking.popup.is_some(),
-                    Page::Synopsis => menu.synopsis.reading,
-                    Page::Strategy => {
-                        menu.strategy.focus.preset()
-                            && (menu.strategy.focus == StrategyFocus::Rename
-                                || menu.strategy.rename_opacity != 0)
-                    }
-                    Page::Tech => matches!(
-                        menu.tech.focus,
-                        TechFocus::CannotForget | TechFocus::Forget { .. }
-                    ),
-                    _ => false,
-                };
-            draw.plane = if modal { 1 } else { draw.plane.max(2) };
-            match menu.page {
-                Page::Equip if menu.equipment.focus != EquipmentFocus::Character => {
-                    let fade = u32::from(menu.equipment.transition.page_fade);
-                    draw.cursor(
-                        [32. - (fade * 308 / 256) as f32, 68.],
-                        ((255 - fade) / 2) as u8,
-                    );
-                }
-                Page::Items
-                    if matches!(
-                        menu.inventory.focus,
-                        ItemFocus::Target | ItemFocus::Discard(_)
-                    ) =>
-                {
-                    let row = menu.inventory.row - menu.inventory.first;
-                    draw.plane = 2;
-                    draw.cursor(
-                        [48. + (row % 2) as f32 * 296., 96. + (row / 2) as f32 * 26.],
-                        127,
-                    );
-                    draw.plane = 3;
-                }
-                Page::Tech => draw.tech_cursors(menu),
-                Page::ExSkills => draw.ex_cursors(menu),
-                Page::Strategy => draw.strategy_cursors(menu.strategy_page()),
-                Page::Cooking if menu.cooking.focus != CookingFocus::Header => draw.cursor(
-                    menu.cooking.header_cursor(),
-                    (255 - menu.cooking.transition.page_fade) >> 1,
-                ),
-                Page::Customize
-                    if matches!(
-                        menu.customize.focus,
-                        CustomizeFocus::Colors | CustomizeFocus::Volume
-                    ) =>
-                {
-                    draw.cursor(
-                        menu.customize.options_cursor(),
-                        (255 - menu.customize.transition.page_fade) >> 1,
-                    )
-                }
-                _ => {}
-            }
-            let list = matches!(menu.page, Page::Slots(_)) && menu.focus == SlotFocus::List;
-            if !menu.busy {
-                if list {
-                    draw.cursor([336. + menu.bank as f32 * 144., 30.], 127);
-                }
-                let alpha = match menu.page {
-                    Page::Rename if menu.rename.pending => 0,
-                    Page::Rename => 255 - menu.rename.fade,
-                    Page::Items if !modal => 255 - item_visual.unwrap().fade,
-                    Page::Collection => 255 - menu.collection.page_fade,
-                    Page::Manual => 255 - menu.manual.page_fade,
-                    Page::Monsters => 255 - menu.monsters.view.page_fade,
-                    Page::Figurines => 255 - menu.figurines.view.page_fade,
-                    Page::Equip => 255 - menu.equipment.transition.page_fade,
-                    Page::Customize => 255 - menu.customize.transition.page_fade,
-                    _ if system.is_some() => menu.system_opacity,
-                    Page::Cooking => (255 - menu.cooking.transition.page_fade) >> u8::from(modal),
-                    Page::ExSkills => {
-                        (255 - menu.ex_skills.transition.page_fade) >> u8::from(modal)
-                    }
-                    Page::Unison => 255,
-                    Page::Tech if !modal => 255,
-                    Page::WorldMap => match menu.world_map.focus {
-                        WorldMapFocus::Locations => 255 - menu.world_map.page_fade,
-                        WorldMapFocus::Shops => menu.world_map.shops_opacity,
-                        WorldMapFocus::Items => menu.world_map.items_opacity,
-                    },
-                    Page::Titles => menu.status.title_opacity,
-                    Page::Status => 255 - menu.status.page_fade,
-                    Page::Strategy if menu.strategy.focus == StrategyFocus::Rename => 127,
-                    Page::Strategy => 255,
-                    // The list regains its active cursor while the popup fades away.
-                    Page::Slots(_) if menu.confirmation.is_none() && menu.notice.is_none() => 255,
-                    _ if modal || menu.confirmation.is_some() || menu.notice.is_some() => 127,
-                    _ => 255,
-                };
-                let group_target = match menu.page {
-                    Page::Tech => menu.tech_target_visible() && menu.tech_targets_all(),
-                    Page::Items => {
-                        menu.inventory.focus == ItemFocus::Target && menu.inventory.target_all
-                    }
-                    _ => false,
-                };
-                if group_target {
-                    // Simultaneous party targets have no shared movement path.
-                    draw.trail = Default::default();
-                    for slot in 0..menu.party().formation.len() {
-                        let at = if menu.page == Page::Items {
-                            items::target_cursor(menu, slot, item_visual.unwrap())
-                        } else {
-                            techniques::target_cursor(menu, slot)
-                        };
-                        draw.cursor(draw.cursor_position(at, 255), 255);
-                    }
-                } else {
-                    draw.cursor_trail(anchor, alpha);
-                }
-            }
-            let anchor = if let Some(popup) = &menu.popup {
-                match &popup.content {
-                    PopupContent::Confirmation { kind, bank, yes } => {
-                        let keys = match kind {
-                            ConfirmationKind::Save => ["confirm_save_a", "confirm_save_b"],
-                            ConfirmationKind::Overwrite => {
-                                ["confirm_overwrite_a", "confirm_overwrite_b"]
-                            }
-                            ConfirmationKind::Load => ["confirm_load_a", "confirm_load_b"],
-                        };
-                        draw.popup(
-                            menu_label(&self.spec.labels, keys[*bank])?,
-                            Some(*yes),
-                            popup.opacity,
-                        )?
-                    }
-                    PopupContent::Notice(notice) => {
-                        draw.popup(&wrap(notice, 32), None, popup.opacity)?
-                    }
-                }
-            } else {
-                match menu.page {
-                    Page::Tech => draw.tech_popup(menu)?,
-                    Page::ExSkills => draw.ex_popup(menu)?,
-                    Page::Strategy => draw.strategy_rename(menu.strategy_page())?,
-                    Page::Synopsis => {
-                        draw.synopsis_text(menu)?;
-                        None
-                    }
-                    Page::Cooking => {
-                        draw.cooking_popup(menu)?;
-                        None
-                    }
-                    _ => None,
-                }
-            };
-            if let Some(anchor) = anchor.filter(|_| !menu.busy) {
-                draw.cursor_trail(
-                    anchor,
-                    menu.popup.as_ref().map_or_else(
-                        || match menu.page {
-                            Page::ExSkills => menu.ex_skills.popup_opacity,
-                            _ => 255,
-                        },
-                        |popup| popup.opacity,
-                    ),
-                );
-            }
-        } else if let Some((shop, party)) = shop {
-            draw.shade(draw.screen);
-            draw.plane = 1;
-            let anchor = draw.shop(shop, party)?;
-            draw.plane = 4;
-            draw.cursor_trail(anchor, 255 - shop.fade);
-        } else if let Some((crafting, party)) = crafting {
-            draw.shade(draw.screen);
-            draw.plane = 1;
-            let anchor = draw.crafting(crafting, party)?;
-            draw.plane = 4;
-            draw.cursor_trail(anchor, 255 - crafting.fade);
-        } else if let Some((game, _)) = casino {
-            draw.casino(game)?;
-        } else if let (Source::World(_, _), Some((message, acknowledgement, opacity))) =
-            (source, notice)
-        {
+        if let Some(frame) = script {
+            let mut canvas = Canvas::new(&mut draw, frame);
+            canvas.menu = menu;
+            canvas.system = system;
+            canvas.shop = shop;
+            canvas.crafting = crafting;
+            canvas.casino = casino;
+            canvas.run()?;
+        } else if let Some((message, acknowledgement, opacity)) = notice {
             draw.plane = 3;
             draw.opacity = opacity;
             let lines = draw.wrap_notice(message, 24., 600.)?;
@@ -1728,6 +1482,9 @@ impl MenuArtwork {
             let x = 616. - draw.text_width(label, 24.)? - 24.;
             draw.world_button(8, label, [x, 24.])?;
         }
+        if let Some(script) = script.filter(|script| !script.commands.is_empty()) {
+            draw.script_overlay(&script.commands)?;
+        }
         Ok((page, draw.batches, draw.trail))
     }
 
@@ -1736,29 +1493,43 @@ impl MenuArtwork {
         source: Source<'_>,
         font: &BitmapFont,
         dialogue: &DialogueArt,
-        mut frame: MenuFrame,
+        mut frame: MenuFrame<'_>,
         prediction: &mut crate::field_view::Prediction,
     ) -> Result<Option<PageDrawing>> {
         let Some(next) = prediction.endpoint().and_then(|e| source.at_endpoint(e)) else {
             return Ok(None);
         };
         frame.interpolating = true;
-        frame.scroll = ScrollMotion::between(source, next, prediction.alpha).unwrap_or_default();
-        let (page, mut batches, trail) =
-            self.sample(source, font, dialogue, frame, &self.animation)?;
+        let (forward, backward) = interpolation(source.script(), next.script(), prediction.alpha);
+        let (page, mut batches, trail) = self.sample(
+            source,
+            font,
+            dialogue,
+            MenuFrame {
+                prediction: forward,
+                ..frame
+            },
+            &self.animation,
+        )?;
         frame.previous_page = page;
         frame.tick = frame.tick.wrapping_add(1);
-        frame.closing_system = source
-            .menu()
-            .filter(|m| m.page == Page::System && m.system_closing)
-            .map(|m| m.selected);
+        frame.closing_system = source.menu().is_some_and(|m| m.page() == Page::System);
         let next = prediction.scratch_scene(|endpoint, alpha| {
             let next = source.at_endpoint(endpoint).expect("same menu endpoint");
             let mut animation = self.animation.clone();
             animation.trail = trail;
             animation.advance(next, &self.spec.labels);
-            self.sample(next, font, dialogue, frame, &animation)
-                .map(|(next_page, batches, _)| (next_page == page).then_some((batches, alpha)))
+            self.sample(
+                next,
+                font,
+                dialogue,
+                MenuFrame {
+                    prediction: backward,
+                    ..frame
+                },
+                &animation,
+            )
+            .map(|(next_page, batches, _)| (next_page == page).then_some((batches, alpha)))
         });
         let Some(next) = next else { return Ok(None) };
         if let Some((next, alpha)) = next? {
@@ -1775,17 +1546,17 @@ impl MenuArtwork {
         dialogue: &DialogueArt,
         presentation_tick: u32,
         resolution: super::super::Resolution,
+        viewer: Option<&crate::menu_scene::Viewer>,
         prediction: Option<&mut crate::field_view::Prediction>,
         commands: &mut Commands,
     ) -> Result<()> {
         self.resolution = resolution;
         self.animation.advance(source, &self.spec.labels);
         let frame = MenuFrame {
+            viewer,
             previous_page: self.active_page,
-            interpolating: false,
             tick: presentation_tick,
-            scroll: Default::default(),
-            closing_system: None,
+            ..Default::default()
         };
         let predicted = prediction.and_then(|p| {
             match self.sample_prediction(source, font, dialogue, frame, p) {
@@ -1821,6 +1592,7 @@ type PageDrawing = (
 );
 
 struct Drawing<'a> {
+    viewer: Option<&'a crate::menu_scene::Viewer>,
     library: &'a resonance_content::library::Library,
     screen: [f32; 4],
     spec: &'a MenuArt,
@@ -1839,14 +1611,9 @@ struct Drawing<'a> {
     opacity: u8,
     offset: [f32; 2],
     batches: DrawBatches,
-    scroll: ScrollMotion,
+    prediction: Option<Interpolation<'a>>,
 }
 impl<'a> Drawing<'a> {
-    /// Older libraries use the English abbreviations on every party panel.
-    fn stat_label(&self, key: &str, fallback: &'static str) -> &'a str {
-        self.spec.labels.get(key).map_or(fallback, String::as_str)
-    }
-
     fn batch(&mut self, texture: MaterialKey) -> &mut Batch {
         self.batch_role(DrawRole::Text, texture)
     }
@@ -1883,35 +1650,6 @@ impl<'a> Drawing<'a> {
 
     fn window(&self) -> &resonance_content::menu::WindowArt {
         &self.spec.windows[&self.preferences.map_or(1, |s| usize::from(s.window))]
-    }
-    fn heading(&mut self, text: &str) -> Result<()> {
-        let x = if let Some(index) = self.window().heading {
-            self.spec.texture(index)?;
-            self.quad_role(
-                DrawRole::Frame(0),
-                MaterialKey::Texture(index),
-                [16., 16., 48., 48.],
-                [0., 0., 32., 32.],
-                [1.; 4],
-            );
-            48.
-        } else {
-            let width = self.text_width(text, 32.)?;
-            self.quad(
-                FONT,
-                [7., 40., 25. + width, 49.],
-                [0.5; 4],
-                rgba([0, 0, 0, 128]),
-            );
-            self.quad(
-                FONT,
-                [8., 41., 24. + width, 48.],
-                [0.5; 4],
-                rgba(self.menu_color()),
-            );
-            16.
-        };
-        self.shadowed_text(text, [x, 16.], 32., 4.)
     }
     fn menu_color(&self) -> [u8; 4] {
         self.preferences.map_or(self.spec.fill, |s| s.colors.menu)
@@ -2008,129 +1746,15 @@ impl<'a> Drawing<'a> {
             color,
         );
     }
-    fn shade(&mut self, rect: [f32; 4]) {
-        let start = self.batch_role(DrawRole::Background, FONT).colors.len();
-        let colors = self.preferences.map_or(self.spec.shade, |s| {
-            [s.colors.shade_top, s.colors.shade_bottom]
-        });
-        self.quad_role(DrawRole::Background, FONT, rect, [0.5; 4], rgba(colors[0]));
-        let lower = self.alpha(rgba(colors[1]));
-        self.batch_role(DrawRole::Background, FONT).colors[start + 2..start + 4].fill(lower);
-    }
-    /// Fit the message and choices to the canvas, with a dimmed menu below.
-    fn popup(
-        &mut self,
-        message: &str,
-        choice: Option<bool>,
-        opacity: u8,
-    ) -> Result<Option<[f32; 2]>> {
-        self.popup_layout(message, choice, opacity, None, None)
-    }
-    fn popup_layout(
-        &mut self,
-        message: &str,
-        choice: Option<bool>,
-        opacity: u8,
-        choice_layout: Option<[f32; 3]>,
-        choice_labels: Option<[&str; 2]>,
-    ) -> Result<Option<[f32; 2]>> {
-        const FONT_SIZE: f32 = 24.;
-        const PADDING: f32 = 12.;
-        let choice_spacing = choice_layout.map_or(FONT_SIZE, |layout| layout[2]);
-        let mut width: f32 = 0.;
-        let mut height = 0.;
-        for line in message.split('\n') {
-            width = width.max(self.text_width(line, FONT_SIZE)?);
-            height += FONT_SIZE + 2.;
-        }
-        let choices = if choice.is_some() {
-            choice_labels.unwrap_or([
-                menu_label(&self.spec.labels, "yes")?,
-                menu_label(&self.spec.labels, "no")?,
-            ])
-        } else {
-            [""; 2]
-        };
-        if choice.is_some() {
-            height += choice_spacing * 2.;
-            for text in choices {
-                width = width.max(self.text_width(text, FONT_SIZE)?);
-            }
-        }
-        let [x, y] = [
-            ((640. - width) / 2.).trunc(),
-            ((448. - height) / 2.).trunc(),
-        ];
-        self.plane = 2;
-        self.quad(
-            FONT,
-            self.screen,
-            [0.5; 4],
-            [0., 0., 0., f32::from(opacity >> 1) / 255.],
-        );
-        self.opacity = opacity;
-        self.shade([
-            x - PADDING,
-            y - PADDING,
-            x + width + PADDING,
-            y + height + PADDING,
-        ]);
-        self.plane = 3;
-        self.colored_frame(
-            [
-                x - PADDING,
-                y - PADDING,
-                width + PADDING * 2.,
-                height + PADDING * 2.,
-            ],
-            false,
-            self.popup_color(),
-        )?;
-        self.text_size(message, [x, y], [FONT_SIZE; 2], WHITE)?;
-        let Some(yes) = choice else {
-            self.opacity = 255;
-            return Ok(None);
-        };
-        let left = choice_layout.map_or(
-            x + ((width - self.text_width(choices[0], FONT_SIZE)?) / 2.).trunc(),
-            |layout| layout[0],
-        );
-        let top = y + height - choice_spacing * 2.;
-        let selected = usize::from(!yes);
-        let selected_y = top + selected as f32 * choice_spacing;
-        self.highlight(
-            [
-                left,
-                selected_y,
-                choice_layout.map_or(self.text_width(choices[selected], FONT_SIZE)?, |layout| {
-                    layout[1]
-                }),
-                FONT_SIZE,
-            ],
-            255,
-        );
-        for (index, text) in choices.into_iter().enumerate() {
-            self.text_size(
-                text,
-                [left, top + index as f32 * choice_spacing],
-                [FONT_SIZE; 2],
-                WHITE,
-            )?;
-        }
-        self.opacity = 255;
-        Ok(Some([left, selected_y + 8.]))
-    }
     fn frame(&mut self, rect: [f32; 4]) -> Result<()> {
         self.framed(rect, false)
     }
     fn framed(&mut self, rect: [f32; 4], ornament: bool) -> Result<()> {
         self.colored_frame(rect, ornament, self.menu_color())
     }
-    fn party_color(&self, slot: usize) -> [u8; 4] {
+    fn dim_window_color(&self) -> [u8; 4] {
         let mut color = self.menu_color();
-        if slot >= resonance_game::menu::VISIBLE_PARTY {
-            color[..3].iter_mut().for_each(|channel| *channel /= 2);
-        }
+        color[..3].iter_mut().for_each(|channel| *channel /= 2);
         color
     }
     fn colored_frame(
@@ -2347,24 +1971,14 @@ impl<'a> Drawing<'a> {
         }
         Ok(())
     }
-    fn chord_icons(
+    fn binding_icons(
         &mut self,
-        chord: &resonance_content::input::InputChord,
-        [x, y]: [f32; 2],
-        size: f32,
-        right: f32,
-    ) -> Result<()> {
-        self.binding_icons(chord.0.iter(), "+", [x, y], size, right)
-    }
-    fn binding_icons<'b>(
-        &mut self,
-        inputs: impl IntoIterator<Item = &'b resonance_content::input::PhysicalInput>,
+        inputs: Vec<&resonance_content::input::PhysicalInput>,
         separator: &str,
         [mut x, y]: [f32; 2],
         maximum_size: f32,
         right: f32,
     ) -> Result<()> {
-        let inputs: Vec<_> = inputs.into_iter().collect();
         if inputs.is_empty() {
             return self.text_size("-", [x, y + 3.], [14., 20.], WHITE);
         }
@@ -2386,71 +2000,6 @@ impl<'a> Drawing<'a> {
         }
         Ok(())
     }
-    fn input_hint(
-        &mut self,
-        map: &resonance_content::input::Keymap,
-        action: resonance_content::input::StandardAction,
-        label: &str,
-        [x, y]: [f32; 2],
-        right: f32,
-    ) -> Result<()> {
-        if let Some(input) = crate::input_icons::action_input(map, action, self.prompt_device) {
-            self.physical_icon(input, [x, y], 24.)?;
-        }
-        self.fitted_text(label, [x + 26., y + 2.], [14., 20.], right - x - 26., GOLD)
-    }
-    fn fitted_width(&self, text: &str, width: f32, maximum: f32) -> Result<f32> {
-        let measured = self.text_width(text, width)? + width;
-        Ok(width * (maximum / measured.max(1.)).min(1.))
-    }
-    fn fitted_text(
-        &mut self,
-        text: &str,
-        position: [f32; 2],
-        [width, height]: [f32; 2],
-        maximum: f32,
-        color: usize,
-    ) -> Result<()> {
-        self.text_size(
-            text,
-            position,
-            [self.fitted_width(text, width, maximum)?, height],
-            color,
-        )
-    }
-    fn stat_caption(
-        &mut self,
-        label: &str,
-        [x, y]: [f32; 2],
-        [width, height]: [f32; 2],
-        value_left: f32,
-    ) -> Result<()> {
-        // Keep the number in its column. Measure at the native cell width
-        // before scaling so fractional advances are rounded down only once.
-        let available = (value_left - x - 2.).max(1.);
-        let natural = self.text_width(label, 24.)?.max(1.);
-        let width = width.min(24. * available / natural);
-        self.text_size(label, [x, y], [width, height], GOLD)
-    }
-    fn stat_row(
-        &mut self,
-        label: &str,
-        value: i32,
-        [x, y]: [f32; 2],
-        right: f32,
-        size: [f32; 2],
-    ) -> Result<()> {
-        let text = value.to_string();
-        self.stat_caption(label, [x, y], size, right - 16. * text.len() as f32)?;
-        self.number_text(&text, [right, y], [16., size[1]], WHITE)
-    }
-    fn menu_text(&mut self, text: &MenuText, [x, y]: [f32; 2]) -> Result<()> {
-        for (row, line) in text.lines.iter().enumerate() {
-            self.menu_line(line, [x, y + row as f32 * 26.], 20.)?;
-        }
-        Ok(())
-    }
-
     fn menu_line_width(&self, line: &[MenuSpan], width: f32) -> Result<f32> {
         line.iter()
             .map(|span| match span {
@@ -2534,46 +2083,12 @@ impl<'a> Drawing<'a> {
         self.plane -= 1;
         result
     }
-    fn item_sprite(&self, category: symphonia_constants::ItemCategory) -> Result<Option<[u32; 4]>> {
-        category
-            .index()
-            .checked_sub(1)
-            .map(|index| self.spec.sprite(Sprite::Items, index))
-            .transpose()
-    }
     fn sprite(&mut self, rect: [u32; 4], [x, y]: [f32; 2]) {
         self.sprite_color(rect, [x, y], [1.; 4]);
-    }
-    fn catalogue_sprite(
-        &mut self,
-        group: Sprite,
-        index: usize,
-        rect: [f32; 4],
-        color: [f32; 4],
-    ) -> Result<()> {
-        if let Some((sprite, texture)) = self.spec.sprite_with_texture(group, index)? {
-            self.quad_role(
-                DrawRole::Content,
-                MaterialKey::Texture(texture),
-                rect,
-                glyph_uv(sprite),
-                color,
-            );
-        }
-        Ok(())
     }
     fn sprite_rect(&mut self, sprite: [u32; 4], rect: [f32; 4], color: [f32; 4]) {
         self.quad_role(DrawRole::Content, ATLAS, rect, glyph_uv(sprite), color);
     }
-    fn item_category_icon(&mut self, rect: [u32; 4], [x, y]: [f32; 2]) {
-        let [w, h] = self
-            .spec
-            .sprites
-            .item_category_size
-            .unwrap_or([rect[2], rect[3]]);
-        self.sprite_rect(rect, [x, y, x + w as f32, y + h as f32], [1.; 4]);
-    }
-
     fn sprite_color(&mut self, rect: [u32; 4], [x, y]: [f32; 2], color: [f32; 4]) {
         self.sprite_rect(rect, [x, y, x + rect[2] as f32, y + rect[3] as f32], color);
     }
@@ -2637,103 +2152,8 @@ impl<'a> Drawing<'a> {
         }
         Ok(())
     }
-    fn wrap_notice(&self, text: &str, cell: f32, maximum: f32) -> Result<Vec<String>> {
-        let mut lines = Vec::new();
-        for paragraph in text.lines() {
-            let mut line = String::new();
-            for word in paragraph.split_whitespace() {
-                let candidate = if line.is_empty() {
-                    word.to_owned()
-                } else {
-                    format!("{line} {word}")
-                };
-                if self.text_width(&candidate, cell)? + cell <= maximum {
-                    line = candidate;
-                    continue;
-                }
-                if !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                }
-                for c in word.chars() {
-                    let mut candidate = line.clone();
-                    candidate.push(c);
-                    if !line.is_empty() && self.text_width(&candidate, cell)? + cell > maximum {
-                        lines.push(std::mem::take(&mut line));
-                    }
-                    line.push(c);
-                }
-            }
-            lines.push(line);
-        }
-        Ok(lines)
-    }
     fn text_width(&self, text: &str, width: f32) -> Result<f32> {
         bitmap_text::width(self.font, text, width, Spacing::Menu)
-    }
-    fn number(
-        &mut self,
-        value: u32,
-        position: [f32; 2],
-        size: [f32; 2],
-        color: usize,
-    ) -> Result<()> {
-        self.number_text(&value.to_string(), position, size, color)
-    }
-    fn number_text(
-        &mut self,
-        text: &str,
-        [right, y]: [f32; 2],
-        size: [f32; 2],
-        color: usize,
-    ) -> Result<()> {
-        for (i, c) in text.chars().rev().enumerate() {
-            self.text_size(
-                &c.to_string(),
-                [right - (i + 1) as f32 * size[0], y],
-                size,
-                color,
-            )?;
-        }
-        Ok(())
-    }
-    fn currency(
-        &mut self,
-        value: u32,
-        [right, y]: [f32; 2],
-        width: f32,
-        advance: f32,
-    ) -> Result<()> {
-        for (i, digit) in value.to_string().chars().rev().enumerate() {
-            let x = right - (i + 1) as f32 * advance - (i / 3) as f32 * advance / 2.;
-            self.text(&digit.to_string(), [x, y], width, WHITE)?;
-            if i > 0 && i.is_multiple_of(3) {
-                self.text(",", [x + advance, y], width, WHITE)?;
-            }
-        }
-        Ok(())
-    }
-    fn time(
-        &mut self,
-        ticks: u64,
-        [x, y]: [f32; 2],
-        size: [f32; 2],
-        color: usize,
-        colon: bool,
-    ) -> Result<()> {
-        let minutes = ticks / TICKS_PER_MINUTE;
-        self.number((minutes / 60) as u32, [x + size[0] * 3., y], size, color)?;
-        // Keep the clock glyphs in place as the panel slides through a blink.
-        let opacity = self.opacity;
-        if !colon {
-            self.opacity = 0;
-        }
-        self.text_size(":", [x + size[0] * 3., y], size, color)?;
-        self.opacity = opacity;
-        self.number((minutes % 60) as u32, [x + size[0] * 6., y], size, color)?;
-        if minutes % 60 < 10 {
-            self.text_size("0", [x + size[0] * 4., y], size, color)?;
-        }
-        Ok(())
     }
     fn slanted(
         &mut self,
@@ -2741,210 +2161,131 @@ impl<'a> Drawing<'a> {
         texture: MaterialKey,
         rect: [f32; 4],
         uv: [f32; 4],
-        colors: [[u8; 4]; 4],
+        colors: [[f32; 4]; 4],
         inset: f32,
     ) {
-        self.quad_role(role, texture, rect, uv, [1.; 4]);
-        let colors = colors.map(|color| self.alpha(rgba(color)));
+        self.quad_role(role, texture, rect, uv, colors[0]);
+        if inset == 0. && colors == [colors[0]; 4] {
+            return;
+        }
+        let colors = colors.map(|color| self.alpha(color));
         let batch = self.batch_role(role, texture);
         let start = batch.positions.len() - 4;
         batch.positions[start][0] += inset;
         batch.positions[start + 1][0] += inset;
-        for (out, color) in batch.colors[start..].iter_mut().zip(colors) {
-            *out = color;
-        }
+        batch.colors[start..].copy_from_slice(&colors);
     }
-    fn gauge_digit(
+
+    /// Resolve artwork, preferences and animation at replay time for both hosts.
+    pub(super) fn painted_quad(
         &mut self,
-        tile: u32,
-        [x, y]: [f32; 2],
-        [w, h]: [f32; 2],
-        color: usize,
+        bounds: Option<[f32; 4]>,
+        brush: paint_art::Brush,
+        skew: f32,
     ) -> Result<()> {
-        let [u, v, _, th] = self.spec.sprite(Sprite::Numbers, 0)?;
-        let [mut top, mut bottom] = *self
-            .spec
-            .sprites
-            .number_colors
-            .get(color)
-            .context("missing menu number colors")?;
-        top[3] = ((u16::from(top[3]) * 255) >> 8) as u8;
-        bottom[3] = top[3];
-        self.slanted(
-            DrawRole::Content,
-            ATLAS,
-            [x, y + 1., x + w, y + h - 1.],
-            [
-                u as f32 + tile as f32 * 16.,
-                v as f32,
-                u as f32 + tile as f32 * 16. + 15.,
-                v as f32 + th as f32,
-            ],
-            [top, top, bottom, bottom],
-            8.,
-        );
-        Ok(())
-    }
-    fn gauge_number(
-        &mut self,
-        value: u16,
-        [right, y]: [f32; 2],
-        size: [f32; 2],
-        color: usize,
-    ) -> Result<()> {
-        for (i, digit) in value.to_string().bytes().rev().enumerate() {
-            self.gauge_digit(
-                u32::from(digit - b'0'),
-                [right - (i + 1) as f32 * size[0], y],
-                size,
-                color,
-            )?;
-        }
-        Ok(())
-    }
-    fn gauge(
-        &mut self,
-        tp: bool,
-        [x, y]: [f32; 2],
-        [w, h]: [f32; 2],
-        value: u16,
-        maximum: u16,
-        layout: GaugeLayout,
-    ) -> Result<()> {
-        let compact = layout != Full;
-        let stacked = layout == Stacked;
-        let shift = if stacked { (h / 2.).trunc() } else { 0. };
-        let digits = [w, (h * 22. / 24.).trunc()];
-        let top = y + h - digits[1] - shift;
-        let left = if layout == Unlabelled { x } else { x + w * 2. };
-        let width = w * if compact { 4. } else { 9. };
-        let bar = [
-            left,
-            y + h - shift - 8.,
-            left + width * f32::from(value) / f32::from(maximum.max(1)),
-            y + h - shift,
-        ];
-        let mut shadow = *self
-            .spec
-            .sprites
-            .bar_colors
-            .get(2)
-            .context("missing menu bar colors")?;
-        for color in &mut shadow {
-            color[3] = ((u16::from(color[3]) * 127) >> 8) as u8;
-        }
-        self.slanted(
-            DrawRole::Text,
-            FONT,
-            [
-                left + 1.,
-                y + h - shift - 7.,
-                left + width + 1.,
-                y + h - shift + 1.,
-            ],
-            [0.5; 4],
-            shadow,
-            8.,
-        );
-        let mut colors = *self
-            .spec
-            .sprites
-            .bar_colors
-            .get(usize::from(tp))
-            .context("missing menu bar colors")?;
-        for color in &mut colors {
-            color[3] = ((u16::from(color[3]) * 255) >> 8) as u8;
-        }
-        self.slanted(DrawRole::Text, FONT, bar, [0.5; 4], colors, 8.);
-        let color = if value == 0 {
-            15
-        } else if u32::from(value) * 4 <= u32::from(maximum) {
-            14
-        } else {
-            12
+        use paint_art::Brush;
+        let mut rect = bounds.unwrap_or(self.screen);
+        let (role, texture, uv, colors) = match brush {
+            Brush::Solid(color) => (DrawRole::Text, FONT, [0.5; 4], [color; 4]),
+            Brush::Overlay(color) => (DrawRole::Background, FONT, [0.5; 4], [color; 4]),
+            Brush::Gradient(colors) => (DrawRole::Text, FONT, [0.5; 4], colors),
+            Brush::Shade(reversed) => {
+                let mut shade = self.preferences.map_or(self.spec.shade, |s| {
+                    [s.colors.shade_top, s.colors.shade_bottom]
+                });
+                if reversed {
+                    shade.reverse();
+                }
+                let [top, bottom] = shade.map(rgba);
+                (
+                    DrawRole::Background,
+                    FONT,
+                    [0.5; 4],
+                    [top, top, bottom, bottom],
+                )
+            }
+            Brush::Bar(index, alpha) => {
+                let mut colors = *self
+                    .spec
+                    .sprites
+                    .bar_colors
+                    .get(index)
+                    .context("missing menu bar colors")?;
+                for color in &mut colors {
+                    color[3] = ((u16::from(color[3]) * u16::from(alpha)) >> 8) as u8;
+                }
+                (DrawRole::Text, FONT, [0.5; 4], colors.map(rgba))
+            }
+            Brush::Number(index, tile) => {
+                let [u, v, w, h] = self.spec.sprite(Sprite::Numbers, 0)?;
+                anyhow::ensure!(
+                    u64::from(tile) * 16 + 15 <= u64::from(w),
+                    "number tile outside sprite"
+                );
+                let left = u as f32 + tile as f32 * 16.;
+                let uv = [left, v as f32, left + 15., v as f32 + h as f32];
+                let [mut top, mut bottom] = *self
+                    .spec
+                    .sprites
+                    .number_colors
+                    .get(index)
+                    .context("missing menu number colors")?;
+                top[3] = ((u16::from(top[3]) * 255) >> 8) as u8;
+                bottom[3] = top[3];
+                (
+                    DrawRole::Content,
+                    ATLAS,
+                    uv,
+                    [top, top, bottom, bottom].map(rgba),
+                )
+            }
+            Brush::Selection(row, alpha) => {
+                let mode = self.preferences.map_or(self.selection.mode, |s| s.window);
+                if (mode == 0) != (row == -1) {
+                    return Ok(());
+                }
+                if row != -1 {
+                    let offset = *self
+                        .selection
+                        .row_offsets
+                        .get(row as usize)
+                        .context("invalid selection row")?;
+                    rect[0] -= f32::from(offset);
+                    rect[2] += f32::from(offset);
+                }
+                let mut color = self
+                    .preferences
+                    .map_or(self.selection.color, |s| s.colors.selection);
+                color[3] = (u16::from(color[3]) * u16::from(alpha) / 255) as u8;
+                (DrawRole::Text, FONT, [0.5; 4], [rgba(color); 4])
+            }
+            Brush::Texture(slot, period, duration) => {
+                let image = self.spec.texture(slot)?;
+                let (w, h) = (image.width as f32, image.height as f32);
+                if rect[0] == rect[2] && rect[1] == rect[3] {
+                    rect[2] += w;
+                    rect[3] += h;
+                }
+                anyhow::ensure!(duration <= period, "invalid blink duration");
+                let alpha = if duration == 0 {
+                    1.
+                } else {
+                    blink_opacity(self.tick, period, duration)
+                };
+                (
+                    DrawRole::Scroll,
+                    MaterialKey::Texture(slot),
+                    [0., 0., w, h],
+                    [[1., 1., 1., alpha]; 4],
+                )
+            }
         };
-        self.gauge_number(value, [left + w * 4. + 1., top], digits, 17)?;
-        self.gauge_number(value, [left + w * 4., top], digits, color)?;
-        if !compact {
-            self.gauge_digit(11, [x + w * 6., top], digits, 11)?;
-            self.gauge_number(maximum, [x + w * 11. + 1., top], digits, 17)?;
-            self.gauge_number(maximum, [x + w * 11., top], digits, 12)?;
-        }
-        if stacked {
-            let bottom = top + shift * 2. + if tp { 2. } else { 1. };
-            self.quad(
-                FONT,
-                [left - 1., y + shift - 0.5, x + w * 6. + 9., y + shift + 2.5],
-                [0.5; 4],
-                [0., 0., 0., 1.],
-            );
-            self.quad(
-                FONT,
-                [left, y + shift + 0.5, x + w * 6. + 8., y + shift + 1.5],
-                [0.5; 4],
-                [1.; 4],
-            );
-            self.gauge_number(maximum, [left + w * 4. + 1., bottom], digits, 17)?;
-            self.gauge_number(maximum, [left + w * 4., bottom], digits, 12)?;
-        }
-        if layout == Unlabelled {
-            Ok(())
-        } else {
-            let label = if tp {
-                self.stat_label("tp", "TP")
-            } else {
-                self.stat_label("hp", "HP")
-            };
-            self.text_size(label, [x, y], [w, h], GOLD)
-        }
-    }
-    fn technique(&mut self, [x, y]: [f32; 2], balance: i8) -> Result<()> {
-        self.sprite(self.spec.sprite(Sprite::Technique, 0)?, [x + 52., y]);
-        self.sprite(
-            self.spec
-                .sprite(Sprite::Technique, if balance <= 0 { 4 } else { 2 })?,
-            [x - 6., y],
-        );
-        self.sprite(
-            self.spec
-                .sprite(Sprite::Technique, if balance > 0 { 1 } else { 3 })?,
-            [x + 114., y],
-        );
-        for i in 0..10 {
-            let active = i <= usize::from(balance.unsigned_abs() / 10);
-            let color = if !active { 3 } else { (i / 3).min(2) };
-            let (left, right) = if balance <= 0 {
-                (9 + color, 8)
-            } else {
-                (12, 5 + color)
-            };
-            self.sprite(
-                self.spec.sprite(Sprite::Technique, left)?,
-                [x + 50. - i as f32 * 5., y],
-            );
-            self.sprite(
-                self.spec.sprite(Sprite::Technique, right)?,
-                [x + 62. + i as f32 * 5., y],
-            );
-        }
+        self.slanted(role, texture, rect, uv, colors, skew);
         Ok(())
     }
     /// Standard menu glyphs are 24 pixels tall; width controls their proportions.
     fn text(&mut self, text: &str, position: [f32; 2], width: f32, color: usize) -> Result<()> {
         self.text_size(text, position, [width, 24.], color)
-    }
-    fn shadowed_text(
-        &mut self,
-        text: &str,
-        [x, y]: [f32; 2],
-        size: f32,
-        shadow: f32,
-    ) -> Result<()> {
-        let opacity = self.opacity;
-        self.opacity >>= 1;
-        self.text_size(text, [x + shadow, y + shadow], [size; 2], 0)?;
-        self.opacity = opacity;
-        self.text_size(text, [x, y], [size; 2], WHITE)
     }
     fn text_size(
         &mut self,
@@ -2960,592 +2301,22 @@ impl<'a> Drawing<'a> {
                 .get(color)
                 .context("unknown menu text color")?,
         );
-        bitmap_text::draw(
-            self.font,
-            text,
-            position,
-            size,
-            Spacing::Menu,
-            |rect, uv| self.quad(FONT, rect, uv, color),
-        )
-    }
-    fn highlight(&mut self, [x, y, width, height]: [f32; 4], alpha: u8) {
-        let selected = self
-            .preferences
-            .map_or(self.selection.color, |s| s.colors.selection);
-        let mut color = rgba(selected);
-        color[3] = f32::from(u16::from(selected[3]) * u16::from(alpha) / 255) / 255.;
-        if self.preferences.map_or(self.selection.mode, |s| s.window) == 0 {
-            self.quad(
-                FONT,
-                [x, y + height - 1., x + width, y + height + 1.],
-                [0.5; 4],
-                color,
-            );
-        } else if height <= 32. {
-            for (row, offset) in self.selection.row_offsets.into_iter().enumerate() {
-                let top = y + ((height - 9.) / 2.).trunc() + 2. + row as f32 - 0.5;
-                let offset = f32::from(offset);
-                self.quad(
-                    FONT,
-                    [x + 8. - offset, top, x + width - 8. + offset, top + 1.],
-                    [0.5; 4],
+        let font = self.font;
+        bitmap_text::layout(font, text, position, size, Spacing::Menu, |c, rect| {
+            if let Some((slot, atlas)) = &self.spec.font
+                && atlas.covers(c)
+            {
+                self.quad_role(
+                    DrawRole::MenuGlyph,
+                    MaterialKey::Texture(*slot),
+                    rect,
+                    glyph_uv(atlas.glyphs[&c].rect),
                     color,
                 );
+            } else {
+                self.quad(FONT, rect, glyph_uv(font.glyphs[&c].rect), color);
             }
-        }
-    }
-    fn scroll_arrow(&mut self, texture: usize, [x, y]: [f32; 2]) -> Result<()> {
-        let tick = self.tick;
-        let image = self.spec.texture(texture)?;
-        let (w, h) = (image.width as f32, image.height as f32);
-        self.quad_role(
-            DrawRole::Scroll,
-            MaterialKey::Texture(texture),
-            [x, y, x + w, y + h],
-            [0., 0., w, h],
-            [1., 1., 1., blink_opacity(tick, 40, 15)],
-        );
-        Ok(())
-    }
-    fn slot_message(&mut self, key: &str, x: f32, width: f32, color: usize) -> Result<()> {
-        self.fitted_text(
-            menu_label(&self.spec.labels, key)?,
-            [x, 201.],
-            [width, 24.],
-            608. - x,
-            color,
-        )
-    }
-    fn slots(&mut self, menu: &Menu, mode: Mode) -> Result<[f32; 2]> {
-        self.heading(menu_label(
-            &self.spec.labels,
-            if mode == Mode::Save { "save" } else { "load" },
-        )?)?;
-        self.frame([324., 18., 296., 32.])?;
-        for (bank, (key, x)) in [("slot_a", 336.), ("slot_b", 480.)].into_iter().enumerate() {
-            if bank == menu.bank {
-                self.highlight(
-                    [x, 22., 120., 24.],
-                    if menu.focus == SlotFocus::Bank {
-                        255
-                    } else {
-                        127
-                    },
-                );
-            }
-            self.fitted_text(
-                menu_label(&self.spec.labels, key)?,
-                [x, 22.],
-                [24.; 2],
-                120.,
-                if bank == menu.bank { WHITE } else { DISABLED },
-            )?;
-        }
-        if menu.slots.is_empty() {
-            self.frame([120., 60., 500., 306.])?;
-            let key = if menu.busy { "slot_wait" } else { "slot_retry" };
-            self.slot_message(key, 160., 20., WHITE)?;
-            return Ok([336. + menu.bank as f32 * 144., 30.]);
-        }
-        let filled = !menu.busy
-            && menu.focus == SlotFocus::List
-            && matches!(menu.slots[menu.index()], Slot::Saved { .. });
-        if !filled {
-            self.frame([120., 60., 500., 306.])?;
-        }
-        for row in 0..VISIBLE_SLOTS {
-            let y = 86. + row as f32 * 48.;
-            self.frame([16., y, 92., 39.])?;
-            self.text_size(
-                &(menu.first_slot + row + 1).to_string(),
-                [24., y + 2.],
-                [16.; 2],
-                GOLD,
-            )?;
-            if let Slot::Saved { played_ticks, .. } =
-                &menu.slots[menu.bank * SLOTS_PER_BANK + menu.first_slot + row]
-            {
-                self.text_size(
-                    &format!(
-                        "{}:{:02}",
-                        played_ticks / (60 * TICKS_PER_MINUTE),
-                        played_ticks / TICKS_PER_MINUTE % 60
-                    ),
-                    [32., y + 18.],
-                    [12., 20.],
-                    WHITE,
-                )?;
-            }
-        }
-        self.frame([16., 376., 604., 56.])?;
-        let bank = &menu.slots[menu.bank * SLOTS_PER_BANK..(menu.bank + 1) * SLOTS_PER_BANK];
-        let total = bank
-            .iter()
-            .filter(|slot| matches!(slot, Slot::Saved { .. }))
-            .count();
-        let before = bank[..=menu.slot]
-            .iter()
-            .filter(|slot| matches!(slot, Slot::Saved { .. }))
-            .count();
-        let counter = if total == 0 {
-            "-/-".into()
-        } else {
-            format!("{before}/{total}")
-        };
-        let width = counter
-            .chars()
-            .map(|c| {
-                self.font
-                    .glyphs
-                    .get(&c)
-                    .map_or(0., |g| (g.advance as f32 * 14. / 24.).trunc())
-            })
-            .sum::<f32>();
-        self.text_size(&counter, [112. - width, 60.], [14., 16.], WHITE)?;
-        if menu.first_slot > 0 {
-            self.scroll_arrow(SCROLL_UP, [50., 70.])?;
-        }
-        if menu.first_slot + VISIBLE_SLOTS < SLOTS_PER_BANK {
-            self.scroll_arrow(SCROLL_DOWN, [50., 358.])?;
-        }
-        if menu.busy {
-            self.slot_message("slot_wait", 264., 24., WHITE)?;
-        } else if menu.focus == SlotFocus::List {
-            match &menu.slots[menu.index()] {
-                Slot::Empty => self.slot_message("empty", 310., 24., WHITE)?,
-                Slot::Invalid(_) => self.slot_message("slot_cannot_load", 236., 24., DISABLED)?,
-                Slot::Saved {
-                    played_ticks,
-                    party,
-                    vitals,
-                    ..
-                } => {
-                    self.party(party, true, 0, None, Some(vitals))?;
-                    // Reserve space for the right-aligned values in both columns.
-                    for (key, position, width) in [
-                        ("gald", [32., 380.], 92.),
-                        ("play_time", [32., 406.], 140.),
-                        ("encounters", [320., 380.], 144.),
-                        ("max_combo", [320., 406.], 144.),
-                    ] {
-                        self.fitted_text(
-                            menu_label(&self.spec.labels, key)?,
-                            position,
-                            [20., 24.],
-                            width,
-                            GOLD,
-                        )?;
-                    }
-                    self.currency(party.gald, [268., 380.], 16., 16.)?;
-                    self.time(*played_ticks, [172., 406.], [16., 24.], WHITE, true)?;
-                    for (value, y) in [
-                        (party.battles.total, 380.),
-                        (party.battles.maximum_combo, 406.),
-                    ] {
-                        self.number(u32::from(value), [544., y], [16., 24.], WHITE)?;
-                    }
-                }
-            }
-        }
-        Ok(if menu.focus == SlotFocus::Bank {
-            [336. + menu.bank as f32 * 144., 30.]
-        } else {
-            [32., 110. + (menu.slot - menu.first_slot) as f32 * 48.]
         })
-    }
-    fn main(&mut self, menu: &Menu, system: Option<usize>) -> Result<[f32; 2]> {
-        let slide = |distance: u32| f32::from((u32::from(menu.main_fade) * distance / 256) as u16);
-        let header_offset = [0., -slide(84)];
-        self.offset = header_offset;
-        self.frame([16., 16., 604., 60.])?;
-        let mut anchor = [0.; 2];
-        if menu.page == Page::Party {
-            self.party_controls(menu)?;
-        } else {
-            for (index, (page, key)) in MAIN_ENTRIES.into_iter().enumerate() {
-                let label = menu_label(&self.spec.labels, key)?;
-                let position = [
-                    76. + (index % MAIN_COLUMNS) as f32 * 120.
-                        - (self.text_width(label, 23.)? / 2.).trunc(),
-                    20. + (index / MAIN_COLUMNS) as f32 * 28.,
-                ];
-                if system.is_none()
-                    && index == menu.selected
-                    && matches!(menu.page, Page::Main | Page::Character(_))
-                {
-                    self.highlight(
-                        [position[0], position[1], self.text_width(label, 23.)?, 24.],
-                        255,
-                    );
-                    anchor = [
-                        76. + (index % MAIN_COLUMNS) as f32 * 120.
-                            - (self.text_width(label, 22.)? / 2.).trunc(),
-                        position[1] + 8.,
-                    ];
-                }
-                self.text(
-                    label,
-                    position,
-                    23.,
-                    if menu.main_entry_available(page) {
-                        WHITE
-                    } else {
-                        DISABLED
-                    },
-                )?;
-            }
-        }
-        if let Some(checkpoint) = &menu.checkpoint {
-            self.offset = [-slide(440), 0.];
-            let statistics = menu
-                .resources
-                .as_ref()
-                .filter(|_| menu.party_statistics)
-                .map(|r| r.data.as_ref());
-            self.party(
-                &checkpoint.progress().party,
-                false,
-                menu.first_character,
-                statistics,
-                None,
-            )?;
-            if menu.first_character > 0 {
-                self.scroll_arrow(SCROLL_UP, [226., 77.])?;
-            }
-            if menu.first_character + resonance_game::menu::VISIBLE_PARTY
-                < checkpoint.progress().party.formation.len()
-            {
-                self.scroll_arrow(SCROLL_DOWN, [226., 413.])?;
-            }
-            self.offset = [slide(170), 0.];
-            self.framed([470., 85., 150., 335.], true)?;
-            self.text(
-                menu_label(&self.spec.labels, "gald")?,
-                [478., 89.],
-                20.,
-                GOLD,
-            )?;
-            self.currency(checkpoint.progress().party.gald, [604., 113.], 14., 14.)?;
-            self.text(
-                menu_label(&self.spec.labels, "time")?,
-                [478., 171.],
-                20.,
-                GOLD,
-            )?;
-            for (ticks, y, size, color) in [
-                (menu.play_time.total(), 199., [16., 24.], WHITE),
-                (menu.play_time.session(), 227., [16., 16.], 6),
-            ] {
-                self.time(ticks, [478., y], size, color, ticks % 60 > 30)?;
-            }
-            let battles = &checkpoint.progress().party.battles;
-            for (key, value, y) in [
-                ("encounter", battles.total, 257.),
-                ("combo", battles.maximum_combo, 343.),
-            ] {
-                self.text(menu_label(&self.spec.labels, key)?, [478., y], 20., GOLD)?;
-                self.number(u32::from(value), [574., y + 28.], [16., 24.], WHITE)?;
-            }
-        }
-        self.offset = header_offset;
-        if let Some(selected) = system {
-            let x = 444 + u32::from(255 - menu.system_opacity) * 196 / 256;
-            let x = x + (640 - x) * u32::from(menu.main_fade) / 256;
-            self.offset = [x as f32 - 444., 0.];
-            self.opacity = if menu.system_closing || menu.system_opacity != 255 {
-                menu.system_opacity
-            } else {
-                255 - menu.main_fade
-            };
-            self.plane = 2;
-            self.shade([444., 48., 620., 136.]);
-            self.plane = 3;
-            self.frame([444., 48., 176., 88.])?;
-            for (index, key) in ["save", "load", "customize"].into_iter().enumerate() {
-                let label = menu_label(&self.spec.labels, key)?;
-                let y = 52. + index as f32 * 28.;
-                if index == selected {
-                    self.highlight([460., y, self.text_width(label, 24.)?, 24.], 255);
-                }
-                self.text(
-                    label,
-                    [460., y],
-                    24.,
-                    if index == 1
-                        || index == 0 && menu.at_save_point
-                        || index == 2 && menu.resources.is_some() && menu.checkpoint.is_some()
-                    {
-                        WHITE
-                    } else {
-                        DISABLED
-                    },
-                )?;
-            }
-            self.offset = [0.; 2];
-            self.opacity = 255;
-            Ok([x as f32 + 8., 52. + selected as f32 * 28.])
-        } else if matches!(menu.page, Page::Party | Page::Character(_)) {
-            if matches!(menu.page, Page::Character(_)) {
-                self.cursor(anchor, 127);
-            }
-            Ok([
-                32.,
-                133. + (menu.character - menu.first_character) as f32 * 86.,
-            ])
-        } else {
-            Ok(anchor)
-        }
-    }
-    fn party_level(&mut self, level: u8, [x, y]: [f32; 2], width: f32) -> Result<()> {
-        let label = self.stat_label("level", "Lv");
-        // The level and its caption share five cells in both layouts.
-        let label_width = if level >= 100 && label.chars().count() > 2 {
-            self.fitted_width(label, width, width * 2.)?
-        } else {
-            width
-        };
-        self.text(label, [x, y], label_width, GOLD)?;
-        self.number(u32::from(level), [x + width * 5., y], [width, 24.], WHITE)
-    }
-
-    fn party(
-        &mut self,
-        party: &resonance_events::party::Party,
-        compact: bool,
-        first: usize,
-        statistics: Option<&resonance_content::menu_data::MenuData>,
-        preview_vitals: Option<
-            &std::collections::BTreeMap<resonance_content::characters::Key, [u16; 2]>,
-        >,
-    ) -> Result<()> {
-        let visible = if compact {
-            party.formation.len()
-        } else {
-            resonance_game::menu::VISIBLE_PARTY
-        };
-        for (index, id) in party.formation.iter().enumerate().skip(first).take(visible) {
-            let member = party
-                .member(id)
-                .context("formation character is absent from party")?;
-            let characters = self
-                .library
-                .catalogue::<resonance_content::characters::Entry>()?;
-            let character_index = characters.resolve(id)?;
-            let dual_weapon = member.battle_form().is_some()
-                || characters.get(id)?.native_role
-                    == Some(resonance_content::overworld::PartyCharacter::Lloyd);
-            let [max_hp, max_tp] = match preview_vitals {
-                Some(vitals) => *vitals.get(id).context("missing saved member vitals")?,
-                None => member.maximum_vitals(),
-            };
-            let name = member
-                .saved_name(self.font)
-                .or_else(|| {
-                    self.spec
-                        .sprites
-                        .names
-                        .get(character_index)
-                        .map(|name| name.as_str().into())
-                })
-                .context("missing menu party name")?;
-            let [x, y, w, h] = if compact {
-                let slot = index - first;
-                [
-                    120. + (slot / resonance_game::menu::VISIBLE_PARTY) as f32 * 255.,
-                    60. + (slot % resonance_game::menu::VISIBLE_PARTY) as f32 * 79.,
-                    245.,
-                    69.,
-                ]
-            } else {
-                [16., 85. + (index - first) as f32 * 86., 444., 77.]
-            };
-            let color = if compact {
-                self.menu_color()
-            } else {
-                self.party_color(index)
-            };
-            self.colored_frame([x, y, w, h], false, color)?;
-            self.portrait(member, [x + 16., y + if compact { 3. } else { 5. }])?;
-            self.number(
-                index as u32 + 1,
-                [x + 16., y + if compact { 21. } else { 27. }],
-                [16., 24.],
-                if Some(id) == party.field_leader.as_ref() {
-                    2
-                } else if index < 4 {
-                    WHITE
-                } else {
-                    DISABLED
-                },
-            )?;
-            if Some(id) == party.field_leader.as_ref() {
-                self.sprite(
-                    self.spec.sprite(Sprite::Leader, 0)?,
-                    [x, y - if compact { 2. } else { 0. }],
-                );
-            }
-            if compact {
-                self.text(&name, [x + 80., y + 2.], 16., WHITE)?;
-                self.party_level(member.level, [x + 176., y + 2.], 12.)?;
-                self.gauge(
-                    false,
-                    [x + 148., y + 26.],
-                    [14., 20.],
-                    member.hp,
-                    max_hp,
-                    Compact,
-                )?;
-                self.gauge(
-                    true,
-                    [x + 148., y + 46.],
-                    [14., 20.],
-                    member.tp,
-                    max_tp,
-                    Compact,
-                )?;
-            } else {
-                self.text(&name, [x + 80., y], 24., WHITE)?;
-                if let Some(data) = statistics {
-                    let technique_type = if member.active_balance() > 0 {
-                        &data.status_text()?.strike_type
-                    } else {
-                        &data.status_text()?.technical_type
-                    };
-                    self.text(technique_type, [x + 80., y + 26.], 16., WHITE)?;
-                    let stats = self.stats.member(data, member);
-                    for (row, columns) in [
-                        [
-                            (
-                                if dual_weapon {
-                                    "party_slash"
-                                } else {
-                                    "party_attack"
-                                },
-                                stats.slash,
-                            ),
-                            ("party_thrust", stats.thrust),
-                        ],
-                        [("party_defense", stats.defense), ("party_luck", stats.luck)],
-                        [
-                            ("party_evasion", stats.evasion),
-                            ("party_accuracy", stats.accuracy),
-                        ],
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        for (col, (label, value)) in columns.into_iter().enumerate() {
-                            if label == "party_thrust" && !dual_weapon {
-                                continue;
-                            }
-                            let y = y + 2. + row as f32 * 24.;
-                            self.stat_row(
-                                data.label(label)?,
-                                value.into(),
-                                [x + 236. + col as f32 * 96., y],
-                                x + 324. + col as f32 * 104.,
-                                [16., 24.],
-                            )?;
-                        }
-                    }
-                    continue;
-                }
-                self.party_level(member.level, [x + 80., y + 50.], 16.)?;
-                self.text(
-                    menu_label(&self.spec.labels, "next")?,
-                    [x + 204., y + 50.],
-                    16.,
-                    GOLD,
-                )?;
-                let next = self
-                    .experience
-                    .get(usize::from(member.level) + 1)
-                    .copied()
-                    .unwrap_or(member.experience)
-                    .saturating_sub(member.experience);
-                self.number(next, [x + 428., y + 50.], [16., 24.], WHITE)?;
-                self.gauge(
-                    false,
-                    [x + 252., y + 2.],
-                    [16., 24.],
-                    member.hp,
-                    max_hp,
-                    Full,
-                )?;
-                self.gauge(
-                    true,
-                    [x + 252., y + 26.],
-                    [16., 24.],
-                    member.tp,
-                    max_tp,
-                    Full,
-                )?;
-                self.technique([x + 88., y + 26.], member.active_balance())?;
-            }
-        }
-        Ok(())
-    }
-
-    fn party_controls(&mut self, menu: &Menu) -> Result<()> {
-        let party = &menu
-            .checkpoint
-            .as_ref()
-            .context("party menu has no checkpoint")?
-            .progress()
-            .party;
-        let labels = &menu
-            .resources
-            .as_ref()
-            .context("party menu data is missing")?
-            .data
-            .presentation
-            .labels;
-        if let Some(origin) = menu.swap_character {
-            let id = &party.formation[origin];
-            self.number(
-                origin as u32 + 1,
-                [32., 34.],
-                [16., 24.],
-                if Some(id) == party.field_leader.as_ref() {
-                    2
-                } else if origin < 4 {
-                    WHITE
-                } else {
-                    DISABLED
-                },
-            )?;
-            self.portrait(
-                party
-                    .member(id)
-                    .context("swap character is absent from party")?,
-                [32., 14.],
-            )?;
-            self.text(
-                menu_label(labels, "party_swap_target")?,
-                [112., 34.],
-                24.,
-                WHITE,
-            )?;
-        } else {
-            let width = self
-                .text_width(menu_label(labels, "party_leader")?, 24.)?
-                .max(self.text_width(menu_label(labels, "party_swap")?, 24.)?);
-            let x = 588. - width;
-            for (label, button, y, color) in [
-                (
-                    "party_leader",
-                    if party.leader_locked { 5 } else { 6 },
-                    20.,
-                    if party.leader_locked { DISABLED } else { WHITE },
-                ),
-                ("party_swap", 12, 48., WHITE),
-            ] {
-                self.button(button, [x, y])?;
-                self.text(menu_label(labels, label)?, [x + 24., y], 24., color)?;
-            }
-        }
-        Ok(())
     }
 }
 fn rgba(color: [u8; 4]) -> [f32; 4] {
@@ -3568,24 +2339,4 @@ fn wrap(text: &str, width: usize) -> String {
         column += word.chars().count();
     }
     result
-}
-
-impl Drawing<'_> {
-    fn battle_tech(&mut self, page: resonance_game::menu::techniques::Page<'_>) -> Result<()> {
-        self.opacity = 255;
-        self.shade(self.screen);
-        self.plane = 1;
-        let anchor = self.techniques_page(page)?;
-        self.tech_cursors_page(page);
-        let modal = matches!(
-            page.state.focus,
-            TechFocus::CannotForget | TechFocus::Forget { .. }
-        );
-        let alpha = if modal { 127 } else { 255 };
-        self.cursor_trail(anchor, alpha);
-        if let Some(anchor) = self.tech_popup_page(page)? {
-            self.cursor_trail(anchor, 255);
-        }
-        Ok(())
-    }
 }

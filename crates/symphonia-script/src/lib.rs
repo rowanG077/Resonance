@@ -10,6 +10,7 @@ pub use native::NativeCall;
 mod program;
 pub mod scenario;
 pub mod semantics;
+pub mod stdlib;
 pub use program::{Op, Program, ProgramError, Width};
 
 pub const GQSEAF_VM_CONSTANTS: &str = include_str!("../data/GQSEAF/vm_constants.json");

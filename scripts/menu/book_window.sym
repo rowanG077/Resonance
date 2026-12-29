@@ -1,0 +1,10 @@
+script library;
+pub struct Slide {
+    fade: i32,
+    closing: bool,
+}
+// Navigation and clipping advance the same number of entries per page.
+pub const Visible: i32 = 12;
+pub const Columns: i32 = 3;
+pub const Rows: i32 = 8;
+pub const ScrollTicks: i32 = 5;

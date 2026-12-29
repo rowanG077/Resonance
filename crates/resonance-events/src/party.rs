@@ -13,6 +13,7 @@ use resonance_content::{
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
+mod assignments;
 #[cfg(test)]
 mod battle_flags_tests;
 mod battles;
@@ -83,16 +84,13 @@ pub struct Member {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doll_progress: Option<DollProgress>,
     pub techniques: BTreeSet<ArteKey>,
-    pub shortcuts: [Option<ArteKey>; 4],
     pub unison_arte: Option<ArteKey>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arte_bindings: Vec<resonance_content::input::ArteBinding>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub disabled_techniques: BTreeSet<ArteKey>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "recovery::counts")]
     pub technique_uses: BTreeMap<ArteKey, u16>,
-    pub assist_shortcuts: [Option<TechniqueShortcut>; 2],
     /// Action, skill/magic policy, and starting position.
     pub strategy: [u8; 3],
     #[serde(deserialize_with = "recovery::counts")]
@@ -177,7 +175,6 @@ impl Member {
             narikiri_doll: None,
             doll_progress: None,
             techniques: character.techniques.clone(),
-            shortcuts: character.shortcuts.clone(),
             unison_arte: data
                 .rules
                 .as_ref()
@@ -187,10 +184,9 @@ impl Member {
                     })
                 })
                 .cloned(),
-            arte_bindings: Vec::new(),
+            arte_bindings: assignments::initial_bindings(&character.shortcuts),
             disabled_techniques: BTreeSet::new(),
             technique_uses: BTreeMap::new(),
-            assist_shortcuts: [None, None],
             strategy: [0; 3],
             cooking: character.cooking.clone(),
             ex_skills: character.ex_skills.clone(),
@@ -289,7 +285,7 @@ pub struct ExperienceGain {
     pub notices: Vec<ArteKey>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TechniqueShortcut {
     pub character: CharacterKey,
     pub technique: ArteKey,
@@ -678,7 +674,7 @@ pub(crate) mod tests {
             );
             assert_eq!(party.members[0].disabled_techniques, [key(11)].into());
             assert_eq!(
-                party.members[0].shortcuts,
+                party.members[0].active_shortcuts(),
                 [Some(key(12)), Some(key(10)), None, None]
             );
             assert!(party.members[0].technique_uses.is_empty());
@@ -734,7 +730,7 @@ pub(crate) mod tests {
             let member = &events.world.party.as_ref().unwrap().members[0];
             assert_eq!(member.techniques, [arte.clone()].into());
             assert_eq!(member.disabled_techniques.contains(&arte), already_learned);
-            assert_eq!(member.shortcuts, [None, None, None, None]);
+            assert_eq!(member.active_shortcuts(), [None, None, None, None]);
             assert_eq!(member.technique_uses[&arte], 42);
         }
     }
@@ -770,6 +766,7 @@ pub(crate) mod tests {
             (
                 key(id as u16),
                 Technique {
+                    target: Default::default(),
                     tp,
                     tp_percent: false,
                     unison_usable: false,
@@ -928,7 +925,7 @@ pub(crate) mod tests {
         party.members[1].techniques.insert(key(10));
         party.members[0].disabled_techniques.insert(key(2));
         party.members[0].technique_uses.insert(key(2), 500);
-        party.members[0].shortcuts = [Some(key(1)), None, Some(key(3)), None];
+        party.members[0].set_active_shortcuts([Some(key(1)), None, Some(key(3)), None]);
         let shortcut = |character: usize, technique| {
             Some(TechniqueShortcut {
                 character: key(u16::try_from(character).unwrap_or(u16::MAX)),
@@ -947,13 +944,19 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(serde_json::to_value(&party).unwrap(), before);
+        party.members[0].doll_progress = Some(DollProgress::default());
+        assert!(!party.forget_technique(&menus, 0, &key(2)).unwrap());
+        party.members[0].doll_progress = None;
         assert!(!party.forget_technique(&menus, 0, &key(1)).unwrap());
         assert!(party.forget_technique(&menus, 0, &key(2)).unwrap());
         assert_eq!(party.members[0].techniques, [key(1)].into());
         assert_eq!(party.members[0].technique_uses[&key(2)], 500);
         assert!(party.members[0].disabled_techniques.is_empty());
-        assert_eq!(party.members[0].shortcuts, [Some(key(1)), None, None, None]);
-        assert_eq!(party.members[2].assist_shortcuts[0], None);
+        assert_eq!(
+            party.members[0].active_shortcuts(),
+            [Some(key(1)), None, None, None]
+        );
+        assert_eq!(party.members[2].assist_shortcuts()[0], None);
         party.validate(&data).unwrap();
     }
 
@@ -973,14 +976,17 @@ pub(crate) mod tests {
         let mut party = Party::new(&data, Default::default()).unwrap();
         for (index, member) in party.members.iter_mut().enumerate() {
             member.technique_balance = [-100, 0, 100][index % 3];
-            member.shortcuts = [Some(key(1)), Some(key(2)), Some(key(3)), Some(key(4))];
+            member.set_active_shortcuts([Some(key(1)), Some(key(2)), Some(key(3)), Some(key(4))]);
             member.disabled_techniques = [key(2), key(3)].into();
             member.technique_uses = [(key(2), 145), (key(3), 234)].into();
             let other = (index + 1) % 9;
-            member.assist_shortcuts[0] = Some(TechniqueShortcut {
-                character: key(other as u16),
-                technique: key(if other % 3 == 2 { 2 } else { 3 }),
-            });
+            member
+                .arte_bindings
+                .push(resonance_content::input::ArteBinding {
+                    chord: resonance_content::input::InputChord::shortcut(4).unwrap(),
+                    caster: Some(key(other as u16)),
+                    technique: key(if other % 3 == 2 { 2 } else { 3 }),
+                });
         }
         party.settings.preferences.learn_both_arte_paths = true;
         let encoded = serde_json::to_value(&party).unwrap();
@@ -994,14 +1000,14 @@ pub(crate) mod tests {
             assert_eq!(member.techniques, [key(1), key(kept), key(4)].into());
             assert_eq!(member.disabled_techniques, [key(kept)].into());
             assert_eq!(
-                member.shortcuts,
+                member.active_shortcuts(),
                 if kept == 2 {
                     [Some(key(1)), Some(key(2)), None, Some(key(4))]
                 } else {
                     [Some(key(1)), None, Some(key(3)), Some(key(4))]
                 }
             );
-            assert_eq!(member.assist_shortcuts, [None, None]);
+            assert_eq!(member.assist_shortcuts(), [None, None]);
             assert_eq!(member.technique_uses, [(key(2), 145), (key(3), 234)].into());
         }
         loaded.settings.preferences.learn_both_arte_paths = false;
@@ -1429,7 +1435,7 @@ pub(crate) mod tests {
         assert_eq!(party.members[0].hp, 104);
         assert_eq!(party.members[0].tp, 24);
         assert_eq!(
-            party.members[0].shortcuts,
+            party.members[0].active_shortcuts(),
             [Some(key(10)), None, None, None]
         );
         party
@@ -1539,7 +1545,7 @@ pub(crate) mod tests {
         assert_eq!(learned.techniques, [key(12), key(10), key(13)]);
         assert_eq!(learned.notices, [key(10), key(13)]);
         assert_eq!(
-            party.members[0].shortcuts,
+            party.members[0].active_shortcuts(),
             [Some(key(12)), Some(key(10)), Some(key(13)), None]
         );
         party
@@ -1905,7 +1911,6 @@ impl Party {
             }
         }
         self.validate_dolls(data)?;
-        let mut assigned_combos = BTreeSet::new();
         for member in &self.members {
             let definition = data
                 .characters
@@ -1923,17 +1928,28 @@ impl Party {
                 "saved Over Limit percentage exceeds 100"
             );
             member.validate_loadout(data)?;
-            let mut assigned_artes = BTreeSet::new();
-            ensure!(
-                member.arte_bindings.iter().all(|binding| member
-                    .can_bind_arte(data, &binding.technique)
-                    && assigned_artes.insert(binding.technique.clone())
-                    && binding
-                        .chord
-                        .stored_inputs()
-                        .is_some_and(|inputs| assigned_combos.insert(inputs))),
-                "invalid saved arte assignment"
-            );
+            let mut recorded = BTreeSet::new();
+            let mut chords = BTreeSet::new();
+            for binding in &member.arte_bindings {
+                let key = &binding.technique;
+                let caster = binding.caster.as_ref().unwrap_or(&member.character);
+                let learned = match binding.chord.shortcut_slot() {
+                    Some(0..4) => member.techniques.contains(key),
+                    _ => self
+                        .member(caster)
+                        .is_some_and(|m| m.can_bind_arte(data, key)),
+                };
+                ensure!(
+                    assignments::valid_shape(binding)
+                        && learned
+                        && (binding.chord.is_logical() || recorded.insert((caster, key)))
+                        && binding
+                            .chord
+                            .stored_inputs()
+                            .is_some_and(|inputs| chords.insert(inputs)),
+                    "invalid saved arte assignment"
+                );
+            }
             let [max_hp, max_tp] = member.vitals_with_rules(data.rules.as_deref());
             ensure!(
                 member.level > 0
@@ -1953,11 +1969,6 @@ impl Party {
                         .iter()
                         .zip(BASE_STAT_LIMITS)
                         .all(|(stat, limit)| *stat <= limit)
-                    && member
-                        .shortcuts
-                        .iter()
-                        .flatten()
-                        .all(|id| member.techniques.contains(id))
                     && member.disabled_techniques.iter().all(|id| member.can_bind_arte(data,id))
                     // A saved choice can outlive its member's opener or its placement.
                     && member
@@ -1967,10 +1978,7 @@ impl Party {
                     && member
                         .technique_uses
                         .iter()
-                        .all(|(_, count)| *count <= resonance_content::arte::MAX_USES)
-                    && member.assist_shortcuts.iter().flatten().all(|shortcut| self
-                        .member(&shortcut.character)
-                        .is_some_and(|m| m.can_bind_arte(data,&shortcut.technique))),
+                        .all(|(_, count)| *count <= resonance_content::arte::MAX_USES),
                 "invalid saved party member"
             );
         }

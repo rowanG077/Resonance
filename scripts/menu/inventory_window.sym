@@ -1,0 +1,62 @@
+script library;
+use game::paint::Caption;
+use menu::captions;
+// The catalogue provides nine tab captions, starting with Recent.
+pub const TabCount: i32 = 9;
+// Both inventories scroll by whole rows and clip a page at the same boundaries.
+pub const Columns: i32 = 2;
+pub const Visible: i32 = 18;
+pub const ScrollTicks: i32 = 5;
+pub const PartyRows: i32 = 4;
+pub enum Focus {
+    Categories,
+    List,
+    Target,
+    Transform,
+    DiscardNo,
+    DiscardYes,
+}
+pub enum Notice {
+    None,
+    Discarded,
+    Transformed,
+    Empty,
+    Full,
+    HolyAura,
+    DarkAura,
+}
+// Validation and drawing must select the same localized text.
+pub fn notice_caption(kind: Notice) -> Caption {
+    if kind == Notice::Discarded {
+        return captions::Discarded;
+    }
+    if kind == Notice::Transformed {
+        return captions::Transformed;
+    }
+    if kind == Notice::Empty {
+        return captions::TransformEmpty;
+    }
+    if kind == Notice::Full {
+        return captions::TransformFull;
+    }
+    if kind == Notice::HolyAura {
+        return captions::HolyAura;
+    }
+    return captions::DarkAura;
+}
+// Item handles are positive. Negative captions retain a category (-2 - index)
+// or an empty description (-1) through the crossfade.
+pub fn category_id(index: i32) -> i32 {
+    return - 2 - index;
+}
+pub fn caption(focus: Focus, category: i32, id: i32, notice: Notice) -> i32 {
+    if notice == Notice::None {
+        if focus == Focus::Categories {
+            return category_id(category);
+        }
+        if id > 0 &&(focus == Focus::List || focus == Focus::Transform) {
+            return id;
+        }
+    }
+    return - 1;
+}

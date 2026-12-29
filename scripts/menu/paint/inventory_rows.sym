@@ -1,0 +1,39 @@
+script library;
+use menu::inventory_window;
+use menu::items_state;
+use menu::layout;
+use menu::paint::items;
+use menu::skin;
+use std;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+fn counter(row: i32, count: i32, selected: bool) -> Text {
+    if count == 0 {
+        return std::text::literal("---/---");
+    }
+    if !selected {
+        return std::text::concat(std::text::literal("-/"), format::decimal(count));
+    }
+    return format::ratio(row + 1, count);
+}
+pub fn header(row: i32, count: i32, selected: bool) {
+    layout::text(counter(row, count, selected), 32, 64, 16, 16, White);
+}
+pub fn entry(index: i32, x: i32, y: i32) {
+    let row = items_state::entry(index);
+    let item = game::items::info(row.id);
+    items::icon(item.icon, x, y, row.urgent);
+    let color = skin::pick(row.recent, 4, White);
+    layout::text(item.name, x + 24, y, 16, 24, color);
+    if !item.key_item || row.quantity > 1 {
+        let prefix = skin::pick_text(row.quantity < 10, std::text::literal(": "), std::text::literal(":"));
+        layout::text(std::text::concat(prefix, format::decimal(row.quantity)), x + 220, y, 16, 24, 5);
+    }
+}
+pub fn tabs(category: i32) {
+    for index in 0 .. inventory_window::TabCount {
+        let selected = index == category;
+        items::tab(index, 330 + index * 32, skin::pick(selected, 52, 56), selected);
+    }
+}

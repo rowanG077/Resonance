@@ -90,6 +90,7 @@ struct Instance {
 
 #[derive(Default)]
 pub(super) struct Pool {
+    pub(super) placement: Option<effects::Placement>,
     templates: BTreeMap<ResourceId, Template>,
     instances: Vec<Instance>,
     draws: Vec<Draw>,
@@ -243,6 +244,12 @@ impl Pool {
         }
     }
 
+    pub(super) fn hide_all(&self, commands: &mut Commands) {
+        for draw in &self.draws {
+            commands.entity(draw.entity).insert(Visibility::Hidden);
+        }
+    }
+
     pub fn clear_pose(&mut self) {
         self.held_pose.clear();
     }
@@ -279,6 +286,7 @@ impl Pool {
             "model particle pose differs from template skeleton"
         );
         let key = (particle.id, model.resource);
+        let render_layer = self.placement.map_or(LAYER, |p| p.layer);
         let index = if let Some(index) = self
             .instances
             .iter()
@@ -317,7 +325,7 @@ impl Pool {
                                 GlobalTransform::default(),
                                 Visibility::Hidden,
                                 NoFrustumCulling,
-                                RenderLayers::layer(LAYER),
+                                RenderLayers::layer(render_layer),
                             ))
                             .id(),
                         material: surfaces.add(TitleSurface::default()),
@@ -331,6 +339,7 @@ impl Pool {
         };
         let instance = &mut self.instances[index];
         let world = Mat4::from_cols_array_2d(&model.world);
+        let world = self.placement.map_or(world, |p| p.transform * world);
         for (pose, &index) in template.joints.iter().zip(&instance.joints) {
             let entity = self.joints[index];
             let pose = pose.sample(world, &model.bones)?;
@@ -352,7 +361,7 @@ impl Pool {
                     .insert((
                         Mesh3d(recipe.mesh.clone()),
                         MeshMaterial3d(draw.material.clone()),
-                        RenderLayers::layer(LAYER),
+                        RenderLayers::layer(render_layer),
                     ))
                     .remove::<NoCpuCulling>();
                 if let Some(skin) = &recipe.skin {
@@ -580,10 +589,10 @@ fn appearance(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn particles(count: usize) -> Result<Vec<ParticleFrame>> {
+    pub(in super::super) fn particles(count: usize) -> Result<Vec<ParticleFrame>> {
         use resonance_battle::{
             AmbientEffect, EffectAppearance, EffectBank, EffectDefinition, Effects,
             ParticleDefinition,
@@ -746,6 +755,45 @@ mod tests {
         for &(entity, pose) in pool.held_pose() {
             assert_eq!(*world.get::<GlobalTransform>(entity).unwrap(), pose);
         }
+
+        let placement = effects::Placement {
+            layer: LAYER + 1,
+            transform: Mat4::from_translation(Vec3::Y * 7.) * Mat4::from_scale(Vec3::splat(2.)),
+        };
+        let mut menu = Pool {
+            placement: Some(placement),
+            ..default()
+        };
+        menu.templates.insert(ResourceId(10), template(style, true));
+        menu.apply(
+            &particles[1],
+            style,
+            Layer::Effects,
+            0,
+            [0.; 3],
+            &mut world.commands(),
+            &mut default(),
+        )?;
+        world.flush();
+        let sprite = menu.draws[0].entity;
+        assert_eq!(
+            world.get::<RenderLayers>(sprite),
+            Some(&RenderLayers::layer(placement.layer))
+        );
+        for entity in [sprite, menu.joints[0]] {
+            assert_eq!(
+                world.get::<GlobalTransform>(entity).unwrap().translation(),
+                Vec3::new(40., 7., 0.)
+            );
+        }
+        menu.hide_all(&mut world.commands());
+        world.flush();
+        assert_eq!(world.get::<Visibility>(sprite), Some(&Visibility::Hidden));
+        assert_eq!(
+            world.get::<Visibility>(draws[1]),
+            Some(&Visibility::Inherited)
+        );
+        menu.despawn(&mut world.commands());
 
         pool.retain(&[], &mut world.commands(), &mut surfaces);
         world.flush();

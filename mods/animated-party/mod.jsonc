@@ -1,0 +1,7 @@
+{
+  "name": "animated-party",
+  "version": "1.0.0",
+  "resonance": "0.7",
+  "title": "Animated Party",
+  "description": "The main menu shows up to four animated party members at a time, wearing their current costumes and carrying their equipped weapons."
+}

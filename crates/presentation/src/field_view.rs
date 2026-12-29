@@ -86,13 +86,11 @@ impl Failures<'_, '_> {
             return false;
         }
         if let Some(menu) = &mut field.menu {
-            if menu.page != resonance_game::menu::Page::Main {
-                menu.return_to_main();
-            } else {
-                menu.closed = true;
-            }
+            menu.recover_render_failure();
         } else if let Some(shop) = &mut field.shop {
             shop.closed = true;
+        } else if let Some(crafting) = &mut field.crafting {
+            crafting.closed = true;
         } else if field.casino.is_some()
             && let Err(error) = field.close_casino()
         {
@@ -219,6 +217,7 @@ impl Plugin for FieldRendering {
         super::field_refraction::install(app);
         super::menu_backdrop::install(app);
         super::model_preview::install(app);
+        super::menu_scene::install(app);
         water::install(app);
         app.init_resource::<super::display::Display>()
             .init_resource::<Prediction>()
@@ -352,6 +351,7 @@ impl Controls {
     pub(super) fn clear_actions(&mut self) {
         self.input.pressed_buttons = Buttons::default();
         self.input.scroll_pressed = [false; 2];
+        self.input.position_pressed = [false; 2];
     }
 
     pub(super) fn consume(&mut self) -> FieldInput {
@@ -944,6 +944,9 @@ pub(super) fn gather_controls(
         controls.input.scroll_pressed[index] |=
             controls.input.scroll_direction == sign && previous_scroll != sign;
     }
+    let previous_x = controls.input.preview_direction[0];
+    controls.input.position_pressed[0] |= preview.x < -0.5 && previous_x >= -0.5;
+    controls.input.position_pressed[1] |= preview.x > 0.5 && previous_x <= 0.5;
     controls.input.preview_direction = preview.to_array();
     let digital = Vec2::new(
         f32::from(physical.down(&map, A::OrderRight))
@@ -956,34 +959,15 @@ pub(super) fn gather_controls(
         .to_array();
     let mut held = Buttons::default();
     let mut tapped = Buttons::default();
-    for (button, action) in [
-        (Button::Accept, A::Confirm),
-        (Button::Cancel, A::Cancel),
-        (Button::Skit, A::Skit),
-        (Button::Menu, A::Menu),
-        (Button::Start, A::Start),
-        (Button::Ring, A::Alternate),
-        (Button::PreviousPage, A::Previous),
-        (Button::NextPage, A::Next),
-        (Button::Left, A::MoveLeft),
-        (Button::Right, A::MoveRight),
-        (Button::Down, A::MoveDown),
-        (Button::Up, A::MoveUp),
-    ] {
-        let digital = match action {
-            A::MoveLeft => Some(A::OrderLeft),
-            A::MoveRight => Some(A::OrderRight),
-            A::MoveDown => Some(A::OrderCancel),
-            A::MoveUp => Some(A::OrderUp),
-            _ => None,
-        };
-        let down = physical.down(&map, action) || digital.is_some_and(|a| physical.down(&map, a));
+    for (button, actions) in Button::ACTIONS {
+        let down = actions.iter().any(|&a| physical.down(&map, a));
         held = held.with(button, down);
-        let pressed = if let Some(dpad) = digital {
-            physical.digital_edge(&map, action) || physical.digital_edge(&map, dpad)
-        } else {
-            physical.edge(&map, action)
-        };
+        let pressed = actions.iter().any(|&a| match button {
+            Button::Left | Button::Right | Button::Down | Button::Up => {
+                physical.digital_edge(&map, a)
+            }
+            _ => physical.edge(&map, a),
+        });
         tapped = tapped.with(button, pressed);
     }
     // Analog navigation must retain a short deflection just like a D-pad tap.
@@ -1091,7 +1075,7 @@ mod control_tests {
         world.init_resource::<ButtonInput<KeyCode>>();
         let mut menu =
             resonance_game::menu::Menu::new(resonance_game::menu::Page::Main, None, false);
-        menu.selected = 2;
+        menu.ui.set("menu::main_state::selected", 2);
         for _ in 0..2 {
             world
                 .resource_mut::<ButtonInput<KeyCode>>()
@@ -1109,11 +1093,17 @@ mod control_tests {
             let input = world.resource_mut::<Controls>().consume();
             assert_eq!(input.direction, [0.; 2]);
             menu.step(input);
-            assert_eq!(menu.selected, predicted.selected);
+            assert_eq!(
+                menu.ui.get("menu::main_state::selected", -1),
+                predicted.ui.get("menu::main_state::selected", -1)
+            );
             menu.step(world.resource_mut::<Controls>().consume());
-            assert_eq!(menu.selected, predicted.selected);
+            assert_eq!(
+                menu.ui.get("menu::main_state::selected", -1),
+                predicted.ui.get("menu::main_state::selected", -1)
+            );
         }
-        assert_eq!(menu.selected, 0);
+        assert_eq!(menu.ui.get("menu::main_state::selected", -1), 0);
     }
 
     #[test]
@@ -1125,7 +1115,7 @@ mod control_tests {
         let pad = app.world_mut().spawn(Gamepad::default()).id();
         let mut menu =
             resonance_game::menu::Menu::new(resonance_game::menu::Page::Main, None, false);
-        menu.selected = 2;
+        menu.ui.set("menu::main_state::selected", 2);
         let mut step = |tilts: &[f32]| {
             for &tilt in tilts {
                 app.world_mut()
@@ -1136,7 +1126,7 @@ mod control_tests {
                 app.update();
             }
             menu.step(app.world_mut().resource_mut::<Controls>().consume());
-            menu.selected
+            menu.ui.get("menu::main_state::selected", -1)
         };
         // A short deflection can end before the next menu tick.
         assert_eq!(step(&[-1., 0., 0., 0.]), 1);
@@ -1276,13 +1266,10 @@ pub(super) fn advance_live(
     if let Some(mut scenario) = scenario {
         scenario.acknowledge_input();
     }
-    if let Some(memory) = &menu_memory {
-        session
-            .field_mut()
-            .set_unison_character(memory.unison_character);
-        session
-            .field_mut()
-            .set_item_statistics(memory.item_statistics);
+    if let Some(memory) = &menu_memory
+        && &memory.ui != session.field().menu_memory()
+    {
+        session.field_mut().set_menu_memory(memory.ui.clone());
     }
     if let Err(error) = session.field_mut().step(input) {
         // The VM may already have changed state. Cancel this lifetime and
@@ -1290,12 +1277,10 @@ pub(super) fn advance_live(
         session.field_mut().events.cancel();
         session.ready_for_field = false;
         failures.fatal("field update", error);
-    } else if let Some(memory) = &mut menu_memory {
-        memory.unison_character = session.field().unison_character();
-        memory.item_statistics = session.field().item_statistics();
-        if let Some(menu) = &session.field().menu {
-            memory.character = menu.character;
-        }
+    } else if let Some(memory) = &mut menu_memory
+        && &memory.ui != session.field().menu_memory()
+    {
+        memory.ui.clone_from(session.field().menu_memory());
     }
 }
 
@@ -1403,9 +1388,10 @@ fn ui(
     transforms: super::sparse_animation::affine::Helper,
     mut failures: Failures,
     mut applied: ResMut<Applied>,
-    (clock, prompt_device): (
+    (clock, prompt_device, viewer): (
         Option<Res<super::Clock>>,
         Res<crate::input_icons::DeviceTracker>,
+        Option<Res<crate::menu_scene::Viewer>>,
     ),
 ) {
     art.set_prompt_device(prompt_device.device());
@@ -1506,6 +1492,7 @@ fn ui(
         clock
             .as_ref()
             .map_or(field.events.tick(), |clock| clock.0.tick()),
+        viewer.as_deref(),
         prediction.as_deref_mut(),
         &mut commands,
         &images,

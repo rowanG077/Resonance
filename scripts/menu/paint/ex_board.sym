@@ -1,0 +1,13 @@
+script library;
+// Navigation and the animated viewport share the same dimensions and timing.
+pub const Rows: i32 = 4;
+pub const ScrollTicks: i32 = 5;
+pub enum Focus {
+    Character,
+    Gems,
+    Skills,
+    GemList,
+    SkillList,
+    Confirm,
+    Compounds,
+}

@@ -41,7 +41,8 @@ pub(super) fn native_technique<'a>(
 
 pub(crate) struct Resources<'a> {
     pub files: &'a Files,
-    pub party: &'a resonance_events::party::Party,
+    pub costumes:
+        BTreeMap<&'a resonance_content::characters::Key, &'a resonance_content::costumes::Key>,
     pub enemies: &'a [super::EnemyResource],
     pub catalogue: &'a resonance_content::arte::Catalogue,
     pub recoil: &'a battle::recoil::Parameters,
@@ -172,7 +173,6 @@ impl Resources<'_> {
         self.current_source = Some(source.clone());
         let original = self.voices.original_role(&source)?;
         let member = self.voices.party_table().member(character)?;
-        let profile_guard = member.special_guard.clone().filter(|_| form.is_none());
         let voices_enabled = self.voices.available_voices(&source)?.is_some();
         let mut normals = Vec::new();
         self.current_arte = None;
@@ -223,9 +223,41 @@ impl Resources<'_> {
                 bindings.insert(action),
             ));
         }
+        let techniques = self.prepare_techniques(
+            character,
+            model,
+            null_motions,
+            form,
+            self.catalogue.learned_by(character)?,
+            bindings,
+        )?;
+        Ok(PartyActions {
+            normals: normals
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid normal count"))?,
+            techniques,
+        })
+    }
+
+    /// An encounter binds the repertoire. A menu preview binds the selected arte alone.
+    pub(super) fn prepare_techniques(
+        &mut self,
+        character: &resonance_content::characters::Key,
+        model: Option<&ModelDefinition>,
+        null_motions: &BTreeSet<u16>,
+        form: Option<&resonance_content::menu_data::BattleForm>,
+        keys: &[resonance_content::arte::document::Key],
+        bindings: &mut battle::ActionDefinitions,
+    ) -> Result<BTreeMap<u16, battle::ActionKey>> {
+        use resonance_content::action::Execution;
+        let source = battle::model::ModelSource::Party(character.clone());
+        self.current_source = Some(source.clone());
+        let original = self.voices.original_role(&source)?;
+        let member = self.voices.party_table().member(character)?;
+        let profile_guard = member.special_guard.clone().filter(|_| form.is_none());
         let mut techniques = BTreeMap::new();
         let entries = self.catalogue.entries();
-        for key in self.catalogue.learned_by(character)? {
+        for key in keys {
             self.current_arte = Some(key.clone());
             let entry = entries.get(key)?;
             let selected = self
@@ -404,12 +436,7 @@ impl Resources<'_> {
             techniques.insert(core, action);
         }
         self.current_arte = None;
-        Ok(PartyActions {
-            normals: normals
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("invalid normal count"))?,
-            techniques,
-        })
+        Ok(techniques)
     }
 
     /// Resolve a spell once, independently of whether an actor chants or releases it directly.

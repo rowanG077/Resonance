@@ -22,7 +22,7 @@ fn load(value: Value, data: &SessionData) -> anyhow::Result<Party> {
 }
 
 #[test]
-fn conflicting_horizontal_assignments_are_rejected() -> anyhow::Result<()> {
+fn horizontal_assignments_conflict_only_on_the_same_character() -> anyhow::Result<()> {
     use resonance_content::input::{ArteBinding, AxisDirection::*, InputChord, PhysicalInput};
     let mut data = super::super::tests::data();
     data.characters.get_mut(&key(0)).unwrap().allowed_techniques = vec![key(10), key(11)];
@@ -46,16 +46,18 @@ fn conflicting_horizontal_assignments_are_rejected() -> anyhow::Result<()> {
             party.members[other_member].techniques.insert(key(10));
             let chord = |input| InputChord(vec![PhysicalInput::Button("East".into()), input]);
             party.members[0].arte_bindings.push(ArteBinding {
+                caster: None,
                 technique: key(11),
                 chord: chord(left.clone()),
             });
             party.members[other_member].arte_bindings.push(ArteBinding {
+                caster: None,
                 technique: key(10),
                 chord: chord(right.clone()),
             });
-            assert!(party.validate(&data).is_err());
+            assert_eq!(party.validate(&data).is_err(), other_member == 0);
             let value = serde_json::to_value(SavedProgress::new(party))?;
-            assert!(load(value, &data).is_err());
+            assert_eq!(load(value, &data).is_err(), other_member == 0);
         }
     }
     Ok(())
@@ -77,10 +79,12 @@ fn invalid_saved_arte_assignments_are_rejected() -> anyhow::Result<()> {
         };
         party.members[0].arte_bindings = vec![
             ArteBinding {
+                caster: None,
                 technique: key(10),
                 chord: chord(LeftLeft),
             },
             ArteBinding {
+                caster: None,
                 technique: key(technique),
                 chord: chord(axis),
             },
@@ -99,6 +103,7 @@ fn combined_stick_assignments_are_rejected_on_load() -> anyhow::Result<()> {
     let mut party = Party::new(&data, Default::default())?;
     party.members[0].techniques.extend([key(10), key(11)]);
     party.members[0].arte_bindings = vec![ArteBinding {
+        caster: None,
         technique: key(10),
         chord: InputChord(vec![
             PhysicalInput::Button("East".into()),
@@ -348,6 +353,7 @@ fn recovery_uses_equipment_and_ex_skill_vital_bonuses() -> anyhow::Result<()> {
 
 #[test]
 fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<()> {
+    use resonance_content::input::{InputChord, PhysicalInput};
     use resonance_content::session::{NARIKIRI_KIND, NARIKIRI_SLOT};
 
     let mut data = super::super::tests::data();
@@ -379,13 +385,36 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
     data.rules = Some(std::sync::Arc::new(menu));
     let mut party = Party::new(&data, Default::default())?;
     assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+    assert_eq!(party.members[0].active_shortcuts()[0], Some(base.clone()));
     assert!(!party.members[0].active_arte(&variant));
+    let command = TechniqueShortcut {
+        character: key(0),
+        technique: variant.clone(),
+    };
+    let chord = InputChord(vec![PhysicalInput::Key("F11".into())]);
+    assert!(
+        party
+            .record_arte_binding(1, command.clone(), chord.clone(), None)
+            .is_err()
+    );
     let progress = party.members[0].doll_progress.as_mut().unwrap();
     progress.learned.insert(variant.clone());
     progress.uses.insert(base.clone(), 42);
-    progress.shortcuts[0] = Some(variant.clone());
     progress.skills[0] = Some(key(32));
+    party.members[0].set_active_shortcuts([Some(variant.clone()), None, None, None]);
+    party
+        .record_arte_binding(1, command.clone(), chord, None)
+        .map_err(anyhow::Error::msg)?;
+    let available = |party: &Party| {
+        let owner = &party.members[1];
+        let binding = owner
+            .recorded_binding(&command.character, &command.technique)
+            .unwrap();
+        party.active_binding_caster(owner, binding).is_some()
+    };
+    assert!(available(&party));
     assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
+    assert!(!available(&party));
     assert!(!party.members[0].active_arte(&variant));
     assert!(party.members[0].technique_uses.is_empty());
 
@@ -397,6 +426,11 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
     assert_eq!(wearer.active_skills()[0], Some(key(32)));
     assert_eq!(wearer.doll_progress.as_ref().unwrap().uses[&base], 42);
     assert!(wearer.techniques.is_empty());
+    // The command still addresses the original caster, even when its owner wears the doll.
+    assert!(!available(&party));
+    party.validate(&data)?;
+    party.forget_elemental_artes();
+    assert!(party.members[1].recorded_bindings().next().is_none());
     party.validate(&data)
 }
 
@@ -466,17 +500,32 @@ fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow:
     member.techniques.extend([key(10), key(11)]);
     member.technique_uses.insert(key(11), 73);
     member.disabled_techniques.insert(key(11));
-    member.shortcuts[0] = Some(key(11));
+    member.set_active_shortcuts([Some(key(11)), None, None, None]);
     member.unison_arte = Some(key(11));
     let chord = InputChord(vec![PhysicalInput::Button("East".into())]);
     member.arte_bindings.push(ArteBinding {
+        caster: None,
         technique: key(11),
         chord: chord.clone(),
     });
-    party.members[2].assist_shortcuts[0] = Some(TechniqueShortcut {
+    party
+        .assign_technique(
+            2,
+            4,
+            Some(TechniqueShortcut {
+                character: key(0),
+                technique: key(11),
+            }),
+        )
+        .map_err(anyhow::Error::msg)?;
+    let command = TechniqueShortcut {
         character: key(0),
-        technique: key(11),
-    });
+        technique: key(10),
+    };
+    let button = InputChord(vec![PhysicalInput::Key("F11".into())]);
+    party
+        .record_arte_binding(1, command, button, None)
+        .map_err(anyhow::Error::msg)?;
     party.validate(&data)?;
     let mut base = data.clone();
     base.characters.remove(&key(1));
@@ -489,6 +538,14 @@ fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow:
     let round_trip =
         |party, data: &SessionData| load(serde_json::to_value(SavedProgress::new(party))?, data);
     let mut party = round_trip(party, &base)?;
+    // The absent character's command must not outlive the caster's knowledge.
+    let mut forgotten = party.clone();
+    forgotten.remove_technique(0, &key(10));
+    assert!(
+        round_trip(forgotten, &data)?.members[1]
+            .arte_bindings
+            .is_empty()
+    );
     let mut cleared = party.clone();
     base.initial.members.retain(|id| id != &key(1));
     cleared.new_game_plus.purchases = Some([resonance_content::grade::Benefit::Tech].into());
@@ -502,14 +559,15 @@ fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow:
     assert_eq!(party.field_leader, Some(key(0)));
     assert_eq!(party.cooking.chef, key(0));
     assert!(party.items.is_empty());
-    assert_eq!(party.member(&key(2)).unwrap().assist_shortcuts[0], None);
+    assert_eq!(party.member(&key(2)).unwrap().assist_shortcuts()[0], None);
     let member = &mut party.members[0];
     assert_eq!(member.equipment[0], None);
     assert_eq!(member.techniques, [key(10)].into());
     assert!(member.arte_bindings.is_empty());
     member.equipment[0] = Some(key(2));
-    member.shortcuts[0] = Some(key(10));
+    member.set_active_shortcuts([Some(key(10)), None, None, None]);
     member.arte_bindings.push(ArteBinding {
+        caster: None,
         technique: key(10),
         chord,
     });
@@ -518,14 +576,68 @@ fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow:
     assert_eq!(party.items[&key(1)], 4);
     let member = &party.members[0];
     assert_eq!(member.equipment[0], Some(key(2)));
-    assert_eq!(member.shortcuts[0], Some(key(10)));
-    assert_eq!(member.arte_bindings.len(), 1);
-    assert_eq!(member.arte_bindings[0].technique, key(10));
+    assert_eq!(member.active_shortcuts()[0], Some(key(10)));
+    assert_eq!(member.arte_bindings.len(), 2);
+    assert_eq!(
+        member.recorded_bindings().next().unwrap().technique,
+        key(10)
+    );
     assert_eq!(member.unison_arte, Some(key(11)));
     assert_eq!(member.technique_uses[&key(11)], 73);
     assert!(member.disabled_techniques.contains(&key(11)));
-    assert!(party.member(&key(2)).unwrap().assist_shortcuts[0].is_some());
+    assert!(party.member(&key(2)).unwrap().assist_shortcuts()[0].is_some());
     assert!(party.inactive.is_empty());
+    Ok(())
+}
+
+#[test]
+fn inactive_bindings_restore_in_order_when_the_arte_returns() -> anyhow::Result<()> {
+    use resonance_content::input::{InputChord, PhysicalInput};
+    let base = super::super::tests::data();
+    let mut data = base.clone();
+    let owner = key::<CharacterEntry>(0);
+    let initial = data.characters.get_mut(&owner).unwrap();
+    initial.allowed_techniques.push(key(11));
+    initial.techniques.extend([key(10), key(11)]);
+    initial.shortcuts[1] = Some(key(11));
+    let mut party = Party::new(&data, Default::default())?;
+    assert_eq!(party.members[0].active_shortcuts()[1], Some(key(11)));
+    for (id, button) in [(11, "F12"), (10, "F11")] {
+        let chord = InputChord(vec![PhysicalInput::Key(button.into())]);
+        party
+            .assign_arte_binding(0, key(id), chord)
+            .map_err(anyhow::Error::msg)?;
+    }
+    let assist = TechniqueShortcut {
+        character: owner.clone(),
+        technique: key(11),
+    };
+    party
+        .assign_technique(2, 5, Some(assist.clone()))
+        .map_err(anyhow::Error::msg)?;
+    let chord = InputChord(vec![PhysicalInput::Key("F12".into())]);
+    party
+        .record_arte_binding(2, assist.clone(), chord.clone(), None)
+        .map_err(anyhow::Error::msg)?;
+    let original = party.members[0].arte_bindings.clone();
+    let parked = load(serde_json::to_value(SavedProgress::new(party))?, &base)?;
+    assert_eq!(parked.members[0].active_shortcuts()[1], None);
+    assert_eq!(parked.members[0].arte_bindings, original[2..]);
+    assert_eq!(parked.members[2].assist_shortcuts()[1], None);
+    assert_eq!(parked.arte_binding_target(2, &chord), None);
+    let saved = serde_json::to_value(SavedProgress::new(parked))?;
+    let mut invalid = saved.clone();
+    invalid["party"]["inactive"]["loadouts"][owner.as_str()]["assist_shortcuts"] =
+        json!([null, assist]);
+    assert!(load(invalid, &base).is_err());
+    let restored = load(saved, &data)?;
+    assert!(restored.inactive.is_empty());
+    assert_eq!(restored.members[0].arte_bindings, original);
+    assert_eq!(
+        restored.arte_binding_target(2, &chord),
+        Some(assist.clone())
+    );
+    assert_eq!(restored.members[2].assist_shortcuts()[1], Some(assist));
     Ok(())
 }
 

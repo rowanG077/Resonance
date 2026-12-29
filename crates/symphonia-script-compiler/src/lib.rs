@@ -2,14 +2,16 @@
 //! world; native signatures are supplied by the same declarations used by hosts.
 mod compile;
 mod format;
+mod reference;
 pub mod scenario;
 mod syntax;
 
 use std::collections::BTreeMap;
 use symphonia_script::{Program, authored::NativeDeclaration};
 
-pub use compile::selected_sources;
+pub use compile::{check_library, compile_menu_painter, selected_sources};
 pub use format::{format, format_modules};
+pub use reference::{native_reference, native_reference_with_parameters};
 
 /// A source ending in this line takes its messages from a separate language file.
 pub const MESSAGE_MARKER: &str = "// localized messages\n";
@@ -42,6 +44,7 @@ pub fn validate_messages(file: &str, source: &str) -> Result<(), Diagnostic> {
 pub enum ScriptKind {
     Assets,
     Field,
+    Menu,
     Model,
     Library,
     /// Readable scenario bytecode with the original memory and native ABI.
@@ -53,6 +56,7 @@ impl std::fmt::Display for ScriptKind {
         f.write_str(match self {
             Self::Assets => "assets",
             Self::Field => "field",
+            Self::Menu => "menu",
             Self::Model => "model",
             Self::Library => "library",
             Self::Scenario => "scenario",
@@ -60,7 +64,7 @@ impl std::fmt::Display for ScriptKind {
     }
 }
 
-/// Read the required leading `script field|model|library|scenario;` header.
+/// Read the required leading `script` declaration.
 pub fn script_kind(module: &str, source: &str) -> Result<ScriptKind, Diagnostic> {
     let tokens = syntax::lex(module, source)?;
     Ok(syntax::Cursor::new(&tokens)
@@ -158,32 +162,4 @@ pub fn check(
     natives: &[NativeDeclaration],
 ) -> Result<(), Diagnostic> {
     compile(entry_module, sources, natives).map(|_| ())
-}
-
-/// The native API comes directly from host declarations, never a parallel file.
-pub fn native_reference(natives: &[NativeDeclaration]) -> String {
-    let mut natives = natives.to_vec();
-    natives.sort_by_key(|native| native.name);
-    let mut text = String::new();
-    for native in natives {
-        if native.suspends {
-            text.push_str("await ");
-        }
-        text.push_str(native.name);
-        text.push('(');
-        text.push_str(
-            &native
-                .parameters
-                .iter()
-                .map(|ty| format!("{ty:?}"))
-                .collect::<Vec<_>>()
-                .join(", "),
-        );
-        text.push(')');
-        if let Some(result) = native.result {
-            text.push_str(&format!(" -> {result:?}"));
-        }
-        text.push('\n');
-    }
-    text
 }

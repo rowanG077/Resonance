@@ -1,0 +1,343 @@
+script menu;
+use game::party::Actor;
+use std::math;
+use menu::widgets;
+use menu::popup_state;
+use menu::strategy_state;
+use menu::paint::popup;
+use game::paint;
+use game::paint::Caption;
+use game::paint::Portrait;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use menu::captions;
+use game::paint::Sprite;
+use game::strategy;
+use game::view;
+use menu::skin;
+use menu::paint::strategy_layout;
+use menu::paint::strategy_layout::Focus;
+use menu::paint::strategy_layout::setting;
+use menu::paint::strategy_layout::options;
+use std::format;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Disabled: i32 = 7;
+const Left: i32 = 16;
+const Top: i32 = 60;
+const MemberWidth: i32 = 414;
+const Pitch: i32 = 69;
+const ChoiceX: i32 = 440;
+const ChoiceWidth: i32 = 180;
+const DetailY: i32 = 336;
+const DetailWidth: i32 = 604;
+const PresetX: i32 = 100;
+const PresetY: i32 = 16;
+const PresetWidth: i32 = 440;
+fn order_x(preset: bool) -> i32 {
+    return Left + skin::pick(preset, 248, 224);
+}
+fn preset_x(index: i32) -> i32 {
+    return PresetX + 8 + index *(PresetWidth - 8) / 3;
+}
+fn preset_slide(opacity: i32) -> i32 {
+    return(255 - opacity) * 56 / 256;
+}
+fn choice(label: Text, x: i32, y: i32, width: i32, height: i32, preset: bool, alpha: i32) {
+    if alpha > 0 {
+        let mut length = layout::fitted_length(label, 17, width);
+        if preset {
+            length = math::max(136, length);
+        }
+        layout::highlight(x, y, length, height, alpha);
+    }
+    layout::fitted(label, x, y, 17, height, width, White);
+}
+fn member(slot: i32, y: i32, focus: Focus, selected: bool, group: i32) {
+    let preset = strategy_layout::named(focus);
+    let x = order_x(preset);
+    let active = slot < strategy_layout::Visible;
+    let character = focus == Focus::Character || focus == Focus::PresetCharacter;
+    let editing = setting(focus) || options(focus);
+    layout::member_frame(Left, y, MemberWidth, Pitch - 10, active);
+    if selected &&(character || editing) {
+        layout::highlight(Left + 16, y - 4, 64, 64, skin::pick(character, 255, 127));
+    }
+    layout::text(format::decimal(slot + 1), Left, y + 18, 16, 24, skin::pick(active, White, Disabled));
+    paint::portrait(Portrait::Party(slot), f32(Left + 16), f32(y - 4));
+    layout::fitted(game::party::member(Actor::Formation(slot)).name, Left + 80, y + 4, 24, 24, x - Left - 80, White);
+    let target = skin::pick(preset, strategy_state::view.preset, - 1);
+    for i in 0 .. 3 {
+        let id = strategy::choices(slot, i, target).current;
+        let mut alpha = 0;
+        if selected && editing && i == group {
+            alpha = skin::pick(setting(focus), 255, 127);
+        }
+        choice(strategy::option(i, id).label, x, y + i * 19, Left + MemberWidth - 12 - x, 19, preset, alpha);
+    }
+}
+fn members(focus: Focus, group: i32, first: i32, selected: i32, count: i32) {
+    let bottom = Top + Pitch * strategy_layout::Visible;
+    let time = paint::prediction(true);
+    let other = skin::sample(time, strategy_state::view.first, strategy_state::view.scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, strategy_state::view.scroll, other, strategy_layout::Visible, 1, Pitch, strategy_layout::ScrollTicks);
+    paint::scroll(f32(Top - 5), f32(bottom), visible_rows.shift);
+    let start = visible_rows.first;
+    let end = math::min(count, start + visible_rows.count);
+    let mut slot = start;
+    while slot < end {
+        let y = Top +(slot - start) * Pitch - visible_rows.offset;
+        member(slot, y, focus, slot == selected, group);
+        slot += 1;
+    }
+    paint::end_clip();
+    let x = Left + MemberWidth / 2 - 13;
+    if first > 0 {
+        widgets::arrow(false, f32(x), f32(Top - 12));
+    }
+    if first + strategy_layout::Visible < count {
+        widgets::arrow(true, f32(x), f32(bottom - 12));
+    }
+}
+fn choices(focus: Focus, group: i32, option: i32, rules: strategy::Choices) {
+    for row in 0 .. rules.count {
+        let id = rules.ids[row];
+        let label = strategy::option(group, id).label;
+        let alpha = skin::pick(options(focus) && row == option, 255, 0);
+        choice(label, ChoiceX + 12, Top + 4 + row * 28, ChoiceWidth - 24, 24, strategy_layout::named(focus), alpha);
+    }
+}
+fn describe(group: i32, id: i32, opacity: i32) {
+    if id >= 0 {
+        paint::opacity(opacity);
+        let option = strategy::option(group, id);
+        typography::shadow(option.label, Left + 8, DetailY, 28, 28, 2);
+        layout::text(option.first, Left + 112, DetailY + 34, 20, 24, White);
+        if text::is_present(option.second) {
+            layout::text(option.second, Left + 112, DetailY + 60, 20, 24, White);
+        }
+    }
+}
+fn description(group: i32, label: Text) {
+    let opacity = strategy_state::view.description_opacity;
+    describe(strategy_state::view.previous_group, strategy_state::view.previous, 255 - opacity);
+    describe(group, strategy_state::view.description, opacity);
+    paint::opacity(255);
+    layout::text(label, Left + DetailWidth - 8 - layout::width(label, 20), DetailY + 4, 20, 24, 5);
+}
+fn formation(count: i32, preset: bool, slide: i32) {
+    let opacity = view::frame().opacity;
+    paint::opacity(255);
+    paint::line(198.0, 400.0, 438.0, 400.0, 2.0);
+    paint::line(150.0, 352.0, 390.0, 352.0, 2.0);
+    paint::line(150.0, 352.0, 198.0, 400.0, 2.0);
+    paint::line(270.0, 352.0, 318.0, 400.0, 2.0);
+    paint::line(390.0, 352.0, 438.0, 400.0, 2.0);
+    paint::opacity(opacity);
+    // Draw the back of each lane first. Earlier slots stand in front.
+    let mut slot = math::min(count, strategy_layout::Visible);
+    let target = skin::pick(preset, strategy_state::view.preset, - 1);
+    let mut lanes = [0, 0, 0, 0];
+    for i in 0 .. slot {
+        lanes[i] = strategy::lane(i, target);
+    }
+    while slot > 0 {
+        slot -= 1;
+        let lane = lanes[slot];
+        let mut overlap = 0;
+        for i in 0 .. slot {
+            if lanes[i] == lane {
+                overlap += 16;
+            }
+        }
+        let x = 422 - lane * 120 - overlap;
+        let y = 384 - overlap;
+        let role = game::party::member(Actor::Formation(slot)).role;
+        if role >= 0 {
+            let extra = math::max(0, view::sprite_size(Sprite::StrategyCharacters, role).width - 32);
+            paint::offset(f32(- extra) / 2.0, f32(slide));
+            layout::sprite(Sprite::StrategyCharacters, role, x, y);
+            paint::offset(0.0, f32(slide));
+        } else {
+            typography::shadow(format::decimal(slot + 1), x + 6, y + 6, 20, 20, 2);
+        }
+    }
+}
+fn presets(focus: Focus, preset: i32, opacity: i32) {
+    if focus == Focus::Presets {
+        paint::offset(0.0, 0.0);
+        paint::button(10, f32(ChoiceX + 8), f32(Top + 8));
+        layout::fitted(view::label(captions::StrategyRename), ChoiceX + 32, Top + 8, 20, 24, ChoiceWidth - 44, White);
+        paint::button(12, f32(ChoiceX + 8), f32(Top + 36));
+        layout::fitted(view::label(captions::StrategyDefault), ChoiceX + 32, Top + 36, 20, 24, ChoiceWidth - 44, White);
+    }
+    paint::offset(0.0, f32(- preset_slide(opacity)));
+    paint::opacity(opacity);
+    paint::plane(2);
+    paint::quad(paint::Area::Rect(f32(PresetX), f32(PresetY), f32(PresetWidth), 32.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(3);
+    layout::frame(PresetX, PresetY, PresetWidth, 32);
+    let width =(PresetWidth - 8) / 3 - 25;
+    let names = strategy::presets();
+    let mut i = 0;
+    while i < 3 {
+        let x = preset_x(i);
+        if i == preset {
+            layout::highlight(x, PresetY + 4, width, 24, skin::pick(focus == Focus::Presets, 255, 127));
+        }
+        let name = names[i];
+        let color = skin::pick(focus == Focus::Presets || i == preset, White, Disabled);
+        let glyph_width = 17.0 * f32(width) / f32(math::max(width, layout::width(name, 17)));
+        paint::text(name, f32(x), f32(PresetY + 4), glyph_width, 17.0, color);
+        i += 1;
+    }
+}
+fn cursor(x: i32, y: i32, alpha: i32) {
+    if view::frame().battle {
+        widgets::cursor(f32(x), f32(y), paint::Cursor::Fixed(alpha));
+    } else if menu::skin::cursor_visible() {
+        widgets::cursor(f32(x), f32(y), paint::Cursor::Trail(alpha));
+    }
+}
+fn cursors(focus: Focus, slot: i32, first: i32, group: i32, option: i32, preset: i32, fade: i32, opacity: i32) {
+    let named = strategy_layout::named(focus);
+    let bar = focus == Focus::Presets || focus == Focus::Rename;
+    let plane = skin::pick(named, 1, 2);
+    paint::offset(0.0, 0.0);
+    paint::opacity(skin::pick(bar, opacity, 255 - fade));
+    paint::plane(plane);
+    let y = Top +(slot - first) * Pitch;
+    let row = y + 3 + group * 19;
+    if setting(focus) || options(focus) {
+        widgets::cursor(f32(Left + 16), f32(y + 40), paint::Cursor::Fixed(127));
+    }
+    if options(focus) {
+        widgets::cursor(f32(order_x(named)), f32(row), paint::Cursor::Fixed(127));
+    }
+    if named && !bar {
+        paint::plane(3);
+        widgets::cursor(f32(preset_x(preset)), f32(PresetY + 12), paint::Cursor::Fixed(127));
+    }
+    paint::plane(skin::pick(bar, 3, plane));
+    if bar {
+        cursor(preset_x(preset), PresetY + 12 - preset_slide(opacity), skin::pick(focus == Focus::Rename, 127, 255));
+    } else if options(focus) {
+        cursor(ChoiceX + 12 + fade * 208 / 256, Top + 12 + option * 28, 255);
+    } else if setting(focus) {
+        cursor(order_x(named) - fade * 436 / 256, row, 255);
+    } else {
+        cursor(Left + 16 - fade * 436 / 256, y + 40, 255);
+    }
+}
+fn key_x(column: i32) -> i32 {
+    if column == strategy_layout::Columns {
+        return 414;
+    }
+    return 106 + column * 28 + column / 5 * 4;
+}
+fn key_y(row: i32) -> i32 {
+    return 128 + row * 28;
+}
+fn name_field(value: Text) {
+    layout::frame(196, 48, 248, 48);
+    let length = text::length(value);
+    let cells = math::max(length, strategy_layout::Cells);
+    // Longer localized names still fit before the first edit.
+    let pitch = 224.0 / f32(cells);
+    let mut width = pitch;
+    if width > 24.0 {
+        width = 24.0;
+    }
+    let position = strategy_state::view.position;
+    widgets::highlight(208.0 + f32(position) * pitch, 60.0, width, 24.0, 255);
+    let mut i = 0;
+    while i < length {
+        paint::text(text::char_at(value, i), 208.0 + f32(i) * pitch, 60.0, width, 24.0, White);
+        i += 1;
+    }
+}
+fn rename(opacity: i32) {
+    paint::plane(4);
+    paint::opacity(255);
+    widgets::dim(opacity / 2, true);
+    paint::opacity(opacity);
+    paint::quad(paint::Area::Rect(196.0, 48.0, 248.0, 48.0), paint::Brush::Shade(false), 0.0);
+    paint::quad(paint::Area::Rect(94.0, 116.0, 452.0, 276.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(5);
+    let keyboard = strategy::keyboard();
+    name_field(keyboard.buffer);
+    layout::frame(94, 116, 452, 276);
+    let column = strategy_state::view.column;
+    let x = key_x(column);
+    let y = key_y(strategy_state::view.row);
+    layout::highlight(x, y, skin::pick(column == strategy_layout::Columns, 120, 24), 24, 255);
+    let keys = keyboard.keys;
+    let size = text::length(keys);
+    let mut i = 0;
+    while i < size {
+        layout::text(text::char_at(keys, i), key_x(i % strategy_layout::Columns), key_y(i / strategy_layout::Columns), 24, 24, White);
+        i += 1;
+    }
+    let mode = strategy_state::view.mode;
+    let mut row = 0;
+    while row < strategy_layout::Rows {
+        let color = skin::pick(row < strategy_layout::Modes && row != mode, Disabled, White);
+        layout::fitted(keyboard.commands[row], key_x(strategy_layout::Columns), key_y(row), 24, 24, 120, color);
+        row += 1;
+    }
+    cursor(x, y + 8, 255);
+}
+pub task run() {
+    skin::background();
+    let fade = strategy_state::view.fade;
+    let focus = strategy_state::view.focus;
+    let group = strategy_state::view.group;
+    let first = strategy_state::view.first;
+    let slot = strategy_state::view.character;
+    let option = strategy_state::view.option;
+    let count = game::party::summary().members;
+    let preset = strategy_state::view.preset;
+    let opacity = strategy_state::view.preset_opacity;
+    if view::frame().battle {
+        paint::opacity(255 - fade);
+        widgets::backdrop();
+        paint::plane(1);
+    }
+    typography::heading(view::label(captions::StrategyTitle), 16, 16 - fade * 76 / 256, 32);
+    paint::offset(f32(fade * 208 / 256), 0.0);
+    layout::frame(ChoiceX, Top, ChoiceWidth, 266);
+    paint::offset(0.0, f32(fade * 312 / 256));
+    widgets::frame(f32(Left), f32(DetailY), f32(DetailWidth), 88.0, true, false, WindowStyle::Normal);
+    paint::offset(f32(-(fade * 436 / 256)), 0.0);
+    members(focus, group, first, slot, count);
+    if slot < count &&(setting(focus) || options(focus)) {
+        paint::offset(f32(fade * 208 / 256), 0.0);
+        let target = skin::pick(strategy_layout::named(focus), preset, - 1);
+        let rules = strategy::choices(slot, group, target);
+        choices(focus, group, option, rules);
+        paint::offset(0.0, f32(fade * 312 / 256));
+        description(group, view::label(Caption::StrategyGroup(group)));
+    } else if focus != Focus::Rename {
+        paint::offset(0.0, f32(fade * 312 / 256));
+        formation(count, strategy_layout::named(focus), fade * 312 / 256);
+    }
+    if focus == Focus::Character {
+        paint::offset(0.0, f32(-(fade * 48 / 256)));
+        let label = view::label(captions::StrategyOrders);
+        let x = 624 - layout::width(label, 24) - 24;
+        paint::button(10, f32(x), 24.0);
+        layout::text(label, x + 24, 24, 24, 24, White);
+    }
+    if strategy_layout::named(focus) || opacity != 0 {
+        presets(focus, preset, opacity);
+    }
+    cursors(focus, slot, first, group, option, preset, fade, opacity);
+    let rename_opacity = strategy_state::view.rename_opacity;
+    if strategy_layout::named(focus) &&(focus == Focus::Rename || rename_opacity != 0) && popup_state::opacity == 0 {
+        rename(rename_opacity);
+    }
+    popup::draw();
+}

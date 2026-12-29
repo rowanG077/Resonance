@@ -6,20 +6,20 @@ mod slots;
 pub use blackjack::{Blackjack, BlackjackPhase, Card, DEAL_TICKS, Outcome, total};
 pub use slots::{LINES, SlotPhase, Slots};
 
-use crate::{DirectionRepeat, field::FieldInput};
+use crate::field::{FieldInput, service::Clock};
 use resonance_content::random::Random;
-use resonance_events::input::Button;
 use symphonia_constants::PartyCharacterId;
 
 const MAX_CHIPS: u32 = 9_999_999;
+pub(crate) const MAX_HAND_CARDS: usize = 7;
 
 #[derive(Clone)]
 pub struct Casino {
+    pub scripts: Option<crate::menu::script::External>,
     pub chips: u32,
     pub game: Game,
     pub leader: PartyCharacterId,
-    pub tick: u32,
-    repeat: [DirectionRepeat; 4],
+    clock: Clock<false>,
 }
 
 #[derive(Clone, Debug)]
@@ -30,9 +30,22 @@ pub enum Game {
 
 pub use symphonia_constants::CasinoCue as Cue;
 
+/// One menu decision per simulation tick. Wagers, deals and payouts remain
+/// in the table game, including during automatic animation ticks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Order {
+    Wait,
+    Stake(u32),
+    Play,
+    Advance,
+    Cancel,
+    Yes,
+    No,
+}
+
 impl Casino {
     pub fn blackjack(chips: u32, leader: PartyCharacterId) -> Self {
-        Self::new(chips, leader, Game::Blackjack(Blackjack::new()))
+        Self::new(chips, leader, Game::Blackjack(Blackjack::default()))
     }
 
     pub fn slots(chips: u32, unit: u32, leader: PartyCharacterId) -> Self {
@@ -41,55 +54,48 @@ impl Casino {
 
     fn new(chips: u32, leader: PartyCharacterId, game: Game) -> Self {
         Self {
+            scripts: None,
             chips,
             game,
             leader,
-            tick: 0,
-            repeat: Default::default(),
+            clock: Clock::default(),
         }
     }
 
-    pub fn step(&mut self, input: FieldInput, random: &mut Random) -> Option<Cue> {
-        self.tick = self.tick.wrapping_add(1);
-        let navigation = input.navigation();
-        let [left, right, up, down] = std::array::from_fn(|i| {
-            let (held, pressed) = navigation[i];
-            self.repeat[i].step(held, pressed, self.tick)
-        });
-        let controls = Controls {
-            input,
-            horizontal: right as i8 - left as i8,
-            vertical: down as i8 - up as i8,
+    /// A script can leave at the betting screen. Once a hand or spin starts,
+    /// the native game owns the wager until it has resolved the payout.
+    pub(crate) fn settled_chips(&self) -> Option<u32> {
+        use BlackjackPhase::*;
+        let refund = match &self.game {
+            Game::Blackjack(table) => match table.phase {
+                Collect => 0,
+                Bet => table.bet,
+                _ => return None,
+            },
+            Game::Slots(machine) => match machine.phase {
+                SlotPhase::Bet => machine.bet,
+                SlotPhase::Spin | SlotPhase::Payout => return None,
+            },
         };
+        Some(self.chips + refund)
+    }
+
+    /// A script may read the next repeated directions several times, or
+    /// pause the game. Commit repeat counters only on an actual table tick.
+    pub(crate) fn directions(&self, input: FieldInput) -> [bool; 6] {
+        self.clock.directions(input)
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        order: Order,
+        input: FieldInput,
+        random: &mut Random,
+    ) -> Option<Cue> {
+        self.clock.advance(input, true);
         match &mut self.game {
-            Game::Blackjack(table) => table.step(controls, &mut self.chips, self.leader, random),
-            Game::Slots(machine) => machine.step(controls, &mut self.chips, self.leader, random),
+            Game::Blackjack(table) => table.step(order, &mut self.chips, self.leader, random),
+            Game::Slots(machine) => machine.step(order, &mut self.chips, self.leader, random),
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Controls {
-    input: FieldInput,
-    horizontal: i8,
-    vertical: i8,
-}
-
-impl Controls {
-    fn pressed(self, button: Button) -> bool {
-        self.input.pressed(button)
-    }
-
-    fn navigate(self, selection: &mut usize, count: usize) -> Option<Cue> {
-        let delta = if self.vertical != 0 {
-            self.vertical
-        } else {
-            self.horizontal
-        };
-        if delta == 0 {
-            return None;
-        }
-        *selection = (*selection as isize + delta as isize).rem_euclid(count as isize) as usize;
-        Some(Cue::Move)
     }
 }

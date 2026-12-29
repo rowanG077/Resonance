@@ -521,6 +521,60 @@ impl EventRuntime {
         Ok(())
     }
 
+    fn screen_caller(&mut self, operation: &crate::Operation) -> Option<&mut Instance> {
+        self.instances.iter_mut().flatten().find(|instance| {
+            instance.program.authored().is_some()
+                && matches!(&instance.wait, Some(Wait::Result(op)) if op.same_token(operation))
+        })
+    }
+
+    /// A failed or abandoned screen has no value for its suspended task.
+    /// Retire the whole authored call tree, including any parent awaiting
+    /// the task. Leaving a cancelled wait in place would fail the next tick.
+    pub fn cancel_screen(&mut self, operation: &crate::Operation) {
+        if matches!(
+            operation.progress().outcome,
+            Some(crate::Outcome::Completed(_))
+        ) {
+            return;
+        }
+        if let Some(handle) = self.screen_caller(operation).map(|caller| caller.handle) {
+            self.cancel_task(self.tasks.root(handle));
+        } else if self.instances.iter().flatten().any(|instance| {
+            matches!(&instance.wait, Some(Wait::Menu(op) | Wait::ReturnZero(op)) if op.same_token(operation))
+        }) {
+            operation.cancel();
+        }
+    }
+
+    /// A scalar answer is consumed through the normal service wait on the
+    /// next tick. Like a typed reply it must belong to this particular fork.
+    pub fn finish_screen_choice(&mut self, operation: &crate::Operation, value: i32) -> Result<()> {
+        self.screen_caller(operation)
+            .context("screen caller is no longer waiting")?;
+        operation.complete(Some(value)).map_err(anyhow::Error::msg)
+    }
+
+    /// Deliver the typed reply to the suspended VM. Execution resumes on the
+    /// next event update, exactly as with a scalar service completion.
+    pub fn finish_screen(
+        &mut self,
+        operation: &crate::Operation,
+        values: &[symphonia_script_vm::NativeValue],
+    ) -> Result<()> {
+        let caller = self
+            .screen_caller(operation)
+            .context("screen caller is no longer waiting")?;
+        ensure!(
+            operation.is_pending(),
+            "screen operation is no longer active"
+        );
+        caller.vm.complete_screen(values)?;
+        operation.complete(None).map_err(anyhow::Error::msg)?;
+        caller.wait = None;
+        Ok(())
+    }
+
     pub fn restore_script_globals(
         &mut self,
         saved: &crate::SavedProgress,
@@ -1004,6 +1058,10 @@ impl EventRuntime {
             active || self.tasks.contains(handle),
             "authored event handle is not active"
         );
+        self.cancel_task(handle);
+        Ok(())
+    }
+    fn cancel_task(&mut self, handle: i32) {
         self.cancel_task_tree(handle);
         self.remove_cancelled_dialogue();
         if self.interaction == Some(handle) {
@@ -1012,7 +1070,6 @@ impl EventRuntime {
             self.world.mapped_input_disabled = false;
             self.world.mapped_input_foreground = false;
         }
-        Ok(())
     }
     fn cancel_task_tree(&mut self, handle: i32) {
         for child in self.tasks.children(handle) {
@@ -1087,6 +1144,9 @@ impl EventRuntime {
         });
         self.world.choices.retain(|_, choice| {
             choice.operation.progress().outcome != Some(crate::Outcome::Cancelled)
+        });
+        self.world.menu_request.take_if(|request| {
+            request.operation.progress().outcome == Some(crate::Outcome::Cancelled)
         });
     }
     fn task_error(&mut self, instance: &mut Instance, error: anyhow::Error) -> anyhow::Error {

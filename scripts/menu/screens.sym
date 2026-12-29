@@ -1,0 +1,14 @@
+script library;
+use game::ui;
+use menu::editor::Request;
+use menu::editor::Result;
+pub asset Tech: ui::Screen<Request, Result> = "menus/tech";
+pub asset Unison: ui::Screen<Request, Result> = "menus/unison";
+pub asset Strategy: ui::Screen<Request, Result> = "menus/strategy";
+pub asset Items: ui::Screen<Request, Result> = "menus/items";
+pub asset Status: ui::Screen<Request, Result> = "menus/status";
+pub asset Cooking: ui::Screen<Request, Result> = "menus/cooking";
+pub asset ExSkills: ui::Screen<Request, Result> = "menus/ex-skill";
+pub asset Equip: ui::Screen<Request, Result> = "menus/equip";
+pub asset Synopsis: ui::Screen<Request, Result> = "menus/synopsis";
+pub asset System: ui::Screen<Request, Result> = "menus/system";

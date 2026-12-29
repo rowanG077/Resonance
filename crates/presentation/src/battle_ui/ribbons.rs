@@ -327,7 +327,7 @@ fn label(
             size,
             size[0],
             0.,
-            color,
+            [color; 2],
         )?;
     }
     Ok(())

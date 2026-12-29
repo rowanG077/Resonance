@@ -7,7 +7,7 @@ use resonance_content::{
     menu_data::{CUSTOMIZE_OPTIONS, CustomizeSettings},
     options::{self, Document},
 };
-use resonance_game::menu::{Menu, customize::Focus};
+use resonance_game::menu::Menu;
 
 fn press(menu: &mut Menu, action: Action) -> Option<i16> {
     let cue = menu.step(action.input());
@@ -38,13 +38,16 @@ fn named_option_defaults_and_confirmations_reach_the_menu() -> Result<()> {
         ..Default::default()
     };
     let mut menu = Menu::title_customize(settings.clone(), doc)?;
+    let files = common::gameplay(&common::library(), true)?;
+    menu.install_scripts(resonance_game::menu::script::Catalog::prepare(&files)?.into())?;
     press(&mut menu, Idle);
     assert_eq!(
         menu.customize.draft, settings,
         "opening must not replace user preferences"
     );
-    menu.customize.row = CUSTOMIZE_OPTIONS;
-    menu.customize.defaults = true;
+    menu.ui
+        .set_instance("menu::customize_state::row", CUSTOMIZE_OPTIONS as i32);
+    menu.ui.set_instance("menu::customize_state::defaults", 1);
     press(&mut menu, Accept);
     assert_eq!(menu.customize.draft.window, 2);
     assert_eq!(menu.customize.draft.background, 3);
@@ -62,7 +65,8 @@ fn named_option_defaults_and_confirmations_reach_the_menu() -> Result<()> {
         "Nearby enemies join."
     );
     press(&mut menu, Cancel);
-    assert_eq!(menu.customize.focus, Focus::ForgetArtes { yes: false });
+    assert_eq!(menu.ui.get("menu::customize_state::panel", 0), -1);
+    assert_eq!(menu.ui.get("menu::customize_state::yes", 1), 0);
     assert_eq!(
         menu.customize_data()?
             .document

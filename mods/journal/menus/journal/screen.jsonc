@@ -1,0 +1,7 @@
+{
+  "module": "journal::index",
+  "paint": "journal::paint::index",
+  "entries": {
+    "menus/main": { "order": 50, "label": "Synopsis" }
+  }
+}

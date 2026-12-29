@@ -1,0 +1,36 @@
+script menu;
+use menu::main_state;
+use menu::prompt;
+use game::navigation;
+use game::ui;
+use game::ui::Action;
+use menu::party_panel;
+use menu::roster;
+fn update(action: Action) {
+    if roster::details(action) {
+        return;
+    }
+    if action == Action::Cancel || action == Action::Menu {
+        roster::back();
+    } else if action == Action::Confirm {
+        if navigation::request(main_state::selected) {
+            ui::cue(2);
+        } else {
+            ui::cue(4);
+        }
+    } else {
+        roster::move_cursor(action);
+    }
+}
+pub task run() {
+    while true {
+        if await prompt::begin() {
+            if roster::ready() {
+                update(party_panel::navigation(ui::action()));
+            }
+        } else {
+            roster::present(main_state::Mode::Character, true);
+        }
+        await ui::next_tick();
+    }
+}

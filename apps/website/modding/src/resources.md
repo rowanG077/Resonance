@@ -139,7 +139,7 @@ that document to find the media it actually uses.
 | [Cameras and travel](world.md) | `cameras/<key>/camera.jsonc`, `world/movement.jsonc`, `world/locations/<key>/location.jsonc` |
 | [Skits and faces](skits.md) | `skits/<key>/skit.jsonc`, `portraits/<key>/portrait.jsonc` |
 | [Music and voices](audio.md) | `audio/music/<key>/music.jsonc`, `audio/sounds/<key>/sound.jsonc` |
-| [Menus and fonts](interface.md) | `game/options.jsonc`, `ui/menu.jsonc`, `fonts/<key>/font.jsonc` |
+| [Menus and fonts](interface.md) | `menus/<key>/screen.jsonc`, `scripts/menu/<module>.sym`, `scripts/menu/paint/<module>.sym`, `game/options.jsonc`, `ui/menu.jsonc`, `fonts/<key>/font.jsonc` |
 | [Translations](localization.md) | `localization/<language>/` followed by the same relative path |
 
 ## Follow an original number

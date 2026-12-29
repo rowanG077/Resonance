@@ -2,7 +2,7 @@
 use super::{Owner, Phase, SceneState};
 use bevy::prelude::World;
 use resonance_battle::{ActorId, BattlePhase, BattleResult, Control, Side};
-use resonance_game::battle::command::{ActorSelection, View};
+use resonance_game::battle::command::View;
 use serde_json::{Value, json};
 
 fn model_material(material: resonance_battle::ModelMaterial) -> &'static str {
@@ -25,35 +25,29 @@ fn main_motion(motion: resonance_battle::MainMotionObservation) -> Value {
     })
 }
 
-fn actor_selection(selection: &ActorSelection) -> Value {
-    json!({"actor": selection.actor.index(), "slot": selection.slot,
-        "name": selection.name, "eligible": selection.eligible})
-}
-
 /// Describe the retained draw sample, which can differ from the next input owner
 /// on the inventory's closing visit. Observation never advances either owner.
-fn command_view(view: &View) -> Value {
+fn command_view(view: &View, editor: Option<&resonance_game::menu::script::Frame>) -> Value {
     match view {
         View::Strip => json!({"kind": "strip"}),
         View::TechTarget { target } => {
             json!({"kind": "tech_target", "target": target.map(|id| id.index())})
         }
-        View::User(selection) => {
-            json!({"kind": "user", "selection": actor_selection(selection)})
+        View::User(actors) | View::Ally(actors) => {
+            let kind = if matches!(view, View::User(_)) {
+                "user"
+            } else {
+                "ally"
+            };
+            json!({"kind": kind, "actors": actors.iter().map(|actor| json!({
+                "actor":actor.actor.index(), "name":actor.name, "eligible":actor.eligible
+            })).collect::<Vec<_>>()})
         }
         View::Inventory(list) => json!({"kind": "inventory",
             "rows": list.rows.iter().map(|row| json!({"id": row.id, "count": row.count,
-                "recent": row.recent, "urgent": row.urgent})).collect::<Vec<_>>(),
-            "selected": list.selected, "first": list.first, "scroll": list.scroll,
-            "fade": list.fade, "description_previous": list.description_previous,
-            "description_blend": list.description_blend}),
-        View::Tech(state) => json!({"kind": "tech", "state": state}),
-        View::Strategy(state) => json!({"kind": "strategy", "state": state}),
-        View::Unison(state) => json!({"kind": "unison", "state": state}),
-        View::Equipment(state) => json!({"kind": "equipment", "state": state}),
-        View::Ally(selection) => {
-            json!({"kind": "ally", "selection": actor_selection(selection)})
-        }
+                "recent": row.recent, "urgent": row.urgent})).collect::<Vec<_>>()}),
+        View::Editor(page) => json!({"kind": page.screen().trim_start_matches("menus/"),
+            "state": editor.map(|frame| frame.snapshot())}),
         View::Enemy { target } => json!({"kind": "enemy", "target": target.index()}),
     }
 }
@@ -128,10 +122,7 @@ impl Owner {
         };
         let target_hold_counts: Vec<_> = scene.core.target_hold_counts().collect();
         let strategy_party = scene.candidate.as_ref().map(|candidate| {
-            // Only the borrowed Party and prepared preset defaults are read;
-            // this local page pose is never stepped or used as a draw sample.
-            let state = resonance_game::menu::strategy::Strategy::default();
-            let page = candidate.strategy_page(&state);
+            let page = candidate.strategy_page();
             let presets = page.presets();
             json!({
                 "personal": page.party.members.iter().map(|member| member.strategy).collect::<Vec<_>>(),
@@ -240,10 +231,10 @@ impl Owner {
                 .collect::<Vec<_>>(),
             "target_selector": frame.target_selector.map(|id| id.index()),
             "command": scene.lifecycle.command_frame().map(|command| json!({
-                "actor": command.actor.index(), "selected": command.selected.index(),
+                "actor": command.actor.index(), "state": scene.candidate.as_ref().and_then(|c| c.command_script()).map(|frame| frame.snapshot()),
                 "enabled": command.enabled,
                 "controller": command.controller.index(),
-                "view": command_view(&command.view),
+                "view": command_view(&command.view, scene.candidate.as_ref().and_then(|c| c.editor_frame())),
             })),
             "strategy_party": strategy_party,
             "enemy_presentation": frame.enemy_presentation.as_ref().map(|opening| json!({

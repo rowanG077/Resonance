@@ -1,0 +1,29 @@
+{
+  "module": "journal::sidequests",
+  "paint": "journal::paint::background",
+  "entries": {
+    "menus/journal": { "order": 55, "label": "Sidequests" }
+  },
+  "images": {
+    "journal": {
+      "image": "ui/menu/icons.ktx2",
+      "size": [2048, 1474],
+      "rect": [595, 1123, 64, 64]
+    },
+    "sword": {
+      "image": "ui/menu/icons.ktx2",
+      "size": [2048, 1474],
+      "rect": [1519, 463, 64, 64]
+    },
+    "hammer": {
+      "image": "ui/menu/icons.ktx2",
+      "size": [2048, 1474],
+      "rect": [925, 529, 64, 64]
+    },
+    "orb": {
+      "image": "ui/menu/icons.ktx2",
+      "size": [2048, 1474],
+      "rect": [1915, 991, 64, 64]
+    }
+  }
+}

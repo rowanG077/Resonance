@@ -1,0 +1,50 @@
+script library;
+use menu::widgets;
+use std::text::Text;
+use game::paint;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+// Pixel-grid shortcuts for both controllers and paint tasks.
+pub fn frame(x: i32, y: i32, w: i32, h: i32) {
+    widgets::frame(f32(x), f32(y), f32(w), f32(h), false, false, WindowStyle::Normal);
+}
+pub fn highlight(x: i32, y: i32, w: i32, h: i32) {
+    widgets::highlight(f32(x), f32(y), f32(w), f32(h), 255);
+}
+pub fn rect(x: i32, y: i32, w: i32, h: i32, r: i32, g: i32, b: i32, a: i32) {
+    paint::quad(paint::Area::Rect(f32(x), f32(y), f32(w), f32(h)), paint::Brush::Solid(f32(r) / 255.0, f32(g) / 255.0, f32(b) / 255.0, f32(a) / 255.0), 0.0);
+}
+pub fn gauge(x: i32, y: i32, w: i32, h: i32, tp: bool, value: i32, maximum: i32) {
+    let mut current = value;
+    if current > maximum {
+        current = maximum;
+    }
+    widgets::gauge(tp, f32(x), f32(y), f32(w), f32(h), current, maximum, GaugeLayout::Full);
+}
+pub fn label(value: Text, x: i32, y: i32, size: i32, color: i32) {
+    paint::text(value, f32(x), f32(y), f32(size), f32(size), color);
+}
+pub fn message(line: Message, x: i32, y: i32, size: i32, color: i32) {
+    label(game::text::resolve(line), x, y, size, color);
+}
+pub fn right(line: Message, x: i32, y: i32, size: i32, color: i32) {
+    let value = game::text::resolve(line);
+    label(value, x - i32(paint::measure(value, f32(size))), y, size, color);
+}
+pub enum Align {
+    Left,
+    Center }
+pub fn fit(line: Message, x: i32, y: i32, width: i32, height: i32, minimum: i32, align: Align, color: i32) {
+    let value = game::text::resolve(line);
+    let mut size = height;
+    let mut measured = i32(paint::measure(value, f32(size)));
+    while size > minimum && measured > width {
+        size -= 1;
+        measured = i32(paint::measure(value, f32(size)));
+    }
+    let mut left = x;
+    if align == Align::Center {
+        left -= measured / 2;
+    }
+    label(value, left, y +(height - size) / 2, size, color);
+}

@@ -8,7 +8,7 @@ use resonance_content::{
     strategy::{Document, Group, Lane},
 };
 use resonance_events::party::Party;
-use resonance_game::menu::strategy::{Focus, Strategy};
+use resonance_game::menu::strategy::Page;
 
 #[test]
 #[ignore = "requires current strategy library; metadata-only mod"]
@@ -71,13 +71,14 @@ fn named_mods_change_eligibility_lanes_defaults_and_keep_saved_preset_edits() ->
     assert_eq!(modded.strategy_presets()?[0].name, "Modded");
     assert_eq!(serde_json::to_vec(&party)?, saved);
     let restored: Party = serde_json::from_slice(&saved)?;
-    let state = Strategy {
-        focus: Focus::Presets,
-        ..Default::default()
+    let page = Page {
+        party: &restored,
+        data: &modded,
+        draft_name: "",
     };
     let mut expected = menu.strategy_presets()?;
     expected[0].name = "Custom".into();
     expected[1].name = "Defend".into();
-    assert_eq!(state.page(&restored, &modded).presets()?, expected);
+    assert_eq!(page.presets()?, expected);
     Ok(())
 }

@@ -5,6 +5,13 @@ pub use resonance_content::arte::{
     ArteFamily, RegalArteFamily, TechniqueCapabilities, TechniqueTarget,
 };
 
+impl crate::Actor {
+    /// Only a live companion can be ordered to cast by another player.
+    pub fn accepts_assist(&self) -> bool {
+        self.side == crate::Side::Party && self.control == Control::Auto && self.available()
+    }
+}
+
 /// Identity in the shared technique catalogue, distinct from an action handle or use count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TechniqueId(pub u16);
@@ -31,8 +38,6 @@ pub struct PreparedTechnique {
     pub capabilities: TechniqueCapabilities,
     pub element: Option<crate::Element>,
 }
-
-pub type AssistShortcuts = [Option<(ActorId, crate::ActionKey)>; 2];
 
 impl crate::prepare::BattleResources {
     pub(crate) fn is_spirit_summon(&self, action: crate::ActionKey) -> bool {
@@ -498,29 +503,22 @@ impl Battle {
     pub(crate) fn consume_assist_input(
         &mut self,
         owner: ActorId,
-        input: crate::ControlInput,
+        actor: ActorId,
+        technique: TechniqueId,
         cues: &mut Vec<crate::Cue>,
     ) -> Result<()> {
-        if self.phase() != crate::BattlePhase::Combat {
-            return Ok(());
-        }
-        let control = self.runtime[owner.index()].control.as_ref().unwrap();
-        let selected = if input.assist[1].pressed {
-            control.assist_shortcuts[1]
-        } else if input.assist[0].pressed {
-            control.assist_shortcuts[0]
-        } else {
-            None
-        };
-        let Some((actor, binding)) = selected else {
-            return Ok(());
-        };
-        if actor == owner
-            || self.actors[actor.index()].control != Control::Auto
-            || !self.actors[actor.index()].available()
+        if self.phase() != crate::BattlePhase::Combat
+            || actor == owner
+            || !self
+                .actors
+                .get(actor.index())
+                .is_some_and(crate::Actor::accepts_assist)
         {
             return Ok(());
         }
+        let Some(binding) = self.assigned_action(actor, technique) else {
+            return Ok(());
+        };
         if self.with_command_cues(cues, |battle| {
             battle.queue_technique_command(actor, binding, None, owner)
         })? {

@@ -19,6 +19,49 @@ pub enum PhysicalInput {
     Button(String),
     Axis(AxisDirection),
     Direction(ArteDirection),
+    /// A named control in an arte chord. Unlike a recorded key it follows
+    /// changes to the keymap and works with every device on the owner's port.
+    Action(ArteAction),
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ArteAction {
+    Tech,
+    MoveUp,
+    MoveDown,
+    MoveHorizontal,
+    CameraUp,
+    CameraDown,
+}
+
+impl ArteAction {
+    pub fn controls(self) -> &'static [StandardAction] {
+        use StandardAction as A;
+        match self {
+            Self::Tech => &[A::Cancel],
+            Self::MoveUp => &[A::MoveUp],
+            Self::MoveDown => &[A::MoveDown],
+            Self::MoveHorizontal => &[A::MoveLeft, A::MoveRight],
+            Self::CameraUp => &[A::CameraUp],
+            Self::CameraDown => &[A::CameraDown],
+        }
+    }
+
+    fn movement(self) -> bool {
+        matches!(self, Self::MoveUp | Self::MoveDown | Self::MoveHorizontal)
+    }
 }
 #[derive(
     Debug,
@@ -148,6 +191,12 @@ impl PhysicalInput {
     }
     pub fn label(&self) -> String {
         match self {
+            Self::Action(action) => action
+                .controls()
+                .iter()
+                .map(|a| a.label())
+                .collect::<Vec<_>>()
+                .join("/"),
             Self::Direction(direction) => {
                 let source = match direction.source {
                     DirectionSource::Keyboard => "Keyboard",
@@ -560,6 +609,7 @@ impl Keymap {
                     !matches!(
                         input,
                         PhysicalInput::Direction(_)
+                            | PhysicalInput::Action(_)
                             | PhysicalInput::Axis(
                                 AxisDirection::LeftHorizontal | AxisDirection::RightHorizontal
                             )
@@ -583,6 +633,33 @@ impl Keymap {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct InputChord(pub Vec<PhysicalInput>);
 impl InputChord {
+    /// The six rows of the GameCube editor are views onto these chords.
+    /// The Tech button is also used for Cancel while a menu is open.
+    const SHORTCUTS: [&'static [PhysicalInput]; 6] = {
+        use ArteAction::*;
+        use PhysicalInput::Action;
+        [
+            &[Action(Tech)],
+            &[Action(Tech), Action(MoveUp)],
+            &[Action(Tech), Action(MoveDown)],
+            &[Action(Tech), Action(MoveHorizontal)],
+            &[Action(CameraUp)],
+            &[Action(CameraDown)],
+        ]
+    };
+
+    pub fn shortcut(slot: usize) -> Option<Self> {
+        Self::SHORTCUTS.get(slot).map(|row| Self(row.to_vec()))
+    }
+
+    pub fn shortcut_slot(&self) -> Option<usize> {
+        Self::SHORTCUTS.iter().position(|row| *row == self.0)
+    }
+
+    pub fn is_logical(&self) -> bool {
+        self.0.iter().any(|i| matches!(i, PhysicalInput::Action(_)))
+    }
+
     /// Assigned movement keys are already stored as directions. Interpret only
     /// intrinsic directions here, since the player's keymap lives outside the save.
     pub fn stored_inputs(&self) -> Option<Vec<PhysicalInput>> {
@@ -629,6 +706,9 @@ impl InputChord {
     fn check_shape(&self) -> Result<(), &'static str> {
         if self.0.is_empty() {
             return Err("tech_combo_empty");
+        }
+        if self.is_logical() && self.shortcut_slot().is_none() {
+            return Err("tech_combo_unsupported");
         }
         if self.0.iter().any(|i| matches!(i, PhysicalInput::Key(n) | PhysicalInput::Button(n) if n.is_empty() || n.len() > 64)) {
             return Err("tech_combo_unsupported");
@@ -744,6 +824,14 @@ impl InputChord {
     }
     /// Reject unassigned directions without falling back to a neutral arte.
     pub fn matches_directions(&self, held: &BTreeSet<PhysicalInput>, keymap: &Keymap) -> bool {
+        if self.is_logical() {
+            // Only movement modifies Tech. A camera shortcut is independent
+            // of movement, and unrelated directions cannot mask either.
+            return !self.0.contains(&PhysicalInput::Action(ArteAction::Tech))
+                || held.iter().all(|i| {
+                    !matches!(i, PhysicalInput::Action(a) if a.movement()) || self.0.contains(i)
+                });
+        }
         held.iter()
             .filter(|input| keymap.direction(input).is_some())
             .all(|input| {
@@ -770,14 +858,40 @@ impl InputChord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ArteBinding {
     pub technique: crate::arte::document::Key,
     pub chord: InputChord,
+    /// An assist is owned by the player issuing it, even when an ally casts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caster: Option<crate::characters::Key>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_rows_are_device_independent_chords() {
+        let map = Keymap::default();
+        for slot in 0..6 {
+            let chord = InputChord::shortcut(slot).unwrap();
+            assert_eq!(chord.shortcut_slot(), Some(slot));
+            assert_eq!(chord.stored_inputs().unwrap(), chord.0);
+            assert!(chord.validate(&map).is_ok());
+            assert_eq!(chord.clone().normalized(&map), chord);
+        }
+        assert!(InputChord::shortcut(6).is_none());
+        let mut malformed = InputChord::shortcut(1).unwrap();
+        malformed.0.push(PhysicalInput::Key("F12".into()));
+        assert!(malformed.stored_inputs().is_none());
+        let mut invalid = map.clone();
+        invalid.assign(
+            StandardAction::Cancel,
+            PhysicalInput::Action(ArteAction::Tech),
+        );
+        assert!(invalid.validate().is_err());
+    }
 
     #[test]
     fn arte_chords_yield_to_the_current_pause_binding_and_allow_its_old_key_after_remapping() {

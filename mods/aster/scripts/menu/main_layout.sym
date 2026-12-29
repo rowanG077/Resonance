@@ -1,0 +1,15 @@
+script library;
+// Navigation and drawing share the grid, roster window and System order.
+pub const Columns: i32 = 1;
+pub const PartyRows: i32 = 4;
+pub const Save: i32 = 0;
+pub const Load: i32 = 1;
+pub const Customize: i32 = 2;
+// Formation and reserve cards move as a page, including a partial last page.
+pub fn first_member(start: i32, selected: i32) -> i32 {
+    return selected / PartyRows * PartyRows;
+}
+pub fn system_choice(row: i32) -> i32 {
+    let order = [Save, Load, Customize];
+    return order[row];
+}

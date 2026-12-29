@@ -167,14 +167,7 @@ impl Compiler<'_> {
                 at.error("patch must export one parameter and the same registered result type")
             );
         }
-        signatures.get_mut(&name).unwrap().index = 0;
-        for (index, (_, function)) in signatures
-            .iter_mut()
-            .filter(|(key, _)| *key != &name)
-            .enumerate()
-        {
-            function.index = (index + 1) as u16;
-        }
+        select_entry(signatures, &name);
         module
             .borrow()
             .graph

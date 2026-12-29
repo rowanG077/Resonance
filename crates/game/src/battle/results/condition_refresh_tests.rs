@@ -53,7 +53,8 @@ fn strategy_and_equipment_preserve_live_conditions_and_enchantment() -> Result<(
     assert!(before.base().contains(Enchanted));
     let elements = f.battle.actors()[actor.index()].elements;
     assert_eq!(elements.enchantment, Some(resonance_battle::Element::Water));
-    f.candidate.begin_strategy(&f.battle)?;
+    f.candidate
+        .open_editor(&f.battle, crate::menu::Page::Strategy, 0)?;
     f.candidate.finish_strategy(&mut f.battle)?;
     assert_eq!(f.battle.actors()[actor.index()].conditions, before);
     assert_eq!(f.battle.actors()[actor.index()].elements, elements);

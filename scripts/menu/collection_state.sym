@@ -1,0 +1,34 @@
+script library;
+use menu::book_window::Slide;
+pub struct Cursor {
+    category: i32,
+    row: i32,
+    first: i32,
+    categories: bool,
+    scroll: i32,
+    slide: Slide,
+    current: i32,
+    description_previous: i32,
+    description_fade: i32,
+    description_opacity: i32,
+}
+pub instance view: Cursor = Cursor {
+    category: 0,
+    row: 0,
+    first: 0,
+    categories: false,
+    scroll: 0,
+    slide: Slide {
+        fade: 0,
+        closing: false,
+    },
+    current: - 1,
+    description_previous: - 1,
+    description_fade: 0,
+    description_opacity: 0,
+};
+pub visit category: i32 = 0;
+pub visit description_opacity: i32 = 0;
+pub visit first: i32 = 0;
+pub visit row: i32 = 0;
+pub visit scroll: i32 = 0;

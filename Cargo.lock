@@ -4645,6 +4645,7 @@ dependencies = [
  "object",
  "procfs-core",
  "resonance-content",
+ "resonance-game",
  "resonance-persistence",
  "resonance-presentation",
  "scroll",
@@ -4787,6 +4788,7 @@ dependencies = [
  "symphonia-script-compiler",
  "symphonia-script-vm",
  "tempfile",
+ "time",
 ]
 
 [[package]]

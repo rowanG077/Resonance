@@ -1,0 +1,101 @@
+script library;
+use std::math;
+use menu::widgets;
+use menu::skin;
+use menu::popup_state;
+use game::paint;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::captions;
+use game::view;
+use std;
+use std::text::Text;
+const Notice: i32 = 0;
+const Save: i32 = 1;
+const Overwrite: i32 = 2;
+const White: i32 = 9;
+const Font: i32 = 24;
+const Padding: i32 = 12;
+// Return the first row below the message, where a caller can put choices.
+fn panel(text: Text, opacity: i32, width: i32, extra: i32) -> i32 {
+    let mut lines = std::text::lines(text);
+    // The final blank row can hold a controller hint.
+    let length = std::text::length(text);
+    if length == 0 || std::text::codepoint(text, length - 1) == 10 {
+        lines += 1;
+    }
+    let height = lines *(Font + 2) + extra;
+    let x =(640 - width) / 2;
+    let y =(448 - height) / 2;
+    let w = width + Padding * 2;
+    let h = height + Padding * 2;
+    paint::plane(2);
+    widgets::dim(opacity / 2, true);
+    paint::opacity(opacity);
+    paint::quad(paint::Area::Rect(f32(x - Padding), f32(y - Padding), f32(w), f32(h)), paint::Brush::Shade(false), 0.0);
+    paint::plane(3);
+    widgets::frame(f32(x - Padding), f32(y - Padding), f32(w), f32(h), false, false, WindowStyle::Popup);
+    layout::text(text, x, y, Font, Font, White);
+    return y + height - extra;
+}
+pub fn notice(text: Text, opacity: i32) -> i32 {
+    let bottom = panel(text, opacity, layout::width(text, Font), 0);
+    paint::opacity(255);
+    return bottom;
+}
+// A zero-width highlight follows the selected label in a centered column.
+pub fn choices(text: Text, selected: bool, opacity: i32, yes: Text, no: Text, left: i32, highlight: i32, pitch: i32) {
+    let first = layout::width(yes, Font);
+    let second = layout::width(no, Font);
+    let width = math::max(layout::width(text, Font), math::max(first, second));
+    let top = panel(text, opacity, width, 2 * pitch);
+    let mut x = left;
+    let mut w = highlight;
+    if highlight == 0 {
+        x =(640 - width) / 2 +(width - first) / 2;
+        w = skin::pick(selected, first, second);
+    }
+    let y = skin::pick(selected, top, top + pitch);
+    layout::highlight(x, y, w, Font, 255);
+    layout::text(yes, x, top, Font, Font, White);
+    layout::text(no, x, top + pitch, Font, Font, White);
+    paint::opacity(255);
+    if !view::frame().busy {
+        widgets::cursor(f32(x), f32(y + 8), paint::Cursor::Trail(opacity));
+    }
+}
+pub fn confirm(text: Text, selected: bool, opacity: i32) {
+    choices(text, selected, opacity, view::label(captions::Yes), view::label(captions::No), 0, 0, Font);
+}
+fn confirmation(kind: i32, bank: i32) -> Text {
+    if kind == Save {
+        if bank == 0 {
+            return view::label(captions::ConfirmSaveA);
+        }
+        return view::label(captions::ConfirmSaveB);
+    }
+    if kind == Overwrite {
+        if bank == 0 {
+            return view::label(captions::ConfirmOverwriteA);
+        }
+        return view::label(captions::ConfirmOverwriteB);
+    }
+    if bank == 0 {
+        return view::label(captions::ConfirmLoadA);
+    }
+    return view::label(captions::ConfirmLoadB);
+}
+// Draw last so the retained prompt can fade over the newly active page.
+pub fn draw() {
+    let opacity = popup_state::opacity;
+    if opacity == 0 {
+        return;
+    }
+    let kind = popup_state::kind;
+    if kind == Notice {
+        notice(view::popup_message(32), opacity);
+    } else {
+        let text = confirmation(kind, popup_state::bank);
+        confirm(text, popup_state::yes, opacity);
+    }
+}

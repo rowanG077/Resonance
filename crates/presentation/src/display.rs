@@ -208,7 +208,7 @@ pub(super) fn toggle_fullscreen(
             .and_then(|session| session.menu_mut()),
         title.as_deref_mut().map(|title| &mut title.0),
     )
-    .filter(|(_, menu)| menu.page == resonance_game::menu::Page::Customize);
+    .filter(|(_, menu)| menu.page() == resonance_game::menu::Page::Customize);
     let current = if let Some((owner, menu)) = menu.as_mut() {
         display.enter_customize(*owner, &mut menu.customize);
         menu.customize.display_mode()
@@ -277,13 +277,13 @@ pub(super) fn preview_preferences(
     windows: Query<Option<&OnMonitor>, With<PrimaryWindow>>,
     monitors: Query<&Monitor>,
 ) {
-    use resonance_game::menu::customize::Focus;
+    use resonance_game::menu::customize::DisplayPreview;
     // Map without marking: the session and title only change if the menu does.
     let menu = crate::input::active_menu(
         session.and_then(|session| session.filter_map_unchanged(|session| session.menu_mut())),
         title.map(|title| title.map_unchanged(|title| &mut title.0)),
     )
-    .filter(|(_, menu)| menu.page == resonance_game::menu::Page::Customize);
+    .filter(|(_, menu)| menu.page() == resonance_game::menu::Page::Customize);
     let Some((owner, mut menu)) = menu else {
         display.preview = None;
         display.confirmation = None;
@@ -311,11 +311,11 @@ pub(super) fn preview_preferences(
     {
         menu.customize.set_resolution_choices(choices, native);
     }
-    if let Focus::DisplayConfirmation {
+    if let Some(DisplayPreview {
         revision,
         remaining_secs,
         ..
-    } = menu.customize.focus
+    }) = menu.customize.display_preview
     {
         let [width, height] = menu.customize.draft.resolution;
         let valid = Resolution { width, height }.validate(limit);
@@ -346,7 +346,8 @@ pub(super) fn preview_preferences(
         } else {
             let seconds = remaining.as_secs_f64().ceil() as u8;
             if seconds != remaining_secs
-                && let Focus::DisplayConfirmation { remaining_secs, .. } = &mut menu.customize.focus
+                && let Some(DisplayPreview { remaining_secs, .. }) =
+                    &mut menu.customize.display_preview
             {
                 *remaining_secs = seconds;
             }
@@ -354,9 +355,9 @@ pub(super) fn preview_preferences(
     } else {
         display.confirmation = None;
     }
-    display.shortcut_mode = match menu.customize.focus {
-        Focus::DisplayConfirmation { previous, .. } => previous.mode_override,
-        _ => menu.customize.display_mode_override,
+    display.shortcut_mode = match menu.customize.display_preview {
+        Some(DisplayPreview { previous, .. }) => previous.mode_override,
+        None => menu.customize.display_mode_override,
     };
     display.preview = Some(GraphicsPreview {
         display_mode: menu.customize.display_mode(),
@@ -778,7 +779,7 @@ mod tests {
     use bevy::camera::CameraProjection;
     use bevy::window::PrimaryMonitor;
     use resonance_content::menu_data::DisplayMode;
-    use resonance_game::menu::{Menu, Page, customize::Focus};
+    use resonance_game::menu::{Menu, customize::DisplayPreview};
 
     fn preview_app() -> (App, Handle<Image>) {
         let mut app = App::new();
@@ -806,11 +807,7 @@ mod tests {
         });
         app.world_mut()
             .spawn((window(Resolution::default()), PrimaryWindow));
-        app.insert_resource(crate::saves::title::TitleMenu(Menu::new(
-            Page::Customize,
-            None,
-            false,
-        )));
+        app.insert_resource(crate::saves::title::TitleMenu(customize_menu(default())));
         app.update();
         (app, source)
     }
@@ -913,11 +910,15 @@ mod tests {
         let fullscreen = WindowMode::BorderlessFullscreen(MonitorSelection::Entity(monitor));
         assert_eq!(app.world().get::<Window>(window).unwrap().mode, fullscreen);
         key(&mut app, window, KeyCode::F2, ButtonState::Released, false);
-        app.world_mut()
-            .resource_mut::<crate::saves::title::TitleMenu>()
-            .0
-            .customize
-            .focus = Focus::Controls;
+        {
+            let mut title = app
+                .world_mut()
+                .resource_mut::<crate::saves::title::TitleMenu>();
+            title.0.ui.set_instance("menu::customize_state::panel", 6);
+            title.0.ui.set_instance("menu::customize_state::row", 6);
+            title.0.prime_page().unwrap();
+            assert!(title.0.default_keymap());
+        }
         key(&mut app, window, KeyCode::F2, ButtonState::Pressed, false);
         assert_eq!(app.world().get::<Window>(window).unwrap().mode, fullscreen);
         key(&mut app, window, KeyCode::F2, ButtonState::Released, false);
@@ -925,7 +926,9 @@ mod tests {
             let mut title = app
                 .world_mut()
                 .resource_mut::<crate::saves::title::TitleMenu>();
-            title.0.customize.focus = Focus::Options;
+            title.0.ui.set_instance("menu::customize_state::panel", 0);
+            title.0.step(default());
+            assert!(!title.0.default_keymap());
             title
                 .0
                 .customize
@@ -942,7 +945,7 @@ mod tests {
         let data =
             resonance_content::test_support::options(resonance_content::options::DIFFICULTIES);
         let mut menu = Menu::title_customize(settings, data).unwrap();
-        menu.customize.transition = default();
+        menu.ui.set_instance("menu::customize_state::fade", 0);
         menu
     }
 
@@ -976,8 +979,8 @@ mod tests {
         app.world_mut()
             .resource_mut::<crate::saves::title::TitleMenu>()
             .0
-            .customize
-            .row = DISPLAY_MODE_OPTION;
+            .ui
+            .set_instance("menu::customize_state::row", DISPLAY_MODE_OPTION as i32);
         menu_press(
             &mut app,
             resonance_game::field::FieldInput {
@@ -993,7 +996,8 @@ mod tests {
             },
         );
         let title = &app.world().resource::<crate::saves::title::TitleMenu>().0;
-        assert_eq!(title.customize.focus, Focus::Options);
+        assert!(title.customize.display_preview.is_none());
+        assert_eq!(title.ui.get("menu::customize_state::panel", 0), 0);
         expected.display_mode = DisplayMode::Fullscreen;
         assert_eq!(title.customize.draft, expected);
         assert_eq!(title.customize.display_mode_override, None);
@@ -1061,8 +1065,8 @@ mod tests {
         app.world_mut()
             .resource_mut::<crate::saves::title::TitleMenu>()
             .0
-            .customize
-            .row = 6;
+            .ui
+            .set_instance("menu::customize_state::row", 6);
         key(&mut app, window, KeyCode::F1, ButtonState::Pressed, false);
         let input = app
             .world_mut()
@@ -1072,13 +1076,11 @@ mod tests {
             .resource_mut::<crate::saves::title::TitleMenu>()
             .0
             .step(input);
-        assert_eq!(
+        assert!(
             app.world()
                 .resource::<crate::saves::title::TitleMenu>()
                 .0
-                .customize
-                .focus,
-            Focus::Controls
+                .default_keymap()
         );
         assert_eq!(
             app.world().get::<Window>(window).unwrap().mode,
@@ -1283,7 +1285,7 @@ mod tests {
             .resource::<crate::saves::title::TitleMenu>()
             .0
             .customize;
-        assert_eq!(customize.focus, Focus::Options);
+        assert!(customize.display_preview.is_none());
         assert_eq!(customize.display_mode(), DisplayMode::Windowed);
         assert_eq!(customize.draft.resolution, [640, 480]);
         assert_eq!(
@@ -1372,12 +1374,11 @@ mod tests {
             .world_mut()
             .resource_mut::<crate::saves::title::TitleMenu>();
         let state = &mut title.0.customize;
-        state.focus = Focus::DisplayConfirmation {
+        state.display_preview = Some(DisplayPreview {
             previous: state.display_state(),
             remaining_secs: 15,
-            keep: true,
             revision,
-        };
+        });
         state.draft.display_mode = mode;
         state.draft.resolution = size;
     }
@@ -1491,15 +1492,30 @@ mod tests {
                 .world_mut()
                 .resource_mut::<crate::saves::title::TitleMenu>();
             title.0.customize.draft.resolution = custom;
-            title.0.customize.focus = Focus::Resolution { choice: custom };
+            title.0.ui.set_instance(
+                "menu::customize_state::panel",
+                resonance_content::menu_data::RESOLUTION_OPTION as i32,
+            );
+            title
+                .0
+                .ui
+                .set_instance("menu::customize_state::choice", custom[0] as i32);
+            title
+                .0
+                .ui
+                .set_instance("menu::customize_state::height", custom[1] as i32);
         }
         let assert_current = |app: &App| {
-            let state = &app
-                .world()
-                .resource::<crate::saves::title::TitleMenu>()
-                .0
-                .customize;
-            assert_eq!(state.focus, Focus::Resolution { choice: custom });
+            let menu = &app.world().resource::<crate::saves::title::TitleMenu>().0;
+            let state = &menu.customize;
+            let selected = state
+                .graphics_index(
+                    menu.ui.get("menu::customize_state::panel", 0) as usize,
+                    menu.ui.get("menu::customize_state::choice", 0),
+                    menu.ui.get("menu::customize_state::height", 0),
+                )
+                .unwrap();
+            assert_eq!(state.resolution_choices()[selected], custom);
             assert_eq!(
                 state
                     .resolution_choices()
@@ -1665,13 +1681,23 @@ mod tests {
     fn dropdown_highlights_do_not_apply_resolution_or_antialiasing() {
         use resonance_content::menu_data::AntiAliasing;
         let (mut app, _) = preview_app();
-        app.world_mut()
-            .resource_mut::<crate::saves::title::TitleMenu>()
-            .0
-            .customize
-            .focus = Focus::Resolution {
-            choice: [1920, 1080],
-        };
+        {
+            let mut title = app
+                .world_mut()
+                .resource_mut::<crate::saves::title::TitleMenu>();
+            title.0.ui.set_instance(
+                "menu::customize_state::panel",
+                resonance_content::menu_data::RESOLUTION_OPTION as i32,
+            );
+            title
+                .0
+                .ui
+                .set_instance("menu::customize_state::choice", 1920);
+            title
+                .0
+                .ui
+                .set_instance("menu::customize_state::height", 1080);
+        }
         app.update();
         assert_eq!(app.world().resource::<Display>().0, Resolution::default());
         assert!(
@@ -1680,13 +1706,19 @@ mod tests {
                 .confirmation
                 .is_none()
         );
-        app.world_mut()
-            .resource_mut::<crate::saves::title::TitleMenu>()
-            .0
-            .customize
-            .focus = Focus::AntiAliasing {
-            choice: AntiAliasing::SmaaLow,
-        };
+        {
+            let mut title = app
+                .world_mut()
+                .resource_mut::<crate::saves::title::TitleMenu>();
+            title.0.ui.set_instance(
+                "menu::customize_state::panel",
+                resonance_content::menu_data::ANTI_ALIASING_OPTION as i32,
+            );
+            title.0.ui.set_instance(
+                "menu::customize_state::choice",
+                AntiAliasing::SmaaLow as i32,
+            );
+        }
         app.update();
         assert_eq!(
             app.world()
@@ -1699,8 +1731,11 @@ mod tests {
             let mut title = app
                 .world_mut()
                 .resource_mut::<crate::saves::title::TitleMenu>();
-            title.0.customize.draft.anti_aliasing = AntiAliasing::SmaaLow;
-            title.0.customize.focus = Focus::Options;
+            title.0.step(resonance_game::field::FieldInput {
+                pressed_buttons: [resonance_events::input::Button::Accept].into(),
+                ..default()
+            });
+            assert_eq!(title.0.ui.get("menu::customize_state::panel", 0), 0);
         }
         app.update();
         assert_eq!(
@@ -1895,7 +1930,7 @@ mod tests {
             .resource::<crate::saves::title::TitleMenu>()
             .0
             .customize;
-        assert_eq!(state.focus, Focus::Options);
+        assert!(state.display_preview.is_none());
         assert_eq!(state.draft.graphics_backend, GraphicsBackend::Vulkan);
         assert_eq!(app.world().resource::<Display>().0, Resolution::default());
     }
@@ -1936,11 +1971,11 @@ mod tests {
                 .resource::<crate::saves::title::TitleMenu>()
                 .0
                 .customize
-                .focus,
-            Focus::DisplayConfirmation {
+                .display_preview,
+            Some(DisplayPreview {
                 remaining_secs: 1,
                 ..
-            }
+            })
         ));
         age_confirmation(&mut app, 15);
         app.update();
@@ -1958,8 +1993,8 @@ mod tests {
                 .resource::<crate::saves::title::TitleMenu>()
                 .0
                 .customize
-                .focus,
-            Focus::Options
+                .display_preview,
+            None
         );
         assert_eq!(
             app.world()
@@ -1979,7 +2014,7 @@ mod tests {
             .resource_mut::<crate::saves::title::TitleMenu>()
             .0
             .customize
-            .focus = Focus::Options;
+            .display_preview = None;
         app.update();
         assert!(
             app.world()
@@ -1994,11 +2029,11 @@ mod tests {
                 .resource::<crate::saves::title::TitleMenu>()
                 .0
                 .customize
-                .focus,
-            Focus::DisplayConfirmation {
+                .display_preview,
+            Some(DisplayPreview {
                 remaining_secs: 15,
                 ..
-            }
+            })
         ));
         age_confirmation(&mut app, 15);
         app.update();
@@ -2029,8 +2064,11 @@ mod tests {
         app.world_mut()
             .resource_mut::<crate::saves::title::TitleMenu>()
             .0
-            .customize
-            .row = resonance_content::menu_data::DISPLAY_MODE_OPTION;
+            .ui
+            .set_instance(
+                "menu::customize_state::row",
+                resonance_content::menu_data::DISPLAY_MODE_OPTION as i32,
+            );
         menu_press(
             &mut app,
             resonance_game::field::FieldInput {

@@ -1,23 +1,65 @@
 use super::*;
+use resonance_content::menu_data::ItemView;
+use resonance_events::input::Button;
+use resonance_game::{
+    field::FieldInput,
+    menu::{Slot, script::Catalog},
+};
+use std::sync::Arc;
 
+pub(super) fn inputs(buttons: &[Button], wait: usize) -> impl Iterator<Item = FieldInput> {
+    buttons
+        .iter()
+        .copied()
+        .map(tap)
+        .chain(std::iter::repeat_n(FieldInput::default(), wait))
+}
+
+pub(super) fn tap(button: Button) -> FieldInput {
+    FieldInput {
+        pressed_buttons: [button].into(),
+        ..Default::default()
+    }
+}
+
+pub(super) fn press(menu: &mut Menu, buttons: &[Button], wait: usize) -> Result<()> {
+    for input in inputs(buttons, wait) {
+        menu.step(input);
+        if let Some(error) = menu.take_failure() {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
 pub(super) struct Fixture {
     pub(super) art: MenuArt,
     pub(super) font: BitmapFont,
     pub(super) dialogue: DialogueArt,
-    pub(super) session: std::sync::Arc<resonance_content::session::SessionData>,
-    pub(super) data: std::sync::Arc<resonance_content::menu_data::MenuData>,
+    pub(super) session: Arc<resonance_content::session::SessionData>,
+    pub(super) data: Arc<resonance_content::menu_data::MenuData>,
     pub(super) files: resonance_content::prepared::Files,
+    pub(super) scripts: Arc<Catalog>,
     pub(super) party: resonance_events::party::Party,
     pub(super) root: std::path::PathBuf,
     field: resonance_content::field::document::Key,
 }
 impl Fixture {
     pub(super) fn load() -> Result<Self> {
-        let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
-            Into::into,
-        );
-        let library = resonance_content::library::Library::open(&root, &[])?;
+        // The cooked stock data are immutable. Reuse one prepared import
+        // across the replay tests, with an independent party for each test.
+        static STOCK: std::sync::LazyLock<Result<Fixture>> =
+            std::sync::LazyLock::new(|| Fixture::load_with_mods(&[]));
+        STOCK
+            .as_ref()
+            .cloned()
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
+    }
+
+    pub(super) fn load_with_mods(mods: &[std::path::PathBuf]) -> Result<Self> {
+        let root = crate::test_support::asset_root();
+        let library = resonance_content::library::Library::open_paths(&root, mods)?;
         let field = library.native_key::<resonance_content::field::document::Definition>(330)?;
         let view = std::cell::RefCell::new(library.snapshot());
         let read = |path: &str| -> Result<Vec<u8>> {
@@ -40,6 +82,7 @@ impl Fixture {
         resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
         let files =
             resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
+        let scripts = Arc::new(Catalog::prepare(&files)?);
         let session_data = resonance_content::session::SessionData::load(&files)?;
         let data = session_data.rules.clone().unwrap();
         art.validate(
@@ -49,7 +92,7 @@ impl Fixture {
                 .catalogue::<resonance_content::characters::Entry>()?
                 .len(),
         )?;
-        let session = std::sync::Arc::new(session_data);
+        let session = Arc::new(session_data);
         let mut party = resonance_events::party::Party::new(&session, Default::default())?;
         party.formation = party
             .members
@@ -61,15 +104,16 @@ impl Fixture {
         for member in party.members.iter_mut().take(4) {
             let definition = &session.characters[&member.character];
             member.techniques = definition.allowed_techniques.iter().cloned().collect();
-            member.shortcuts =
-                std::array::from_fn(|slot| Some(definition.allowed_techniques[slot].clone()));
+            member.set_active_shortcuts(std::array::from_fn(|slot| {
+                Some(definition.allowed_techniques[slot].clone())
+            }));
             member.unison_arte = definition
                 .allowed_techniques
                 .iter()
                 .find(|key| data.techniques[*key].unison_usable)
                 .cloned();
-            for technique in member.shortcuts.iter().flatten() {
-                member.technique_uses.insert(technique.clone(), 17);
+            for technique in member.active_shortcuts().into_iter().flatten() {
+                member.technique_uses.insert(technique, 17);
             }
         }
         Ok(Self {
@@ -79,19 +123,16 @@ impl Fixture {
             session,
             data,
             files,
+            scripts,
             party,
             field,
             root,
         })
     }
-    pub(super) fn native_key<T: resonance_content::resources::Resource>(
-        &self,
-        original: u32,
-    ) -> Result<resonance_content::resources::Key<T>> {
+    pub(super) fn library(&self) -> &resonance_content::library::Library {
         self.files
             .library()
-            .context("menu fixture needs its library")?
-            .native_key::<T>(original)
+            .expect("menu fixture needs its library")
     }
     pub(super) fn native_costume(
         &self,
@@ -99,9 +140,7 @@ impl Fixture {
         original: u32,
     ) -> Result<resonance_content::costumes::Key> {
         Ok(self
-            .files
             .library()
-            .context("menu fixture needs its library")?
             .document::<BTreeMap<
                 resonance_content::characters::Key,
                 resonance_content::resources::NativeBindings<resonance_content::costumes::Entry>,
@@ -143,9 +182,7 @@ impl Fixture {
                 }
                 Ok(self.files.read(path)?.to_vec())
             },
-            self.files
-                .library()
-                .context("menu fixture needs its captured library")?,
+            self.library(),
             self.session.experience.clone().into(),
             &resonance_content::diagnostics::Diagnostics::new(true),
             MenuAssets {
@@ -164,12 +201,80 @@ impl Fixture {
         world.insert_resource(materials);
         Ok(artwork)
     }
+    pub(super) fn field_draw(
+        &self,
+        art: &MenuArtwork,
+        field: &FieldSession,
+        tick: u32,
+    ) -> Result<DrawBatches> {
+        let (_, batches, _) = art.sample(
+            Source::Field(field),
+            &self.font,
+            &self.dialogue,
+            MenuFrame {
+                tick,
+                ..Default::default()
+            },
+            &MenuAnimation::default(),
+        )?;
+        Ok(batches)
+    }
+
+    pub(super) fn render(
+        &self,
+        art: &mut MenuArtwork,
+        world: &mut World,
+        menu: Option<&Menu>,
+        tick: u32,
+        prediction: Option<&mut crate::field_view::Prediction>,
+    ) -> Result<()> {
+        art.render(
+            Source::Title(menu),
+            &self.font,
+            &self.dialogue,
+            tick,
+            Default::default(),
+            None,
+            prediction,
+            &mut world.commands(),
+        )?;
+        world.flush();
+        Ok(())
+    }
+
+    pub(super) fn battle(
+        &self,
+        art: &mut MenuArtwork,
+        world: &mut World,
+        page: BattlePage<'_>,
+        tick: u32,
+        (command, editor): (Option<&ScriptFrame>, Option<&ScriptFrame>),
+        prediction: Option<(&ScriptFrame, f32)>,
+    ) -> Result<()> {
+        let future = prediction.map(|(_, alpha)| (page, alpha));
+        art.render_battle_page_with_script(
+            page,
+            future,
+            &self.font,
+            &self.dialogue,
+            &self.party.settings.preferences,
+            tick,
+            BattleScripts {
+                viewer: None,
+                command,
+                editor,
+                next_editor: prediction.map(|(frame, _)| frame),
+            },
+            &mut world.commands(),
+        )?;
+        world.flush();
+        Ok(())
+    }
+
     pub(super) fn drawing(&self, tick: u32) -> Drawing<'_> {
         Drawing {
-            library: self
-                .files
-                .library()
-                .expect("menu fixture needs its captured library"),
+            viewer: None,
+            library: self.library(),
             screen: [0., 0., 640., 448.],
             spec: &self.art,
             font: &self.font,
@@ -186,10 +291,66 @@ impl Fixture {
             plane: 1,
             opacity: 255,
             offset: [0.; 2],
-            scroll: Default::default(),
+            prediction: None,
             batches: BTreeMap::new(),
         }
     }
+    pub(super) fn paint<'a>(&'a self, menu: &'a Menu) -> Result<Drawing<'a>> {
+        let mut draw = self.drawing(0);
+        draw.paint_menu_test(menu)?;
+        Ok(draw)
+    }
+
+    pub(super) fn monster_book(&self, scanned: bool) -> Result<Menu> {
+        let mut menu = self.menu(Page::Monsters);
+        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        party.monsters.insert(
+            self.library().native_key(187)?,
+            resonance_events::party::MonsterKnowledge {
+                seen: true,
+                scanned,
+                ..Default::default()
+            },
+        );
+        Ok(menu)
+    }
+
+    pub(super) fn saved_slot(&self, played_ticks: u64) -> Slot {
+        Slot::Saved {
+            location: "Iselia".into(),
+            played_ticks,
+            party: Box::new(self.party.clone()),
+            vitals: self
+                .party
+                .members
+                .iter()
+                .map(|m| (m.character.clone(), m.maximum_vitals()))
+                .collect(),
+        }
+    }
+
+    // The books load their resource documents when opened from inventory.
+    pub(super) fn prepare_item(&self, menu: &mut Menu, view: ItemView) -> Result<()> {
+        let (key, _) = self
+            .data
+            .items
+            .iter()
+            .find(|(_, item)| item.view == Some(view))
+            .with_context(|| format!("no item for {view:?}"))?;
+        menu.start_at(if view == ItemView::NameEditor {
+            Page::Status
+        } else {
+            Page::Items
+        });
+        menu.ui.set("menu::items_state::category", 0);
+        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        party
+            .change_item(&self.session, key, 1)
+            .map_err(anyhow::Error::msg)?;
+        party.recent_items = vec![key.clone()];
+        Ok(())
+    }
+
     pub(super) fn export_drawing(&self, drawing: &Drawing<'_>, variable: &str) -> Result<()> {
         if let Ok(output) = std::env::var(variable) {
             let batches: Vec<_> = drawing.batches.iter().map(|((plane, role, key), batch)| {
@@ -205,9 +366,19 @@ impl Fixture {
         }
         Ok(())
     }
-    pub(super) fn field_menu(&self) -> Menu {
+    pub(super) fn editor_frame(&self, page: Page, values: &[(&str, i32)]) -> Result<ScriptFrame> {
+        let mut menu = self.menu(page);
+        menu.prime_page()?;
+        let mut frame = menu.script_frame().context("missing editor frame")?.clone();
+        for &(key, value) in values {
+            frame.ui.set_instance(key, value);
+        }
+        Ok(frame)
+    }
+
+    pub(super) fn menu(&self, page: Page) -> Menu {
         let mut menu = Menu::new(
-            resonance_game::menu::Page::Main,
+            page,
             Some(resonance_game::Checkpoint::Field(
                 resonance_game::field::FieldCheckpoint {
                     field: self.field.clone(),
@@ -223,26 +394,32 @@ impl Fixture {
                     played_ticks: 17,
                     allow_incomplete_scripts: false,
                     progress: resonance_events::SavedProgress {
-                        script_globals: vec![0; 256],
-                        script_assets: Default::default(),
-                        script_state: Default::default(),
-                        party: self.party.clone(),
-                        event_flags: Default::default(),
-                        event_records: Default::default(),
-                        random_state: 0,
-                        gameplay_random: Default::default(),
                         tick: 17,
+                        ..resonance_events::SavedProgress::new(self.party.clone())
                     },
                 },
             )),
             false,
         );
-        menu.main_fade = 0;
-        menu.resources = Some(std::sync::Arc::new(resonance_game::menu::Resources {
+        menu.resources = Some(Arc::new(resonance_game::menu::Resources {
             session: self.session.clone(),
             data: self.data.clone(),
-            files: std::sync::Arc::new(self.files.clone()),
+            files: Arc::new(self.files.clone()),
+            scripts: Some(self.scripts.clone()),
         }));
+        if page == Page::Unison {
+            let story = symphonia_script::scenario::known_global_address(
+                symphonia_constants::GlobalId::Story,
+            );
+            menu.checkpoint
+                .as_mut()
+                .unwrap()
+                .progress_mut()
+                .script_globals[usize::from(story / 4)] =
+                resonance_game::menu::unison::UNLOCK_STORY;
+        }
+        // Some drawing tests inspect the header before the first update.
+        menu.prepare_scripts().unwrap();
         menu
     }
 }

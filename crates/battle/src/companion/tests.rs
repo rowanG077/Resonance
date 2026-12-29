@@ -74,7 +74,6 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
                     run_speed: 6.,
                     turn_ticks: 8,
                     motions: None,
-                    shortcuts: [None; 4],
                     normals,
                 })),
                 companion: Some(CompanionDefinition {
@@ -704,7 +703,7 @@ fn grounded_companion_uses_normals_unless_ordered_to_jump_for_an_aerial_arte() -
             assert!(battle.queue_technique_target_from(owner, action, target, ActorId(0))?);
             target
         } else {
-            let input = command_tests::assist_input(&mut battle, owner, action)?;
+            let input = command_tests::assist_input(&battle, owner, action)?;
             battle.step(input.into())?;
             ActorId(3)
         };

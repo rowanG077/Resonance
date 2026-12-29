@@ -1,0 +1,27 @@
+script library;
+// Navigation and painting use the same keyboard and party viewport.
+pub const Columns: i32 = 10;
+pub const Rows: i32 = 9;
+pub const Modes: i32 = 3;
+pub const Cells: i32 = 7;
+pub const Visible: i32 = 4;
+pub const ScrollTicks: i32 = 10;
+pub enum Focus {
+    Character,
+    Setting,
+    Options,
+    Presets,
+    PresetCharacter,
+    PresetSetting,
+    PresetOptions,
+    Rename,
+}
+pub fn setting(focus: Focus) -> bool {
+    return focus == Focus::Setting || focus == Focus::PresetSetting;
+}
+pub fn options(focus: Focus) -> bool {
+    return focus == Focus::Options || focus == Focus::PresetOptions;
+}
+pub fn named(focus: Focus) -> bool {
+    return focus != Focus::Character && focus != Focus::Setting && focus != Focus::Options;
+}

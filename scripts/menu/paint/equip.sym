@@ -1,0 +1,254 @@
+script menu;
+use game::party::Actor;
+use std::math;
+use menu::widgets;
+use menu::equip_state;
+use menu::item_state;
+use menu::popup_state;
+use menu::paint::popup;
+use game::equip;
+use game::equip::Operation;
+use game::equip::Projection;
+use game::equip::Target;
+use game::paint;
+use game::paint::Portrait;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use menu::captions;
+use game::paint::Sprite;
+use game::view;
+use menu::gear;
+use menu::loadout;
+use menu::loadout::Focus;
+use menu::paint::iteminfo;
+use menu::skin;
+use std::format;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const ItemHeight: i32 = 23;
+struct Point {
+    x: i32,
+    y: i32,
+}
+fn point(x: i32, y: i32) -> Point {
+    return Point {
+        x: x,
+        y: y };
+}
+fn hint(button: i32, label: Text, right: i32, y: i32) -> i32 {
+    let x = right - layout::width(label, 20) - 24;
+    paint::button(button, f32(x), f32(y));
+    layout::text(label, x + 24, y, 20, 20, White);
+    return x;
+}
+fn hints(focus: Focus, slot: i32, selected: i32, y: i32) {
+    let mut right = 624;
+    if focus == Focus::Slots && slot != 0 && selected != 0 {
+        right = hint(10, view::label(captions::Remove), right, y) - 8;
+    }
+    if focus == Focus::Character {
+        hint(12, view::label(captions::Optimal), right, y);
+    } else if focus == Focus::Slots || focus == Focus::List {
+        hint(12, view::label(captions::ChangeOrder), right, y);
+    }
+}
+fn item(id: i32, x: i32, y: i32, right: i32) {
+    if id != 0 {
+        let entry = game::items::info(id);
+        if entry.icon >= 0 {
+            layout::scaled_sprite(Sprite::Items, entry.icon, x, y, 24, 24);
+        }
+        layout::fitted(entry.name, x + 24, y, 16, 20, right - x - 24, White);
+    }
+}
+fn equipped(slot: i32, id: i32, x: i32, y: i32) {
+    let start = gear::caption(slot, x, y, 20, 20);
+    item(id, start, y, x + 272);
+}
+fn comparison(position: i32, slot: i32, id: i32, stats: [i32; 8], member: equip::Wearer, x: i32, y: i32) {
+    let thrust = gear::show_thrust(member.offers_thrust, member.doll, slot);
+    let preview = gear::attributes(equip::stats(position, Projection::Preview(slot, Operation::Wear(id))));
+    for stat in 0 .. 7 {
+        if stat != 1 || thrust {
+            let top = y + stat * 22;
+            let current = stats[stat];
+            let next = preview[stat];
+            let color = skin::pick(next > current, 4, skin::pick(next < current, 2, White));
+            layout::text(gear::stat_label(stat, thrust), x, top, 20, 20, Gold);
+            layout::number(current, x + 120, top, 16, 20, White);
+            layout::text(view::label(captions::StatArrow), x + 120, top, 20, 20, 5);
+            layout::number(next, x + 204, top, 16, 20, color);
+        }
+    }
+}
+fn wearer(member: equip::Wearer, focus: Focus, slot: i32, selected: i32, x: i32, y: i32) -> Point {
+    widgets::frame(f32(x), f32(y), 296.0, 266.0, true, false, WindowStyle::Normal);
+    layout::highlight(x + 8, y, 120, 20, skin::pick(focus == Focus::Character, 255, 127));
+    let position = member.position;
+    let stats = equip::stats(position, Projection::Current);
+    paint::portrait(Portrait::Party(position), f32(x + 160), f32(y - 40));
+    layout::text(game::party::member(Actor::Formation(position)).name, x + 16, y, 20, 20, White);
+    widgets::gauge(false, f32(x + 16), f32(y + 26), 16.0, 24.0, member.hp, stats.max_hp, GaugeLayout::Compact);
+    widgets::gauge(true, f32(x + 128), f32(y + 26), 16.0, 24.0, member.tp, stats.max_tp, GaugeLayout::Compact);
+    let mut anchor = point(x + 16, y + 8);
+    if focus == Focus::List {
+        // Battle compares the committed loadout with the draft shown in slot rows.
+        equipped(slot, equip::slot(position, slot).committed, x + 8, y + 52);
+        if selected != 0 {
+            comparison(position, slot, selected, gear::attributes(stats), member, x + 24, y + 74);
+        }
+    } else {
+        for row in 0 .. member.slots {
+            let id = gear::slot(row);
+            let top = y + 56 + row * 24;
+            if focus == Focus::Slots && id == slot {
+                layout::highlight(x + 8, top, 264, 20, 255);
+                anchor = point(x + 16, top + 4);
+            }
+            equipped(id, equip::slot(position, id).equipped, x + 8, top);
+        }
+    }
+    return anchor;
+}
+fn order(focus: Focus, row: i32, count: i32, parameter: bool, x: i32, y: i32) {
+    let mut counter = text::concat(text::literal("-/"), format::decimal(count));
+    if focus == Focus::List {
+        counter = format::ratio(row + 1, count);
+    }
+    layout::text(counter, x, y, 13, 13, White);
+    let mut label = view::label(captions::Alphabetical);
+    if parameter {
+        label = view::label(captions::Parameter);
+    }
+    layout::text(label, x + 274 - layout::width(label, 13), y, 13, 13, 4);
+}
+fn quantity(count: i32) -> Text {
+    let prefix = skin::pick_text(count < 10, text::literal(": "), text::literal(":"));
+    return text::concat(prefix, format::decimal(count));
+}
+fn inventory(position: i32, focus: Focus, slot: i32, anchor: Point, x: i32, y: i32) -> Point {
+    widgets::frame(f32(x), f32(y), 298.0, 266.0, true, false, WindowStyle::Normal);
+    if focus != Focus::List && focus != Focus::Slots {
+        return anchor;
+    }
+    let parameter = equip_state::parameter;
+    let mut candidate = equip::item(position, slot, parameter, 0);
+    let count = candidate.count;
+    let row = equip_state::row;
+    let first = equip_state::first;
+    order(focus, row, count, parameter, x + 8, y);
+    let left = x + 28;
+    let top = y + 18;
+    let visible = loadout::Visible;
+    let bottom = top + visible * ItemHeight - 2;
+    let mut cursor = anchor;
+    if focus == Focus::List {
+        let highlight = top +(row - first) * ItemHeight;
+        layout::highlight(left, highlight, 240, 20, 255);
+        cursor = point(left, highlight + 4);
+    }
+    let time = paint::prediction(true);
+    let other = skin::sample(time, equip_state::first, equip_state::scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, equip_state::scroll, other, visible, 1, ItemHeight, loadout::ScrollTicks);
+    let start = visible_rows.first;
+    let end = math::min(start + visible_rows.count, count);
+    paint::scroll(f32(top), f32(bottom), visible_rows.shift);
+    for index in start .. end {
+        if index != 0 {
+            candidate = equip::item(position, slot, parameter, index);
+        }
+        let line = top +(index - start) * ItemHeight - visible_rows.offset;
+        item(candidate.id, left, line, left + 200);
+        layout::text(quantity(candidate.quantity), left + 208, line, 16, 20, 5);
+    }
+    paint::end_clip();
+    if first != 0 {
+        widgets::arrow(false, f32(x + 137), f32(top - 20));
+    }
+    if first + visible < count {
+        widgets::arrow(true, f32(x + 137), f32(bottom - 6));
+    }
+    return cursor;
+}
+fn description(selected: i32, opacity: i32, offset: i32) {
+    let previous = equip_state::previous;
+    let blend = equip_state::blend;
+    let statistics = item_state::statistics;
+    paint::offset(0.0, f32(offset));
+    if previous != 0 {
+        paint::opacity(255 - blend);
+        iteminfo::information(previous, statistics);
+    }
+    if selected != 0 {
+        paint::opacity(skin::pick(blend == 255, opacity, blend));
+        iteminfo::information(selected, statistics);
+    }
+    paint::offset(0.0, 0.0);
+    paint::opacity(opacity);
+}
+fn centered(label: Text) -> i32 {
+    return 320 -(layout::width(label, 24) + 1) / 2;
+}
+fn optimal(focus: Focus) -> Point {
+    let title = view::label(captions::OptimalSelection);
+    layout::text(title, centered(title), 340, 24, 24, White);
+    let choices = [Focus::Slash, Focus::Thrust];
+    let labels = [view::label(captions::OptimalSlash), view::label(captions::OptimalThrust)];
+    let x = centered(labels[0]);
+    let mut anchor = point(x, 0);
+    for row in 0 .. 2 {
+        let y = 372 + 28 * row;
+        if choices[row] == focus {
+            layout::highlight(x, y, layout::width(labels[row], 24), 24, 255);
+            anchor = point(x, y + 8);
+        }
+        layout::text(labels[row], x, y, 24, 24, White);
+    }
+    return anchor;
+}
+pub task run() {
+    skin::background();
+    let battle = view::frame().battle;
+    let focus = equip_state::focus;
+    let fade = equip_state::fade;
+    let opacity = 255 - fade;
+    let slot = loadout::slot(equip_state::slot);
+    let selected = equip_state::selected;
+    paint::opacity(opacity);
+    if battle {
+        widgets::backdrop();
+        paint::plane(1);
+    }
+    typography::heading(view::label(captions::Equip), 16, 16 - fade * 76 / 256, 32);
+    hints(focus, slot, selected, 20 - fade * 40 / 256);
+    let bottom = fade * 120 / 256;
+    widgets::frame(16.0, f32(336 + bottom), 604.0, 92.0, true, true, WindowStyle::Normal);
+    // Translate the completed gauges so their fractional fill keeps the same width.
+    let slide = fade * 308 / 256;
+    paint::offset(f32(0 - slide), 0.0);
+    let member = equip::wearer(Target::Current);
+    let mut anchor = wearer(member, focus, slot, selected, 16, 60);
+    paint::offset(0.0, 0.0);
+    anchor.x -= slide;
+    anchor = inventory(member.position, focus, slot, anchor, 322 + fade * 326 / 256, 60);
+    description(selected, opacity, bottom);
+    if focus == Focus::Slash || focus == Focus::Thrust {
+        anchor = optimal(focus);
+    }
+    paint::opacity(255);
+    paint::plane(skin::pick(!battle && popup_state::opacity != 0, 1, 2));
+    if focus != Focus::Character {
+        widgets::cursor(f32(32 - slide), 68.0, paint::Cursor::Fixed(opacity / 2));
+    }
+    if battle {
+        widgets::cursor(f32(anchor.x), f32(anchor.y), paint::Cursor::Fixed(opacity));
+    } else if !view::frame().busy {
+        widgets::cursor(f32(anchor.x), f32(anchor.y), paint::Cursor::Trail(opacity));
+    }
+    popup::draw();
+}

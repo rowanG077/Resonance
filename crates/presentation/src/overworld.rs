@@ -742,14 +742,18 @@ fn advance(
     if let Some(mut scenario) = scenario {
         scenario.acknowledge_input();
     }
-    if let Some(memory) = &menu_memory {
-        scene.session.set_item_statistics(memory.item_statistics);
+    if let Some(memory) = &menu_memory
+        && &memory.ui != scene.session.menu_memory()
+    {
+        scene.session.set_menu_memory(memory.ui.clone());
     }
     if let Err(error) = scene.step(input) {
         exit.fail("Overworld update failed", error);
         return;
-    } else if let Some(memory) = &mut menu_memory {
-        memory.item_statistics = scene.session.item_statistics();
+    } else if let Some(memory) = &mut menu_memory
+        && &memory.ui != scene.session.menu_memory()
+    {
+        memory.ui.clone_from(scene.session.menu_memory());
     }
     if let Err(error) = owner.media_ready(&resident) {
         owner.events_mut().cancel();
@@ -2440,6 +2444,7 @@ fn camera(
 fn ui(
     mut commands: Commands,
     owner: State,
+    viewer: Option<Res<crate::menu_scene::Viewer>>,
     mut art: Option<ResMut<Art>>,
     mut prediction: ResMut<crate::field_view::Prediction>,
     display: Res<super::display::Display>,
@@ -2467,6 +2472,7 @@ fn ui(
     ui.set_prompt_device(prompt_device.device());
     if let Err(error) = ui.render(
         &scene.session,
+        viewer.as_deref(),
         Some(&mut prediction),
         &scene.package.resources.text,
         display.0,

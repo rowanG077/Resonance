@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::authored::{NativeDeclaration, Type};
 use symphonia_script_compiler::{compile, format};
-use symphonia_script_vm::{Fault, Host, Memory, NativeBindings, NativeResult, Vm};
+use symphonia_script_vm::{AuthoredBindings, Fault, Host, Memory, NativeResult, Vm};
 
 const TAKE: NativeDeclaration = NativeDeclaration {
     name: "native::take",
@@ -13,8 +13,8 @@ const TAKE: NativeDeclaration = NativeDeclaration {
 #[derive(Default)]
 struct Capture(Vec<i32>);
 impl Host for Capture {
-    const AUTHORED_NATIVES: NativeBindings<Self> =
-        NativeBindings::new().register_typed(TAKE, |host, args, _| {
+    const AUTHORED_NATIVES: AuthoredBindings<Self> =
+        AuthoredBindings::new().register_typed(TAKE, |host, args, _| {
             host.0 = args.to_vec();
             Ok(NativeResult::Continue(None))
         });
@@ -71,8 +71,13 @@ fn imported_constants_use_scalar_arguments_and_strings_stay_separate_from_messag
 
 #[test]
 fn declaration_only_libraries_validate_constants_without_synthetic_executable_code() {
-    let source =
-        "script library; pub const TailVisible: i32 = 147; pub const Tail: string = \"tail\";";
+    let source = r#"script library;
+        pub struct Node { key: string, }
+        pub const TailVisible: i32 = 147;
+        pub const Tail = Node{key:"tail"};"#;
+    let formatted = format("catalogue", source).unwrap();
+    assert!(formatted.contains(r#"pub const Tail = Node { key: "tail" };"#));
+    assert_eq!(format("catalogue", &formatted).unwrap(), formatted);
     let program = Arc::new(
         compile(
             "catalogue",

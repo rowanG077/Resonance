@@ -1,0 +1,4 @@
+{
+  "module": "journal::pin",
+  "paint": "journal::paint::background"
+}

@@ -49,7 +49,6 @@ fn failed_listing_requires_a_successful_retry_before_selecting_a_slot() -> Resul
     let mut app = App::new();
     app.insert_resource(Persistence {
         store: Store::new(root.path()),
-        selection: Default::default(),
     })
     .insert_resource(crate::test_support::run_options(root.path()))
     .init_resource::<loading::Resident>()
@@ -67,7 +66,7 @@ fn failed_listing_requires_a_successful_retry_before_selecting_a_slot() -> Resul
         pressed_buttons: [resonance_events::input::Button::Accept].into(),
         ..Default::default()
     });
-    assert!(menu.busy && menu.confirmation.is_none());
+    assert!(menu.busy && menu.ui.get("menu::slots_state::answer", -1) == -1);
     super::update(app.world_mut());
     finish_menu(&mut app)?;
     assert!(matches!(
@@ -191,7 +190,6 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
     let mut app = App::new();
     app.insert_resource(Persistence {
         store: store.clone(),
-        selection: Default::default(),
     });
     app.insert_resource(crate::test_support::run_options(&root));
     let resident = loading::Resident::default();

@@ -235,7 +235,7 @@ fn patches_match_recursive_values_without_changing_the_wire_format() {
 fn dynamic_authored_assets_survive_calls_tasks_and_saved_state_without_bank_insertion() {
     use symphonia_script::{Program, authored::*};
     use symphonia_script_compiler::compile;
-    use symphonia_script_vm::{NativeBindings, NativeResult, NativeValue};
+    use symphonia_script_vm::{AuthoredBindings, NativeResult, NativeValue};
     const ASSET: Type = Type::Asset("game::Projectile");
     const CURRENT: NativeDeclaration = NativeDeclaration {
         name: "game::current",
@@ -251,7 +251,7 @@ fn dynamic_authored_assets_survive_calls_tasks_and_saved_state_without_bank_inse
         child: Option<Vec<NativeValue>>,
     }
     impl Host for Resources {
-        const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
+        const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
             .register_typed_values(CURRENT, |_, _, _| {
                 Ok(NativeResult::Resource(NativeValue::Asset(AssetReference {
                     family: "effects".into(),

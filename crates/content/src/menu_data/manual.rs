@@ -1,6 +1,7 @@
 use super::*;
 
 pub const MANUAL_CHAPTERS: usize = 9;
+pub const MANUAL_TOPICS: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct TrainingManual {
@@ -27,7 +28,7 @@ impl TrainingManual {
         let mut flags = std::collections::BTreeSet::new();
         for chapter in &self.chapters {
             ensure!(
-                !chapter.name.is_empty() && (1..=5).contains(&chapter.topics.len()),
+                !chapter.name.is_empty() && (1..=MANUAL_TOPICS).contains(&chapter.topics.len()),
                 "invalid manual chapter"
             );
             for topic in &chapter.topics {

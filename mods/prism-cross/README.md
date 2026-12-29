@@ -1,8 +1,8 @@
 # Prism Cross
 
-Lloyd learns Prism Cross on reaching level 4. Open **Tech** in the field
-menu to reach **Artes**. Select Prism Cross, press **Confirm**, then hold
-and release your combo. Try it at close range. It costs 7 TP before
+Lloyd learns Prism Cross on reaching level 4. Open **Tech** and choose
+Lloyd. In Manual or Semi-Auto, confirm the neutral slot, select Prism Cross
+and confirm again. Press Tech at close range. It costs 7 TP before
 modifiers. On a miss you should still see the two teal rays. A hit adds
 a burst of gold sparks.
 

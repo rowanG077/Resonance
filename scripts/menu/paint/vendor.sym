@@ -1,0 +1,36 @@
+script library;
+use game::paint;
+use menu::layout;
+use menu::paint::typography;
+use menu::skin;
+use std::format;
+use std::text;
+use std::text::Text;
+pub fn heading(title: Text, fade: i32) {
+    paint::offset(0.0, f32(-(fade * 76 / 256)));
+    typography::heading(title, 16, 16, 24);
+    paint::offset(0.0, 0.0);
+}
+pub fn quantity(count: i32) -> Text {
+    let digits = format::decimal(count);
+    if count < 10 {
+        return text::concat(text::literal(" "), digits);
+    }
+    return digits;
+}
+pub fn cursor_x() -> i32 {
+    return 284;
+}
+fn centered(label: Text, y: i32) {
+    let x = 320 -(layout::width(label, 24) + 1) / 2;
+    layout::text(label, x, y, 24, 24, 9);
+}
+// The caller adds the footer slide to the returned cursor position.
+pub fn confirmation(question: Text, accept: Text, decline: Text, yes: bool) -> i32 {
+    let y = skin::pick(yes, 372, 400);
+    layout::highlight(cursor_x(), y, 72, 24, 255);
+    centered(question, 336);
+    centered(accept, 372);
+    centered(decline, 400);
+    return y + 8;
+}

@@ -1,0 +1,73 @@
+script menu;
+use menu::prompt;
+use game::manual;
+use game::page;
+use game::ui;
+use game::ui::Action;
+use menu::book;
+use menu::common;
+use menu::manual_state::Cursor;
+use menu::manual_state::view;
+// Only chapters with a learned topic appear. Leaving a topic retains
+// the chapter selection. Entering a chapter always starts at its first topic.
+fn update(before: Cursor, action: Action) -> Cursor {
+    let mut c = before;
+    if action == Action::Cancel {
+        if c.reading {
+            c.reading = false;
+        } else {
+            c.slide.closing = true;
+        }
+        ui::cue(3);
+        return c;
+    }
+    let index = manual::index(c.chapter);
+    if index.topic_count == 0 {
+        return c;
+    }
+    let delta = common::delta(action);
+    if !c.reading {
+        if action == Action::Confirm {
+            c.reading = true;
+            c.topic = 0;
+            c.paragraph = 0;
+            ui::cue(2);
+        } else if delta != 0 && index.chapter_count > 1 {
+            c.chapter = common::wrap(c.chapter, index.chapter_count, delta);
+            ui::cue(1);
+        }
+        return c;
+    }
+    if delta != 0 && index.topic_count > 1 {
+        c.topic = common::wrap(c.topic, index.topic_count, delta);
+        c.paragraph = 0;
+        ui::cue(1);
+    } else if action == Action::PageUp && c.paragraph > 0 {
+        c.paragraph -= 1;
+        ui::cue(38);
+    } else if action == Action::PageDown && c.paragraph + 1 < index.topics[c.topic].paragraphs {
+        c.paragraph += 1;
+        ui::cue(38);
+    }
+    return c;
+}
+pub task run() {
+    let mut cursor = view;
+    cursor.slide = book::open_slide();
+    while true {
+        if await prompt::begin() {
+            if book::active(cursor.slide) {
+                cursor.slide = book::advance_slide(cursor.slide);
+                let action = ui::action();
+                if cursor.slide.fade == 0 && action != Action::Idle {
+                    cursor = update(cursor, action);
+                }
+            }
+        } else {
+            view = cursor;
+            page::motion(0, 0, cursor.slide.fade == 0 && !cursor.slide.closing);
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

@@ -1,0 +1,370 @@
+script library;
+use menu::casino_state;
+use game::paint;
+use menu::widgets;
+use game::paint::Button;
+use menu::captions;
+use game::paint::Sprite;
+use game::view;
+use game::casino;
+use game::casino::Outcome;
+use game::casino::Phase;
+use menu::layout;
+use menu::skin;
+use menu::paint::casino_shared;
+use menu::casino_menu;
+use menu::casino_menu::Focus;
+use std;
+use std::format;
+use std::math;
+use std::text::Text;
+// The first 52 cells of the Blackjack sheet are the four suits.
+const Back: i32 = 52;
+const Table: i32 = 55;
+const Seal: i32 = 57;
+const Star: i32 = 58;
+const Border: i32 = 62;
+const DeckX: f32 = 95.0;
+const DeckY: f32 = 109.0;
+const Pi: f32 = 3.141592653589793;
+fn portraits(leader: i32, phase: Phase, outcome: Outcome, joker: i32) {
+    let mut dealer = 0;
+    let mut player = 0;
+    if phase == Phase::Result || phase == Phase::InsuranceWin || phase == Phase::Collect {
+        if outcome == Outcome::Win {
+            dealer = 3;
+            player = 1;
+        } else if outcome == Outcome::Lose {
+            dealer = 1;
+            player = 3;
+        }
+    } else if phase == Phase::Bust {
+        dealer = 1;
+        player = 2;
+    } else if phase == Phase::Deal && joker > 0 {
+        dealer = 2;
+        player = 2;
+    }
+    casino_shared::portrait(0, dealer, 719, 106, 124, 154);
+    casino_shared::portrait(leader + 1, player, 81, 341, 124, 154);
+}
+fn menu(topics: bool, selection: i32) {
+    let left = skin::pick(topics, 165, 262);
+    let top = skin::pick(topics, 35, 167);
+    let width = skin::pick(topics, 470, 276);
+    let pitch = skin::pick(topics, 25, 31);
+    let mut entries = view::label(captions::BlackjackMenu);
+    if topics {
+        entries = view::label(captions::BlackjackTopics);
+    }
+    let count = std::text::lines(entries);
+    layout::frame(left, top, width, count * pitch + 19);
+    if topics {
+        layout::frame(207, 391, 386, 30);
+        let prompt = casino_shared::single_line(view::label(captions::BlackjackChooseTopic));
+        layout::fitted(prompt, 222, 395, 18, 22, 359, 8);
+    }
+    for i in 0 .. count {
+        let y = top + 9 + pitch * i;
+        let mut x = left + 34;
+        let line = std::text::line(entries, i);
+        let mut entry = line;
+        let columns = std::text::parts(line, "{tab}");
+        if columns > 1 {
+            layout::fitted(std::text::part(line, "{tab}", 0), left + 9, y, 17, 21, 124, 8);
+            entry = std::text::part(line, "{tab}", 1);
+            for column in 2 .. columns {
+                entry = std::text::concat(entry, std::text::concat(std::text::literal("{tab}"), std::text::part(line, "{tab}", column)));
+            }
+            x = left + 165;
+        }
+        let space = math::max(1, left + width - x - 11);
+        if selection == i {
+            layout::highlight(x - 4, y, space, 23, 255);
+            widgets::cursor(f32(x - 5), f32(y - 6), paint::Cursor::Trail(255));
+        }
+        layout::fitted(entry, x, y, skin::pick(topics, 18, 21), skin::pick(topics, 22, 24), space, 9);
+    }
+}
+fn sheet(id: i32, left: f32, top: f32, right: f32, bottom: f32) {
+    layout::draw(Sprite::Blackjack, id,[left, top, right, bottom]);
+}
+fn card(face: i32, x: f32, y: f32, width: f32, turn: f32) {
+    let w = width * 0.5 * turn;
+    let h = width * 0.5 * 256.0 / 198.0;
+    paint::sprite(Sprite::Blackjack, face,[x - w + 3.0, y - h + 3.0, x + w + 3.0, y + h + 3.0], paint::SpriteStyle::Whole([0.0, 0.0, 0.0, 0.45]));
+    sheet(face, x - w, y - h, x + w, y + h);
+}
+fn deck(room: casino::View, dealt: i32) {
+    let mut shuffle = 0.0;
+    if room.phase == Phase::Deal && dealt < 0 {
+        shuffle = math::sin(f32(room.age % 15) * Pi / 15.0);
+    }
+    let mut slide = 0.0;
+    for i in 0 .. 5 {
+        if i >= 2 {
+            slide = shuffle;
+        }
+        let x = DeckX - 4.0 + f32(i) + 69.0 * slide;
+        let y = DeckY + 8.0 - 2.0 * f32(i) - 24.0 * slide;
+        card(Back, x, y, 96.0, 1.0);
+    }
+}
+fn border(x: f32, y: f32, w: f32, h: f32) {
+    let columns = [x - w, x - w + 16.0, x + w - 16.0, x + w];
+    let rows = [y - h, y - h + 16.0, y + h - 16.0, y + h];
+    let cells = [0, 1, 2, 3, 5, 6, 7, 8];
+    for i in 0 .. 8 {
+        let u = cells[i] % 3;
+        let v = cells[i] / 3;
+        sheet(Border + i, columns[u], rows[v], columns[u + 1], rows[v + 1]);
+    }
+}
+fn centered(text: Text, cx: f32, y: f32, w: f32, h: f32, color: i32) {
+    let left = cx - paint::measure(text, w) / 2.0;
+    paint::text(text, left, y, w, h, color);
+}
+fn hand(room: casino::View, table: casino::Round, current: casino::Hand, id: i32, split: bool, x: f32, y: f32, span: f32, width: f32) {
+    let count = current.count;
+    let phase = room.phase;
+    let active = table.hand == id &&(phase == Phase::Deal || phase == Phase::Hit || phase == Phase::Bust || phase == Phase::Showdown);
+    let steps = f32(math::max(0, count - 1));
+    let spacing = math::min_f32(width * 0.85,(span - width) / f32(math::max(1, count - 1)));
+    let hidden = id == 2 && table.hidden;
+    if count == 0 ||(split && active) {
+        border(x, y,(width + spacing * steps) / 2.0 + 7.0, width * 0.65 + 7.0);
+    }
+    let dealing = table.dealt == id && table.joker == 0;
+    for index in 0 .. count {
+        let dest = x +(f32(index) - steps / 2.0) * spacing;
+        let value = current.cards[index];
+        let mut face = value.suit * 13 + value.rank - 1;
+        if value.suit == 4 {
+            face = Back + value.rank;
+        }
+        if hidden && index == 1 {
+            face = Back;
+        }
+        if dealing && index + 1 == count {
+            let t = f32(room.age) / f32(table.deal_ticks);
+            let cx = DeckX +(dest - DeckX) * t;
+            let cy = DeckY +(y - DeckY) * t - 90.0 * t *(1.0 - t);
+            let mut turn = math::cos(t * Pi);
+            if turn > 0.0 {
+                face = Back;
+            } else {
+                turn = 0.0 - turn;
+            }
+            card(face, cx, cy, width, turn);
+        } else {
+            card(face, dest, y, width, 1.0);
+        }
+    }
+    if count > 0 && !hidden && !dealing {
+        let score = current.score;
+        let bottom = y + width * 0.65;
+        paint::plane(4);
+        paint::quad(paint::Area::Rect(x - 24.0, bottom - 10.0, 48.0, 25.0), paint::Brush::Solid(0.01, 0.03, 0.06, 0.95), 0.0);
+        centered(format::decimal(score), x, bottom - 9.0, 21.0, 22.0, skin::pick(score > 21, 1, 8));
+        paint::plane(3);
+    }
+}
+fn sparkles(tick: i32, x: f32, y: f32) {
+    for i in 0 .. 12 {
+        let t =(tick + 11 * i) % 40;
+        let angle = 2.0 * Pi * f32(i) / 12.0;
+        let cx = x + math::cos(angle) * f32(90 + t);
+        let cy = y + math::sin(angle) * f32(45 + t);
+        let r = math::sin(f32(t) * Pi / 40.0) * 18.0;
+        sheet(Star + t / 10, cx - r, cy - r, cx + r, cy + r);
+    }
+}
+fn special_card(age: i32, deal_ticks: i32, joker: i32) {
+    let t = math::min_f32(f32(age) / f32(deal_ticks), 1.0);
+    let x = DeckX +(400.0 - DeckX) * t;
+    let y = DeckY +(224.0 - DeckY) * t;
+    sheet(Seal, x - 146.0, y - 146.0, x + 146.0, y + 146.0);
+    card(Back + joker, x, y, 120.0 + 10.0 * math::sin(f32(age) / 5.0), 1.0);
+    sparkles(casino_state::view.tick % 40, x, y);
+}
+fn outcome_id(outcome: Outcome) -> i32 {
+    return skin::pick(outcome == Outcome::Win, 0, skin::pick(outcome == Outcome::Lose, 1, 2));
+}
+fn banner(outcome: Outcome, age: i32) {
+    let id = outcome_id(outcome);
+    let label = view::sprite_size(Sprite::CasinoLabels, id);
+    let width = f32(label.width);
+    let height = f32(label.height);
+    let t = 1.0 - math::min_f32(f32(age) / 12.0, 1.0);
+    let scale = math::min_f32(280.0 / width, 85.0 / height) *(1.0 + 0.5 *(t * t));
+    let w = width * scale / 2.0;
+    let h = height * scale / 2.0;
+    layout::draw(Sprite::CasinoLabels, id,[400.0 - w, 114.0 - h, 400.0 + w, 114.0 + h]);
+    if outcome == Outcome::Win {
+        sparkles(age, 400.0, 89.0);
+    }
+}
+fn message(phase: Phase, outcome: Outcome, player: i32, dealer: i32) -> Text {
+    if phase == Phase::Showdown {
+        let scores = [captions::BlackjackScores, captions::BlackjackPlayerBust, captions::BlackjackDealerBust, captions::BlackjackBothBust,];
+        return view::label(scores[skin::flag(player > 21) + 2 * skin::flag(dealer > 21)]);
+    }
+    if phase == Phase::Result {
+        let results = [captions::BlackjackWin, captions::BlackjackLose, captions::BlackjackDraw];
+        return view::label(results[outcome_id(outcome)]);
+    }
+    if phase == Phase::Bet {
+        if casino_state::view.focus == Focus::Broke {
+            return view::label(captions::BlackjackNoChips);
+        }
+        return view::label(captions::BlackjackSetBet);
+    }
+    if phase == Phase::Hit {
+        return view::label(captions::BlackjackAskHit);
+    }
+    if phase == Phase::Split {
+        return view::label(captions::BlackjackAskSplit);
+    }
+    if phase == Phase::Insurance {
+        return view::label(captions::BlackjackAskInsurance);
+    }
+    if phase == Phase::InsuranceWin {
+        return view::label(captions::BlackjackInsuranceWon);
+    }
+    if phase == Phase::InsuranceLoss {
+        return view::label(captions::BlackjackInsuranceLost);
+    }
+    if phase == Phase::InsuranceVoid {
+        return view::label(captions::BlackjackInsuranceVoid);
+    }
+    if phase == Phase::Again {
+        return view::label(captions::BlackjackContinue);
+    }
+    if phase == Phase::NoSplit {
+        return view::label(captions::BlackjackSplitFunds);
+    }
+    if phase == Phase::Bust {
+        return view::label(captions::BlackjackBust);
+    }
+    if phase == Phase::SplitResult {
+        return view::label(captions::BlackjackRecord);
+    }
+    return view::label(captions::BlackjackPayout);
+}
+fn prompt_text(room: casino::View, table: casino::Round, player: i32, dealer: i32, split: bool) -> Text {
+    let phase = room.phase;
+    let side = skin::pick(table.hand == 0, 0, 1);
+    let mut text = message(phase, table.outcome, player, dealer);
+    let mut values = [room.payout, 0, 0];
+    if phase == Phase::Showdown {
+        values = [player, dealer, 0];
+    } else if phase == Phase::InsuranceLoss {
+        values[0] = table.premium;
+    } else if phase == Phase::SplitResult {
+        values = [table.wins, table.losses, table.draws];
+    } else if phase == Phase::Result && table.outcome == Outcome::Lose {
+        values[0] = room.bet;
+    }
+    text = std::text::replace(text, "{0}", format::decimal(values[0]));
+    text = std::text::replace(text, "{1}", format::decimal(values[1]));
+    text = std::text::replace(text, "{2}", format::decimal(values[2]));
+    if phase == Phase::Showdown && split {
+        let hands = [captions::BlackjackLeft, captions::BlackjackRight];
+        text = std::text::concat(view::label(hands[side]), std::text::concat(std::text::literal("\n"), text));
+    }
+    return text;
+}
+fn prompt(room: casino::View, table: casino::Round, player: i32, dealer: i32, split: bool, selection: i32) {
+    let phase = room.phase;
+    let text = prompt_text(room, table, player, dealer, split);
+    let choice = casino_menu::choosing(phase);
+    let limit = table.limit;
+    let x = 231;
+    let top = 182;
+    let w = 338;
+    let h = 84;
+    let cx = x + w / 2;
+    layout::frame(x, top, w, h);
+    // Reserve room for the timer below localized two-line prompts.
+    let lines = std::text::lines(text);
+    let betting = phase == Phase::Bet && casino_state::view.focus != Focus::Broke;
+    let rows = lines + skin::flag(choice || betting);
+    let available = h - skin::pick(limit > 0, 12, 0);
+    let pitch = math::min_f32(f32(available - 12) / f32(math::max(1, rows)), 24.0);
+    let y = f32(top) + f32(available) * 0.5 - pitch * f32(rows) / 2.0;
+    for i in 0 .. lines {
+        let line = std::text::line(text, i);
+        let width = layout::fitted_width(line, 20.0, f32(w - 30));
+        centered(line, f32(cx), y + f32(i) * pitch, width, pitch, 9);
+    }
+    let bottom = y + pitch * f32(lines);
+    if choice {
+        if phase == Phase::Hit {
+            casino_shared::choices(view::label(captions::BlackjackHit), view::label(captions::BlackjackStay), selection, cx, bottom);
+        } else {
+            casino_shared::choices(view::label(captions::BlackjackYes), view::label(captions::BlackjackNo), selection, cx, bottom);
+        }
+        if limit > 0 {
+            let t = f32(table.remaining) / f32(limit);
+            let left = f32(x + 12);
+            let bar = f32(top + h - 10);
+            paint::quad(paint::Area::Rect(left, bar, f32(w - 24), 4.0), paint::Brush::Solid(0.0, 0.0, 0.0, 0.7), 0.0);
+            paint::quad(paint::Area::Rect(left, bar, f32(w - 24) * t, 4.0), paint::Brush::Solid(1.0, t, 0.12, 1.0), 0.0);
+        }
+    } else if betting {
+        paint::prompt(Button::MoveUp, f32(cx - 71), bottom, 25.0, false);
+        paint::prompt(Button::MoveDown, f32(cx - 46), bottom, 25.0, false);
+        centered(format::decimal(room.bet), f32(cx + 6), bottom, 23.0, 24.0, 8);
+        paint::prompt(Button::Confirm, f32(cx + 47), bottom, 25.0, false);
+    } else {
+        paint::prompt(Button::Confirm, f32(x + w - 28), f32(top + h - 25), 22.0, false);
+    }
+    if phase == Phase::Result || phase == Phase::InsuranceWin {
+        banner(table.outcome, room.age);
+    }
+}
+pub fn draw(room: casino::View) {
+    let focus = casino_state::view.focus;
+    let game = casino::blackjack();
+    let table = game.round;
+    let selection = casino_state::view.row;
+    layout::scaled_sprite(Sprite::Blackjack, Table, 0, 0, 800, 448);
+    portraits(room.leader, room.phase, table.outcome, table.joker);
+    paint::plane(2);
+    if focus == Focus::Rules {
+        menu(true, selection);
+        return;
+    }
+    if focus == Focus::Help {
+        let topics = [captions::BlackjackHelp0, captions::BlackjackHelp1, captions::BlackjackHelp2, captions::BlackjackHelp3, captions::BlackjackHelp4, captions::BlackjackHelp5, captions::BlackjackHelp6, captions::BlackjackHelp7, captions::BlackjackHelp8, captions::BlackjackHelp9, captions::BlackjackHelp10, captions::BlackjackHelp11,];
+        casino_shared::help(view::label(topics[selection]), casino_state::view.page);
+        return;
+    }
+    let mut amount = room.bet;
+    if room.phase == Phase::Again && amount != 0 {
+        amount = room.payout;
+    }
+    casino_shared::balance(view::label(captions::BlackjackBet), view::label(captions::BlackjackChips), amount, room.chips, 579, 346, 184, 60);
+    deck(room, table.dealt);
+    if focus == Focus::Main {
+        menu(false, selection);
+        return;
+    }
+    paint::plane(3);
+    let split = game.hands[1].count != 0;
+    hand(room, table, game.hands[2], 2, false, 400.0, 101.0, 432.0, 96.0);
+    if split {
+        hand(room, table, game.hands[0], 0, true, 266.0, 340.0, 181.0, 72.0);
+        hand(room, table, game.hands[1], 1, true, 464.0, 340.0, 181.0, 72.0);
+    } else {
+        hand(room, table, game.hands[0], 0, false, 365.0, 340.0, 374.0, 96.0);
+    }
+    paint::plane(4);
+    if table.joker > 0 {
+        special_card(room.age, table.deal_ticks, table.joker);
+    }
+    if room.phase != Phase::Deal {
+        let side = skin::pick(table.hand == 0, 0, 1);
+        prompt(room, table, game.hands[side].score, game.hands[2].score, split, selection);
+    }
+}

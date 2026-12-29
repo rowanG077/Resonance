@@ -10,6 +10,8 @@ mod event_models;
 mod feedback;
 pub(crate) mod input;
 mod interpolation;
+#[cfg(test)]
+pub(crate) mod menu_script;
 pub(crate) use interpolation::{continuous_camera, nearby};
 #[cfg(test)]
 mod oracle;
@@ -154,7 +156,8 @@ pub(super) struct Owner {
 }
 impl Owner {
     pub(super) fn capturing_arte_binding(&self) -> bool {
-        matches!(&self.phase, Phase::Scene(scene) if scene.lifecycle.capturing_arte_binding())
+        matches!(&self.phase, Phase::Scene(scene)
+            if scene.candidate.as_ref().is_some_and(results::Candidate::capturing_arte_binding))
     }
 
     pub(crate) fn benchmark_counts(&self) -> Option<[u64; 8]> {
@@ -214,6 +217,26 @@ impl Owner {
             .candidate
             .as_ref()
             .map(|candidate| candidate.persistent_party())
+    }
+
+    /// The menu borrows its draft only while running the script. Presentation
+    /// reads it from the candidate and animates on the same clock as the HUD.
+    pub(super) fn menu_editor(&self) -> Option<(&resonance_game::menu::Menu, &Party, u32)> {
+        let Phase::Scene(scene) = &self.phase else {
+            return None;
+        };
+        if !self.presenting() || scene.lifecycle.event().is_some() || !uses_menu_canvas(scene) {
+            return None;
+        }
+        let candidate = scene.candidate.as_ref()?;
+        let menu = candidate.editor()?;
+        let script = candidate.command_script()?;
+        // A replacement strip can take over the entire display. A child
+        // opened directly by the strip can itself be that replacement.
+        if !script.themed() && script.instance != menu.script_instance() {
+            return None;
+        }
+        Some((menu, candidate.menu_party(), self.input_tick))
     }
 
     pub(super) fn republish(&mut self) {
@@ -347,15 +370,17 @@ enum SceneState {
     Active,
 }
 
-/// Shared UI selections and information mode, independent of Party and save data.
-#[derive(Resource, Default)]
-pub(super) struct MenuMemory {
-    pub(super) inventory: resonance_game::battle::command::InventoryMemory,
-    /// Reset whenever the main field menu opens.
-    pub(super) character: usize,
-    /// Shared Unison selection, clamped when the page opens.
-    pub(super) unison_character: usize,
-    pub(super) item_statistics: bool,
+/// Title, field, world and battle share session preferences independently of saves.
+#[derive(Resource, Default, Deref, DerefMut)]
+pub(super) struct MenuMemory(resonance_game::battle::command::Memory);
+
+impl MenuMemory {
+    pub(super) fn retained(world: &World) -> resonance_game::menu::script::UiState {
+        world
+            .get_resource::<Self>()
+            .map(|m| m.ui.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Used by every field simulation and rendering pass, including standalone
@@ -669,21 +694,10 @@ fn begin_audio(world: &mut World, scene: &Scene) -> Result<()> {
     let mut control = world
         .get_resource_mut::<super::field_audio::Control>()
         .context("battle needs the retained audio mixer")?;
-    let settings = &scene.settings;
     let playback = super::battle_audio::Playback::begin(
         &mut control,
         scene.audio.clone(),
-        super::battle_audio::Settings {
-            music: settings.volumes.music,
-            effects: settings.volumes.effects,
-            battle_effects: settings.volumes.battle_effects,
-            voice: if settings.battle_voiceover {
-                settings.volumes.battle_voice
-            } else {
-                0
-            },
-            stereo: settings.stereo,
-        },
+        (&scene.settings).into(),
         Some(scene.music.clone()),
     )?;
     world.insert_resource(playback);
@@ -972,7 +986,7 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
     let settings = party.settings.preferences.clone();
     hud.settings(settings.clone());
     hud.configure_unison_names(&assets.unison)?;
-    let candidate = results::Candidate::new(
+    let mut candidate = results::Candidate::new(
         prepared.results,
         prepared.core.actors(),
         party,
@@ -984,6 +998,14 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
 
     let core = prepared.core;
     let session = world.resource::<super::new_game::Session>();
+    candidate.set_menu_scripts(match &session.scene {
+        super::new_game::Scene::Field(field) => field.package.menu_scripts.clone(),
+        super::new_game::Scene::World(world, _) => world
+            .package
+            .menu_scripts
+            .clone()
+            .context("missing battle menu scripts in world package")?,
+    });
     let mut lifecycle = if world.contains_resource::<transition::State>() {
         prepared.lifecycle.without_entry_fade()
     } else {
@@ -991,13 +1013,7 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
             session.is_field().then_some(&session.events().world),
         ))
     };
-    let memory = world.resource::<MenuMemory>();
-    lifecycle.restore_menu_memory(resonance_game::battle::command::Memory {
-        inventory: memory.inventory,
-        unison_character: memory.unison_character,
-        tech_character: memory.character,
-        item_statistics: memory.item_statistics,
-    });
+    lifecycle.restore_menu_memory(world.resource::<MenuMemory>().0.clone());
     let overlimit_anchors = prepared
         .feedback
         .actors
@@ -1253,12 +1269,8 @@ fn dispose(world: &mut World, mut owner: Owner, audio_return: Option<bool>) {
     super::sparse_animation::affine::reset(world);
     transition::dispose(world);
     if let Phase::Scene(scene) = &mut owner.phase {
-        let memory = scene.lifecycle.take_menu_memory();
-        let mut retained = world.resource_mut::<MenuMemory>();
-        retained.inventory = memory.inventory;
-        retained.character = memory.tech_character;
-        retained.unison_character = memory.unison_character;
-        retained.item_statistics = memory.item_statistics;
+        world.resource_mut::<MenuMemory>().0 =
+            scene.lifecycle.take_menu_memory(scene.candidate.as_mut());
     }
     let _audio_owner = debug_span!(
         "battle_audio_owner",
@@ -1400,6 +1412,9 @@ fn advance(
             },
             voice_busy,
         )?;
+        if let Some(error) = scene.lifecycle.take_menu_failure() {
+            scene.diagnostics.report("battle menu script", error)?;
+        }
         let paused = frame.clock.feedback_paused();
         update_hud(
             &mut scene.hud,
@@ -1476,11 +1491,7 @@ impl Simulation<'_> {
         previous: Option<&BattleFrame>,
         voice_busy: resonance_battle::ActorSet,
     ) -> Result<lifecycle::Input> {
-        let command = input.command_input(
-            self.lifecycle.command_controller(),
-            self.core.actors(),
-            self.lifecycle.command_input_kind(),
-        );
+        let command = input.command_input(self.lifecycle.command_controller(), self.core.actors());
         let battle_input = resonance_battle::BattleInput {
             voice_busy: Some(voice_busy),
             unison: input.unison_input(
@@ -1515,10 +1526,10 @@ impl Simulation<'_> {
         presentation: &mut impl results::Presentation,
         voice_busy: resonance_battle::ActorSet,
     ) -> Result<BattleFrame> {
-        let input = self.input(input, previous, voice_busy)?;
+        let visit = self.input(input, previous, voice_busy)?;
         let mut frame = self
             .lifecycle
-            .step(self.core, input, self.candidate, presentation)?;
+            .step(self.core, visit, self.candidate, presentation)?;
         let clock = frame.clock;
         let paused = clock.feedback_paused();
         let settle = clock == resonance_battle::BattleClock::Running
@@ -1644,6 +1655,34 @@ impl results::Presentation for Presentation<'_> {
     }
 }
 
+/// A failed root must stop accepting invisible commands. A failed editor
+/// or target picker can return input to the working command strip.
+fn recover_menu(scene: &mut Scene, root_failed: bool) -> Result<()> {
+    scene.prediction_revision = scene.prediction_revision.wrapping_add(1);
+    let candidate = scene
+        .candidate
+        .as_mut()
+        .context("battle menu lost its result candidate")?;
+    scene
+        .lifecycle
+        .recover_command_page(&mut scene.core, candidate)?;
+    if root_failed {
+        candidate.disable_command_script();
+    }
+    Ok(())
+}
+
+/// A strip link still accepts only its opening controller's input, but its
+/// painter uses the same windows and roster as the shared editors.
+fn uses_menu_canvas(scene: &Scene) -> bool {
+    scene.lifecycle.command_input_kind() == resonance_game::battle::command::InputKind::SharedMenu
+        || scene
+            .candidate
+            .as_ref()
+            .and_then(results::Candidate::linked_menu)
+            .is_some()
+}
+
 /// The page's drawing and command ownership share one success/failure boundary.
 fn render_menu(
     scene: &mut Scene,
@@ -1652,28 +1691,28 @@ fn render_menu(
     images: &Assets<Image>,
     server: &AssetServer,
 ) -> Result<bool> {
-    use resonance_game::battle::command::InputKind;
     scene.menu_ready = true;
-    if scene.lifecycle.command_input_kind() != InputKind::SharedMenu {
+    let shared = uses_menu_canvas(scene);
+    let Some(candidate) = scene.candidate.as_ref() else {
+        return Ok(false);
+    };
+    let Some(script) = candidate.command_script() else {
+        return Ok(false);
+    };
+    if !shared && script.themed() && script.commands.is_empty() {
         return Ok(false);
     }
     let Some(command) = scene.lifecycle.command_frame() else {
         return Ok(false);
     };
-    let result = (|| {
-        let candidate = scene
-            .candidate
-            .as_ref()
-            .context("battle menu lost its result candidate")?;
-        scene.hud.render_command_page(
-            candidate,
-            &scene.core,
-            &command,
-            scene.lifecycle.equipment_character(),
-            time,
-            commands,
-        )
-    })()
+    let editor = shared && script.themed();
+    let result = if editor {
+        scene
+            .hud
+            .render_command_page(candidate, &scene.core, &command, time, script, commands)
+    } else {
+        scene.hud.render_command_script(script, time, commands)
+    }
     .and_then(|()| scene.hud.menu_images_ready(images, server));
     if let Ok(ready) = result {
         scene.menu_ready = ready;
@@ -1681,14 +1720,10 @@ fn render_menu(
     }
     scene.hud.clear_menu(commands);
     scene.diagnostics.attempt("battle menu page", result)?;
-    scene.prediction_revision = scene.prediction_revision.wrapping_add(1);
-    scene.lifecycle.recover_command_page(
-        &mut scene.core,
-        scene
-            .candidate
-            .as_mut()
-            .context("battle menu lost its result candidate")?,
-    )?;
+    // A child opened by a strip link draws its own overlay. Its caller is
+    // still suspended and can resume after a failed draw.
+    let linked = candidate.linked_menu().is_some();
+    recover_menu(scene, !editor && !linked)?;
     Ok(false)
 }
 
@@ -1698,9 +1733,15 @@ fn render_command_strip(
     time: crate::field_ui::HudTime,
     commands: &mut Commands,
 ) -> Result<()> {
+    let candidate = scene.candidate.as_ref();
+    if candidate.is_some_and(results::Candidate::replaces_command_page) {
+        scene.hud.hide_commands(commands);
+        return Ok(());
+    }
     let pending = scene.core.pending_item();
     let result = scene.hud.render_commands(
         command,
+        candidate.and_then(results::Candidate::command_script),
         scene.lifecycle.formation_notice(),
         time,
         pending,
@@ -1710,14 +1751,11 @@ fn render_command_strip(
     if result.is_err() {
         scene.hud.hide_commands(commands);
         scene.diagnostics.attempt("battle command strip", result)?;
-        scene.prediction_revision = scene.prediction_revision.wrapping_add(1);
-        scene.lifecycle.recover_command_page(
-            &mut scene.core,
-            scene
-                .candidate
-                .as_mut()
-                .context("battle command lost its result candidate")?,
-        )?;
+        let strip = candidate.is_none_or(|candidate| candidate.editor_frame().is_none())
+            && command.is_some_and(|command| {
+                matches!(command.view, resonance_game::battle::command::View::Strip)
+            });
+        recover_menu(scene, strip)?;
     }
     Ok(())
 }
@@ -1744,10 +1782,13 @@ fn render_hud(
         committed
     };
     let command = scene.lifecycle.command_frame();
+    let candidate = scene.candidate.as_ref();
     // Shared windows also draw scan and result panels. Clear an old
     // submenu before the HUD, while retaining an active page's draw fence.
-    if scene.lifecycle.command_input_kind()
-        != resonance_game::battle::command::InputKind::SharedMenu
+    if !uses_menu_canvas(scene)
+        && candidate
+            .and_then(results::Candidate::command_script)
+            .is_none_or(|frame| frame.themed() && frame.commands.is_empty())
     {
         scene.hud.clear_menu(commands);
     }
@@ -1767,9 +1808,7 @@ fn render_hud(
         .characters
         .iter()
         .map(|character| {
-            scene
-                .candidate
-                .as_ref()
+            candidate
                 .and_then(|candidate| candidate.persistent_party().member(character))
                 .and_then(|member| member.name.as_deref())
         })
@@ -1794,7 +1833,10 @@ fn render_hud(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let target = scene.hud.inspection_target(frame, command.as_ref());
+    let visible_command = command
+        .as_ref()
+        .filter(|_| !candidate.is_some_and(results::Candidate::replaces_command_page));
+    let target = scene.hud.inspection_target(frame, visible_command);
     scene.diagnostics.attempt(
         "battle HUD",
         scene.hud.render(
@@ -1804,7 +1846,7 @@ fn render_hud(
                 queued_techniques: &queued_techniques,
                 names: &names,
             },
-            command.as_ref(),
+            visible_command,
             target.and_then(|target| {
                 scene
                     .view
@@ -1817,7 +1859,7 @@ fn render_hud(
         ),
     )?;
     let order = scene.lifecycle.order_selection();
-    let preset_name = match scene.candidate.as_ref() {
+    let preset_name = match candidate {
         Some(candidate) => candidate.preset_name(order)?,
         None => None,
     };
@@ -1871,6 +1913,7 @@ fn scene_cover(frame: &BattleFrame) -> Option<resonance_battle::TransitionFrame>
 fn render(
     mut commands: Commands,
     owner: Option<ResMut<Owner>>,
+    viewer: Option<Res<crate::menu_scene::Viewer>>,
     prediction: Res<crate::field_view::Prediction>,
     mut globals: Query<&mut GlobalTransform>,
     mut transforms: Query<&mut Transform>,
@@ -1946,6 +1989,7 @@ fn render(
         let visit = next.map_or(0., |_| prediction.alpha);
         let time = crate::field_ui::HudTime {
             tick: *input_tick,
+            viewer: viewer.as_deref(),
             next,
             visit,
             update: if next.is_some_and(|n| n.frame.update != frame.update) {
@@ -2123,8 +2167,7 @@ pub(crate) mod tests {
             .context("missing Regal fixture member")?;
         member.techniques.clear();
         member.disabled_techniques.clear();
-        member.shortcuts = std::array::from_fn(|_| None);
-        member.assist_shortcuts = std::array::from_fn(|_| None);
+        member.arte_bindings.clear();
         member
             .technique_uses
             .remove(&library.native_key::<resonance_content::arte::document::Entry>(201)?);

@@ -1,0 +1,12 @@
+script menu;
+use menu::widgets;
+use game::paint;
+use menu::paint::main;
+pub task run() {
+    await main::run();
+    // Dim the whole viewport above the party and below the chooser.
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    paint::plane(7);
+    widgets::dim(128, false);
+}

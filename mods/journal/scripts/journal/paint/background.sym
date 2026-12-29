@@ -1,0 +1,5 @@
+script menu;
+use menu::skin;
+pub task run() {
+    skin::background();
+}

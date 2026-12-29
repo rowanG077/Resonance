@@ -44,7 +44,7 @@ pub(super) fn release(
     let member = &mut party.members[index];
     member.techniques = [arte.clone()].into();
     member.disabled_techniques.clear();
-    member.shortcuts = [Some(arte), None, None, None];
+    member.set_active_shortcuts([Some(arte), None, None, None]);
     let inputs = Assets::capture(
         &mut library.snapshot(),
         menus,

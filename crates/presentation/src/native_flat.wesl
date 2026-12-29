@@ -32,7 +32,7 @@ fn vertex(vertex: Vertex) -> VertexOutput {
 
 @group(1) @binding(0) var source: texture_2d<f32>;
 @group(1) @binding(1) var source_sampler: sampler;
-// Only the output entry point's layout has the overlay.
+// The output and preview layouts have a second image.
 @group(1) @binding(2) var overlay: texture_2d<f32>;
 @group(1) @binding(3) var overlay_sampler: sampler;
 
@@ -89,10 +89,18 @@ fn water(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(min(reflected.rgb * draw.params.rgb, vec3<f32>(1.)), draw.params.a);
 }
 
-// model_preview.wesl: the preview camera's premultiplied image, faded.
+// Dim the painted stage through the transparent areas of the preview.
+// Mixing premultiplied RGBA also dissolves the outgoing actors' coverage.
 @fragment
 fn composite(in: VertexOutput) -> @location(0) vec4<f32> {
-    return textureSample(source, source_sampler, in.uv) * draws[in.instance].params.x;
+    let params = draws[in.instance].params;
+    let live = textureSample(source, source_sampler, in.uv);
+    var scene = vec4<f32>(live.rgb, mix(live.a, 1.0, params.w));
+    if params.y > 0.0 {
+        let previous = textureSampleLevel(overlay, overlay_sampler, in.uv, 0.0);
+        scene = mix(scene, previous, params.y);
+    }
+    return mix(scene, vec4<f32>(1.0), params.z) * params.x;
 }
 
 struct BlitOutput {

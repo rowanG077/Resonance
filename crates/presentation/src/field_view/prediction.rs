@@ -1,9 +1,18 @@
 //! Retain the next endpoint while its committed source and inputs are unchanged.
 //! It is never promoted, dispatched to services, or used as simulation input.
 use crate::sparse_animation::affine::PoseEndpoint;
+use bevy::ecs::change_detection::Tick;
 use bevy::prelude::*;
 use resonance_events::camera::CameraRig;
-use resonance_game::field::FieldPrediction;
+use resonance_game::{
+    MenuInput,
+    field::{FieldInput, FieldPrediction},
+};
+
+type TitleSample = (
+    resonance_game::menu::script::Frame,
+    resonance_events::EventRuntime,
+);
 
 pub(super) fn install(app: &mut App) {
     app.add_systems(
@@ -27,23 +36,15 @@ pub(crate) enum Key {
         last_page: bool,
         voice_busy: resonance_battle::ActorSet,
     },
-    Field(
-        bevy::ecs::change_detection::Tick,
-        resonance_game::field::FieldInput,
-    ),
-    World(
-        bevy::ecs::change_detection::Tick,
-        resonance_game::overworld::Input,
-    ),
-    Menu(
-        bevy::ecs::change_detection::Tick,
-        resonance_game::field::FieldInput,
-    ),
+    Field(Tick, FieldInput),
+    World(Tick, resonance_game::overworld::Input),
+    Menu(Tick, FieldInput),
     Title {
-        events: bevy::ecs::change_detection::Tick,
-        menu: bevy::ecs::change_detection::Tick,
+        events: Tick,
+        selector: Tick,
+        menu: Tick,
         clock: u32,
-        input: resonance_game::MenuInput,
+        input: (MenuInput, MenuInput, MenuInput, FieldInput),
     },
 }
 
@@ -57,10 +58,7 @@ pub(crate) enum Endpoint {
     ),
     Hold(resonance_events::OperationFork),
     World(crate::overworld::Scene, resonance_events::OperationFork),
-    Title(
-        (resonance_game::TitleState, resonance_events::EventRuntime),
-        resonance_events::OperationFork,
-    ),
+    Title(TitleSample, resonance_events::OperationFork),
     Menu(resonance_game::menu::Menu),
 }
 
@@ -310,9 +308,7 @@ impl Prediction {
         self.endpoint()?.menu()
     }
 
-    pub(crate) fn title(
-        &self,
-    ) -> Option<&(resonance_game::TitleState, resonance_events::EventRuntime)> {
+    pub(crate) fn title(&self) -> Option<&TitleSample> {
         match self.endpoint()? {
             Endpoint::Title(next, _) => Some(next),
             _ => None,
@@ -408,6 +404,7 @@ pub(super) fn title(
     session: Option<Res<crate::new_game::Session>>,
     loading: Option<Res<crate::loading::Pending>>,
     title_menu: Option<Res<crate::saves::title::TitleMenu>>,
+    selector: Option<Res<crate::saves::title::Selector>>,
     game_over: Option<Res<crate::session_screen::GameOver>>,
     overlay: Option<Res<crate::field_ui::MenuOverlay>>,
     images: Res<Assets<Image>>,
@@ -424,7 +421,7 @@ pub(super) fn title(
     }
     if let Some(menu) = title_menu {
         if overlay.is_none_or(|a| !a.ready(&images))
-            || menu.0.page == resonance_game::menu::Page::Customize && menu.0.resources.is_none()
+            || menu.0.page() == resonance_game::menu::Page::Customize && menu.0.resources.is_none()
         {
             return;
         }
@@ -435,24 +432,35 @@ pub(super) fn title(
             next.step(input);
             Ok(Endpoint::Menu(next))
         });
-    } else if let Some(events) = events {
+    } else if let (Some(events), Some(selector)) = (events, selector) {
+        if selector.draws() && overlay.is_none_or(|art| !art.ready(&images)) {
+            return;
+        }
         let mut time = clock.0;
         time.advance();
         let input = (*pending).clone().consume(time);
         let key = Key::Title {
             events: events.last_changed(),
+            selector: selector.last_changed(),
             menu: menu.last_changed(),
             clock: time.tick(),
-            input,
+            input: (input, pending.pressed, pending.held, controls.input),
         };
         prediction.predict(key, || {
             let mut fork = resonance_events::OperationFork::default();
             let mut next = events.0.fork_for_prediction(&mut fork);
             next.step()?;
-            let mut state = menu.0.clone();
-            let action = state.step(input);
+            let mut state = menu.0;
+            let mut selector = (*selector).clone();
+            let (action, _) = selector.step(
+                &mut state,
+                input,
+                pending.pressed,
+                pending.held,
+                controls.input,
+            )?;
             Ok(if action.is_none() {
-                Endpoint::Title((state, next), fork)
+                Endpoint::Title((selector.frame().cloned().unwrap_or_default(), next), fork)
             } else {
                 Endpoint::Hold(fork)
             })
@@ -506,8 +514,11 @@ mod tests {
 
     #[test]
     fn title_smoothing_follows_fixed_updates_and_preserves_committed_state() {
+        use crate::saves::title::{Selector, selector_tests};
         use bevy::time::TimeUpdateStrategy;
         use std::{sync::Arc, time::Duration};
+        const OPACITY: &str = "menu::title_state::opacity";
+        let current = |app: &App| app.world().resource::<Selector>().ui().get(OPACITY, -1);
         let step = resonance_game::clock::UPDATE_STEP;
         for frames in [1, 2, 4, 8] {
             let bytes: Vec<_> = [4u16, 0, 0, 0, 0x20ff]
@@ -520,15 +531,17 @@ mod tests {
             )
             .unwrap();
             let mut app = App::new();
+            let session = resonance_game::TitleSession {
+                reveal_requested: true,
+                ..default()
+            };
             app.add_plugins(MinimalPlugins)
                 .insert_resource(Time::<Fixed>::from_duration(step))
                 .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO))
                 .insert_resource(crate::test_support::run_options(""))
                 .insert_resource(crate::Events(events))
-                .insert_resource(crate::Menu(resonance_game::TitleState {
-                    revealed: true,
-                    ..Default::default()
-                }))
+                .insert_resource(selector_tests::prepared(None, None, session, &[]).unwrap())
+                .insert_resource(crate::Menu(session))
                 .insert_resource(crate::timing::Ready(true))
                 .init_resource::<crate::config::Preferences>()
                 .init_resource::<crate::Clock>()
@@ -593,34 +606,23 @@ mod tests {
             let frame = step / frames;
             app.insert_resource(TimeUpdateStrategy::ManualDuration(frame));
             for _ in 0..12 * frames {
-                let before = app.world().resource::<Prediction>().counts();
+                let prediction = app.world().resource::<Prediction>();
+                let before = prediction.counts();
+                let bytes = prediction.storage.as_ref().unwrap().used_bytes();
                 let tick = app.world().resource::<crate::Menu>().0.tick;
-                let bytes = app
-                    .world()
-                    .resource::<Prediction>()
-                    .storage
-                    .as_ref()
-                    .unwrap()
-                    .used_bytes();
                 app.update();
                 elapsed += frame;
                 crate::playthrough::check_exit(&app).unwrap();
                 let expected_tick = (elapsed.as_nanos() / step.as_nanos()) as u32;
-                assert_eq!(app.world().resource::<crate::Menu>().0.tick, expected_tick);
-                assert_eq!(
-                    app.world().resource::<crate::Menu>().0.opacity,
-                    8 * expected_tick as u8
-                );
-                assert_eq!(
-                    app.world().resource::<crate::Events>().0.tick(),
-                    expected_tick
-                );
-                assert_eq!(
-                    app.world().resource::<crate::Clock>().0.tick(),
-                    expected_tick
-                );
-                let prediction = app.world().resource::<Prediction>();
-                assert_eq!(prediction.title().unwrap().0.tick, expected_tick + 1);
+                let world = app.world();
+                assert_eq!(world.resource::<crate::Menu>().0.tick, expected_tick);
+                assert_eq!(current(&app), 8 * expected_tick as i32);
+                assert_eq!(world.resource::<crate::Events>().0.tick(), expected_tick);
+                assert_eq!(world.resource::<crate::Clock>().0.tick(), expected_tick);
+                let prediction = world.resource::<Prediction>();
+                let (frame, events) = prediction.title().unwrap();
+                assert_eq!(events.tick(), expected_tick + 1);
+                assert_eq!(frame.value(OPACITY), Some(8 * (expected_tick + 1) as i32));
                 let changed = u64::from(expected_tick != tick);
                 assert_eq!(
                     prediction.counts(),
@@ -631,8 +633,7 @@ mod tests {
                 }
                 // Observe the actual published title material, with a known
                 // eight-alpha-units-per-tick fade independent of the sampler.
-                let opacity = app
-                    .world()
+                let opacity = world
                     .resource::<Assets<crate::TitleText>>()
                     .get(&material)
                     .unwrap()
@@ -674,6 +675,31 @@ mod tests {
                 app.world().resource::<Prediction>().counts(),
                 [before[0] + 2, before[1] + 1]
             );
+            // A language switch can replace only the selector at the same tick.
+            let committed = current(&app);
+            let custom = selector_tests::prepared(
+                Some(
+                    r#"
+                script menu;
+                use game::ui;
+                use menu::title_state;
+                pub task run() {
+                    await ui::next_tick();
+                    title_state::opacity = 217;
+                    await ui::next_tick();
+                }
+                "#,
+                ),
+                None,
+                app.world().resource::<crate::Menu>().0,
+                &[(OPACITY, committed)],
+            )
+            .unwrap();
+            app.insert_resource(custom);
+            app.update();
+            let prediction = app.world().resource::<Prediction>();
+            assert_eq!(prediction.title().unwrap().0.value(OPACITY), Some(217));
+            assert_eq!(current(&app), 8 * tick as i32);
             app.world_mut().resource_mut::<crate::timing::Ready>().0 = false;
             app.update();
             assert!(app.world().resource::<Prediction>().title().is_none());

@@ -1,0 +1,43 @@
+script menu;
+use menu::pixels;
+use game::page;
+use game::paint;
+use game::paint::WindowStyle;
+use game::ui;
+use game::battle;
+use game::battle::Command;
+use game::battle::MenuPage;
+use menu::battle_controls;
+use menu::battle_state;
+pub task run() {
+    battle_controls::open();
+    while true {
+        let input = battle::sample();
+        if input.page == MenuPage::Strip {
+            let selected = battle_controls::command();
+            paint::frame(188.0, 24.0, 264.0, 96.0, false, false, WindowStyle::Normal);
+            if selected == Command::Tech {
+                pixels::message("Tech", 210, 40, 24, 9);
+            } else if selected == Command::Unison {
+                pixels::message("Unison", 210, 40, 24, 9);
+            } else if selected == Command::Strategy {
+                pixels::message("Strategy", 210, 40, 24, 9);
+            } else if selected == Command::Equipment {
+                pixels::message("Equipment", 210, 40, 24, 9);
+            } else if selected == Command::Items {
+                pixels::message("Items", 210, 40, 24, 9);
+            } else {
+                pixels::message("Escape", 210, 40, 24, 9);
+            }
+            if (input.enabled &(1 << battle_state::selected)) != 0 {
+                pixels::message("Left or Right", 210, 72, 24, 9);
+            } else {
+                pixels::message("Unavailable", 210, 72, 24, 9);
+            }
+        } else {
+            page::paint();
+        }
+        await ui::next_tick();
+        battle_controls::update(ui::action());
+    }
+}

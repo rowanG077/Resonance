@@ -19,7 +19,6 @@ fn battle() -> Battle {
     .unwrap();
     prepared.resources.actor_setup[0].control = Some(Arc::new(crate::ControlDefinition {
         normals,
-        shortcuts: [None; 4],
         walk_speed: 5.,
         run_speed: 10.,
         turn_ticks: 8,

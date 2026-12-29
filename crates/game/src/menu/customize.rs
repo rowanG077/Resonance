@@ -1,17 +1,12 @@
 use super::*;
+use resonance_content::input::StandardAction;
 use resonance_content::localization::TextLanguage;
 use resonance_content::menu_data::{
-    ANTI_ALIASING_OPTION, AUDIO_LANGUAGE_OPTION, AntiAliasing, COMBINED_BATTLES_OPTION,
-    CUSTOMIZE_OPTIONS, CustomizeSettings, DISPLAY_MODE_OPTION, DISPLAY_RESOLUTIONS, DisplayMode,
-    EXPERIMENTAL_HIGH_FPS_OPTION, FLEXIBLE_BATTLE_PARTY_OPTION, GRAPHICS_BACKEND_OPTION,
-    GraphicsBackend, LEARN_BOTH_ARTE_PATHS_OPTION, LEARN_ELEMENTAL_ARTES_OPTION, RESOLUTION_OPTION,
-    TEXT_LANGUAGE_OPTION, VSYNC_OPTION,
+    ANTI_ALIASING_OPTION, AntiAliasing, CustomizeSettings, DISPLAY_RESOLUTIONS, DisplayMode,
+    GRAPHICS_BACKEND_OPTION, GraphicsBackend, RESOLUTION_OPTION,
 };
 use resonance_content::options;
-use symphonia_constants::ServiceCue;
 
-pub const VISIBLE_OPTIONS: usize = 9;
-pub const VISIBLE_KEYMAP_ACTIONS: usize = 9;
 pub const DISPLAY_CONFIRMATION_SECONDS: u8 = 15;
 
 /// Display settings and the session override captured together for preview rollback.
@@ -22,80 +17,35 @@ pub struct DisplayState {
     pub mode_override: Option<DisplayMode>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum Focus {
-    #[default]
-    Options,
-    AntiAliasing {
-        choice: AntiAliasing,
-    },
-    GraphicsBackend {
-        choice: GraphicsBackend,
-    },
-    Resolution {
-        choice: [u32; 2],
-    },
-    DisplayConfirmation {
-        previous: DisplayState,
-        remaining_secs: u8,
-        keep: bool,
-        revision: u64,
-    },
-    Colors,
-    Volume,
-    Controls,
-    ForgetArtes {
-        yes: bool,
-    },
+/// Wall-clock transaction owned by the display host. The menu may dismiss
+/// it early, but a timeout must roll back even if no menu tick runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayPreview {
+    pub previous: DisplayState,
+    pub remaining_secs: u8,
+    pub revision: u64,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default)]
 pub struct Customize {
-    #[serde(flatten)]
-    pub transition: super::Transition,
     pub draft: CustomizeSettings,
-    #[serde(skip)]
     text_languages: LanguageChoices,
-    #[serde(skip)]
     audio_languages: LanguageChoices,
     /// Session-only host shortcut, shown and cycled without changing saved settings.
-    #[serde(skip)]
     pub display_mode_override: Option<DisplayMode>,
-    #[serde(skip)]
     anti_aliasing_choices: Vec<AntiAliasing>,
-    #[serde(skip)]
     backend_choices: Vec<GraphicsBackend>,
     pub active_backend: Option<GraphicsBackend>,
     pub backend_override: bool,
-    #[serde(skip)]
     resolution_choices: Vec<[u32; 2]>,
-    #[serde(skip)]
     native_resolution: Option<[u32; 2]>,
-    #[serde(skip)]
     original: CustomizeSettings,
-    #[serde(skip)]
     display_revision: u64,
-    #[serde(skip)]
     pub(super) display_input_blocked: bool,
-    pub focus: Focus,
-    pub row: usize,
-    pub first: usize,
-    pub scroll: i8,
-    pub defaults: bool,
-    pub color_group: usize,
-    pub color_scroll: i8,
-    /// Zero selects the group heading; one through four select RGBA.
-    pub component: usize,
-    pub channel: usize,
-    pub button: usize,
-    pub button_first: usize,
-    pub capture: Option<super::input_capture::Capture>,
+    pub display_preview: Option<DisplayPreview>,
     pub binding_message: Option<String>,
-    pub binding_error: Option<String>,
-    pub preview_wait: u8,
-    pub preview_shown: u8,
-    #[serde(skip)]
-    pub preview_opacity: u8,
+    /// Signal to persist the title's draft after the transaction succeeds.
+    pub committed: bool,
 }
 #[derive(Clone, Debug, Default)]
 struct LanguageChoices(Arc<[TextLanguage]>);
@@ -112,11 +62,6 @@ impl LanguageChoices {
         self.index(id).map_or(id, |index| &self.0[index].label)
     }
 
-    fn cycle(&self, id: &mut String, left: bool) {
-        let index = cycle(self.index(id).unwrap_or(0), left, self.0.len());
-        id.clone_from(&self.0[index].id);
-    }
-
     // Keep preferences for other libraries when a selector is hidden or
     // the configured default is unavailable in this one.
     fn check_default(&self, id: &mut String, original: &str) {
@@ -125,6 +70,7 @@ impl LanguageChoices {
         }
     }
 }
+
 impl Customize {
     pub fn set_languages(&mut self, text: &[TextLanguage], audio: &[TextLanguage]) {
         self.text_languages = LanguageChoices(text.into());
@@ -139,20 +85,8 @@ impl Customize {
         self.audio_languages.label(&self.draft.audio_language)
     }
 
-    /// The Cancel/Default actions follow the last available option.
-    pub fn option_count(&self) -> usize {
-        CUSTOMIZE_OPTIONS
-            + usize::from(self.text_languages.visible())
-            + usize::from(self.audio_languages.visible())
-    }
-
-    /// Audio occupies the first optional row when text has no selector.
-    pub fn option_id(&self, row: usize) -> usize {
-        if row == CUSTOMIZE_OPTIONS && !self.text_languages.visible() {
-            AUDIO_LANGUAGE_OPTION
-        } else {
-            row
-        }
+    pub(super) fn languages(&self) -> [&[TextLanguage]; 2] {
+        [&self.text_languages.0, &self.audio_languages.0]
     }
 
     pub fn display_mode(&self) -> DisplayMode {
@@ -168,25 +102,23 @@ impl Customize {
         }
     }
 
-    fn preview_display_change(&mut self, previous: DisplayState) {
+    pub(super) fn preview_display_change(&mut self, previous: DisplayState) {
         if previous != self.display_state() {
             self.display_revision = self.display_revision.wrapping_add(1);
-            self.focus = Focus::DisplayConfirmation {
+            self.display_preview = Some(DisplayPreview {
                 previous,
                 remaining_secs: DISPLAY_CONFIRMATION_SECONDS,
-                keep: true,
                 revision: self.display_revision,
-            };
+            });
         }
     }
 
     /// Also called by the host's wall-clock timeout, independently of game ticks.
     pub fn revert_display_change(&mut self) {
-        if let Focus::DisplayConfirmation { previous, .. } = self.focus {
+        if let Some(DisplayPreview { previous, .. }) = self.display_preview.take() {
             self.draft.display_mode = previous.mode;
             self.draft.resolution = previous.resolution;
             self.display_mode_override = previous.mode_override;
-            self.focus = Focus::Options;
             self.display_input_blocked = true;
         }
     }
@@ -242,20 +174,60 @@ impl Customize {
         choices.dedup();
         self.native_resolution = native.filter(|size| choices.contains(size));
         self.resolution_choices = choices;
-        if let Focus::Resolution { choice } = self.focus {
-            self.focus = Focus::Resolution {
-                choice: self.resolution_choice(choice),
-            };
+    }
+
+    pub(super) fn include_draft_resolution(&mut self) {
+        // A custom config/CLI size is valid even when it isn't a preset.
+        if !self.resolution_choices().contains(&self.draft.resolution) {
+            let mut choices = self.resolution_choices().to_vec();
+            choices.push(self.draft.resolution);
+            self.set_resolution_choices(choices, self.native_resolution);
         }
     }
-    fn resolution_choice(&self, current: [u32; 2]) -> [u32; 2] {
-        let choices = self.resolution_choices();
-        choices
-            .iter()
-            .copied()
-            .find(|size| *size >= current)
-            .unwrap_or(*choices.last().unwrap())
+
+    /// The script holds actual values across ticks. Resolve them against
+    /// the current device capabilities after e.g. a change of monitor.
+    pub fn graphics_index(&self, option: usize, value: i32, height: i32) -> Option<usize> {
+        match option {
+            RESOLUTION_OPTION => {
+                let sizes = self.resolution_choices();
+                let size = [value as u32, height as u32];
+                Some(sizes.partition_point(|s| *s < size).min(sizes.len() - 1))
+            }
+            ANTI_ALIASING_OPTION => {
+                let choices = self.anti_aliasing_choices();
+                let aa = AntiAliasing::ALL
+                    .get(value as usize)?
+                    .supported_or_fallback(choices);
+                choices.iter().position(|v| *v == aa)
+            }
+            GRAPHICS_BACKEND_OPTION => {
+                let choices = self.backend_choices();
+                choices.iter().position(|v| *v as i32 == value).or_else(|| {
+                    choices
+                        .iter()
+                        .position(|v| *v == GraphicsBackend::Automatic)
+                })
+            }
+            _ => None,
+        }
     }
+
+    pub(super) fn graphics_options(&self, option: usize) -> Option<(usize, Option<usize>)> {
+        fn options<T: PartialEq>(choices: &[T], applied: T) -> (usize, Option<usize>) {
+            (
+                choices.len(),
+                choices.iter().position(|choice| *choice == applied),
+            )
+        }
+        Some(match option {
+            RESOLUTION_OPTION => options(self.resolution_choices(), self.draft.resolution),
+            ANTI_ALIASING_OPTION => options(self.anti_aliasing_choices(), self.draft.anti_aliasing),
+            GRAPHICS_BACKEND_OPTION => options(self.backend_choices(), self.draft.graphics_backend),
+            _ => return None,
+        })
+    }
+
     pub fn set_anti_aliasing_choices(&mut self, choices: &[AntiAliasing]) {
         self.anti_aliasing_choices = choices.to_vec();
         self.normalize_anti_aliasing();
@@ -269,29 +241,20 @@ impl Customize {
             .original
             .anti_aliasing
             .supported_or_fallback(self.anti_aliasing_choices());
-        if let Focus::AntiAliasing { choice } = self.focus {
-            self.focus = Focus::AntiAliasing {
-                choice: choice.supported_or_fallback(self.anti_aliasing_choices()),
-            };
-        }
-    }
-    pub fn keymap_first(&self) -> usize {
-        self.button_first
-            .min(self.button)
-            .max(self.button.saturating_sub(VISIBLE_KEYMAP_ACTIONS - 1))
     }
 
     /// Returns true while physical input belongs to the recorder.
     pub(super) fn capture_input(
         &mut self,
+        drafts: &mut Drafts,
         held: &std::collections::BTreeSet<resonance_content::input::PhysicalInput>,
         labels: &std::collections::BTreeMap<String, String>,
     ) -> bool {
-        let Some(capture) = &mut self.capture else {
+        let Some((action, capture)) = &mut drafts.key_capture else {
             return false;
         };
         if let Some(chord) = capture.sample(held) {
-            let action = resonance_content::input::StandardAction::ALL[self.button];
+            let action = *action;
             let result = if chord.0.len() != 1 {
                 Err("keymap_single")
             } else if chord.validate_shape().is_err() {
@@ -301,12 +264,12 @@ impl Customize {
             };
             if let Err(key) = result {
                 self.binding_message = labels.get(key).cloned();
-                self.binding_error.clone_from(&self.binding_message);
+                drafts.binding_error.clone_from(&self.binding_message);
             } else {
                 self.draft.keymap.assign(action, chord.0[0].clone());
                 self.binding_message = labels.get("keymap_assigned").cloned();
             }
-            self.capture = None;
+            drafts.key_capture = None;
         }
         true
     }
@@ -323,16 +286,13 @@ impl Customize {
         }
     }
 
-    fn cancel_forgetting(&mut self) {
+    pub(super) fn cancel_forgetting(&mut self) {
         self.draft.learn_elemental_artes |= self.original.learn_elemental_artes;
         self.draft.learn_both_arte_paths |= self.original.learn_both_arte_paths;
-        self.focus = Focus::Options;
     }
 
     fn opening(preferences: CustomizeSettings) -> Self {
         Self {
-            transition: super::Transition::opening(),
-            preview_shown: 1,
             original: preferences.clone(),
             draft: preferences,
             anti_aliasing_choices: AntiAliasing::ALL.to_vec(),
@@ -340,19 +300,58 @@ impl Customize {
         }
     }
 
-    pub fn options_cursor(&self) -> [f32; 2] {
-        let fade = u32::from(self.transition.page_fade);
-        if self.row == self.option_count() {
-            [
-                408. + f32::from(self.defaults) * 100. + (fade * 236 / 256) as f32,
-                28.,
-            ]
+    /// Draft mutations shared with the script host. Monitor capabilities and
+    /// rollback state stay together even if the script changes the controls.
+    pub(super) fn reset_draft(&mut self, data: &options::Prepared, defaults: bool) {
+        let previous_display = self.display_state();
+        self.display_mode_override = None;
+        self.draft = if defaults {
+            data.defaults.clone()
         } else {
-            [
-                32. - (fade * 612 / 256) as f32,
-                70. + (self.row - self.first) as f32 * 26.,
-            ]
+            self.original.clone()
+        };
+        self.normalize_anti_aliasing();
+        if defaults {
+            self.text_languages
+                .check_default(&mut self.draft.text_language, &self.original.text_language);
+            self.audio_languages.check_default(
+                &mut self.draft.audio_language,
+                &self.original.audio_language,
+            );
+            self.draft.graphics_backend = self.backend_choice(self.draft.graphics_backend);
         }
+        self.preview_display_change(previous_display);
+    }
+
+    pub(super) fn record_binding(&mut self, drafts: &mut Drafts, action: StandardAction) {
+        use resonance_content::input::{Keymap, StandardAction};
+        drafts.key_capture = Some((
+            action,
+            super::input_capture::Capture::after_opening(
+                Keymap::default()
+                    .get(StandardAction::Confirm)
+                    .iter()
+                    .cloned(),
+            ),
+        ));
+        self.binding_message = None;
+    }
+
+    pub(super) fn clear_binding(
+        &mut self,
+        data: &options::Prepared,
+        action: StandardAction,
+    ) -> bool {
+        let result = self.draft.keymap.clear(action);
+        self.binding_message = result
+            .err()
+            .and_then(|key| data.document.labels.get(key).cloned());
+        result.is_ok()
+    }
+
+    pub(super) fn reset_bindings(&mut self, data: &options::Prepared) {
+        self.draft.keymap = Default::default();
+        self.binding_message = data.document.labels.get("keymap_reset").cloned();
     }
 }
 impl Menu {
@@ -376,8 +375,8 @@ impl Menu {
     }
 
     pub fn preferences(&self) -> Option<&CustomizeSettings> {
-        if self.page == Page::Customize
-            || (self.checkpoint.is_none() && self.page == Page::Slots(Mode::Load))
+        if self.page() == Page::Customize
+            || (self.checkpoint.is_none() && self.page() == Page::Slots(Mode::Load))
         {
             Some(&self.customize.draft)
         } else {
@@ -392,424 +391,8 @@ impl Menu {
             self.customize
                 .set_languages(library.languages(), library.audio_languages());
         }
-        self.entering = Some(Page::Customize);
     }
-    pub(super) fn step_customize_preview(&mut self) {
-        let Some(data) = &self.customize_data else {
-            return;
-        };
-        let state = &mut self.customize;
-        if state.row != 0 {
-            return;
-        }
-        state.preview_opacity = 255 - state.transition.page_fade;
-        let speed = state.draft.message_speed;
-        if speed == 0 {
-            return;
-        }
-        let count = data
-            .document
-            .option_description(0)
-            .chars()
-            .filter(|c| !c.is_control())
-            .count();
-        if usize::from(state.preview_shown) >= count {
-            if state.preview_wait >= 60 {
-                state.preview_opacity = (u16::from(state.preview_opacity)
-                    * u16::from(75 - state.preview_wait)
-                    / 15) as u8;
-            }
-            state.preview_wait += 1;
-            if state.preview_wait == 75 {
-                state.preview_wait = 0;
-                state.preview_shown = 0;
-            }
-        } else {
-            state.preview_wait += 1;
-            if state.preview_wait >= speed {
-                state.preview_wait = 0;
-                state.preview_shown += 1;
-            }
-        }
-    }
-    pub(super) fn step_customize(&mut self, input: Input) -> Option<ServiceCue> {
-        use MenuAction::*;
-        if self.customize.capture.is_some() {
-            return None;
-        }
-        let [left, right, up, down, page_up, page_down] =
-            [Left, Right, Up, Down, PageUp, PageDown].map(|action| input == Some(action));
-        let data = match self
-            .customize_data
-            .as_ref()
-            .context("customization page has not been prepared")
-        {
-            Ok(data) => data,
-            Err(error) => {
-                self.report_failure("Customization is unavailable", error);
-                return Some(ServiceCue::Error);
-            }
-        };
-        let state = &mut self.customize;
-        state.scroll = (state.scroll + state.scroll.signum()) % 5;
-        state.color_scroll = (state.color_scroll + state.color_scroll.signum()) % 20;
-        if state.transition.animating() || state.scroll != 0 || state.color_scroll != 0 {
-            return None;
-        }
-        if input == Some(Cancel) {
-            if matches!(state.focus, Focus::DisplayConfirmation { .. }) {
-                state.revert_display_change();
-            } else if state.focus == Focus::Options {
-                if state.forget_confirmation_key().is_some() {
-                    state.focus = Focus::ForgetArtes { yes: false };
-                    return Some(ServiceCue::Confirm);
-                }
-                self.close_customize();
-            } else {
-                if matches!(state.focus, Focus::ForgetArtes { .. }) {
-                    state.cancel_forgetting();
-                }
-                state.focus = Focus::Options;
-            }
-            return Some(ServiceCue::Cancel);
-        }
-        let horizontal = left || right;
-        let vertical = up || down;
-        match state.focus {
-            Focus::Options => {
-                let count = state.option_count();
-                if vertical {
-                    let old = state.row;
-                    state.row = cycle(state.row, up, count + 1);
-                    if old == count {
-                        state.first = if up { count - VISIBLE_OPTIONS } else { 0 };
-                    } else if state.row < count {
-                        let first = state.first;
-                        state.first = state
-                            .first
-                            .min(state.row)
-                            .max(state.row.saturating_sub(VISIBLE_OPTIONS - 1));
-                        state.scroll = (state.first as i32 - first as i32).signum() as i8;
-                    }
-                    return Some(ServiceCue::Navigate);
-                }
-                if page_up || page_down {
-                    let first = if page_up { 0 } else { count - VISIBLE_OPTIONS };
-                    if first == state.first {
-                        return None;
-                    }
-                    state.first = first;
-                    if page_up {
-                        if state.row > VISIBLE_OPTIONS && state.row != count {
-                            state.row = VISIBLE_OPTIONS - 1;
-                        }
-                    } else if state.row < first {
-                        state.row = first;
-                    }
-                    return Some(ServiceCue::Page);
-                }
-                if state.row == count {
-                    if horizontal {
-                        state.defaults = !state.defaults;
-                        return Some(ServiceCue::Navigate);
-                    }
-                    if input == Some(Confirm) {
-                        let previous_display = state.display_state();
-                        state.display_mode_override = None;
-                        state.draft = if state.defaults {
-                            data.defaults.clone()
-                        } else {
-                            state.original.clone()
-                        };
-                        state.normalize_anti_aliasing();
-                        if state.defaults {
-                            state.text_languages.check_default(
-                                &mut state.draft.text_language,
-                                &state.original.text_language,
-                            );
-                            state.audio_languages.check_default(
-                                &mut state.draft.audio_language,
-                                &state.original.audio_language,
-                            );
-                            state.draft.graphics_backend =
-                                state.backend_choice(state.draft.graphics_backend);
-                        }
-                        state.preview_display_change(previous_display);
-                        return Some(ServiceCue::Confirm);
-                    }
-                } else if input == Some(Confirm) {
-                    state.focus = match state.row {
-                        4 => {
-                            state.component = 0;
-                            Focus::Colors
-                        }
-                        GRAPHICS_BACKEND_OPTION => Focus::GraphicsBackend {
-                            choice: state.backend_choice(state.draft.graphics_backend),
-                        },
-                        ANTI_ALIASING_OPTION => Focus::AntiAliasing {
-                            choice: state.draft.anti_aliasing,
-                        },
-                        RESOLUTION_OPTION => {
-                            // The current config/CLI size is a choice even without a preset.
-                            let current = state.draft.resolution;
-                            let mut choices = state.resolution_choices().to_vec();
-                            choices.push(current);
-                            state.set_resolution_choices(choices, state.native_resolution);
-                            Focus::Resolution { choice: current }
-                        }
-                        5 => Focus::Volume,
-                        6 => {
-                            state.button = 0;
-                            state.button_first = 0;
-                            Focus::Controls
-                        }
-                        _ => return None,
-                    };
-                    return Some(ServiceCue::Confirm);
-                } else if horizontal {
-                    if state.display_input_blocked && state.row == DISPLAY_MODE_OPTION {
-                        return None;
-                    }
-                    let previous_display = state.display_state();
-                    if state.row == DISPLAY_MODE_OPTION {
-                        state.draft.display_mode = state.display_mode();
-                        state.display_mode_override = None;
-                    }
-                    let option = state.option_id(state.row);
-                    let draft = &mut state.draft;
-                    match option {
-                        0 => {
-                            let old = draft.message_speed;
-                            draft.message_speed = step(old, left, 9);
-                            return (old != draft.message_speed).then_some(ServiceCue::Navigate);
-                        }
-                        1 => {
-                            draft.battle_rank = cycle(usize::from(draft.battle_rank), left, 2) as u8
-                        }
-                        2 => {
-                            draft.window = cycle(usize::from(draft.window), left, 3) as u8;
-                            draft.background = 5;
-                            draft.colors = data.document.themes
-                                [options::WINDOWS[usize::from(draft.window)]]
-                            .clone();
-                        }
-                        3 => draft.background = cycle(usize::from(draft.background), left, 6) as u8,
-                        7 => draft.battle_voiceover = left,
-                        8 => draft.event_voiceover = left,
-                        9 => draft.skit_notifications = left,
-                        10 => draft.movie_subtitles = left,
-                        11 => draft.battle_auto_zoom = left,
-                        12 => draft.rumble = left,
-                        VSYNC_OPTION => draft.vsync = left,
-                        EXPERIMENTAL_HIGH_FPS_OPTION => draft.experimental_high_fps = left,
-                        TEXT_LANGUAGE_OPTION => {
-                            state.text_languages.cycle(&mut draft.text_language, left)
-                        }
-                        AUDIO_LANGUAGE_OPTION => {
-                            state.audio_languages.cycle(&mut draft.audio_language, left)
-                        }
-                        DISPLAY_MODE_OPTION => {
-                            let current = DisplayMode::ALL
-                                .iter()
-                                .position(|m| *m == draft.display_mode)
-                                .unwrap();
-                            draft.display_mode =
-                                DisplayMode::ALL[cycle(current, left, DisplayMode::ALL.len())];
-                        }
-                        FLEXIBLE_BATTLE_PARTY_OPTION => draft.flexible_battle_party = left,
-                        COMBINED_BATTLES_OPTION => draft.combined_battles = left,
-                        LEARN_ELEMENTAL_ARTES_OPTION => draft.learn_elemental_artes = left,
-                        LEARN_BOTH_ARTE_PATHS_OPTION => draft.learn_both_arte_paths = left,
-                        _ => return None,
-                    }
-                    state.preview_display_change(previous_display);
-                    return Some(ServiceCue::Navigate);
-                }
-            }
-            Focus::DisplayConfirmation { keep, .. } => {
-                if up && !keep || down && keep {
-                    if let Focus::DisplayConfirmation { keep, .. } = &mut state.focus {
-                        *keep = up;
-                    }
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(Confirm) {
-                    if keep {
-                        state.focus = Focus::Options;
-                        state.display_input_blocked = true;
-                    } else {
-                        state.revert_display_change();
-                    }
-                    return Some(if keep {
-                        ServiceCue::Confirm
-                    } else {
-                        ServiceCue::Cancel
-                    });
-                }
-            }
-            Focus::Resolution { choice } => {
-                if vertical {
-                    let choices = state.resolution_choices();
-                    let selected = choices
-                        .iter()
-                        .position(|value| *value == choice)
-                        .unwrap_or(0);
-                    state.focus = Focus::Resolution {
-                        choice: choices[cycle(selected, up, choices.len())],
-                    };
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(Confirm) {
-                    let previous = state.display_state();
-                    state.draft.resolution = choice;
-                    state.focus = Focus::Options;
-                    state.preview_display_change(previous);
-                    return Some(ServiceCue::Confirm);
-                }
-            }
-            Focus::GraphicsBackend { choice } => {
-                if vertical {
-                    let choices = state.backend_choices();
-                    let selected = choices
-                        .iter()
-                        .position(|value| *value == choice)
-                        .unwrap_or(0);
-                    state.focus = Focus::GraphicsBackend {
-                        choice: choices[cycle(selected, up, choices.len())],
-                    };
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(Confirm) {
-                    state.draft.graphics_backend = choice;
-                    state.focus = Focus::Options;
-                    return Some(ServiceCue::Confirm);
-                }
-            }
-            Focus::AntiAliasing { choice } => {
-                if vertical {
-                    let choices = state.anti_aliasing_choices();
-                    let selected = choices
-                        .iter()
-                        .position(|value| *value == choice)
-                        .unwrap_or(0);
-                    state.focus = Focus::AntiAliasing {
-                        choice: choices[cycle(selected, up, choices.len())],
-                    };
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(Confirm) {
-                    state.draft.anti_aliasing = choice;
-                    state.focus = Focus::Options;
-                    return Some(ServiceCue::Confirm);
-                }
-            }
-            Focus::Colors => {
-                if input == Some(Confirm) {
-                    state.component = usize::from(state.component == 0);
-                    return Some(ServiceCue::Confirm);
-                }
-                if vertical {
-                    state.component = cycle(state.component, up, 5);
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(PreviousTab)
-                    || input == Some(NextTab)
-                    || horizontal && state.component == 0
-                {
-                    let previous = left || input == Some(PreviousTab);
-                    state.color_group = cycle(state.color_group, previous, 7);
-                    state.color_scroll = if previous { -1 } else { 1 };
-                    return Some(ServiceCue::Navigate);
-                }
-                if horizontal {
-                    let value =
-                        &mut state.draft.colors.group_mut(state.color_group)[state.component - 1];
-                    let old = *value;
-                    *value = if left {
-                        value.div_ceil(8).saturating_sub(1) * 8
-                    } else {
-                        (u16::from(*value).div_ceil(8) * 8 + 8).min(255) as u8
-                    };
-                    return (old != *value).then_some(ServiceCue::Navigate);
-                }
-            }
-            Focus::Volume => {
-                if vertical {
-                    state.channel = cycle(state.channel, up, 6);
-                    return Some(ServiceCue::Navigate);
-                }
-                if horizontal {
-                    if state.channel == 5 {
-                        state.draft.stereo = !state.draft.stereo;
-                        return Some(ServiceCue::Navigate);
-                    }
-                    let value = state.draft.volumes.channel_mut(state.channel);
-                    *value = if left {
-                        if *value == 127 {
-                            120
-                        } else {
-                            value.saturating_sub(8)
-                        }
-                    } else {
-                        (*value + 8).min(127)
-                    };
-                }
-            }
-            Focus::Controls => {
-                use resonance_content::input::StandardAction;
-                if vertical {
-                    state.button = cycle(state.button, up, StandardAction::ALL.len());
-                    state.button_first = state.keymap_first();
-                    state.binding_message = None;
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(Confirm) {
-                    state.capture = Some(super::input_capture::Capture::after_opening(
-                        resonance_content::input::Keymap::default()
-                            .get(StandardAction::Confirm)
-                            .iter()
-                            .cloned(),
-                    ));
-                    state.binding_message = None;
-                    return Some(ServiceCue::Confirm);
-                }
-                if input == Some(Alternate) {
-                    let result = state.draft.keymap.clear(StandardAction::ALL[state.button]);
-                    state.binding_message = result
-                        .err()
-                        .and_then(|key| data.document.labels.get(key).cloned());
-                    self.notice.clone_from(&state.binding_message);
-                    return Some(if result.is_ok() {
-                        ServiceCue::Navigate
-                    } else {
-                        ServiceCue::Error
-                    });
-                }
-                if input == Some(Menu) {
-                    state.draft.keymap = Default::default();
-                    state.binding_message = data.document.labels.get("keymap_reset").cloned();
-                    return Some(ServiceCue::Confirm);
-                }
-            }
-            Focus::ForgetArtes { yes } => {
-                if horizontal || vertical {
-                    state.focus = Focus::ForgetArtes { yes: !yes };
-                    return Some(ServiceCue::Navigate);
-                }
-                if input == Some(Confirm) {
-                    if yes {
-                        self.close_customize();
-                    } else {
-                        state.cancel_forgetting();
-                    }
-                    return Some(ServiceCue::Confirm);
-                }
-            }
-        }
-        None
-    }
-
-    fn close_customize(&mut self) {
+    pub(super) fn commit_customize(&mut self) {
         if let Some(checkpoint) = &mut self.checkpoint {
             let party = &mut checkpoint.progress_mut().party;
             if self.customize.original.learn_elemental_artes
@@ -825,18 +408,6 @@ impl Menu {
             party.settings.preferences = self.customize.draft.clone();
             self.party_changed = true;
         }
-        self.customize.focus = Focus::Options;
-        self.customize.transition.page_closing = true;
-        self.select_main(Page::System);
-    }
-}
-fn cycle(value: usize, previous: bool, count: usize) -> usize {
-    (value + if previous { count - 1 } else { 1 }) % count
-}
-fn step(value: u8, previous: bool, maximum: u8) -> u8 {
-    if previous {
-        value.saturating_sub(1)
-    } else {
-        (value + 1).min(maximum)
+        self.customize.committed = true;
     }
 }

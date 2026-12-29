@@ -6,8 +6,10 @@ use crate::{
     operation::Wait,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use symphonia_script::authored::{MessagePart, NativeDeclaration, TextReferenceKind, Type};
-use symphonia_script_vm::{Host, NativeBindings, NativeResult, NativeValue};
+use symphonia_script::authored::{
+    AssetReference, MessagePart, NativeDeclaration, ScreenRequest, TextReferenceKind, Type,
+};
+use symphonia_script_vm::{AuthoredBindings, Host, NativeBindings, NativeResult, NativeValue};
 mod actors;
 mod exploration;
 mod media;
@@ -137,6 +139,20 @@ impl NativeHost<'_> {
 impl Host for NativeHost<'_> {
     const NATIVES: NativeBindings<Self> = Self::SCENARIO_NATIVES;
 
+    fn call_screen(
+        &mut self,
+        screen: &AssetReference,
+        request: ScreenRequest,
+    ) -> Result<(), String> {
+        let key = self
+            .key::<resonance_content::menu_screen::Screen>(&NativeValue::Asset(screen.clone()))?;
+        self.queue_menu(crate::menu::Target::Script {
+            key,
+            input: Some(request.into()),
+        })?;
+        Ok(())
+    }
+
     fn load_state(&self, name: &str) -> Result<Option<NativeValue>, String> {
         Ok(self.world.script_state.get(name).cloned())
     }
@@ -166,8 +182,8 @@ impl Host for NativeHost<'_> {
     fn native_asset_resolver(&self) -> Option<&dyn symphonia_script_vm::NativeAssetResolver> {
         Some(self.resources)
     }
-    const AUTHORED_NATIVES: NativeBindings<Self> = {
-        let bindings = NativeBindings::<Self>::new()
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = {
+        let bindings = AuthoredBindings::<Self>::new()
             .function(
                 "game::field::release_control",
                 &[],
@@ -274,7 +290,16 @@ impl Host for NativeHost<'_> {
         let bindings = memory::register(bindings);
         let bindings = media::register(bindings);
         let bindings = skits::register(bindings);
-        portraits::register(bindings)
+        portraits::register(bindings).function_values(
+            "game::ui::open",
+            &[Type::Asset("game::ui::Screen")],
+            Some(Type::I32),
+            true,
+            |host, args, _| {
+                let key = host.key::<resonance_content::menu_screen::Screen>(&args[0])?;
+                host.queue_menu(crate::menu::Target::Script { key, input: None })
+            },
+        )
     };
 
     fn spawn_values(&mut self, function: u16, arguments: &[NativeValue]) -> Result<i32, String> {
@@ -371,40 +396,9 @@ impl NativeHost<'_> {
     }
 
     fn message(&self, arguments: &[NativeValue]) -> Result<String, String> {
-        let module = self
-            .program
-            .authored()
-            .ok_or("expected an authored program")?;
-        let id = u32::try_from(arguments[0].as_scalar()?).map_err(|_| "invalid message ID")?;
-        let text = module
-            .texts
-            .get(id as usize)
-            .ok_or("message is missing from the authored module")?;
-        let Some(template) = module.templates.get(&id) else {
-            return Ok(text.clone());
-        };
-        let values = template
-            .parameters
-            .iter()
-            .zip(&arguments[1..])
-            .map(|(parameter, value)| match parameter.ty {
-                Type::I32 => Ok(value.as_scalar()?.to_string()),
-                Type::TextReference { kind, .. } => self.text_reference(kind, value),
-                _ => Err("unsupported message substitution type".into()),
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let mut text = String::new();
-        for part in &template.parts {
-            match part {
-                MessagePart::Text(literal) => text.push_str(literal),
-                MessagePart::Argument(index) => text.push_str(
-                    values
-                        .get(usize::from(*index))
-                        .ok_or("message substitution is missing")?,
-                ),
-            }
-        }
-        Ok(text)
+        resolve_message(self.program, arguments, usize::MAX, |kind, value| {
+            self.text_reference(kind, value)
+        })
     }
 
     fn wait_ticks(&mut self, duration: u32) -> Result<NativeResult, String> {
@@ -423,4 +417,51 @@ impl NativeHost<'_> {
 
 fn flag(value: i32) -> Result<u16, String> {
     value.try_into().map_err(|_| "invalid story flag ID".into())
+}
+
+/// Resolve a verified authored Message, using the active host for names.
+/// Bound each append so repeated substitutions cannot exceed the caller's budget.
+pub fn resolve_message(
+    program: &symphonia_script::Program,
+    arguments: &[NativeValue],
+    max_bytes: usize,
+    reference: impl Fn(TextReferenceKind, &NativeValue) -> Result<String, String>,
+) -> Result<String, String> {
+    let module = program.authored().ok_or("expected an authored program")?;
+    let (id, substitutions) = arguments.split_first().ok_or("missing message ID")?;
+    let id = u32::try_from(id.as_scalar()?).map_err(|_| "invalid message ID")?;
+    let literal = module
+        .texts
+        .get(id as usize)
+        .ok_or("message is missing from the authored module")?;
+    let limit = "expanded message exceeds text budget";
+    let Some(template) = module.templates.get(&id) else {
+        return (literal.len() <= max_bytes)
+            .then(|| literal.clone())
+            .ok_or_else(|| limit.into());
+    };
+    let values = template
+        .parameters
+        .iter()
+        .zip(substitutions)
+        .map(|(parameter, value)| match parameter.ty {
+            Type::I32 => Ok(value.as_scalar()?.to_string()),
+            Type::TextReference { kind, .. } => reference(kind, value),
+            _ => Err("unsupported message substitution type".into()),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut text = String::new();
+    for part in &template.parts {
+        let span = match part {
+            MessagePart::Text(literal) => literal,
+            MessagePart::Argument(index) => values
+                .get(usize::from(*index))
+                .ok_or("message substitution is missing")?,
+        };
+        if span.len() > max_bytes - text.len() {
+            return Err(limit.into());
+        }
+        text.push_str(span);
+    }
+    Ok(text)
 }

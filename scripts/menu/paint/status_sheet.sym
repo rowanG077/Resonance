@@ -1,0 +1,232 @@
+script library;
+use std::math;
+use menu::widgets;
+use menu::popup_state;
+use menu::status_state;
+use game::paint;
+use game::paint::Portrait;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use menu::captions;
+use game::paint::Texture;
+use game::paint::Sprite;
+use game::view;
+use game::party;
+use menu::gear;
+use menu::skin;
+use menu::title_list::Focus;
+use std::format;
+use std::text;
+use std::text::Text;
+const Gold: i32 = 8;
+const White: i32 = 9;
+fn full_name(profile: party::Profile, info: party::Member) -> Text {
+    return text::replace(profile.name_template, "{name}", info.name);
+}
+fn costume(profile: party::Profile) -> Text {
+    if text::is_present(profile.costume) {
+        return profile.costume;
+    }
+    if profile.default_costume {
+        return view::label(captions::StatusDefault);
+    }
+    return view::label(captions::StatusCustom);
+}
+fn experience(label: Text, value: i32, y: i32) {
+    let width = 212 - 16 * text::length(format::decimal(value));
+    layout::fitted(label, 32, y, 20, 20, math::max(1, width), Gold);
+    layout::number(value, 244, y, 16, 20, White);
+}
+fn attributes(stats: [i32; 8], thrust: bool) {
+    // Strength / Defense, Attack / Accuracy, Thrust / Evasion, Intelligence / Luck.
+    let order = [7, 2, 0, 3, 1, 4, 5, 6];
+    for cell in 0 .. 8 {
+        let stat = order[cell];
+        if stat != 1 || thrust {
+            let column = cell % 2;
+            let x = 32 + column * 140;
+            let y = 236 + cell / 2 * 20;
+            let right = x + skin::pick(column == 0, 124, 104);
+            skin::stat_row(gear::stat_label(stat, thrust), stats[stat], x, y, right, 20, 20);
+        }
+    }
+}
+fn equipment(info: party::Equipment) {
+    let count = info.slots;
+    let top = skin::pick(count > 6, 312, 318);
+    let height = skin::pick(count > 6, 16, 18);
+    for row in 0 .. count {
+        let slot = gear::slot(row);
+        let y = top + row * height;
+        let x = gear::caption(slot, 32, y, 16, height);
+        let id = info.equipped[slot];
+        if id > 0 {
+            let item = game::items::info(id);
+            layout::scaled_sprite(Sprite::Items, math::max(0, item.icon), x, y, height, height);
+            layout::fitted(item.name, x + 24, y, 16, height, 296 - x - 24, White);
+        }
+    }
+}
+fn overview(actor: party::Actor, info: party::Member) {
+    let gear_info = party::equipment(actor);
+    let stats = gear_info.stats;
+    layout::text(view::label(captions::Level), 32, 136, 20, 20, Gold);
+    layout::number(info.level, 136, 136, 16, 20, White);
+    skin::balance(172, 134, info.balance);
+    widgets::gauge(false, 32.0, 156.0, 16.0, 20.0, info.hp, stats.max_hp, GaugeLayout::Full);
+    widgets::gauge(true, 32.0, 176.0, 16.0, 20.0, info.tp, stats.max_tp, GaugeLayout::Full);
+    let exp = info.experience;
+    experience(view::label(captions::Experience), exp, 196);
+    experience(view::label(captions::StatusNext), info.to_next, 216);
+    attributes(gear::attributes(stats), gear::show_thrust(gear_info.offers_thrust, gear_info.doll, - 1));
+    equipment(gear_info);
+    widgets::arrow(true, 284.0, 218.0);
+}
+fn resistance(value: i32, x: i32, y: i32) {
+    let mut caption = captions::Weak;
+    if value >= 7 {
+        caption = captions::Absorb;
+    } else if value >= 5 {
+        caption = captions::Invalid;
+    } else if value >= 2 {
+        caption = captions::Reduce;
+    } else if value > - 2 {
+        return;
+    }
+    layout::fitted(view::label(caption), x, y, 12, 24, 64, White);
+}
+fn elements(e: party::ElementTraits) -> i32 {
+    layout::text(view::label(captions::ElementAttack), 24, 136, 16, 16, Gold);
+    layout::text(view::label(captions::ElementDefense), 24, 162, 16, 16, Gold);
+    if e.attack >= 0 {
+        layout::sprite(Sprite::Elements, e.attack, 104, 136);
+    }
+    let mut count = 0;
+    let resistances = gear::resistances(e);
+    for element in 0 .. 8 {
+        let value = resistances[element];
+        if value != 0 {
+            let x = 104 + count % 2 * 88;
+            let y = 162 + count / 2 * 26;
+            layout::sprite(Sprite::Elements, element, x, y);
+            resistance(value, x + 24, y);
+            count += 1;
+        }
+    }
+    // Leave the defense caption its own line even with no resistances.
+    return 162 + math::max(1,(count + 1) / 2) * 26;
+}
+fn effect(label: Text, y: i32, size: i32) -> i32 {
+    if y + 20 > 424 || !text::is_present(label) || text::length(label) == 0 {
+        return y;
+    }
+    let mut width = size;
+    while width > 1 && layout::width(label, width) > 280 {
+        width -= 1;
+    }
+    layout::text(label, 24, y, width, 20, White);
+    return y + 20;
+}
+fn details(actor: party::Actor) {
+    let c = party::conditions(actor);
+    let mut y = elements(c.elements);
+    let labels = [c.poison, c.severe_poison, c.paralysis, c.petrified, c.curse, c.attack_up, c.attack_down, c.defense_up, c.defense_down, c.accuracy_up, c.accuracy_down, c.magic_attack_up, c.magic_attack_down, c.magic_defense_up, c.knockout,];
+    for label in labels {
+        y = effect(label, y, 18);
+    }
+    for row in 0 .. c.effects {
+        if y + 20 > 424 {
+            break;
+        }
+        y = effect(party::effect(actor, row), y, 20);
+    }
+    widgets::arrow(false, 284.0, 138.0);
+}
+fn profile(actor: party::Actor, info: party::Member, sheet: party::Profile) {
+    layout::text(full_name(sheet, info), 32, 68, 20, 24, White);
+    layout::fitted(sheet.title.name, 48, 94, 18, 20, 248, White);
+    layout::fitted(view::label(captions::StatusCostume), 32, 116, 12, 18, 72, Gold);
+    layout::fitted(costume(sheet), 104, 116, 16, 18, 192, White);
+    if status_state::details {
+        details(actor);
+    } else {
+        overview(actor, info);
+    }
+}
+fn thumbnail(member: i32, opacity: i32) {
+    paint::opacity(opacity);
+    paint::portrait(Portrait::Member(member), 328.0, 16.0);
+}
+fn portrait(member: i32, opacity: i32) {
+    paint::opacity(opacity);
+    // Zero dimensions keep the source artwork's size.
+    paint::texture(Texture::Illustration(member), 312.0, 0.0, 0.0, 0.0);
+}
+// Both pickers retain the same character sheet beneath their sliding windows.
+pub fn sheet(picker: bool, backdrop: i32) -> party::Title {
+    let actor = party::Actor::Formation(game::ui::context().character);
+    let info = party::member(actor);
+    let member = info.index;
+    let current = party::profile(actor);
+    let previous = status_state::previous;
+    let fade = status_state::fade;
+    let blend = status_state::portrait_fade;
+    let changed = blend != 0 && previous >= 0;
+    let opacity =(255 - fade) * backdrop / 255;
+    let outgoing = blend * backdrop / 255;
+    let incoming = skin::pick(blend == 0, opacity,(255 - blend) * backdrop / 255);
+    let top = 0 - fade * 76 / 256;
+    paint::offset(0.0, f32(top));
+    if changed {
+        thumbnail(previous, outgoing);
+    }
+    thumbnail(member, incoming);
+    paint::offset(0.0, 0.0);
+    paint::opacity(255 - fade);
+    typography::heading(view::label(captions::StatusTitle), 16, 16 + top, 32);
+    let slide = 0 - fade * 316 / 256;
+    paint::offset(f32(slide), 0.0);
+    paint::opacity(opacity);
+    widgets::frame(16.0, 60.0, 296.0, 368.0, true, false, WindowStyle::Normal);
+    let focus = status_state::focus;
+    let highlight = skin::pick(picker, 127, 255);
+    let mut x = 32;
+    let mut y = 68;
+    if focus == Focus::Name {
+        let width = layout::width(full_name(current, info), 20);
+        layout::highlight(x, y, width, 24, highlight);
+    } else if focus == Focus::Title {
+        x = 48;
+        y = 96;
+        layout::highlight(x, y - 2, 248, 20, highlight);
+    } else {
+        y = 118;
+        layout::highlight(x, y - 2, 264, 20, highlight);
+    }
+    // Keep each member's gauges, labels and numbers together while blending.
+    if changed {
+        paint::opacity(outgoing);
+        let last = party::Actor::Member(previous);
+        profile(last, party::member(last), party::profile(last));
+    }
+    paint::opacity(incoming);
+    paint::plane(2);
+    profile(actor, info, current);
+    paint::plane(1);
+    paint::offset(f32(fade * 312 / 256), 0.0);
+    portrait(member, incoming);
+    if changed {
+        paint::plane(2);
+        portrait(previous, outgoing);
+        paint::plane(1);
+    }
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    if !picker && !view::frame().busy {
+        paint::plane(skin::pick(popup_state::opacity != 0, 1, 2));
+        widgets::cursor(f32(x + slide), f32(y), paint::Cursor::Trail(255 - fade));
+    }
+    return current.title;
+}

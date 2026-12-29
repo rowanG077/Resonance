@@ -1,14 +1,14 @@
 //! Title loading is an input scenario; assertions inspect its held captures.
 use super::*;
-use replay::{Event, Key, MenuPage, SlotMode, SlotState, Step, assert_checkpoint, capture_from};
+use menu_probe::{
+    check_position, field_save, load_field, open_list, restored_field, select_ninth, settled, slots,
+};
+use replay::{Event, Key, MenuPage::Load, Step, capture_from};
 use std::{fs, path::Path};
 
 pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Result<()> {
     let bytes = Store::new(directory).read(&SlotId::new("a-001")?)?;
-    let (_, SceneCheckpoint::Field(expected)) = resonance_persistence::decode(&bytes)?.into_parts()
-    else {
-        anyhow::bail!("probe requires a field save");
-    };
+    let expected = field_save(&bytes)?;
     let mut app = harness::app_with_saves(
         root,
         output,
@@ -21,30 +21,22 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
     let mut steps = vec![Step::wait(Event::Title, 600)];
     steps.push(Step::select(Event::TitleLoad, Key::Down));
     steps.extend(Step::tap(Key::Interact));
-    steps.push(slots(SlotState::Bank));
-    steps.push(settled());
+    steps.push(slots(Load, "menu::slots_state::listed", 0));
+    steps.push(settled(Load));
     steps.push(Step::capture("title-load-banks"));
     steps.push(Step::Hold {
         keys: vec![],
         updates: 30,
     });
     steps.push(Step::capture("title-load-held"));
-    steps.extend(Step::tap(Key::Right));
-    steps.extend(Step::tap(Key::Interact));
-    steps.push(slots(SlotState::List));
-    for _ in 0..8 {
-        steps.extend(Step::tap(Key::Down));
-    }
+    select_ninth(&mut steps, Load);
     steps.push(Step::capture("title-load-selected"));
     steps.extend(Step::tap(Key::Cancel));
     steps.extend(Step::tap(Key::Cancel));
-    steps.push(Step::wait(Event::Title, 600));
+    // Cancel should leave Confirm pointing to Load without any navigation.
+    steps.push(Step::wait(Event::TitleLoad, 600));
     steps.push(Step::capture("title-cancelled"));
-    steps.extend(Step::tap(Key::Interact));
-    steps.push(slots(SlotState::Bank));
-    steps.extend(Step::tap(Key::Interact));
-    steps.push(slots(SlotState::List));
-    steps.push(settled());
+    open_list(&mut steps, Load);
     steps.push(Step::capture("title-load-reopened"));
     for _ in 0..8 {
         steps.extend(Step::tap(Key::Up));
@@ -52,22 +44,14 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
     steps.extend(Step::tap(Key::Cancel));
     steps.extend(Step::tap(Key::Left));
     steps.extend(Step::tap(Key::Interact));
-    steps.push(slots(SlotState::List));
+    steps.push(slots(Load, "menu::slots_state::listed", 1));
     steps.push(Step::capture("title-load-slot"));
     steps.extend(Step::tap(Key::Interact));
-    steps.push(slots(SlotState::Confirm));
-    steps.push(settled());
+    steps.push(slots(Load, "menu::slots_state::answer", 1));
+    steps.push(settled(Load));
     steps.push(Step::capture("title-load-confirm"));
-    steps.extend(Step::tap(Key::Interact));
-    steps.push(field(expected.field.clone()));
-    steps.push(Step::capture("loaded-field"));
-    steps.push(Step::Hold {
-        keys: vec![],
-        updates: 8,
-    });
-    steps.push(Step::capture("field-continued"));
+    load_field(&mut steps, &expected);
     replay::record_app(&mut app, output, &CheckpointReplay::new(steps), false)?;
-    let recovered = expected.clone();
     drop(app);
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(output.join("recording.json"))?)?;
@@ -82,37 +66,25 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
         "title advanced underneath Load"
     );
     ensure!(
-        capture_from(&report, "title-cancelled")?["scene"]["title"]["menu"]["selected"] == 1,
-        "cancel lost title selection"
+        capture_from(&report, "title-cancelled")?["scene"]["phase"] == "title",
+        "cancel did not return to the title"
     );
+    let ui = &banks["scene"]["load"]["ui"];
     ensure!(
-        banks["scene"]["load"]["bank"] == 0
-            && banks["scene"]["load"]["slot"] == 0
-            && banks["scene"]["load"]["first_slot"] == 0,
+        ui["menu::slots_state::bank"] == 0
+            && ui["menu::slots_state::row"] == 0
+            && ui["menu::slots_state::first"] == 0,
         "a fresh process retained an earlier save/load position"
     );
     for name in ["title-load-selected", "title-load-reopened"] {
-        let menu = &capture_from(&report, name)?["scene"]["load"];
-        ensure!(
-            menu["bank"] == 1 && menu["slot"] == 8 && menu["first_slot"] == 3,
-            "{name} lost the shared save/load position: {menu}"
-        );
+        check_position(&capture_from(&report, name)?["scene"]["load"]["ui"], name)?;
     }
     let loaded = capture_from(&report, "loaded-field")?;
     ensure!(
         loaded["scene"]["phase"] == "field" && loaded["scene"]["load"].is_null(),
         "load menu survived field activation"
     );
-    let restored: FieldCheckpoint = serde_json::from_value(loaded["restored_checkpoint"].clone())?;
-    assert_checkpoint(&restored, &recovered)?;
-    let state: FieldCheckpoint =
-        serde_json::from_value(capture_from(&report, "field-continued")?["checkpoint"].clone())?;
-    ensure!(
-        state.field == restored.field
-            && state.progress.tick > restored.progress.tick
-            && state.played_ticks > restored.played_ticks,
-        "loaded field did not resume ordinary updates"
-    );
+    let (restored, state) = restored_field(&report, &expected)?;
     fs::write(
         output.join("result.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
@@ -122,33 +94,4 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
         }))?,
     )?;
     Ok(())
-}
-
-fn slots(state: SlotState) -> Step {
-    Step::wait(
-        Event::Slots {
-            mode: SlotMode::Load,
-            state,
-        },
-        600,
-    )
-}
-fn settled() -> Step {
-    Step::wait(
-        Event::MenuSettled {
-            page: MenuPage::Load,
-        },
-        600,
-    )
-}
-pub(super) fn field(field: resonance_content::field::document::Key) -> Step {
-    Step::wait(
-        Event::Field {
-            field,
-            free_control: true,
-            story: None,
-            max_x: None,
-        },
-        600,
-    )
 }

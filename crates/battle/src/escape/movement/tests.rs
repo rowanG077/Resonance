@@ -45,7 +45,6 @@ fn prepared_fixture(control: Control) -> Result<PreparedBattle> {
             stop: motion(18),
             landing: motion(0),
         }),
-        shortcuts: [None; 4],
         normals,
     }));
     actors[0].companion = Some(CompanionDefinition {
@@ -195,7 +194,7 @@ fn departure_replaces_combat_activity_and_respects_menu_pause() -> Result<()> {
         assert_eq!(battle.actors[0].position, initial);
         let mut input = ControlInput::neutral(ActorId(0));
         input.attack.pressed = true;
-        input.technique.pressed = true;
+        input.assigned_arte = Some(crate::TechniqueId(185));
         input.guard.held = true;
         input.taunt.pressed = true;
         input.stick = [127, 127];
@@ -247,7 +246,7 @@ fn ordinary_departure_finishes_the_active_action_and_recovery_before_running() -
     for _ in 0..64 {
         let mut input = ControlInput::neutral(ActorId(0));
         input.attack.pressed = true;
-        input.technique.pressed = true;
+        input.assigned_arte = Some(crate::TechniqueId(185));
         input.guard.held = true;
         input.stick = [127, 127];
         let frame = battle.step(BattleInput::from(input))?;

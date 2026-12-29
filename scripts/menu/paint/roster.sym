@@ -1,0 +1,132 @@
+script library;
+use game::party::Actor;
+use menu::widgets;
+use menu::main_state;
+use game::paint;
+use game::paint::Portrait;
+use menu::widgets::GaugeLayout;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::captions;
+use game::paint::Sprite;
+use game::view;
+use game::party::Summary;
+use menu::main_layout;
+use menu::skin;
+use std::format;
+use std::text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Disabled: i32 = 7;
+const Active: i32 = 4;
+const Top: i32 = 85;
+const Pitch: i32 = 86;
+// Save previews and full rows use the same five cells for the caption and level.
+pub fn party_level(level: i32, x: i32, y: i32, width: i32) {
+    let label = view::label(captions::Level);
+    if level >= 100 && text::length(label) > 2 {
+        layout::fitted(label, x, y, width, 24, width * 2, Gold);
+    } else {
+        layout::text(label, x, y, width, 24, Gold);
+    }
+    layout::number(level, x + width * 5, y, width, 24, White);
+}
+pub fn number_color(index: i32, leader: bool) -> i32 {
+    if leader {
+        return 2;
+    }
+    return skin::pick(index < Active, White, Disabled);
+}
+fn statistics(index: i32, x: i32, y: i32, person: game::party::Member) {
+    let stats = game::party::stats(Actor::Formation(index));
+    let mut kind = captions::TechnicalType;
+    if person.balance > 0 {
+        kind = captions::StrikeType;
+    }
+    layout::text(view::label(kind), x + 80, y + 26, 16, 24, White);
+    let left = x + 236;
+    let right = x + 332;
+    if person.battle_form || person.dual {
+        skin::stat_row(view::label(captions::PartySlash), stats.slash, left, y + 2, left + 88, 16, 24);
+        skin::stat_row(view::label(captions::PartyThrust), stats.thrust, right, y + 2, right + 96, 16, 24);
+    } else {
+        skin::stat_row(view::label(captions::PartyAttack), stats.slash, left, y + 2, left + 88, 16, 24);
+    }
+    skin::stat_row(view::label(captions::PartyDefense), stats.defense, left, y + 26, left + 88, 16, 24);
+    skin::stat_row(view::label(captions::PartyLuck), stats.luck, right, y + 26, right + 96, 16, 24);
+    skin::stat_row(view::label(captions::PartyEvasion), stats.evasion, left, y + 50, left + 88, 16, 24);
+    skin::stat_row(view::label(captions::PartyAccuracy), stats.accuracy, right, y + 50, right + 96, 16, 24);
+}
+fn member(index: i32, x: i32, y: i32, details: bool) {
+    layout::member_frame(x, y, 444, 77, index < Active);
+    paint::portrait(Portrait::Party(index), f32(x + 16), f32(y + 5));
+    let person = game::party::member(Actor::Formation(index));
+    layout::number(index + 1, x + 16, y + 27, 16, 24, number_color(index, person.leader));
+    if person.leader {
+        layout::sprite(Sprite::Leader, 0, x, y);
+    }
+    layout::text(person.name, x + 80, y, 24, 24, White);
+    if details {
+        statistics(index, x, y, person);
+        return;
+    }
+    party_level(person.level, x + 80, y + 50, 16);
+    layout::text(view::label(captions::Next), x + 204, y + 50, 16, 24, Gold);
+    layout::number(person.to_next, x + 428, y + 50, 16, 24, White);
+    widgets::gauge(false, f32(x + 252), f32(y + 2), 16.0, 24.0, person.hp, person.max_hp, GaugeLayout::Full);
+    widgets::gauge(true, f32(x + 252), f32(y + 26), 16.0, 24.0, person.tp, person.max_tp, GaugeLayout::Full);
+    skin::balance(x + 88, y + 26, person.balance);
+}
+// Keep every glyph in the batch while the colon blinks, including during slides.
+// The hours text can represent long sessions without narrowing a tick count.
+pub fn clock(time: game::party::PlayTime, x: i32, y: i32, w: i32, h: i32, color: i32, blink: bool) {
+    layout::digits(time.hours, x + w * 3, y, w, h, color);
+    let opacity = view::frame().opacity;
+    if blink && time.phase <= 30 {
+        paint::opacity(0);
+    }
+    layout::text(text::literal(":"), x + w * 3, y, w, h, color);
+    paint::opacity(opacity);
+    layout::number(time.minutes, x + w * 6, y, w, h, color);
+    if time.minutes < 10 {
+        layout::text(text::literal("0"), x + w * 4, y, w, h, color);
+    }
+}
+fn summary(party: Summary, fade: i32) {
+    paint::offset(f32(470 + fade * 170 / 256), 85.0);
+    widgets::frame(0.0, 0.0, 150.0, 335.0, true, false, WindowStyle::Normal);
+    layout::text(view::label(captions::Gald), 8, 4, 20, 24, Gold);
+    skin::currency(format::decimal(party.gald), 134, 28, 14.0, 14.0);
+    layout::text(view::label(captions::Time), 8, 86, 20, 24, Gold);
+    clock(game::party::play_time(false), 8, 114, 16, 24, White, true);
+    clock(game::party::play_time(true), 8, 142, 16, 16, 6, true);
+    layout::text(view::label(captions::Encounter), 8, 172, 20, 24, Gold);
+    layout::number(party.battles, 104, 200, 16, 24, White);
+    layout::text(view::label(captions::Combo), 8, 258, 20, 24, Gold);
+    layout::number(party.combo, 104, 286, 16, 24, White);
+}
+pub fn cursor_y(selected: i32) -> i32 {
+    let first = main_layout::first_member(main_state::first, selected);
+    return Top +(selected - first) * Pitch + 48;
+}
+pub fn draw(header: game::ui::Context, fade: i32) {
+    let party = game::party::summary();
+    let start = main_layout::first_member(main_state::first, header.character);
+    let limit = start + main_layout::PartyRows;
+    let count = party.members;
+    let details = main_state::statistics && header.has_data;
+    paint::offset(f32(0 - fade * 440 / 256), 0.0);
+    for index in start .. limit {
+        if index >= count {
+            break;
+        }
+        member(index, 16, Top +(index - start) * Pitch, details);
+    }
+    if start > 0 {
+        widgets::arrow(false, 226.0, 77.0);
+    }
+    if limit < count {
+        widgets::arrow(true, 226.0, 413.0);
+    }
+    summary(party, fade);
+}

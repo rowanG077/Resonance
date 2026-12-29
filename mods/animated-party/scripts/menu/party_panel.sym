@@ -1,0 +1,227 @@
+script library;
+use game::party::Actor;
+use menu::widgets;
+use game::characters::Character;
+use game::paint;
+use game::paint::Pose;
+use game::paint::WindowStyle;
+use game::equip;
+use game::items;
+use game::party;
+use game::text;
+use game::ui;
+use game::ui::Action;
+use menu::main_state;
+use menu::pixels;
+asset Lloyd: Character = "characters/lloyd";
+asset Colette: Character = "characters/colette";
+asset Genis: Character = "characters/genis";
+asset Kratos: Character = "characters/kratos";
+asset Raine: Character = "characters/raine";
+asset Sheena: Character = "characters/sheena";
+asset Zelos: Character = "characters/zelos";
+asset Presea: Character = "characters/presea";
+asset Regal: Character = "characters/regal";
+const Left: i32 = 16;
+const Width: i32 = 604;
+const Gap: i32 = 8;
+const Active: i32 = 4;
+const Weapon: i32 = 0;
+const White: i32 = 9;
+const Gold: i32 = 8;
+message name(who: text::Character) = "{who}";
+message weapon_name(weapon: text::Item) = "{weapon}";
+message level(n: i32) = "Lv. {n}";
+message number(n: i32) = "{n}";
+message places(start: i32, last: i32, total: i32) = "{start}-{last} / {total}";
+message clock(h: i32, m1: i32, m2: i32, s1: i32, s2: i32) = "{h}:{m1}{m2}:{s1}{s2}";
+// Leave wheel and shoulder inputs to the stock four-member scroller.
+pub fn navigation(action: Action) -> Action {
+    if action == Action::Left {
+        if ui::context().character == 0 {
+            return Action::Idle;
+        }
+        return Action::Up;
+    }
+    if action == Action::Right {
+        return Action::Down;
+    }
+    return action;
+}
+fn center(i: i32, count: i32) -> i32 {
+    return(2 * i + 1) *(Width + Gap) /(2 * count) - Gap / 2;
+}
+// Fit renamed members and long weapon names.
+fn caption(line: Message, x: i32, y: i32, width: i32, height: i32, color: i32) {
+    pixels::fit(line, x, y, width, height, 8, pixels::Align::Center, color);
+}
+// The Status paintings have different amounts of clear space above the hair.
+// Align the heads before applying the same fade in every window.
+fn portrait_top(who: Character) -> i32 {
+    if who == Colette {
+        return 82;
+    }
+    if who == Genis {
+        return 72;
+    }
+    if who == Kratos {
+        return 15;
+    }
+    if who == Raine {
+        return 44;
+    }
+    if who == Sheena {
+        return 64;
+    }
+    if who == Zelos {
+        return 30;
+    }
+    if who == Presea {
+        return 56;
+    }
+    if who == Regal {
+        return 21;
+    }
+    return 32;
+}
+fn backdrop(who: Character, x: i32, span: i32) {
+    // Keep the painted face clear of the model's hair and weapons.
+    let mut width = 156;
+    let mut offset = 0;
+    if who == Lloyd || who == Kratos {
+        width = 144;
+        offset = - 15;
+    } else if who == Regal {
+        width = 144;
+        offset = 22;
+    } else if who == Sheena {
+        width = 144;
+        offset = 13;
+    } else if who == Zelos {
+        width = 144;
+        offset = - 8;
+    }
+    let y = 93 - portrait_top(who) * width / 328;
+    paint::clip(f32(x + 5), f32(90), f32(span - 10), f32(125));
+    paint::status_portrait(who, x +(span - width) / 2 + offset, y, width, width * 480 / 328, 126 - y, 202 - y, 222);
+    paint::end_clip();
+}
+fn stage(first: i32, count: i32, total: i32, selected: Character) {
+    let span =(Width + Gap) / count - Gap;
+    for i in 0 .. count {
+        let x = Left + center(i, count) - span / 2;
+        if first + i < Active {
+            pixels::frame(x, 85, span, 265);
+        } else {
+            paint::frame(f32(x), 85.0, f32(span), 265.0, false, false, WindowStyle::Dim);
+        }
+        backdrop(party::formation_at(first + i), x, span);
+    }
+    // One transparent viewport over the native windows. The idle motion of
+    // the equipped costume determines the angle of the face.
+    paint::begin_scene("lineup", Left, 136, Width, 135);
+    for index in 0 .. total {
+        let who = party::formation_at(index);
+        if index < first || index >= first + count {
+            paint::preload_member(who);
+        } else {
+            let mut depth = 0;
+            if who == selected {
+                depth = 24;
+            }
+            // Long swords extend to the left of the battle stance.
+            let mut x = center(index - first, count);
+            if who == Lloyd || who == Kratos {
+                x += 17;
+            } else if who == Raine || who == Zelos {
+                x += 6;
+            } else if who == Regal || who == Sheena {
+                x -= 7;
+            }
+            paint::member(who, x, 124, depth, Pose::Idle, paint::Facing::Camera);
+        }
+    }
+    paint::end_scene();
+    if first > 0 {
+        widgets::arrow(false, 306.0, 78.0);
+    }
+    if first + count < total {
+        widgets::arrow(true, 306.0, 337.0);
+    }
+}
+fn roster(first: i32, count: i32, selected: Character) {
+    let origin = main_state::swap;
+    for i in 0 .. count {
+        let index = first + i;
+        let who = party::formation_at(index);
+        let x = Left + center(i, count);
+        let mut color = White;
+        if who == selected {
+            color = Gold;
+            pixels::highlight(x - 58, 269, 116, 22);
+        }
+        if index == origin {
+            pixels::highlight(x - 62, 93, 22, 18);
+        }
+        caption(number(index + 1), x - 53, 93, 20, 18, Gold);
+        let member = party::member(Actor::Formation(index));
+        if member.leader {
+            caption("Leader", x + 38, 94, 55, 15, Gold);
+        }
+        caption(name(text::character(who)), x, 269, 110, 22, color);
+        pixels::gauge(x - 60, 294, 11, 21, false, member.hp, member.max_hp);
+        pixels::gauge(x - 60, 318, 11, 21, true, member.tp, member.max_tp);
+        if who == selected && party::selecting() {
+            paint::cursor(f32(x - 41), 252.0, paint::Cursor::Animated);
+        }
+    }
+}
+fn details(who: Character, first: i32, count: i32, summary: party::Summary) {
+    pixels::frame(Left, 358, Width, 67);
+    let member = party::member(Actor::Formation(party::position(who)));
+    caption(level(member.level), 66, 367, 78, 20, Gold);
+    pixels::message("Weapon", 132, 368, 18, Gold);
+    let weapon = equip::slot(member.position, Weapon).equipped;
+    if weapon != 0 {
+        let item = items::key(weapon);
+        caption(weapon_name(text::item(item)), 300, 367, 198, 20, White);
+    } else {
+        caption("-", 300, 367, 198, 20, White);
+    }
+    if first >= Active {
+        pixels::message("Reserve", 425, 368, 18, Gold);
+    } else if first == 0 {
+        pixels::message("Active", 437, 368, 18, Gold);
+    } else {
+        pixels::message("Party", 438, 368, 18, Gold);
+    }
+    caption(places(first + 1, first + count, summary.members), 550, 367, 104, 20, White);
+    let t = party::play_time(false).seconds;
+    let time = clock(t / 3600, t / 600 % 6, t / 60 % 10, t / 10 % 6, t % 10);
+    pixels::message("Gald", 33, 396, 18, Gold);
+    caption(number(summary.gald), 119, 395, 91, 20, White);
+    pixels::message("Time", 177, 396, 18, Gold);
+    caption(time, 271, 395, 101, 20, White);
+    pixels::message("Battles", 330, 396, 18, Gold);
+    caption(number(summary.battles), 428, 395, 64, 20, White);
+    pixels::message("Combo", 475, 396, 18, Gold);
+    caption(number(summary.combo), 572, 395, 65, 20, White);
+}
+pub fn draw() {
+    let summary = party::summary();
+    let total = summary.members;
+    let first = main_state::first;
+    let mut count = total - first;
+    if count <= 0 {
+        return;
+    }
+    if count > Active {
+        count = Active;
+    }
+    let current = party::formation_at(ui::context().character);
+    paint::begin_panel(0 - main_state::fade * 624 / 256, 0);
+    stage(first, count, total, current);
+    roster(first, count, current);
+    details(current, first, count, summary);
+    paint::end_panel();
+}

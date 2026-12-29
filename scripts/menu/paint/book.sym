@@ -1,0 +1,67 @@
+script library;
+use std::math;
+use menu::widgets;
+use menu::popup_state;
+use menu::book_state;
+use game::catalogue;
+use game::paint;
+use menu::layout;
+use menu::paint::typography;
+use menu::captions;
+use game::view;
+use menu::book_window::ScrollTicks;
+use menu::book_window::Visible;
+use menu::skin;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+const Top: i32 = 84;
+const Pitch: i32 = 28;
+const Width: i32 = 280;
+pub fn heading(title: Text, fade: i32) {
+    paint::opacity(255 - fade);
+    typography::heading(title, 16, 16 - fade * 76 / 256, 32);
+}
+pub fn completion(count: i32, total: i32) -> i32 {
+    return count * 100 / math::max(1, total);
+}
+pub fn list(x: i32, row: i32, first: i32, scroll: i32, count: i32) -> i32 {
+    let y = Top + math::max(0, row - first) * Pitch;
+    let bottom = Top + Visible * Pitch;
+    layout::text(format::ratio(row + 1, count), x, Top - 24, 16, 16, White);
+    layout::highlight(x, y, Width, 24, 255);
+    let time = paint::prediction(true);
+    let other = skin::sample(time, book_state::view.first, book_state::view.scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, scroll, other, Visible, 1, Pitch, ScrollTicks);
+    let start = visible_rows.first;
+    let top = Top - visible_rows.offset;
+    paint::scroll(f32(Top), f32(bottom), visible_rows.shift);
+    for i in 0 .. math::min(visible_rows.count, count - start) {
+        layout::text(catalogue::entry(start + i).name, x, top + i * Pitch, 20, 24, White);
+    }
+    paint::end_clip();
+    let arrow = x + Width / 2 - 8;
+    if first > 0 {
+        widgets::arrow(false, f32(arrow), f32(Top - 16));
+    }
+    if first + Visible < count {
+        widgets::arrow(true, f32(arrow), f32(bottom - 4));
+    }
+    return y + 8;
+}
+pub fn cursor(x: i32, y: i32, fade: i32) {
+    paint::opacity(255);
+    paint::plane(skin::pick(popup_state::opacity != 0, 1, 2));
+    if !view::frame().busy {
+        widgets::cursor(f32(x), f32(y), paint::Cursor::Trail(255 - fade));
+    }
+}
+pub fn preview(x: i32, y: i32, fade: i32) {
+    if view::frame().busy {
+        paint::plane(2);
+        paint::opacity(255);
+        layout::text(view::label(captions::PreviewLoading), 360, 220, 16, 20, White);
+    }
+    cursor(x, y, fade);
+}

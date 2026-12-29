@@ -1,0 +1,294 @@
+script menu;
+use std::math;
+use menu::editor;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::equip_state;
+use menu::item_state;
+use menu::prompt;
+use game::equip;
+use game::equip::Operation;
+use game::equip::Optimization;
+use game::equip::Target;
+use game::page;
+use game::party;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::loadout;
+use menu::loadout::Focus;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const Page: i32 = 38;
+fn slot() -> i32 {
+    return loadout::slot(equip_state::slot);
+}
+fn selected_item() -> i32 {
+    if equip_state::focus == Focus::Slots {
+        return equip::slot(ui::context().character, slot()).equipped;
+    }
+    if equip_state::focus == Focus::List {
+        return equip::item(ui::context().character, slot(), equip_state::parameter, equip_state::row).id;
+    }
+    return 0;
+}
+fn reset_list() {
+    equip_state::row = 0;
+    equip_state::first = 0;
+    equip_state::scroll = 0;
+}
+fn previous_page(a: Action) -> bool {
+    return a == Action::PageUp || a == Action::PreviousTab;
+}
+fn next_page(a: Action) -> bool {
+    return a == Action::PageDown || a == Action::NextTab;
+}
+fn select_wearer(position: i32) {
+    if ui::context().battle {
+        ui::select_character(position);
+        equip_state::battle_character = position;
+    } else {
+        common::select_character(position);
+    }
+}
+fn change_wearer(back: bool) {
+    reset_list();
+    let count = party::summary().members;
+    let mut position = ui::context().character;
+    let mut direction = 1;
+    if back {
+        direction = - 1;
+    }
+    for i in 0 .. count {
+        position = common::wrap(position, count, direction);
+        if equip::wearer(Target::Formation(position)).eligible {
+            break;
+        }
+    }
+    if position != ui::context().character {
+        select_wearer(position);
+        ui::cue(Navigate);
+    }
+}
+fn move_list(a: Action) {
+    if common::delta(a) == 0 && !previous_page(a) && !next_page(a) {
+        return;
+    }
+    let count = equip::item(ui::context().character, slot(), equip_state::parameter, 0).count;
+    let visible = loadout::Visible;
+    let old_first = equip_state::first;
+    let old_row = equip_state::row;
+    let mut first = old_first;
+    let mut row = old_row;
+    if previous_page(a) && first > 0 {
+        first = math::max(0, first - visible);
+        row -= old_first - first;
+        ui::cue(Page);
+    } else if next_page(a) && first + visible < count {
+        first += visible;
+        row = math::min(row + visible, count - 1);
+        ui::cue(Page);
+    } else {
+        row = math::clamp(row + common::delta(a), 0, count - 1);
+        first = math::clamp(first, row - visible + 1, row);
+        if first != old_first {
+            equip_state::scroll = math::clamp(first - old_first, - 1, 1);
+        }
+        if row != old_row {
+            ui::cue(Navigate);
+        }
+    }
+    equip_state::row = row;
+    equip_state::first = first;
+}
+fn choose_item(a: Action) {
+    if a != Action::Confirm {
+        move_list(a);
+        return;
+    }
+    let id = selected_item();
+    if equip::apply(ui::context().character, slot(), Operation::Wear(id)) {
+        equip_state::focus = Focus::Slots;
+        reset_list();
+        ui::cue(Confirm);
+    } else {
+        ui::cue(Error);
+    }
+}
+fn choose_slot(a: Action) {
+    if a == Action::Alternate {
+        if equip::apply(ui::context().character, slot(), Operation::Remove) {
+            ui::cue(Navigate);
+            reset_list();
+        } else {
+            ui::cue(Error);
+        }
+    } else if a == Action::Confirm {
+        if equip::item(ui::context().character, slot(), equip_state::parameter, 0).count == 0 || !equip::wearer(Target::Current).eligible {
+            ui::cue(Error);
+        } else {
+            equip_state::focus = Focus::List;
+            reset_list();
+            ui::cue(Confirm);
+        }
+    } else if a == Action::Up || a == Action::Down {
+        let target = equip_state::slot + common::delta(a);
+        if target < 0 || target >= equip::wearer(Target::Current).slots {
+            equip_state::focus = Focus::Character;
+        } else {
+            equip_state::slot = target;
+        }
+        ui::cue(Navigate);
+        reset_list();
+    }
+}
+fn optimize(thrust: bool) {
+    let result = equip::optimize(ui::context().character, thrust);
+    if result == Optimization::Changed {
+        ui::cue(Navigate);
+    } else if result == Optimization::Rejected {
+        ui::cue(Error);
+    }
+}
+fn character(a: Action) {
+    if a == Action::Menu {
+        if equip::wearer(Target::Current).offers_thrust {
+            equip_state::focus = Focus::Slash;
+            ui::cue(Navigate);
+        } else {
+            optimize(false);
+        }
+    } else if a == Action::Confirm || a == Action::Up || a == Action::Down {
+        equip_state::focus = Focus::Slots;
+        let mut row = 0;
+        if a == Action::Up {
+            row = equip::wearer(Target::Current).slots - 1;
+        }
+        equip_state::slot = row;
+        if a == Action::Confirm {
+            ui::cue(Confirm);
+        } else {
+            ui::cue(Navigate);
+        }
+        reset_list();
+    }
+}
+fn choose_attack(a: Action) {
+    if a == Action::Up || a == Action::Down {
+        if equip_state::focus == Focus::Slash {
+            equip_state::focus = Focus::Thrust;
+        } else {
+            equip_state::focus = Focus::Slash;
+        }
+        ui::cue(Navigate);
+    } else if a == Action::Confirm {
+        optimize(equip_state::focus == Focus::Thrust);
+    }
+}
+fn update(a: Action) {
+    let closing = equip_state::closing;
+    let fade = common::slide(equip_state::fade, closing);
+    equip_state::fade = fade;
+    if closing {
+        return;
+    }
+    let mut scroll = equip_state::scroll;
+    if scroll > 0 {
+        scroll =(scroll + 1) % loadout::ScrollTicks;
+    } else if scroll < 0 {
+        scroll =(scroll - 1) % loadout::ScrollTicks;
+    }
+    equip_state::scroll = scroll;
+    // Navigation remains live during the opening slide. Changing the
+    // statistics view waits for both the slide and row scroll to settle.
+    if a == Action::Details && fade == 0 && scroll == 0 {
+        item_state::statistics = !item_state::statistics;
+        ui::cue(Navigate);
+        return;
+    }
+    let focus = equip_state::focus;
+    if a == Action::Cancel {
+        ui::cue(Cancel);
+        if focus == Focus::Character {
+            if !ui::context().battle {
+                common::select_parent();
+            }
+            equip_state::closing = true;
+        } else if focus == Focus::List {
+            equip_state::focus = Focus::Slots;
+            reset_list();
+        } else {
+            equip_state::focus = Focus::Character;
+        }
+        return;
+    }
+    if focus == Focus::Character || focus == Focus::Slots {
+        let horizontal = focus == Focus::Character &&(a == Action::Left || a == Action::Right);
+        if previous_page(a) || next_page(a) || horizontal {
+            change_wearer(previous_page(a) || a == Action::Left);
+            return;
+        }
+    }
+    if focus == Focus::Character {
+        character(a);
+    } else if focus == Focus::Slash || focus == Focus::Thrust {
+        choose_attack(a);
+    } else if a == Action::Menu {
+        equip_state::parameter = !equip_state::parameter;
+        ui::cue(Navigate);
+    } else if focus == Focus::Slots {
+        choose_slot(a);
+    } else {
+        choose_item(a);
+    }
+}
+fn open(request: Request) {
+    equip_state::focus = Focus::Slots;
+    equip_state::slot = 0;
+    reset_list();
+    if ui::context().battle {
+        if editor::restore(request) {
+            // The active formation may have shrunk since the last equipment edit.
+            select_wearer(math::clamp(equip_state::battle_character, 0, party::summary().members - 1));
+        }
+        equip_state::parameter = false;
+    }
+    let entering = common::flag(game::ui::route().entering || ui::context().battle);
+    equip_state::fade = 255 * entering;
+    equip_state::closing = false;
+    equip_state::selected = selected_item();
+    equip_state::previous = 0;
+    equip_state::caption = 240 * entering;
+    equip_state::blend = 255;
+}
+pub task run(request: Request) -> Result {
+    open(request);
+    while true {
+        if await prompt::begin() {
+            let fade = equip_state::caption;
+            if fade == 0 {
+                equip_state::previous = equip_state::selected;
+            }
+            update(ui::action());
+            let selected = selected_item();
+            equip_state::selected = selected;
+            // Inventory limit notices suspend the outgoing item description.
+            if !ui::context().notice {
+                let next = common::description(fade, equip_state::previous != selected);
+                equip_state::caption = next;
+                equip_state::blend = 255 - next;
+            }
+            if equip_state::closing && equip_state::fade == 255 {
+                return Result::Closed(ui::context().character);
+            }
+        } else {
+            let scroll = equip_state::scroll;
+            let open = equip_state::fade == 0 && !equip_state::closing;
+            page::motion(0, 0, open && scroll == 0 && equip_state::blend == 255);
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

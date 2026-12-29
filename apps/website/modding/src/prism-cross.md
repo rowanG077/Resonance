@@ -263,14 +263,13 @@ rig has the right bone names and reference pose before sharing a motion.
 ```
 
 Use a [test save](first-mod.md#use-an-existing-save) with Lloyd below
-level 4. Gain the level and open **Tech** in the field menu to reach
-**Artes**. Select Prism Cross for Lloyd, press **Confirm**, then hold
-and release your combo. Without TP modifiers it costs 7 TP.
+level 4. Gain the level and open **Tech**. Choose Lloyd and select
+Manual or Semi-Auto. Confirm the neutral shortcut, choose Prism Cross
+and confirm again. Without TP modifiers it costs 7 TP.
 
-At close range look for the cross, one hit and a burst at the point of
-contact. Then use manual control to turn away from a distant enemy.
-After turning, release movement before pressing a button-only combo.
-If you recorded a direction, hold it as you press the buttons. On a miss
+At close range press Tech without holding a direction. Look for the cross,
+one hit and a burst at the point of contact. Then use manual control to
+turn away from a distant enemy. Release movement before pressing Tech. On a miss
 the cross should still play. Wait for the return to idle and watch the feet.
 
 If the motion looks right in Blender but wrong in battle, check the

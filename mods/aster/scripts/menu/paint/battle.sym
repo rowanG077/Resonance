@@ -1,0 +1,185 @@
+script menu;
+use aster::style;
+use game::battle::MenuPage;
+use game::paint;
+use game::paint::Font;
+use game::paint::Texture;
+use game::view;
+use game::view::BattleArt;
+use game::view::BattleCommands;
+use menu::battle_state;
+use menu::layout;
+use menu::paint::inventory_layout;
+use menu::skin;
+use std::format;
+use std::math;
+use std::text;
+use std::text::Text;
+const Artes: i32 = 0;
+const Unison: i32 = 1;
+const Strategy: i32 = 2;
+const Items: i32 = 4;
+const Escape: i32 = 5;
+const Top: i32 = 90;
+const Pitch: i32 = 84;
+const First: i32 = 134;
+// The combat HUD doubles RGB and accepts only gradients, atlas cells
+// and glyphs. Keep alpha in ordinary 0..255 units for the notice fade.
+fn tint(r: i32, g: i32, b: i32, alpha: i32) -> i32 {
+    return style::rgba(r / 2, g / 2, b / 2, alpha);
+}
+fn untinted() -> i32 {
+    return style::rgba(128, 128, 128, 255);
+}
+fn mint(alpha: i32) -> i32 {
+    return tint(124, 248, 216, alpha);
+}
+fn gold(alpha: i32) -> i32 {
+    return tint(246, 210, 144, alpha);
+}
+fn band(x: i32, y: i32, w: i32, h: i32, top: i32, bottom: i32) {
+    paint::quad(paint::Area::Rect(f32(x), f32(y), f32(w), f32(h)), paint::Brush::Gradient(top, top, bottom, bottom), 0.0);
+}
+fn panel(x: i32, y: i32, w: i32, h: i32, alpha: i32) {
+    band(x, y, w, h, tint(20, 46, 64, alpha), tint(10, 26, 42, alpha));
+    style::fill(x, y, w, 1, gold(alpha / 2));
+}
+fn caption(name: Text, center: i32, y: i32, size: i32, limit: i32, color: i32) {
+    let cell = layout::fitted_width(name, f32(size), f32(limit));
+    let x = f32(center) - paint::measure(name, cell) / 2.0;
+    paint::glyphs(Font::Dialogue, name, x, f32(y), cell, f32(size), cell, 0.0, color, color);
+}
+// The controller, role and formation captions come from the fixed-cell
+// battle font. Fit translations independently of the dialogue alphabet.
+fn hud(name: Text, center: i32, y: i32, size: i32, limit: i32, color: i32) {
+    let count = f32(math::max(1, text::length(name)));
+    let mut width = f32(size);
+    if width * count > f32(limit) {
+        width = f32(limit) / count;
+    }
+    let advance = width * 0.84;
+    let x = f32(center) -((count - 1.0) * advance + width) / 2.0;
+    paint::glyphs(Font::Hud, name, x, f32(y), width, f32(size), advance, 0.0, color, color);
+}
+fn emblem(command: i32, cells: [[i32; 4]; 5], center: i32, active: bool, enabled: bool, tick: i32, fraction: f32) {
+    let layers = [3, 3, 4, 2, 3, 1];
+    let size = f32(skin::pick(active, 44, 36));
+    let left = f32(center) - size / 2.0;
+    let mut top = f32(Top + 32) - size / 2.0;
+    let mut color = tint(226, 240, 244, 224);
+    if !enabled {
+        color = tint(156, 166, 178, 135);
+    } else if active {
+        color = untinted();
+        top -= 1.5 * math::sin((f32(tick % 72) + fraction) * 0.087266463);
+    }
+    for layer in 0 .. layers[command] {
+        let mut frame = layer;
+        if command == Unison && active && enabled && layer == 2 {
+            frame += tick / 6 % 3;
+        }
+        if command != Strategy || layer != 3 ||(active && enabled) {
+            paint::texture(Texture::Atlas(cells[frame], color), left, top, size, size);
+        }
+    }
+}
+fn pending(faces: [[i32; 4]; 9], center: i32) {
+    let item = view::battle_item();
+    let portrait = skin::pick(item.face >= 0, 34, 0);
+    let width = math::min(186, i32(paint::measure(item.name, 19.0)) + 19);
+    let left = center -(width + portrait) / 2;
+    panel(left - 8, Top + 92, width + portrait + 16, 36, 240);
+    if item.face >= 0 {
+        paint::texture(Texture::Atlas(faces[item.face], untinted()), f32(left), f32(Top + 94), 32.0, 32.0);
+    }
+    caption(item.name, left + portrait + width / 2, Top + 100, 19, width, mint(255));
+}
+fn strip(commands: BattleCommands, art: BattleArt, player: Text, tick: i32) {
+    let sheet = view::battle_atlas();
+    let selected = battle_state::selected;
+    panel(36, Top, 568, 84, 240);
+    hud(player, 64, Top + 33, 18, 44, gold(255));
+    style::fill(87, Top + 18, 1, 48, gold(96));
+    for command in 0 .. 6 {
+        let center = First + command * Pitch;
+        let active = command == selected;
+        let enabled =(commands.enabled &(1 << command)) != 0;
+        let mut color = tint(218, 234, 238, 255);
+        if active {
+            band(center - 40, Top + 4, 80, 77, mint(8), mint(54));
+            style::fill(center - 40, Top + 81, 80, 3, mint(255));
+            color = mint(255);
+        }
+        emblem(command, sheet.icons[command], center, active, enabled, tick, commands.fraction);
+        if !enabled {
+            color = tint(160, 176, 184, 255);
+            paint::texture(Texture::Atlas(sheet.disabled, untinted()), f32(center - 15), f32(Top + 17), 30.0, 30.0);
+        }
+        let mut name = art.names[command];
+        if command == Artes {
+            name = text::literal("Artes");
+        } else if command == Escape && commands.escape_requested {
+            name = art.cancel_escape;
+        }
+        caption(name, center, Top + 55, 19, Pitch - 4, color);
+    }
+    if selected == Items && commands.pending {
+        pending(sheet.faces, First + Items * Pitch);
+    }
+}
+fn picker(ally: bool, art: BattleArt, player: Text) {
+    // Collapse the dock to its active command while choosing a party member.
+    let sheet = view::battle_atlas();
+    panel(218, Top, 204, 64, 240);
+    hud(player, 246, Top + 23, 18, 44, gold(255));
+    style::fill(270, Top + 16, 1, 32, gold(96));
+    emblem(Items, sheet.icons[Items], 298, false, true, 0, 0.0);
+    caption(art.names[Items], 365, Top + 21, 22, 94, mint(255));
+    let slot = battle_state::actor;
+    let member = view::battle_actor(slot);
+    // Keep the label against the HUD card without covering its vitals.
+    let left = 12 + 112 * slot;
+    let center = left + 52;
+    let accent = skin::pick(member.eligible, mint(255), tint(255, 146, 136, 255));
+    panel(left, 338, 104, 50, 244);
+    hud(skin::pick_text(ally, art.target, art.user), center, 344, 14, 94, accent);
+    caption(member.name, center, 361, 20, 98, tint(242, 250, 250, 255));
+    style::fill(left, 386, 104, 2, accent);
+    if !member.eligible {
+        paint::texture(Texture::Atlas(sheet.disabled, untinted()), f32(left + 12), 406.0, 40.0, 40.0);
+    }
+}
+fn formation(commands: BattleCommands, art: BattleArt, selecting: bool) {
+    let fade = math::min(255,(math::min(commands.formation_age, 16) + 1) * 16);
+    let alpha = fade + math::clamp(commands.formation_remaining, - 16, 0) * 16;
+    if alpha > 0 {
+        let reversed = commands.formation_reversed;
+        let name = skin::pick_text(reversed, art.formation_reverse, art.formation_default);
+        // The controller can draw linked commands down to y=368.
+        let top = skin::pick(selecting, 304, 370);
+        panel(148, top, 344, 24, alpha);
+        hud(name, 320, top + 4, 16, 328, skin::pick(reversed, gold(alpha), mint(alpha)));
+    }
+}
+pub task run() {
+    let frame = view::frame();
+    if frame.inventory_layer {
+        inventory_layout::draw();
+        return;
+    }
+    let commands = view::battle_commands();
+    let art = view::battle_art();
+    let selecting = commands.page == MenuPage::User || commands.page == MenuPage::Ally;
+    // Editors own their canvas. Enemy targeting leaves the playfield clear.
+    if commands.page == MenuPage::Strip || selecting {
+        let player = text::replace(art.player_format, "%d", format::decimal(commands.controller + 1));
+        if selecting {
+            picker(commands.page == MenuPage::Ally, art, player);
+        } else {
+            strip(commands, art, player, frame.tick);
+        }
+    }
+    if commands.formation_age >= 0 {
+        formation(commands, art, selecting);
+    }
+}

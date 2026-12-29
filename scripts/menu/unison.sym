@@ -1,0 +1,134 @@
+script menu;
+use std::math;
+use menu::editor;
+use menu::editor::Request;
+use menu::editor::Result;
+use menu::unison_state;
+use menu::prompt;
+use game::ui;
+use game::ui::Action;
+use game::page;
+use game::unison;
+use menu::common;
+use menu::viewport::UnisonRows;
+const Clear: i32 = - 1;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const TurnPage: i32 = 38;
+fn select(slot: i32) {
+    unison_state::slot = slot;
+    // Battle can interrupt this editor and reopen Tech on the same member.
+    if ui::context().battle {
+        common::select_character(slot);
+    }
+}
+fn loadout(action: Action, slot: i32, row: i32) {
+    if action == Action::Alternate {
+        if unison::assign(slot, Clear) {
+            ui::cue(Navigate);
+        } else {
+            ui::cue(Error);
+        }
+    } else if action == Action::Confirm {
+        let choices = unison::choices(slot, row);
+        if choices.count == 0 {
+            ui::cue(Error);
+            return;
+        }
+        let assigned = math::max(0, choices.assigned);
+        unison_state::listing = true;
+        unison_state::row = assigned;
+        unison_state::first = math::max(0, assigned + 1 - UnisonRows);
+        ui::cue(Navigate);
+    } else {
+        let mut delta = common::delta(action);
+        if action == Action::Left || action == Action::PreviousTab {
+            delta = - 1;
+        } else if action == Action::Right || action == Action::NextTab {
+            delta = 1;
+        }
+        if delta != 0 {
+            select(common::wrap(slot, game::party::summary().active, delta));
+            ui::cue(Navigate);
+        }
+    }
+}
+fn choose_arte(action: Action, slot: i32, row: i32) {
+    if action == Action::Cancel || action == Action::Confirm {
+        let mut cue = Cancel;
+        if action == Action::Confirm {
+            let arte = unison::choices(slot, row).arte;
+            if !unison::assign(slot, arte) {
+                ui::cue(Error);
+                return;
+            }
+            cue = Confirm;
+        }
+        unison_state::listing = false;
+        ui::cue(cue);
+        return;
+    }
+    let mut delta = common::delta(action);
+    if action == Action::PageUp || action == Action::PreviousTab {
+        delta = - UnisonRows;
+    } else if action == Action::PageDown || action == Action::NextTab {
+        delta = UnisonRows;
+    }
+    let count = unison::choices(slot, row).count;
+    if delta == 0 || count == 0 {
+        return;
+    }
+    let next = math::clamp(row + delta, 0, count - 1);
+    let first = unison_state::first;
+    let mut start = first;
+    let mut cue = Navigate;
+    if delta == UnisonRows || delta == - UnisonRows {
+        start = math::clamp(first + delta, 0, math::max(0, count - UnisonRows));
+        cue = TurnPage;
+    }
+    start = math::clamp(start, math::max(0, next + 1 - UnisonRows), next);
+    if next != row || start != first {
+        unison_state::row = next;
+        unison_state::first = start;
+        ui::cue(cue);
+    }
+}
+fn open(request: Request) {
+    // Automatic entry remembers the last member. Always start in the loadout.
+    let mut slot = unison_state::slot;
+    if !editor::restore(request) {
+        slot = ui::context().character;
+    } else if slot < 0 || slot >= game::party::summary().active {
+        slot = 0;
+    }
+    select(slot);
+    unison_state::listing = false;
+    unison_state::row = 0;
+    unison_state::first = 0;
+}
+pub task run(request: Request) -> Result {
+    open(request);
+    while true {
+        if await prompt::begin() {
+            let action = ui::action();
+            if action != Action::Idle {
+                let slot = unison_state::slot;
+                let row = unison_state::row;
+                if unison_state::listing {
+                    choose_arte(action, slot, row);
+                } else if action == Action::Cancel {
+                    common::select_character(slot);
+                    ui::cue(Cancel);
+                    return Result::Closed(slot);
+                } else {
+                    loadout(action, slot, row);
+                }
+            }
+        } else {
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

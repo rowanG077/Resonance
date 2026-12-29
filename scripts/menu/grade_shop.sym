@@ -1,0 +1,103 @@
+script menu;
+use std::math;
+use menu::grade_shop_state;
+use menu::prompt;
+use game::grade_shop;
+use game::page;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::viewport::GradeRows;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const Browsing: i32 = - 1;
+const No: i32 = 0;
+const Yes: i32 = 1;
+fn answer(action: Action, choice: i32, basket: i32) {
+    if action == Action::Cancel || action == Action::Confirm {
+        if action == Action::Confirm && choice == Yes {
+            if !grade_shop::purchase(basket) {
+                ui::cue(Error);
+                return;
+            }
+        }
+        grade_shop_state::choice = Browsing;
+        if action == Action::Cancel {
+            ui::cue(Cancel);
+        } else {
+            ui::cue(Confirm);
+        }
+    } else if action == Action::Left || action == Action::Right || action == Action::Up || action == Action::Down {
+        grade_shop_state::choice = Yes - choice;
+        ui::cue(Navigate);
+    }
+}
+fn update(action: Action, count: i32) {
+    let choice = grade_shop_state::choice;
+    let basket = grade_shop_state::basket;
+    if choice != Browsing {
+        answer(action, choice, basket);
+        return;
+    }
+    let mut row = grade_shop_state::row;
+    if action == Action::Confirm {
+        if row == count {
+            grade_shop_state::choice = No;
+        } else {
+            let bit = 1 << row;
+            let mut next = basket ^ bit;
+            if (next & bit) != 0 {
+                next = next & ~grade_shop::option(row).excludes;
+            }
+            let quote = grade_shop::quote(next);
+            if quote.cost < 0 || quote.cost > quote.available {
+                ui::cue(Error);
+                return;
+            }
+            grade_shop_state::basket = next;
+        }
+        ui::cue(Confirm);
+        return;
+    }
+    let mut first = grade_shop_state::first;
+    let last = math::max(0, count + 1 - GradeRows);
+    // Finish follows the last benefit. Both shortcuts jump directly to it.
+    if action == Action::Cancel || action == Action::Details {
+        row = count;
+        first = last;
+    } else {
+        let mut delta = common::delta(action);
+        if action == Action::PageUp {
+            delta = - GradeRows;
+        } else if action == Action::PageDown {
+            delta = GradeRows;
+        }
+        if delta == 0 {
+            return;
+        }
+        row = math::clamp(row + delta, 0, count);
+        if delta == GradeRows || delta == - GradeRows {
+            first = math::clamp(first + delta, 0, last);
+        }
+        first = math::clamp(first, math::max(0, row + 1 - GradeRows), row);
+    }
+    grade_shop_state::row = row;
+    grade_shop_state::first = first;
+    ui::cue(Navigate);
+}
+pub task run() {
+    let count = grade_shop::quote(0).count;
+    while true {
+        if await prompt::begin() {
+            let action = ui::action();
+            if action != Action::Idle {
+                update(action, count);
+            }
+        } else {
+            page::paint();
+        }
+        await ui::next_tick();
+    }
+}

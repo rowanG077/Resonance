@@ -1,3 +1,13 @@
+# Runtime standard library
+
+The compiler makes `std::text`, `std::format` and `std::math` available
+in every authored runtime script. Run `symphonia-script api` to see the
+[signatures](../../crates/symphonia-script/src/stdlib.rs). A string literal
+is immutable program data. Convert it with `std::text::literal` to combine
+it with runtime text such as `std::format::decimal(score)`. Lengths and
+indexes count Unicode scalar values. Text handles belong to a single VM
+and cannot be passed to another task or saved as game state.
+
 # Generated definitions
 
 The source of truth for known numeric IDs is

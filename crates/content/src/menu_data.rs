@@ -142,6 +142,7 @@ pub struct MenuData {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Technique {
+    pub target: crate::arte::TechniqueTarget,
     pub tp: u8,
     pub tp_percent: bool,
     pub unison_usable: bool,
@@ -410,7 +411,7 @@ impl MenuData {
     pub fn validate(&self) -> Result<()> {
         self.grade_shop.validate()?;
         self.validate_gameplay()?;
-        self.presentation.validate(self)?;
+        self.validate_presentation()?;
         for text in self.texts() {
             ensure!(
                 text.len() <= 4096 && text.chars().all(|c| !c.is_control() || c == '\n'),

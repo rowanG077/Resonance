@@ -1,0 +1,7 @@
+{
+  "module": "character_manager::manager",
+  "entries": {
+    "menus/main": { "order": 45, "label": "Characters" },
+    "menus/battle": { "order": 10, "label": "Characters" }
+  }
+}

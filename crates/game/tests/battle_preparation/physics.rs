@@ -88,7 +88,6 @@ impl Fixture {
             })
             .collect::<Result<Vec<_>>>()?;
         member.techniques.extend(learned.iter().cloned());
-        member.shortcuts = std::array::from_fn(|_| learned.first().cloned());
         member.ex_skills = skills;
         member.ex_gems = member
             .ex_skills
@@ -183,20 +182,20 @@ impl FixtureBattle {
     }
 }
 
-fn buttons(attack: bool, technique: bool, guard: bool) -> BattleInput {
+fn buttons(attack: bool, technique: Option<TechniqueId>, guard: bool) -> BattleInput {
     let mut input = ControlInput::neutral(ActorId::from_index(0).unwrap());
     input.attack.pressed = attack;
     input.attack.held = attack;
-    input.technique.pressed = technique;
-    input.technique.held = technique;
+    input.assigned_arte = technique;
+    input.technique.held = technique.is_some();
     input.guard.held = guard;
     BattleInput::from(input)
 }
 
-fn cast_after_normals(battle: &mut FixtureBattle, count: u8) -> Result<usize> {
+fn cast_after_normals(battle: &mut FixtureBattle, count: u8, spell: TechniqueId) -> Result<usize> {
     let owner = ActorId::from_index(0)?;
     let target = ActorId::from_index(1)?;
-    let mut input = buttons(true, false, false);
+    let mut input = buttons(true, None, false);
     let mut normals = 0;
     let mut hits = 0;
     let mut after_pose = None;
@@ -218,7 +217,7 @@ fn cast_after_normals(battle: &mut FixtureBattle, count: u8) -> Result<usize> {
             })
         {
             normals += 1;
-            let next = buttons(normals < count, normals == count, false);
+            let next = buttons(normals < count, (normals == count).then_some(spell), false);
             if normals == 1 {
                 input = next;
             } else {
@@ -256,13 +255,14 @@ fn published_spells_cancel_normal_recovery_and_allow_another_normal_chain() -> R
             1
         };
         let tp = battle.actors()[0].tp;
-        let uses = battle.technique_uses(owner, technique_id(&battle.1, spell)?);
+        let spell_id = technique_id(&battle.1, spell)?;
+        let uses = battle.technique_uses(owner, spell_id);
         assert_eq!(uses, Some(0));
         let mut total_hits = 0;
         for cycle in 0..4 {
-            total_hits += cast_after_normals(&mut battle, count).with_context(|| format!("character {character}, spell {spell}, {mode:?}, full chain {full_chain}, cycle {cycle}"))?;
+            total_hits += cast_after_normals(&mut battle, count, spell_id).with_context(|| format!("character {character}, spell {spell}, {mode:?}, full chain {full_chain}, cycle {cycle}"))?;
             // Admission initializes the chant; the next callback reads Guard.
-            let frame = battle.step(buttons(false, false, true))?;
+            let frame = battle.step(buttons(false, None, true))?;
             assert_eq!(battle.activity(owner), Activity::Recovering);
             battle.step(BattleInput::default())?;
             assert_eq!(battle.activity(owner), Activity::Idle);
@@ -276,10 +276,7 @@ fn published_spells_cancel_normal_recovery_and_allow_another_normal_chain() -> R
                 battle.actors()[0].tp,
                 (tp + total_hits as u16).min(battle.actors()[0].equipment.max_tp)
             );
-            assert_eq!(
-                battle.technique_uses(owner, technique_id(&battle.1, spell)?),
-                uses
-            );
+            assert_eq!(battle.technique_uses(owner, spell_id), uses);
             assert_eq!(
                 total_hits,
                 usize::from(count) * (cycle + 1),

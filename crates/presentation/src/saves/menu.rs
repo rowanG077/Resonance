@@ -2,14 +2,6 @@
 use super::*;
 use resonance_game::menu::{Command, Menu, Page, SLOTS_PER_BANK, Slot};
 
-/// Save and Load share this cursor for the lifetime of the running game.
-#[derive(Clone, Copy, Default, PartialEq)]
-pub(super) struct Selection {
-    bank: usize,
-    slot: usize,
-    first_slot: usize,
-}
-
 enum Completion {
     Slots(Vec<Slot>),
     Saved(usize, Slot),
@@ -75,7 +67,7 @@ pub(super) fn update(world: &mut World) {
         }
     }
     let ready = loading::startup::ready(world);
-    let Some(mut menu) = current(world).filter(|menu| matches!(menu.page, Page::Slots(_))) else {
+    let Some(mut menu) = current(world).filter(|menu| matches!(menu.page(), Page::Slots(_))) else {
         return;
     };
     // Slot previews can run immediately. Leave a confirmed load on the menu
@@ -85,17 +77,6 @@ pub(super) fn update(world: &mut World) {
         Some(_) => menu.take_command(),
         None => None,
     };
-    if command != Some(Command::ReadSlots) {
-        let selection = Selection {
-            bank: menu.bank,
-            slot: menu.slot,
-            first_slot: menu.first_slot,
-        };
-        world
-            .resource_mut::<Persistence>()
-            .map_unchanged(|persistence| &mut persistence.selection)
-            .set_if_neq(selection);
-    }
     if let Some(command) = command
         && let Err(error) = start(world, command)
     {
@@ -122,15 +103,10 @@ pub(super) fn failed(world: &mut World, error: anyhow::Error) {
     }
 }
 fn start(world: &mut World, command: Command) -> Result<()> {
-    let persistence = world.resource::<Persistence>();
-    let store = persistence.store.clone();
+    let store = world.resource::<Persistence>().store.clone();
     match command {
         Command::ReadSlots => {
-            let selection = persistence.selection;
             let mut menu = current(world).context("save menu is closed")?;
-            menu.bank = selection.bank;
-            menu.slot = selection.slot;
-            menu.first_slot = selection.first_slot;
             // Until the directory was read successfully no slot is known to be empty.
             menu.slots.clear();
             let resident = world.resource::<loading::Resident>().clone();

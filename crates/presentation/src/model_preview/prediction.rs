@@ -37,7 +37,7 @@ pub(super) fn present(
     else {
         return;
     };
-    let (a, b) = (preview_camera(&current), preview_camera(&next));
+    let (a, b) = (preview_camera(current), preview_camera(next));
     let alpha = prediction.alpha;
     let camera = Transform {
         translation: a.translation.lerp(b.translation, alpha),
@@ -72,7 +72,7 @@ pub(super) fn present(
                 let Some(root) = part.root else {
                     continue;
                 };
-                let transform = part.sample_pose(&next, model, &overrides, index, &mut poses)?;
+                let transform = part.sample_pose(next, model, &overrides, index, &mut poses)?;
                 locals.insert(root, transform.into());
                 locals.extend(
                     part.binding

@@ -34,14 +34,20 @@ pub fn patch(original: Arte) -> Arte {
 Look for `tp_cost` of 8, down from 12. The `action` still points to
 `battle/artes/ghost-wolf`. Replace `--check-mods` and its argument with
 `--save-directory local/modding-player`, then level Lloyd up to 6.
-Open **Tech** in the field menu to reach **Artes**. Select Ghost Wolf
-for Lloyd, press **Confirm**, then hold and release your combo. You can
-include **Attack** in a combo, but you can't assign it on its own.
+Open **Tech**, choose Lloyd and select Manual or Semi-Auto. Confirm the
+neutral shortcut, select Ghost Wolf, then confirm again. In battle,
+release the movement stick and press the Tech button. For a directional
+slot, hold the assigned direction while pressing Tech. Left and right
+share one slot. Check TP before and after use without any TP modifiers.
+If you put `wolf-cost` first, the loader has no inherited Ghost Wolf
+entry to patch.
 
-In battle, release all directions before pressing a button-only combo.
-For a directional combo, hold the recorded direction as you press the
-buttons. Check TP before and after use without any TP modifiers. If you
-put `wolf-cost` first, the loader has no inherited Ghost Wolf entry to patch.
+The optional `mods/arte-bindings` example replaces Tech in the field and
+in battle with Resonance's combo recorder. With that mod loaded, select a learned
+arte and press **Confirm**, then hold and release your combo.
+Both editors use the same `arte_bindings` list in the save. Recorded combos
+still work after switching back to the stock editor. This beta requires that
+list, so start a new game if your save uses the older shortcut arrays.
 
 Check which version of an arte you edited. Several imported moves share
 a display name. Automatic elemental substitutions charge the base arte's

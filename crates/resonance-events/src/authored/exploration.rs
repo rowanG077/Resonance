@@ -60,8 +60,8 @@ fn animation<'a>(
         .ok_or_else(|| "actor animation is missing".into())
 }
 pub(super) const fn register(
-    bindings: NativeBindings<NativeHost<'_>>,
-) -> NativeBindings<NativeHost<'_>> {
+    bindings: AuthoredBindings<NativeHost<'_>>,
+) -> AuthoredBindings<NativeHost<'_>> {
     bindings
         .function(
             "game::treasure::actor",

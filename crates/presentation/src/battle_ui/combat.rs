@@ -191,16 +191,9 @@ impl Hud {
             self.combos
                 .draw(art, time.feedback, &mut left[COMBO_PANEL], &mut right[0])?;
         }
-        if !command.is_some_and(|command| {
-            matches!(
-                command.view,
-                View::Inventory(_)
-                    | View::Tech(_)
-                    | View::Strategy(_)
-                    | View::Unison(_)
-                    | View::Equipment(_)
-            )
-        }) {
+        if !command
+            .is_some_and(|command| matches!(command.view, View::Inventory(_) | View::Editor(_)))
+        {
             self.technical_smash
                 .draw(art, time.hit_feedback(), &mut batch[TECHNICAL_SMASH])?;
         }

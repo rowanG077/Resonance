@@ -12,6 +12,7 @@ pub(crate) mod event_assets;
 pub use assets::{Assets, EncounterScene};
 mod placement;
 mod preparation;
+pub mod preview;
 mod render;
 pub(crate) mod resources;
 use anyhow::{Context, Result, ensure};

@@ -1,0 +1,9 @@
+script menu;
+use menu::skin;
+use menu::paint::status_sheet;
+use menu::paint::popup;
+pub task run() {
+    skin::background();
+    status_sheet::sheet(false, 255);
+    popup::draw();
+}

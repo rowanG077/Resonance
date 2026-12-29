@@ -1,0 +1,282 @@
+script menu;
+use std::math;
+use menu::item_state;
+use game::page;
+use game::service;
+use game::service::Directions;
+use game::shop;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::inventory_window;
+use menu::shop_list;
+use menu::shop_list::Focus;
+use menu::shop_state::Cursor;
+use menu::shop_state::Exit;
+use menu::shop_state::view;
+const Maximum: i32 = 255;
+const Navigate: i32 = 1;
+const Confirm: i32 = 2;
+const Cancel: i32 = 3;
+const Error: i32 = 4;
+const TurnPage: i32 = 38;
+fn axis(negative: bool, positive: bool) -> i32 {
+    return common::flag(positive) - common::flag(negative);
+}
+fn description(c: Cursor) -> i32 {
+    if c.focus == Focus::Categories {
+        return inventory_window::category_id(c.category + 1);
+    }
+    if c.focus == Focus::Items || c.focus == Focus::Characters || c.focus == Focus::Equipment {
+        return c.item;
+    }
+    return - 1;
+}
+fn back(before: Cursor) -> Cursor {
+    let mut c = before;
+    if c.focus == Focus::Root {
+        c.exit = Exit::Field;
+    } else if c.focus == Focus::Categories ||(c.focus == Focus::Items && c.choice == shop_list::Buy) {
+        c.focus = Focus::Root;
+    } else if c.focus == Focus::Items || c.focus == Focus::Empty {
+        c.focus = Focus::Categories;
+    } else if c.focus == Focus::Equipment {
+        c.focus = Focus::Characters;
+    } else {
+        c.focus = Focus::Items;
+    }
+    if before.focus == Focus::Empty {
+        ui::cue(Confirm);
+    } else {
+        ui::cue(Cancel);
+    }
+    return c;
+}
+fn browse(before: Cursor) -> Cursor {
+    let mut c = before;
+    c.row = 0;
+    c.first = 0;
+    c.item = shop::browse(c.choice == shop_list::Sell, c.category);
+    return c;
+}
+fn root(before: Cursor, keys: Directions, accept: bool) -> Cursor {
+    let mut c = before;
+    if accept {
+        if c.choice == shop_list::Leave {
+            return back(c);
+        }
+        if c.choice == shop_list::Equip {
+            c.exit = Exit::Equip;
+        } else {
+            c = browse(c);
+            c.focus = Focus::Items;
+            if c.choice == shop_list::Sell {
+                c.focus = Focus::Categories;
+            }
+        }
+        ui::cue(Confirm);
+    } else {
+        c.choice = math::clamp(c.choice + axis(keys.left, keys.right), shop_list::Buy, shop_list::Leave);
+        if c.choice != before.choice {
+            ui::cue(Navigate);
+        }
+    }
+    return c;
+}
+fn category(before: Cursor, previous: bool) -> Cursor {
+    let mut c = before;
+    c.category = common::wrap(c.category, shop_list::Categories, axis(previous, !previous));
+    ui::cue(Navigate);
+    return browse(c);
+}
+fn review(before: Cursor, keys: Directions, accept: bool) -> Cursor {
+    let mut c = before;
+    if accept {
+        c.focus = Focus::Items;
+        if c.yes {
+            c.item = shop::checkout(c.category);
+            if c.choice == shop_list::Buy {
+                c.focus = Focus::Root;
+            } else {
+                c.row = 0;
+                c.first = 0;
+                if c.item == 0 {
+                    c.focus = Focus::Categories;
+                }
+            }
+        }
+        ui::cue(Confirm);
+    } else if keys.up || keys.down {
+        c.yes = !c.yes;
+        ui::cue(Navigate);
+    }
+    return c;
+}
+fn characters(before: Cursor, keys: Directions, accept: bool) -> Cursor {
+    let mut c = before;
+    if accept {
+        c.focus = Focus::Equipment;
+        ui::cue(Confirm);
+    } else {
+        let next = c.character + axis(keys.up, keys.down) + 4 * axis(keys.left, keys.right);
+        if next != c.character && next >= 0 && next < shop::basket().members {
+            c.character = next;
+            ui::cue(Navigate);
+        }
+    }
+    return c;
+}
+fn scroll(before: Cursor, keys: Directions, equipment: bool) -> Cursor {
+    let count = service::summary().count;
+    let visible = shop_list::Visible;
+    let mut c = before;
+    if count == 0 {
+        return c;
+    }
+    let jump = !equipment &&(keys.page_up || keys.page_down);
+    let mut delta = axis(keys.up, keys.down);
+    if jump {
+        delta = - visible;
+        if keys.page_down {
+            delta = visible;
+        }
+        c.first = math::clamp(c.first + delta, 0, math::max(0, count - visible));
+    } else if !equipment && keys.up && c.row == 0 && c.choice == shop_list::Sell {
+        c.focus = Focus::Categories;
+        ui::cue(Navigate);
+        return c;
+    }
+    c.row = math::clamp(c.row + delta, 0, count - 1);
+    if c.row == before.row {
+        return before;
+    }
+    c.first = math::clamp(c.first, c.row + 1 - visible, c.row);
+    c.item = shop::line(c.row).item;
+    if jump {
+        ui::cue(TurnPage);
+    } else {
+        c.scroll = c.first - before.first;
+        ui::cue(Navigate);
+    }
+    return c;
+}
+fn quantity(c: Cursor, delta: i32) {
+    if c.item == 0 {
+        return;
+    }
+    let line = shop::line(c.row);
+    let next = math::clamp(line.quantity + delta, 0, line.limit);
+    if next != line.quantity {
+        shop::set_quantity(c.row, next);
+        ui::cue(Navigate);
+    } else if delta == Maximum && c.choice == shop_list::Buy {
+        // Buy Max still clicks when the basket is full.
+        ui::cue(Navigate);
+    }
+}
+fn items(before: Cursor, keys: Directions, accept: bool) -> Cursor {
+    let mut c = before;
+    let equipment = c.focus == Focus::Equipment;
+    if accept {
+        if equipment {
+            quantity(c, 1);
+            return c;
+        }
+        if shop::basket().empty {
+            if c.item == 0 || shop::line(c.row).limit == 0 {
+                ui::cue(Error);
+                return c;
+            }
+            // Confirming an empty basket adds one of the selected item.
+            shop::set_quantity(c.row, 1);
+        }
+        c.focus = Focus::Confirm;
+        c.yes = true;
+        ui::cue(Confirm);
+    } else if !equipment && ui::button(Action::Menu).pressed {
+        if c.item == 0 {
+            ui::cue(Error);
+        } else {
+            c.focus = Focus::Characters;
+            ui::cue(Confirm);
+        }
+    } else if !equipment && keys.left {
+        quantity(c, - 1);
+    } else if !equipment && keys.right {
+        quantity(c, 1);
+    } else if !equipment && ui::button(Action::Alternate).pressed {
+        quantity(c, Maximum);
+    } else if ui::button(Action::PreviousTab).pressed || ui::button(Action::NextTab).pressed {
+        let previous = ui::button(Action::PreviousTab).pressed;
+        if equipment {
+            c.character = common::wrap(c.character, shop::basket().members, axis(previous, !previous));
+            ui::cue(Navigate);
+        } else if c.choice == shop_list::Sell {
+            return category(c, previous);
+        }
+    } else {
+        return scroll(c, keys, equipment);
+    }
+    return c;
+}
+fn update(before: Cursor, keys: Directions) -> Cursor {
+    let mut c = before;
+    c.scroll =(c.scroll + math::clamp(c.scroll, - 1, 1)) % shop_list::ScrollTicks;
+    if c.scroll != 0 {
+        return c;
+    }
+    let accept = ui::button(Action::Confirm).pressed;
+    if ui::button(Action::Details).pressed {
+        item_state::statistics = !item_state::statistics;
+        ui::cue(Navigate);
+    } else if ui::button(Action::Cancel).pressed {
+        return back(c);
+    } else if c.focus == Focus::Root {
+        return root(c, keys, accept);
+    } else if c.focus == Focus::Categories {
+        if accept || keys.down {
+            c.focus = Focus::Items;
+            if service::summary().count == 0 {
+                c.focus = Focus::Empty;
+            }
+            ui::cue(Navigate);
+        } else if keys.left || keys.right {
+            return category(c, keys.left);
+        }
+    } else if c.focus == Focus::Empty {
+        if accept {
+            return back(c);
+        }
+    } else if c.focus == Focus::Confirm {
+        return review(c, keys, accept);
+    } else if c.focus == Focus::Characters {
+        return characters(c, keys, accept);
+    } else {
+        return items(c, keys, accept);
+    }
+    return c;
+}
+pub task run() {
+    while true {
+        page::paint();
+        await ui::next_tick();
+        view.fade = common::slide(view.fade, view.exit != Exit::None);
+        if view.exit != Exit::None && view.fade == 255 {
+            if view.exit == Exit::Field {
+                return;
+            }
+            shop::equipment();
+            view.exit = Exit::None;
+            view.fade = 231;
+        } else if view.fade == 0 {
+            if view.description_fade == 0 {
+                view.previous = view.description;
+            }
+            view = update(view, service::directions());
+            view.description = description(view);
+            if view.description != - 1 {
+                view.description_fade = common::description(view.description_fade, view.description != view.previous);
+            }
+        }
+    }
+}

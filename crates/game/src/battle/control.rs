@@ -22,7 +22,6 @@ pub fn party(
 ) -> ControlDefinition {
     ControlDefinition {
         normals,
-        shortcuts: [None; 4],
         walk_speed: profile.walk_speed,
         run_speed: profile.run_speed,
         turn_ticks: profile.turn_ticks,

@@ -1,0 +1,135 @@
+script menu;
+use std::math;
+use menu::widgets;
+use menu::popup_state;
+use menu::status_state;
+use menu::paint::popup;
+use game::paint;
+use menu::layout;
+use menu::captions;
+use game::view;
+use game::party;
+use menu::paint::status_sheet;
+use menu::skin;
+use menu::title_list::Focus;
+use menu::title_list::Visible;
+use std;
+use std::format;
+use std::text::Text;
+const Gold: i32 = 8;
+const White: i32 = 9;
+const Disabled: i32 = 7;
+const Left: i32 = 32;
+const Top: i32 = 108;
+const Step: i32 = 28;
+const Width: i32 = 248;
+fn caption(title: party::Title) -> party::Title {
+    let mut result = title;
+    if !std::text::is_present(title.name) {
+        result.name = view::label(captions::StatusDefault);
+        result.description = view::label(captions::StatusDefaultDescription);
+    }
+    return result;
+}
+fn choices(costumes: bool, first: i32, selected: i32) {
+    layout::frame(16, 60, 280, 368);
+    let mut heading = captions::StatusTitles;
+    if costumes {
+        heading = captions::StatusCostumes;
+    }
+    layout::fitted(view::label(heading), Left, 72, 20, 24, Width, Gold);
+    let list = game::status::choices(costumes);
+    let count = list.count;
+    let end = math::min(count, first + Visible);
+    for row in first .. end {
+        let y = Top +(row - first) * Step;
+        if row == selected {
+            layout::highlight(Left, y, Width, 24, 255);
+        }
+        let name = caption(game::status::choice(costumes, row)).name;
+        layout::fitted(name, Left, y, 18, 24, Width, skin::pick(row == list.equipped, Gold, White));
+    }
+    if first > 0 {
+        widgets::arrow(false, f32(Left + Width), f32(Top - 8));
+    }
+    if first + Visible < count {
+        widgets::arrow(true, f32(Left + Width), f32(Top + Visible * Step + 4));
+    }
+    let position = std::text::concat(format::decimal(selected + 1), std::text::literal(" / "));
+    layout::text(std::text::concat(position, format::decimal(count)), Left, 396, 16, 24, White);
+    layout::fitted(view::label(captions::StatusEquipped), 192, 396, 12, 24, 88, Gold);
+}
+// HP and TP are whole points. Other growth values are stored in tenths.
+fn bonus(stat: i32, value: i32) -> Text {
+    let plus = std::text::literal("+");
+    if stat < 2 {
+        return std::text::concat(plus, format::decimal(value));
+    }
+    let whole = std::text::concat(plus, format::decimal(value / 10));
+    if value % 10 == 0 {
+        return whole;
+    }
+    let fraction = std::text::concat(std::text::literal("."), format::decimal(value % 10));
+    return std::text::concat(whole, fraction);
+}
+fn growth(current: party::Title, title: party::Title) {
+    layout::fitted(view::label(captions::StatusBonusPerLevel), 320, 188, 18, 24, 288, Gold);
+    layout::fitted(view::label(captions::StatusCurrent), 468, 218, 12, 24, 72, Gold);
+    layout::fitted(view::label(captions::StatusSelected), 546, 218, 12, 24, 62, Gold);
+    let equipped = current.growth;
+    let selected = title.growth;
+    let labels = [captions::GrowthHp, captions::GrowthTp, captions::GrowthStrength, captions::GrowthDefense, captions::GrowthIntelligence, captions::GrowthEvasion, captions::GrowthAccuracy,];
+    for stat in 0 .. 7 {
+        let y = 244 + stat * 24;
+        let before = equipped[stat];
+        let after = selected[stat];
+        let color = skin::pick(after > before, 4, skin::pick(after < before, 2, Disabled));
+        layout::fitted(view::label(labels[stat]), 320, y, 18, 20, 132, Gold);
+        layout::text(bonus(stat, before), 468, y, 16, 20, White);
+        layout::text(bonus(stat, after), 546, y, 16, 20, color);
+    }
+}
+fn card(costumes: bool, selected: i32, current: party::Title) {
+    let title = game::status::choice(costumes, selected);
+    layout::frame(304, 60, 320, 368);
+    let text = caption(title);
+    layout::fitted(text.name, 320, 72, 20, 24, 288, White);
+    let body = std::text::replace(text.description, "\n", std::text::literal(" "));
+    let mut width = 16;
+    while width > 1 && std::text::lines(paint::wrapped(body, f32(width), 288.0)) > 4 {
+        width -= 1;
+    }
+    layout::wrap(body, 320, 104, width, 18, 288, 18, 4, White);
+    if !costumes {
+        growth(current, title);
+    }
+}
+pub task run() {
+    skin::background();
+    let opacity = status_state::title_opacity;
+    let fade = 255 - opacity;
+    let current = status_sheet::sheet(true, fade);
+    let list_slide = 0 - fade * 304 / 256;
+    let card_slide = fade * 336 / 256;
+    let costumes = status_state::focus == Focus::Costume;
+    let first = status_state::first;
+    let selected = status_state::row;
+    paint::opacity(opacity);
+    paint::plane(3);
+    paint::offset(f32(list_slide), 0.0);
+    paint::quad(paint::Area::Rect(16.0, 60.0, 280.0, 368.0), paint::Brush::Shade(false), 0.0);
+    paint::offset(f32(card_slide), 0.0);
+    paint::quad(paint::Area::Rect(304.0, 60.0, 320.0, 368.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(4);
+    paint::offset(f32(list_slide), 0.0);
+    choices(costumes, first, selected);
+    paint::offset(f32(card_slide), 0.0);
+    card(costumes, selected, current);
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    if !view::frame().busy {
+        paint::plane(skin::pick(popup_state::opacity != 0, 1, 4));
+        widgets::cursor(f32(Left + list_slide), f32(Top + 8 +(selected - first) * Step), paint::Cursor::Trail(opacity));
+    }
+    popup::draw();
+}

@@ -1,0 +1,101 @@
+script library;
+use std::math;
+use game::catalogue;
+use game::navigation;
+use game::navigation::Return;
+use game::page;
+use game::ui::Action;
+use menu::book_state::Book;
+use menu::book_state::view;
+use menu::book_window::Slide;
+use menu::book_window::ScrollTicks;
+use menu::book_window::Visible;
+use menu::common;
+use menu::inventory_controls;
+const FadeStep: i32 = 32;
+const SlideStep: i32 = 25;
+// Items hands over after one opening step. Direct entry is already open.
+pub fn open_slide() -> Slide {
+    let mut fade = 0;
+    if game::ui::route().entering {
+        fade = 206;
+    }
+    return Slide {
+        fade: fade,
+        closing: false,
+    };
+}
+// Keep the fully closed pose on screen for one tick. Only the following
+// update restores Items, without forwarding the current input.
+pub fn active(slide: Slide) -> bool {
+    if slide.fade == 255 {
+        page::defer_repeat();
+        navigation::back(Return::Reopen);
+        return false;
+    }
+    return true;
+}
+pub fn advance_slide(before: Slide) -> Slide {
+    let mut slide = before;
+    slide.fade = common::slide(slide.fade, slide.closing);
+    slide.closing = slide.closing && slide.fade != 255;
+    return slide;
+}
+pub fn open(listing: bool, distance: f32) {
+    let mut info = view;
+    info.slide = open_slide();
+    info.count = catalogue::directory().count;
+    info.listing = listing;
+    info.distance = distance;
+    view = info;
+}
+pub fn advance(before: Book) -> Book {
+    let mut info = before;
+    // Discoveries can change while the page is open.
+    info.count = catalogue::directory().count;
+    info.slide = advance_slide(before.slide);
+    if before.slide.closing {
+        info.opacity = math::max(0, info.opacity - SlideStep);
+        if info.slide.fade == 255 {
+            info.opacity = 0;
+        }
+    }
+    if info.listing && info.scroll != 0 {
+        info.scroll = inventory_controls::scroll_tick(info.scroll, ScrollTicks);
+    }
+    return info;
+}
+// Keep the outgoing model and its clock until the crossfade reaches zero.
+pub fn preview(before: Book) -> Book {
+    let mut info = before;
+    if info.model_row != info.row && info.opacity > 0 {
+        info.opacity = math::max(info.opacity - FadeStep, 0);
+    } else if !info.started || info.model_row != info.row {
+        info.model_row = info.row;
+        info.started = true;
+        info.tick = 0;
+    } else {
+        info.opacity = math::min(info.opacity + FadeStep, 255);
+    }
+    return info;
+}
+pub fn window(cursor: i32, first: i32) -> i32 {
+    return math::clamp(first, cursor + 1 - Visible, cursor);
+}
+pub fn browse(before: Book, action: Action) -> Book {
+    let mut info = before;
+    let list = inventory_controls::navigate(action, info.count, info.cursor, info.first, 1, Visible);
+    info.cursor = list.row;
+    info.first = list.first;
+    // The monster list accepts input while the previous row is still scrolling.
+    if list.scroll != 0 {
+        info.scroll = list.scroll;
+    }
+    return info;
+}
+pub fn draw(info: Book) {
+    page::paint();
+    if info.model_row < info.count {
+        catalogue::preview(info.model_row, info.yaw, info.distance, info.tick, info.opacity, info.slide.fade);
+    }
+}

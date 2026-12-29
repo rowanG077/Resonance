@@ -1,0 +1,335 @@
+script menu;
+use std::math;
+use menu::widgets;
+use menu::ex_state;
+use menu::item_state;
+use menu::popup_state;
+use menu::paint::popup;
+use game::paint;
+use game::paint::Portrait;
+use menu::captions;
+use game::paint::WindowStyle;
+use menu::layout;
+use menu::paint::typography;
+use game::ex_skill;
+use game::party;
+use game::view;
+use menu::skin;
+use menu::paint::iteminfo;
+use menu::paint::items;
+use menu::paint::ex_board::Focus;
+use menu::paint::ex_board::Rows;
+use menu::paint::ex_board::ScrollTicks;
+use std::format;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Disabled: i32 = 7;
+const GemX: i32 = 32;
+const SkillX: i32 = 112;
+const NameY: i32 = 64;
+const SlotY: i32 = 92;
+const SlotPitch: i32 = 26;
+const ListY: i32 = 218;
+const ListPitch: i32 = 25;
+const GemWidth: i32 = 224;
+const CompoundY: i32 = 63;
+const CompoundPitch: i32 = 28;
+// Both cursor layers and all highlights follow the same sliding columns.
+struct Board {
+    focus: Focus,
+    slot: i32,
+    candidate: i32,
+    compounds: i32,
+    opacity: i32,
+    left: i32,
+    gems: bool,
+    choosing_gem: bool,
+    slot_x: i32,
+    slot_y: i32,
+    list_x: i32,
+    list_y: i32,
+    compound_x: i32,
+    compound: i32,
+}
+fn board(fade: i32) -> Board {
+    let focus = ex_state::view.focus;
+    let choosing = focus == Focus::GemList || focus == Focus::Confirm;
+    let gems = choosing || focus == Focus::Character || focus == Focus::Gems;
+    let row = skin::pick(gems, ex_state::view.gem, ex_state::view.skill);
+    let slot = ex_state::view.slot;
+    let candidate = skin::pick(focus == Focus::SkillList, row, - 1);
+    let left = -(fade * 296 / 256);
+    return Board {
+        focus: focus,
+        slot: slot,
+        candidate: candidate,
+        compounds: ex_skill::compound(slot, candidate, - 1).count,
+        opacity: 255 - fade,
+        left: left,
+        gems: gems,
+        choosing_gem: choosing,
+        slot_x: left + skin::pick(gems, GemX, SkillX),
+        slot_y: SlotY + slot * SlotPitch,
+        list_x: left + skin::pick(gems, 24, 48),
+        list_y: ListY +(row - ex_state::view.first) * ListPitch,
+        compound_x: 270 + fade * 378 / 256,
+        compound: ex_state::view.compound };
+}
+fn highlight(x: i32, y: i32, width: i32, opacity: i32, active: bool) {
+    paint::opacity(skin::pick(active, opacity, opacity / 2));
+    layout::highlight(x, y, width, 24, 255);
+    paint::opacity(opacity);
+}
+fn owner(b: Board, member: party::Member, doll: i32, form_name: Text) {
+    let mut name = member.name;
+    if doll > 0 && text::is_present(form_name) {
+        name = form_name;
+        iteminfo::image(doll, b.left + 200, 16);
+    } else {
+        paint::portrait(Portrait::Party(member.position), f32(b.left + 208), 16.0);
+    }
+    skin::balance(b.left + 280, 16, member.balance);
+    highlight(b.left + GemX, NameY, 144, b.opacity, b.focus == Focus::Character);
+    layout::text(name, b.left + GemX, NameY, 24, 24, White);
+}
+fn gem_label(level: i32) -> Text {
+    if level == 0 {
+        return view::label(captions::ExSkillGemEmpty);
+    }
+    if level == 5 {
+        return view::label(captions::ExSkillGemMax);
+    }
+    return text::replace(view::label(captions::ExSkillGemLevel), "%u", format::decimal(level));
+}
+fn slots(b: Board, equipped: [ex_skill::Slot; 4], skills: [i32; 16]) {
+    if b.focus != Focus::Character && b.focus != Focus::Compounds {
+        highlight(b.slot_x, b.slot_y, skin::pick(b.gems, 60, 140), b.opacity, b.focus == Focus::Gems || b.focus == Focus::Skills);
+    }
+    let mut required = 0;
+    if b.focus == Focus::Compounds && b.compound < b.compounds {
+        required = ex_skill::compound(b.slot, b.candidate, b.compound).required_slots;
+    }
+    for slot in 0 .. 4 {
+        let y = SlotY + slot * SlotPitch;
+        let gem = equipped[slot];
+        layout::text(gem_label(gem.level), b.left + GemX, y, 20, 24, Gold);
+        let x = b.left + SkillX;
+        if gem.skill_index < 0 {
+            paint::quad(paint::Area::Rect(f32(x), f32(y + 10), 140.0, 3.0), paint::Brush::Solid(0.0, 0.0, 0.0, 1.0), 0.0);
+            paint::quad(paint::Area::Rect(f32(x + 1), f32(y + 11), 138.0, 1.0), paint::Brush::Solid(1.0, 1.0, 1.0, 1.0), 0.0);
+        } else {
+            let enabled = b.focus != Focus::Compounds ||(required &(1 << slot)) != 0;
+            layout::text(ex_skill::name(skills[gem.skill_index]), x, y, 20, 24, skin::pick(enabled, White, Disabled));
+        }
+    }
+}
+fn inventory_row(gem: ex_skill::Gem, x: i32, y: i32) {
+    let item = game::items::info(gem.item);
+    items::category_icon(item.icon, x, y);
+    layout::text(item.name, x + 24, y, 16, 24, White);
+    layout::text(text::literal(":"), x + GemWidth - 52, y, 16, 24, 5);
+    layout::number(gem.count, x + GemWidth - 4, y, 16, 24, 5);
+}
+fn choices(b: Board, level: i32, gems: ex_skill::Gems) {
+    let inventory = ex_state::inventory(gems);
+    let first = ex_state::view.first;
+    let mut count = 0;
+    if b.gems {
+        count = inventory.count;
+    } else if b.focus != Focus::Compounds && level != 0 {
+        count = gems.levels[level - 1].skills;
+    }
+    let time = paint::prediction(true);
+    let other = skin::sample(time, ex_state::view.first, ex_state::view.scroll);
+    paint::prediction(false);
+    let visible_rows = skin::scroll(first, ex_state::view.scroll, other, Rows, 1, ListPitch, ScrollTicks);
+    paint::scroll(f32(ListY), f32(ListY + Rows * ListPitch), 0.0);
+    if b.choosing_gem {
+        highlight(b.list_x, b.list_y, GemWidth, b.opacity, b.focus == Focus::GemList);
+    } else if b.focus == Focus::SkillList {
+        layout::highlight(b.list_x, b.list_y, 160, 24, 255);
+    }
+    paint::end_clip();
+    let start = visible_rows.first;
+    let end = math::min(count, start + visible_rows.count);
+    let mut row = start;
+    paint::scroll(f32(ListY), f32(ListY + Rows * ListPitch), visible_rows.shift);
+    while row < end {
+        let y = ListY +(row - start) * ListPitch - visible_rows.offset;
+        if b.gems {
+            inventory_row(gems.levels[inventory.levels[row] - 1], b.list_x, y);
+        } else {
+            let index = gems.levels[level - 1].first + row;
+            let mut color = White;
+            for slot in 0 .. 4 {
+                if gems.slots[slot].skill_index == index {
+                    color = Disabled;
+                }
+            }
+            layout::text(ex_skill::name(gems.skills[index]), b.list_x, y, 20, 24, color);
+        }
+        row += 1;
+    }
+    paint::end_clip();
+    if first > 0 {
+        widgets::arrow(false, f32(b.left + 127), f32(ListY - 16));
+    }
+    if first + Rows < count {
+        widgets::arrow(true, f32(b.left + 127), f32(ListY + Rows * ListPitch - 6));
+    }
+}
+fn compounds(b: Board) {
+    let count = b.compounds;
+    if count == 0 {
+        return;
+    }
+    layout::frame(b.compound_x, CompoundY - 3, 140, count * CompoundPitch + 6);
+    let mut row = 0;
+    while row < count {
+        let y = CompoundY + row * CompoundPitch;
+        if b.focus == Focus::Compounds && row == b.compound {
+            layout::highlight(b.compound_x + 8, y, 128, 24, 255);
+        }
+        let compound = ex_skill::compound(b.slot, b.candidate, row);
+        let color = skin::pick(compound.recent, 4, White);
+        layout::text(ex_skill::name(compound.id), b.compound_x + 8, y, 16, 24, color);
+        row += 1;
+    }
+}
+fn preview(opacity: i32, top: i32) {
+    paint::opacity(opacity);
+    paint::offset(f32((255 - opacity) * 228 / 256), 0.0);
+    layout::frame(420, top, 200, 326 - top);
+}
+// A Max gem exposes all sixteen skills. The outgoing preview retains only
+// the first four while sliding away over the incoming stat comparison.
+fn gem_preview(gem: ex_skill::Gem, skills: [i32; 16], opacity: i32, previous: bool, base: i32) {
+    preview(opacity, 210);
+    let count = gem.skills;
+    let mut row = 0;
+    while row < count &&(!previous || row < Rows) {
+        let name = ex_skill::name(skills[gem.first + row]);
+        if !previous && count > Rows {
+            layout::text(name, 428 + row / 8 * 96, 218 + row % 8 * 13, 12, 12, White);
+        } else {
+            layout::text(name, 436, 218 + row * skin::pick(previous, 26, 25), 20, 24, White);
+        }
+        row += 1;
+    }
+    if previous && count > Rows {
+        paint::opacity(base);
+        widgets::arrow(true, 504.0, 312.0);
+    }
+}
+fn compare(label: Text, current: i32, candidate: i32, row: i32) {
+    let y = 80 + row * 26;
+    skin::stat_row(label, current, 428, y, 526, 16, 24);
+    layout::text(view::label(captions::StatArrow), 526, y, 16, 24, 5);
+    let color = skin::pick(candidate > current, 4, skin::pick(candidate < current, 2, White));
+    layout::number(candidate, 606, y, 16, 24, color);
+}
+fn skill_preview(b: Board, actor: party::Actor, dual: bool) {
+    preview(ex_state::view.preview, 60);
+    let before = party::stats(actor);
+    let after = ex_skill::stats(b.slot, b.candidate);
+    compare(view::label(captions::ExSkillHp), before.max_hp, after.max_hp, 0);
+    compare(view::label(captions::ExSkillTp), before.max_tp, after.max_tp, 1);
+    compare(skin::pick_text(dual, view::label(captions::ExSkillSlash), view::label(captions::ExSkillAttack)), before.slash, after.slash, 2);
+    if dual {
+        compare(view::label(captions::ExSkillThrust), before.thrust, after.thrust, 3);
+    }
+    compare(view::label(captions::ExSkillDefense), before.defense, after.defense, 4);
+    compare(view::label(captions::ExSkillAccuracy), before.accuracy, after.accuracy, 5);
+    compare(view::label(captions::ExSkillEvasion), before.evasion, after.evasion, 6);
+    compare(view::label(captions::ExSkillIntelligence), before.intelligence, after.intelligence, 7);
+    compare(view::label(captions::ExSkillLuck), before.luck, after.luck, 8);
+}
+fn description(caption: ex_state::Caption, levels: [ex_skill::Gem; 5]) {
+    if caption.gem != 0 {
+        iteminfo::information(levels[caption.gem - 1].item, item_state::statistics);
+    } else if caption.skill != 0 {
+        let info = view::ex_description(caption.skill);
+        typography::shadow(info.name, 40, 336, 28, 28, 2);
+        let activation = info.activation;
+        let x = 612 - layout::width(activation, 16);
+        layout::text(activation, x, 340, 16, 24, 5);
+        let tendency = info.tendency;
+        if tendency != 0 {
+            let strike = view::label(captions::StrikeType);
+            let mut label = strike;
+            if tendency == 1 {
+                label = view::label(captions::TechnicalType);
+            }
+            layout::text(label, x - 8 - layout::width(strike, 16), 340, 16, 24, White);
+        }
+        layout::rich(info.description, 72, 372);
+    }
+}
+fn cursors(b: Board, modal: bool) {
+    paint::plane(skin::pick(modal, 1, 2));
+    if b.focus != Focus::Character {
+        widgets::cursor(f32(b.left + GemX), f32(NameY + 8), paint::Cursor::Fixed(b.opacity / 2));
+    }
+    if b.choosing_gem || b.focus == Focus::SkillList {
+        widgets::cursor(f32(b.slot_x), f32(b.slot_y + 8), paint::Cursor::Fixed(b.opacity / 2));
+    }
+    if view::frame().busy {
+        return;
+    }
+    let alpha = skin::pick(modal, b.opacity / 2, b.opacity);
+    if b.focus == Focus::Character {
+        widgets::cursor(f32(b.left + GemX), f32(NameY + 8), paint::Cursor::Trail(alpha));
+    } else if b.focus == Focus::Gems || b.focus == Focus::Skills {
+        widgets::cursor(f32(b.slot_x), f32(b.slot_y + 8), paint::Cursor::Trail(alpha));
+    } else if b.focus == Focus::Compounds {
+        widgets::cursor(f32(b.compound_x + 8), f32(CompoundY + b.compound * CompoundPitch + 8), paint::Cursor::Trail(alpha));
+    } else {
+        widgets::cursor(f32(b.list_x + skin::pick(b.choosing_gem, 8, 0)), f32(b.list_y + 8), paint::Cursor::Trail(alpha));
+    }
+}
+pub task run() {
+    skin::background();
+    let fade = ex_state::view.fade;
+    let b = board(fade);
+    let gems = ex_skill::gems();
+    let actor = party::Actor::Formation(gems.position);
+    let member = party::member(actor);
+    let bottom = fade * 112 / 256;
+    paint::opacity(b.opacity);
+    typography::heading(view::label(captions::ExSkillTitle), 16, 16 - fade * 76 / 256, 32);
+    widgets::frame(16.0, f32(336 + bottom), 604.0, 92.0, true, true, WindowStyle::Normal);
+    layout::frame(16 + b.left, 60, 246, 140);
+    layout::frame(16 + b.left, ListY - 8, 246, 16 + ListPitch * Rows);
+    owner(b, member, gems.doll, gems.form_name);
+    slots(b, gems.slots, gems.skills);
+    let equipped = gems.slots[b.slot].level;
+    let level = skin::pick(b.choosing_gem, ex_state::view.caption.gem, equipped);
+    choices(b, level, gems);
+    compounds(b);
+    if b.choosing_gem {
+        gem_preview(gems.levels[level - 1], gems.skills, ex_state::view.preview, false, b.opacity);
+    } else if b.focus == Focus::SkillList {
+        skill_preview(b, actor, member.battle_form || member.dual);
+    }
+    let previous = ex_state::view.previous;
+    if previous != 0 {
+        gem_preview(gems.levels[level - 1], gems.skills, previous, true, b.opacity);
+    }
+    paint::offset(0.0, f32(bottom));
+    let blend = ex_state::view.blend;
+    paint::opacity(255 - blend);
+    description(ex_state::view.prior, gems.levels);
+    paint::opacity(skin::pick(blend == 255, b.opacity, blend));
+    description(ex_state::view.caption, gems.levels);
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    let popup = popup_state::opacity != 0;
+    cursors(b, popup || b.focus == Focus::Confirm);
+    if !popup && b.focus == Focus::Confirm {
+        let question = skin::pick_text(equipped != 0, view::label(captions::ExSkillReplaceGem), view::label(captions::ExSkillSetGem));
+        popup::choices(question, ex_state::view.yes, ex_state::view.popup, view::label(captions::Yes), view::label(captions::No), 284, 72, 28);
+    }
+    popup::draw();
+}

@@ -10,6 +10,10 @@ pub struct FieldEvent {
     event: Arc<PreparedEvent>,
 }
 impl FieldEvent {
+    pub(crate) fn program(&self) -> &symphonia_script::Program {
+        self.event.program()
+    }
+
     /// The field binding and sources belong to one admitted library snapshot.
     pub fn prepare(
         binding: &EntryTask,

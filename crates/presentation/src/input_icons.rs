@@ -207,16 +207,14 @@ pub(crate) fn track_device(
     )
     .map(|(_, menu)| menu);
     let map = crate::input::active_keymap(menu, party, preferences.as_deref());
-    let chords = party
-        .into_iter()
-        .flat_map(|party| &party.members)
-        .flat_map(|member| {
-            member
-                .arte_bindings
-                .iter()
-                .filter(|binding| member.active_arte(&binding.technique))
+    let chords = party.into_iter().flat_map(|party| {
+        party.members.iter().flat_map(move |owner| {
+            owner
+                .recorded_bindings()
+                .filter(move |binding| party.active_binding_caster(owner, binding).is_some())
                 .map(|binding| &binding.chord)
-        });
+        })
+    });
     let configured = configured_inputs(&map, chords);
     tracker.sample(&keys, pads.iter(), &configured, &map);
 }
@@ -279,6 +277,18 @@ pub(crate) fn short_label(input: &PhysicalInput) -> String {
 }
 pub(crate) fn name(input: &PhysicalInput) -> String {
     match input {
+        PhysicalInput::Action(action) => {
+            use resonance_content::input::ArteAction::*;
+            match action {
+                Tech => "pad_b",
+                MoveUp => "stick_l_up",
+                MoveDown => "stick_l_down",
+                MoveHorizontal => "stick_l_horizontal",
+                CameraUp => "stick_r_up",
+                CameraDown => "stick_r_down",
+            }
+            .into()
+        }
         PhysicalInput::Direction(direction) => {
             use resonance_content::input::{DirectionSlot::*, DirectionSource::*};
             match (direction.source, direction.slot) {
@@ -1169,16 +1179,21 @@ mod device_tests {
 
     #[test]
     fn title_draft_and_fixed_editor_controls_drive_navigation_and_prompt_switching() {
-        use resonance_game::menu::{Menu, Page, customize::Focus};
+        use resonance_game::menu::Menu;
         for (focus, key, accepted) in [
-            (Focus::Options, KeyCode::KeyJ, true),
-            (Focus::Options, KeyCode::Enter, false),
-            (Focus::Controls, KeyCode::KeyJ, false),
-            (Focus::Controls, KeyCode::Enter, true),
+            (0, KeyCode::KeyJ, true),
+            (0, KeyCode::Enter, false),
+            (6, KeyCode::KeyJ, false),
+            (6, KeyCode::Enter, true),
         ] {
             // Saved preferences still use Enter; the title draft has remapped it.
-            let mut menu = Menu::new(Page::Customize, None, false);
-            menu.customize.focus = focus;
+            let mut menu = Menu::title_customize(
+                Default::default(),
+                resonance_content::test_support::options(resonance_content::options::DIFFICULTIES),
+            )
+            .unwrap();
+            menu.ui.set_instance("menu::customize_state::panel", focus);
+            menu.prime_page().unwrap();
             menu.customize
                 .draft
                 .keymap

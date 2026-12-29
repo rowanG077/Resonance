@@ -22,16 +22,6 @@ pub fn engine() -> &'static EngineLabels {
     &LABELS
 }
 
-/// Keep older libraries and complete mod replacements usable. Native captions
-/// and explicit mod labels always take precedence.
-pub fn fill_missing(labels: &mut BTreeMap<String, String>, defaults: &BTreeMap<String, String>) {
-    for (key, text) in defaults {
-        if !labels.contains_key(key) {
-            labels.insert(key.clone(), text.clone());
-        }
-    }
-}
-
 /// A malformed prompt should not hide the rest of the menu. In tolerant
 /// mode report the bad translation and use the original prompt for that key.
 pub(crate) fn prepare_labels(
@@ -40,21 +30,20 @@ pub(crate) fn prepare_labels(
     diagnostics: &crate::diagnostics::Diagnostics,
 ) -> Result<BTreeMap<String, String>> {
     for (key, template) in defaults {
-        let Some(text) = labels.get(key) else {
-            continue;
-        };
+        let text = labels
+            .entry(key.clone())
+            .or_insert_with(|| template.clone());
         for token in ["%s", "{arte}", "{name}"] {
             if template.contains(token) && text.matches(token).count() != 1 {
                 diagnostics.attempt::<()>(
                     &format!("menu label {key}"),
                     Err(anyhow::anyhow!("expected one {token} placeholder")),
                 )?;
-                labels.remove(key);
+                *text = template.clone();
                 break;
             }
         }
     }
-    fill_missing(&mut labels, defaults);
     Ok(labels)
 }
 
@@ -140,6 +129,8 @@ impl<T: crate::resources::Resource> crate::resources::Catalogue<T> {
 #[asset_schema(as = "document::Definition")]
 pub struct MenuArt {
     pub textures: BTreeMap<usize, MenuTexture>,
+    /// Optional glyph artwork. The language's dialogue font still owns layout.
+    pub font: Option<(usize, std::sync::Arc<crate::font::BitmapFont>)>,
     pub windows: BTreeMap<usize, WindowArt>,
     pub fill: [u8; 4],
     pub popup_fill: [u8; 4],
@@ -210,6 +201,8 @@ pub struct MenuSprites {
     pub names: Vec<String>,
     pub name_overrides: BTreeMap<String, String>,
     pub(crate) texture_slots: BTreeMap<(Sprite, usize), usize>,
+    /// Atlas regions can share a binding when their logical dimensions match.
+    image_slots: BTreeMap<String, BTreeMap<[u32; 2], usize>>,
 }
 impl MenuSprites {
     pub fn group(&self, group: Sprite) -> Result<&[[u32; 4]]> {
@@ -262,7 +255,14 @@ pub struct MenuTexture {
     /// Window patterns take opacity from their vertex color, not the image.
     pub opaque: bool,
 }
+
+impl MenuTexture {
+    fn contains(&self, rect: [u32; 4]) -> bool {
+        crate::contains_rect([self.width, self.height], rect)
+    }
+}
 impl MenuArt {
+    pub const FONT_PATH: &str = "fonts/menu/font.jsonc";
     pub const ATLAS_TEXTURE: usize = 18;
     pub const PORTRAIT_TEXTURES: std::ops::Range<usize> = 19..28;
     pub const WORLD_MAP_TEXTURES: std::ops::Range<usize> = 28..30;
@@ -316,6 +316,22 @@ impl MenuArt {
         Ok(texture)
     }
 
+    /// Resolve a screen image against the current language's prepared artwork.
+    pub fn image_texture(&self, image: &crate::items::Icon) -> Result<usize> {
+        let &index = self
+            .sprites
+            .image_slots
+            .get(&image.image)
+            .and_then(|sizes| sizes.get(&image.size))
+            .with_context(|| format!("unprepared menu image: {}", image.image))?;
+        ensure!(
+            self.texture(index)?.contains(image.rect),
+            "invalid menu image region: {}",
+            image.image
+        );
+        Ok(index)
+    }
+
     pub fn sprite(&self, group: Sprite, index: usize) -> Result<[u32; 4]> {
         self.sprite_with_texture(group, index)?
             .map(|(rect, _)| rect)
@@ -347,15 +363,8 @@ impl MenuArt {
                 .position(|(_, role)| *role == group)
                 .map_or(Self::ATLAS_TEXTURE, |index| casino::FIRST_TEXTURE + index),
         };
-        let [x, y, width, height] = rect;
-        let atlas = self.texture(texture)?;
         ensure!(
-            width > 0
-                && height > 0
-                && x.checked_add(width)
-                    .is_some_and(|right| right <= atlas.width)
-                && y.checked_add(height)
-                    .is_some_and(|bottom| bottom <= atlas.height),
+            self.texture(texture)?.contains(rect),
             "invalid menu sprite {group:?}[{index}]"
         );
         Ok(Some((rect, texture)))

@@ -4,14 +4,29 @@ use bevy::prelude::*;
 /// warm-up only waits for the field's cameras, which do not see that layer.
 pub(crate) type Surface = crate::materials::TitleSurface;
 
-#[derive(Asset, TypePath, Debug, Clone)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct Transition {
+    pub shade: f32,
+    pub dissolve: u8,
+    pub flash: u8,
+}
+
+#[derive(Asset, TypePath, Debug, Default, Clone)]
 pub(crate) struct Composite {
     pub image: Handle<Image>,
     pub opacity: f32,
+    pub previous: Option<Handle<Image>>,
+    pub transition: Transition,
 }
 impl Composite {
-    /// The preview image and opacity the native frame composites.
-    pub(crate) fn native(&self) -> (AssetId<Image>, f32) {
-        (self.image.id(), self.opacity)
+    pub(crate) fn params(&self) -> [f32; 4] {
+        [
+            self.opacity,
+            self.previous
+                .as_ref()
+                .map_or(0., |_| f32::from(self.transition.dissolve) / 255.),
+            f32::from(self.transition.flash) / 255.,
+            self.transition.shade,
+        ]
     }
 }

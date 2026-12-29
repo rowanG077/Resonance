@@ -118,7 +118,6 @@ pub struct ActorSetup {
     pub enemy_decision: Option<crate::EnemyDecisionDefinition>,
     pub contact_recovery: bool,
     pub size: resonance_content::battle_profile::Size,
-    pub assist_shortcuts: crate::AssistShortcuts,
     pub special_guard: Option<ActionKey>,
     pub overlimit_links: Vec<OverlimitLink>,
     pub spell_charge: Option<crate::SpellChargeDefinition>,
@@ -341,28 +340,6 @@ impl PreparedBattle {
                     );
                     spell.validate()?;
                 }
-            }
-            if setup.assist_shortcuts.iter().any(Option::is_some) {
-                ensure!(
-                    setup.control.is_some(),
-                    "assist commands require party controls"
-                );
-            }
-            for (owner, shortcut) in setup.assist_shortcuts.into_iter().flatten() {
-                let technique = self
-                    .resources
-                    .technique(owner, shortcut)
-                    .context("initial assist technique is not prepared")?;
-                ensure!(
-                    self.technique_learning_members
-                        .iter()
-                        .find(|member| member.actor == owner)
-                        .is_none_or(|member| member
-                            .member
-                            .current()
-                            .contains(&technique.catalogue)),
-                    "initial assist technique is not learned"
-                );
             }
             if setup.aerial_spells {
                 ensure!(
@@ -773,7 +750,6 @@ mod tests {
                         special_guard: Some(crate::ActionKey(7)),
                         control: Some(Arc::new(ControlDefinition {
                             normals,
-                            shortcuts: [None; 4],
                             walk_speed: 5.,
                             run_speed: 10.,
                             turn_ticks: 8,

@@ -1,0 +1,115 @@
+script library;
+use std::math;
+use menu::battle_state;
+use menu::main_state;
+use game::navigation;
+use game::navigation::Return;
+use game::page;
+use game::ui;
+use game::ui::Action;
+use menu::common;
+use menu::main_layout;
+use menu::party_panel;
+const SlideStep: i32 = 25;
+// Opening admits the last tick. When entering a page, show the fully
+// closed header for one tick before handing over to the next controller.
+pub fn ready() -> bool {
+    let fade = main_state::fade;
+    let entering = ui::route().pending;
+    if entering || main_state::closing {
+        page::defer_repeat();
+        if entering && fade == 255 {
+            main_state::fade = 0;
+            navigation::enter();
+            return false;
+        }
+        let next = math::min(255, fade + SlideStep);
+        main_state::fade = next;
+        if !entering && next == 255 {
+            navigation::close();
+        }
+        return false;
+    }
+    if fade != 0 {
+        let next = math::max(0, fade - SlideStep);
+        main_state::fade = next;
+        if next > 0 {
+            page::defer_repeat();
+            return false;
+        }
+        main_state::returning = false;
+    }
+    return true;
+}
+fn first(character: i32) -> i32 {
+    return main_layout::first_member(main_state::first, character);
+}
+pub fn present(mode: main_state::Mode, ready: bool) {
+    main_state::mode = mode;
+    let view = ui::context();
+    let request = ui::route();
+    if mode == main_state::Mode::Commands && request.entering {
+        // The first presented pose is one step into the opening slide.
+        let start = math::max(0, 231 - SlideStep);
+        main_state::fade = start;
+        main_state::returning = request.returning && start > 0;
+        if request.return_index >= 0 {
+            main_state::selected = request.return_index;
+        }
+    }
+    let fade = main_state::fade;
+    let mut background = fade;
+    if request.pending || main_state::returning {
+        background = 0;
+    }
+    page::motion(fade, background, ready && fade == 0 && !request.pending && !main_state::closing);
+    if view.has_party {
+        // Main starts at the first member on each new visit. Only Tech
+        // restores its selection from a previous encounter.
+        battle_state::character = view.character;
+        main_state::first = first(view.character);
+        party_panel::draw();
+    }
+    page::paint();
+}
+pub fn details(action: Action) -> bool {
+    if action != Action::Details {
+        return false;
+    }
+    main_state::statistics = !main_state::statistics;
+    ui::cue(1);
+    return true;
+}
+pub fn back() {
+    navigation::back(Return::Resume);
+    ui::cue(3);
+}
+// Shift by the part of a page still available. Keep the same screen row.
+pub fn scroll(action: Action) {
+    let character = ui::context().character;
+    let start = first(character);
+    let visible = main_layout::PartyRows;
+    let mut shift = 0;
+    if action == Action::PageDown || action == Action::NextTab {
+        shift = math::clamp(game::party::summary().members - start - visible, 0, visible);
+    } else if action == Action::PageUp || action == Action::PreviousTab {
+        shift = 0 - math::min(start, visible);
+    }
+    if shift != 0 {
+        ui::select_character(character + shift);
+        main_state::first = start + shift;
+        ui::cue(38);
+    }
+}
+pub fn move_cursor(action: Action) {
+    let delta = common::delta(action);
+    if delta == 0 {
+        scroll(action);
+        return;
+    }
+    let row = ui::context().character + delta;
+    if row >= 0 && row < game::party::summary().members {
+        ui::select_character(row);
+        ui::cue(1);
+    }
+}

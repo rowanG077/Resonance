@@ -10,6 +10,7 @@ pub(crate) struct Title {
     pub events: Option<resonance_events::EventRuntime>,
     pub audio: Option<audio::PlaybackAssets>,
     pub files: Option<std::sync::Arc<resonance_content::prepared::Files>>,
+    pub menu_scripts: std::sync::Arc<resonance_game::menu::script::Catalog>,
 }
 
 #[derive(Resource)]
@@ -100,6 +101,13 @@ pub(crate) fn retire(world: &mut World) {
 
 fn return_to_title(world: &mut World, load: bool) -> Result<()> {
     let title = world.resource::<Title>();
+    let session = resonance_game::TitleSession {
+        has_saves: saves::has_saves(world),
+        reveal_requested: true,
+        ..default()
+    };
+    let ui = crate::battle::MenuMemory::retained(world);
+    let selector = saves::title::Selector::open(title.menu_scripts.clone(), session, ui)?;
     let events = title
         .events
         .as_ref()
@@ -114,11 +122,8 @@ fn return_to_title(world: &mut World, load: bool) -> Result<()> {
         .write()
         .unwrap() = files;
     retire(world);
-    world.insert_resource(Menu(resonance_game::TitleState {
-        selected: saves::title_selection(world),
-        revealed: true,
-        ..default()
-    }));
+    world.insert_resource(selector);
+    world.insert_resource(Menu(session));
     world.insert_resource(PendingAudio(audio));
     if let Some(events) = events {
         world.insert_resource(Events(events));
@@ -143,9 +148,10 @@ fn return_to_title(world: &mut World, load: bool) -> Result<()> {
         }
     }
     if load {
-        world.insert_resource(saves::title::TitleMenu::load(
-            &world.resource::<crate::config::Preferences>().settings,
-        ));
+        world.insert_resource(saves::title::TitleMenu::open(
+            world,
+            resonance_game::TitleAction::Load,
+        )?);
     }
     Ok(())
 }
@@ -305,6 +311,7 @@ mod tests {
         let (title, _) = resonance_content::startup::capture(&mut snapshot, false, &|| false)?;
         let title_art = title.artwork;
         resonance_content::preparation::ui(&mut snapshot, &Diagnostics::new(true), &|| false)?;
+        resonance_content::preparation::scripts(&mut snapshot, &|| false)?;
         let title_files = Arc::new(resonance_content::prepared::Files::from_snapshot(
             snapshot,
             || false,
@@ -343,6 +350,9 @@ mod tests {
             events: None,
             audio: None,
             files: Some(title_files.clone()),
+            menu_scripts: Arc::new(resonance_game::menu::script::Catalog::prepare(
+                &title_files,
+            )?),
         })
         .insert_resource(crate::Art {
             manifest: title_art,
@@ -454,7 +464,13 @@ mod tests {
                 selected == 0
             );
             assert!(!world.resource::<PendingInput>().pressed.accept);
-            assert!(world.resource::<Menu>().0.revealed);
+            assert_eq!(
+                world
+                    .resource::<saves::title::Selector>()
+                    .ui()
+                    .get("menu::title_state::revealed", 0),
+                1
+            );
         }
         Ok(())
     }

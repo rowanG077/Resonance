@@ -1,69 +1,144 @@
-use super::super::test_support::Fixture;
+use super::test_support::Fixture;
 use super::*;
+use resonance_content::{menu_data::MenuData, menu_screen::Key};
+use resonance_events::party::Party;
+use resonance_game::menu::{
+    script::{Catalog, UiState, paint},
+    strategy::Page as StrategyPage,
+};
+
+// Tags in menu::paint::strategy_layout::Focus.
+const SETTING: i32 = 1;
+const OPTIONS: i32 = 2;
+const PRESETS: i32 = 3;
+const PRESET_CHARACTER: i32 = 4;
+const PRESET_SETTING: i32 = 5;
+const RENAME: i32 = 7;
+
+// Observe the actual paint program without requiring textures or a cooked font.
+#[derive(Default)]
+struct Probe {
+    strings: symphonia_script::stdlib::TextStore,
+    plane: i32,
+    opacity: i32,
+    cursors: Vec<[i32; 5]>,
+}
+
+impl paint::query::View for Probe {
+    fn frame(&mut self) -> Result<paint::query::Frame> {
+        Ok(paint::query::Frame {
+            opacity: self.opacity,
+            ..Default::default()
+        })
+    }
+}
+impl paint::Canvas for Probe {
+    fn text_store(&mut self) -> Option<&mut symphonia_script::stdlib::TextStore> {
+        Some(&mut self.strings)
+    }
+    fn caption_override(&self, key: &str) -> Option<String> {
+        Some(key.to_owned())
+    }
+    fn draw(&mut self, cmd: resonance_game::menu::script::Draw) -> Result<()> {
+        if let resonance_game::menu::script::Draw::Cursor([x, y], paint_art::Cursor::Trail(alpha)) =
+            cmd
+        {
+            self.cursors
+                .push([x as i32, y as i32, alpha.into(), self.plane, self.opacity]);
+        }
+        Ok(())
+    }
+
+    fn party(&self) -> Result<&Party> {
+        Ok(self.strategy_page()?.party)
+    }
+    fn strategy_page(&self) -> Result<StrategyPage<'_>> {
+        static PAGE: std::sync::LazyLock<(MenuData, Party)> = std::sync::LazyLock::new(|| {
+            let (_, data, mut party) = crate::menu_fixture::fixture();
+            party.formation.clear();
+            (data, party)
+        });
+        Ok(StrategyPage {
+            party: &PAGE.1,
+            data: &PAGE.0,
+            draft_name: "",
+        })
+    }
+
+    fn call(&mut self, op: paint::Operation) -> Result<i32> {
+        match op {
+            paint::Operation::Plane([n]) => self.plane = n,
+            paint::Operation::Opacity([a]) => self.opacity = a,
+            _ => {}
+        }
+        Ok(0)
+    }
+}
 
 #[test]
 fn strategy_cursor_anchors_follow_page_slides_and_nested_focus() -> Result<()> {
-    let mut state = Strategy::opening();
-    let mut previous_x = main_anchor(&state)?[0];
-    assert!(previous_x < 0.);
-    assert_eq!(main_opacity(&state), 0);
-    // Opening starts hidden and must reach its resting position within a second.
-    for _ in 0..60 {
-        state.transition.advance();
-        let [x, y] = main_anchor(&state)?;
-        assert!(x >= previous_x && x <= 32.);
-        assert_eq!(y, 100.);
-        previous_x = x;
-        if !state.transition.animating() {
-            break;
-        }
+    let stock = Catalog::stock()?;
+    let program = &stock.paints[&Key::new("menus/strategy")?];
+    let cursors = |state: &UiState| -> Result<_> {
+        let mut probe = Probe::default();
+        program.run(state, &mut probe)?;
+        Ok(probe.cursors)
+    };
+    let mut state = UiState::default();
+    for fade in (0..=255).rev() {
+        state.set_instance("menu::strategy_state::view.fade", fade);
+        let x = 32 - fade * 436 / 256;
+        assert_eq!(cursors(&state)?, [[x, 100, 255, 2, 255 - fade]]);
     }
-    assert_eq!(main_anchor(&state)?, [32., 100.]);
-    assert_eq!(main_opacity(&state), 255);
-    state.character = 5;
-    state.first = 2;
-    assert_eq!(main_anchor(&state)?, [32., 307.]);
-    state.focus = Focus::Setting;
-    state.group = 2;
-    assert_eq!(main_anchor(&state)?, [240., 308.]);
-    state.focus = Focus::PresetSetting;
-    assert_eq!(main_anchor(&state)?, [264., 308.]);
-    state.focus = Focus::Options;
-    state.option = 4;
-    assert_eq!(main_anchor(&state)?, [452., 184.]);
-    state.focus = Focus::Presets;
-    state.preset = 2;
-    state.preset_opacity = 0;
-    assert_eq!(main_anchor(&state)?, [396., -27.]);
-    assert_eq!((main_plane(&state), main_alpha(&state)), (3, 255));
-    state.focus = Focus::Rename;
-    state.preset_opacity = 255;
-    assert_eq!(main_anchor(&state)?, [396., 28.]);
-    assert_eq!((main_plane(&state), main_alpha(&state)), (3, 127));
-    assert_eq!(key_position(5, 4), [250., 240.]);
-    assert_eq!(key_position(10, 8), [414., 352.]);
-    state.focus = Focus::Presets;
-    state.rename_opacity = 1;
-    assert!(rename_visible(&state));
-    assert_eq!(main_plane(&state), 3);
-    state.rename_opacity = 0;
-    assert!(!rename_visible(&state));
-    assert_eq!(main_plane(&state), 3);
+    state.set_instance("menu::strategy_state::view.character", 5);
+    state.set_instance("menu::strategy_state::view.first", 2);
+    assert_eq!(cursors(&state)?, [[32, 307, 255, 2, 255]]);
+    state.set_instance("menu::strategy_state::view.focus", SETTING);
+    state.set_instance("menu::strategy_state::view.group", 2);
+    assert_eq!(cursors(&state)?, [[240, 308, 255, 2, 255]]);
+    state.set_instance("menu::strategy_state::view.focus", PRESET_SETTING);
+    assert_eq!(cursors(&state)?, [[264, 308, 255, 1, 255]]);
+    state.set_instance("menu::strategy_state::view.focus", OPTIONS);
+    state.set_instance("menu::strategy_state::view.option", 4);
+    assert_eq!(cursors(&state)?, [[452, 184, 255, 2, 255]]);
+    state.set_instance("menu::strategy_state::view.focus", PRESETS);
+    state.set_instance("menu::strategy_state::view.preset", 2);
+    assert_eq!(cursors(&state)?, [[396, -27, 255, 3, 0]]);
+    state.set_instance("menu::strategy_state::view.focus", RENAME);
+    state.set_instance("menu::strategy_state::view.preset_opacity", 255);
+    state.set_instance("menu::strategy_state::view.rename_opacity", 255);
+    state.set_instance("menu::strategy_state::view.column", 5);
+    state.set_instance("menu::strategy_state::view.row", 4);
+    assert_eq!(
+        cursors(&state)?,
+        [[396, 28, 127, 3, 255], [250, 248, 255, 5, 255]]
+    );
+    state.set_instance("menu::strategy_state::view.column", 10);
+    state.set_instance("menu::strategy_state::view.row", 8);
+    state.set_instance("menu::strategy_state::view.focus", PRESETS);
+    state.set_instance("menu::strategy_state::view.rename_opacity", 1);
+    assert_eq!(
+        cursors(&state)?,
+        [[396, 28, 255, 3, 255], [414, 360, 255, 5, 1]]
+    );
+    state.set_instance("menu::strategy_state::view.rename_opacity", 0);
+    assert_eq!(cursors(&state)?, [[396, 28, 255, 3, 255]]);
     Ok(())
 }
+
 #[test]
 #[ignore = "requires locally cooked menus; CPU drawing only"]
 fn preset_backing_covers_its_heading_and_fades_in() -> Result<()> {
     let fixture = Fixture::load()?;
+    let menu = fixture.menu(Page::Strategy);
+    let page = BattlePage::Editor(&menu, menu.tech_page());
     let mut previous_alpha = 0.;
+    let mut state = UiState::default();
+    state.set_instance("menu::strategy_state::view.focus", PRESET_CHARACTER);
     for opacity in [0, 127, 255] {
-        let state = Strategy {
-            focus: Focus::PresetCharacter,
-            preset_opacity: opacity,
-            ..Default::default()
-        };
+        state.set_instance("menu::strategy_state::view.preset_opacity", opacity);
         let mut drawing = fixture.drawing(0);
-        drawing.strategy(state.page(&fixture.party, &fixture.data))?;
+        drawing.paint_battle_ui_test(page, &state)?;
         let backing = &drawing.batches[&(2, DrawRole::Background, FONT)];
         let start = backing.positions.len() - 4;
         let alpha = backing.colors[start..]
@@ -86,12 +161,12 @@ fn preset_backing_covers_its_heading_and_fades_in() -> Result<()> {
         }
     }
     let mut personal = fixture.drawing(0);
-    personal.strategy(Strategy::default().page(&fixture.party, &fixture.data))?;
+    personal.paint_battle_test(page)?;
     assert!(
         personal
             .batches
-            .range((2, DrawRole::Background, MaterialKey::Texture(0))..)
-            .all(|(_, batch)| batch.indices.is_empty())
+            .get(&(2, DrawRole::Background, FONT))
+            .is_none_or(|batch| batch.indices.is_empty())
     );
     Ok(())
 }

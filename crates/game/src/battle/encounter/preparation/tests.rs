@@ -118,16 +118,21 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
         };
         party.formation = vec![lloyd.clone(), genis_owner.clone()];
         party.field_leader = Some(lloyd.clone());
-        let genis = party
+        let genis_member = party
             .member_index(&genis_owner)
             .map_err(anyhow::Error::msg)?;
-        party.members[genis].techniques.clear();
-        party.members[genis].disabled_techniques.clear();
-        party.members[genis].shortcuts = std::array::from_fn(|_| None);
+        party.members[genis_member].techniques.clear();
+        party.members[genis_member].disabled_techniques.clear();
+        party.members[genis_member].arte_bindings.clear();
         let lloyd = party.member_index(&lloyd).map_err(anyhow::Error::msg)?;
         party.members[lloyd].techniques = [first.clone(), second.clone()].into();
-        party.members[lloyd].shortcuts = [Some(first.clone()), Some(second.clone()), None, None];
-        party.members[lloyd].technique_uses = [(first, 17), (second, 23)].into();
+        party.members[lloyd].set_active_shortcuts([
+            Some(first.clone()),
+            Some(second.clone()),
+            None,
+            None,
+        ]);
+        party.members[lloyd].technique_uses = [(first.clone(), 17), (second.clone(), 23)].into();
         party.validate(&session)?;
         let inputs = Assets::capture(
             &mut files
@@ -251,9 +256,18 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
         );
         assert_eq!(battle.technique_uses(actor, technique(1)?), Some(17));
         assert_eq!(battle.technique_uses(actor, technique(2)?), Some(23));
+        let guard_key = native_key::<resonance_content::arte::document::Entry>(&session, 34)?;
+        let project = |battle: &resonance_battle::Battle, party: &mut Party| {
+            crate::battle::results::Candidate::project_learning(
+                &session,
+                battle,
+                &result.results.actors,
+                party,
+            )
+        };
         assert_eq!(
-            battle.shortcuts(actor).unwrap(),
-            &[Some(technique(1)?), Some(technique(2)?), None, None]
+            party.members[lloyd].active_shortcuts(),
+            [Some(first.clone()), Some(second.clone()), None, None]
         );
         let guard = battle
             .prepared_technique(actor, technique(34)?)
@@ -298,37 +312,54 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
             battle.record_technique_acquisition(actor, technique(34)?)?,
             guard
         );
+        project(&battle, &mut party)?;
         assert_eq!(
-            battle.shortcuts(actor).unwrap(),
-            &[
-                Some(technique(1)?),
-                Some(technique(2)?),
-                Some(technique(34)?),
+            party.members[lloyd].active_shortcuts(),
+            [
+                Some(first.clone()),
+                Some(second),
+                Some(guard_key.clone()),
                 None
             ]
         );
+        // Forgetting an arte invalidates all inputs for it, including
+        // recorded combinations and another member's assist command.
+        use resonance_content::input::{InputChord, PhysicalInput};
+        let combo = InputChord(vec![PhysicalInput::Key("F11".into())]);
+        let selection = party.members[lloyd].shortcut(2);
+        party
+            .assign_arte_binding(lloyd, guard_key.clone(), combo.clone())
+            .map_err(anyhow::Error::msg)?;
+        party
+            .assign_technique(genis_member, 4, selection.clone())
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(party.arte_binding_target(lloyd, &combo), selection);
+        assert_eq!(party.members[genis_member].shortcut(4), selection);
         battle.forget_technique(actor, guard)?;
-        battle
-            .prepare_shortcut(actor, resonance_battle::ShortcutSlot::Up, None)?
-            .commit();
+        project(&battle, &mut party)?;
+        assert_eq!(party.arte_binding_target(lloyd, &combo), None);
+        assert_eq!(party.members[genis_member].shortcut(4), None);
+        assert_eq!(party.members[lloyd].shortcut(2), None);
+        party
+            .assign_technique(lloyd, 1, None)
+            .map_err(anyhow::Error::msg)?;
         battle.record_technique_acquisition(actor, technique(34)?)?;
+        project(&battle, &mut party)?;
         assert_eq!(
-            battle.shortcuts(actor).unwrap(),
-            &[Some(technique(1)?), Some(technique(34)?), None, None]
+            party.members[lloyd].active_shortcuts(),
+            [Some(first.clone()), Some(guard_key.clone()), None, None]
         );
-        battle
-            .prepare_shortcut(actor, resonance_battle::ShortcutSlot::Up, Some(supported))?
-            .commit();
+        let copy = party.members[lloyd].shortcut(0);
+        party
+            .assign_technique(lloyd, 1, copy)
+            .map_err(anyhow::Error::msg)?;
         battle.forget_technique(actor, guard)?;
+        project(&battle, &mut party)?;
         battle.record_technique_acquisition(actor, technique(34)?)?;
+        project(&battle, &mut party)?;
         assert_eq!(
-            battle.shortcuts(actor).unwrap(),
-            &[
-                Some(technique(1)?),
-                Some(technique(1)?),
-                Some(technique(34)?),
-                None
-            ]
+            party.members[lloyd].active_shortcuts(),
+            [Some(first.clone()), Some(first), Some(guard_key), None]
         );
         assert_eq!(
             battle.technique_is_current(actor, technique(2)?),

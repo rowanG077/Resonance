@@ -348,8 +348,12 @@ pub(super) fn install(app: &mut App, library: Option<&resonance_content::library
             .unwrap_or_else(|| resonance_content::diagnostics::Diagnostics::new(true)),
         ..Default::default()
     };
-    let reader = resident.clone_without_library();
+    resident_source(app, &resident);
     app.insert_resource(resident);
+}
+
+pub(super) fn resident_source(app: &mut App, resident: &Resident) {
+    let reader = resident.clone_without_library();
     app.register_asset_source(
         AssetSourceId::Default,
         AssetSourceBuilder::new(move || {

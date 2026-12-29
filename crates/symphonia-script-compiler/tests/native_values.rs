@@ -4,7 +4,7 @@ use symphonia_script::{
     authored::{NativeDeclaration, NativeField, NativeVariant, Type},
 };
 use symphonia_script_compiler::compile;
-use symphonia_script_vm::{Fault, Host, Memory, NativeBindings, NativeResult, Vm};
+use symphonia_script_vm::{AuthoredBindings, Fault, Host, Memory, NativeResult, Vm};
 
 const ROW: Type = Type::Record {
     name: "data::Row",
@@ -97,6 +97,24 @@ const PUT_CHOICE: NativeDeclaration = NativeDeclaration {
     suspends: false,
 };
 
+#[test]
+fn reference_uses_script_types_and_expands_nested_declarations_once() {
+    let reference =
+        symphonia_script_compiler::native_reference(&[TABLE, GET_CHOICE, PUT, GET, PUT_CHOICE]);
+    assert!(reference.starts_with(
+        "data::choice() -> data::Choice\n\
+         data::put(i32, data::Settings, i32)\n\
+         data::put_choice(data::Choice)\n\
+         data::settings() -> data::Settings\n\
+         data::table() -> [data::Row; 2]\n"
+    ));
+    assert_eq!(reference.matches("enum data::Choice {").count(), 1);
+    assert!(reference.contains("Count(i32) = 7,"));
+    assert_eq!(reference.matches("struct data::Row {").count(), 1);
+    assert!(reference.contains("age: Ticks,\n    enabled: bool,\n    scale: f32,"));
+    assert!(reference.contains("rows: [data::Row; 2],"));
+}
+
 fn rows() -> Vec<i32> {
     vec![4, 1, 1.5f32.to_bits() as i32, 9, 0, 2.5f32.to_bits() as i32]
 }
@@ -111,7 +129,7 @@ struct Data {
     written: Vec<i32>,
 }
 impl Host for Data {
-    const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
         .register_typed(GET_CHOICE, |host, _, _| Ok(host.response.take().unwrap()))
         .register_typed(PUT_CHOICE, |host, args, _| {
             host.written = args.to_vec();
@@ -227,7 +245,7 @@ fn flattened_native_inputs_are_checked_before_dispatch() {
         .collect();
     module
         .code
-        .extend([Op::Native(PUT.opcode), Op::ReturnValues(0)]);
+        .extend([Op::AuthoredNative(PUT.opcode), Op::ReturnValues(0)]);
     module.locations.clear();
     let program = Arc::new(symphonia_script::Program::from_authored(module).unwrap());
     let mut vm = Vm::new(program.clone(), program.entry()).unwrap();

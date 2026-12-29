@@ -1,0 +1,253 @@
+script menu;
+use aster::style;
+use game::equip;
+use game::equip::Operation;
+use game::equip::Projection;
+use game::paint;
+use game::paint::Button;
+use game::party;
+use game::view;
+use menu::captions;
+use menu::equip_state;
+use menu::gear;
+use menu::item_state;
+use menu::layout;
+use menu::loadout;
+use menu::loadout::Focus;
+use menu::paint::iteminfo;
+use menu::paint::popup;
+use menu::skin;
+use std::format;
+use std::math;
+use std::text;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+const Top: i32 = 100;
+const Pitch: i32 = 24;
+fn aligned(value: Text, right: i32, y: i32, size: i32, limit: i32, color: i32) {
+    let width = math::min(layout::width(value, size), limit);
+    style::label(value, right - width, y, size, limit, color);
+}
+fn hint(action: Button, caption: Text, right: i32) -> i32 {
+    let width = math::min(layout::width(caption, 15) + 10, 112);
+    paint::prompt(action, f32(right - width - 24), 21.0, 20.0, false);
+    style::label(caption, right - width, 23, 15, width, White);
+    return right - width - 36;
+}
+fn header(focus: Focus, slot: i32, selected: i32, count: i32) {
+    style::diamond(27, 33, 5);
+    style::label(view::label(captions::Equip), 43, 17, 31, 136, White);
+    let mut right = 620;
+    if focus == Focus::Character {
+        hint(Button::Menu, view::label(captions::Optimal), right);
+    } else if focus == Focus::Slots || focus == Focus::List {
+        if selected != 0 {
+            right = hint(Button::Start, view::label(captions::ShopInfo), right);
+            if focus == Focus::Slots && slot != 0 {
+                right = hint(Button::Alternate, view::label(captions::Remove), right);
+            }
+        }
+        if count > 1 {
+            hint(Button::Menu, view::label(captions::ChangeOrder), right);
+        }
+    }
+}
+fn gauge(tp: bool, value: i32, limit: i32, x: i32) {
+    let mut caption = captions::Hp;
+    if tp {
+        caption = captions::Tp;
+    }
+    style::label(view::label(caption), x, 94, 15, 30, Gold);
+    aligned(format::decimal(value), x + 98, 91, 18, 66, White);
+    style::bar(x, 115, 98, 4, value, limit, tp);
+}
+fn item(id: i32, x: i32, y: i32, right: i32) {
+    if id == 0 {
+        layout::text(text::literal("-"), x + 25, y, 18, 18, 7);
+        return;
+    }
+    let entry = game::items::info(id);
+    if entry.icon >= 0 {
+        layout::scaled_sprite(paint::Sprite::Items, entry.icon, x, y - 2, 22, 22);
+    }
+    style::label(entry.name, x + 25, y, 18, right - x - 25, White);
+}
+fn equipped(slot: i32, id: i32, y: i32) {
+    let start = gear::caption(slot, 32, y + 1, 16, 16);
+    item(id, start, y, 316);
+}
+fn compare(member: equip::Wearer, slot: i32, selected: i32, stats: party::Stats) {
+    // In battle compare against the original equipment until the draft commits.
+    equipped(slot, equip::slot(member.position, slot).committed, 138);
+    let thrust = gear::show_thrust(member.offers_thrust, member.doll, slot);
+    let before = gear::attributes(stats);
+    let after = gear::attributes(equip::stats(member.position, Projection::Preview(slot, Operation::Wear(selected))));
+    let mut y = 164;
+    for stat in 0 .. 7 {
+        if stat != 1 || thrust {
+            let color = skin::pick(after[stat] > before[stat], 4, skin::pick(after[stat] < before[stat], 2, White));
+            style::label(gear::stat_label(stat, thrust), 32, y, 16, 112, Gold);
+            aligned(format::decimal(before[stat]), 194, y, 17, 50, White);
+            layout::text(view::label(captions::StatArrow), 211, y, 16, 16, 5);
+            aligned(format::decimal(after[stat]), 302, y, 17, 66, color);
+            y += skin::pick(thrust, 22, 26);
+        }
+    }
+}
+fn wearer(member: equip::Wearer, focus: Focus, slot: i32, selected: i32, stats: party::Stats) {
+    style::panel(16, 56, 310, 270);
+    if focus == Focus::Character {
+        style::focus(22, 62, 298, 64);
+    }
+    let info = party::member(party::Actor::Formation(member.position));
+    paint::portrait(paint::Portrait::Party(member.position), 24.0, 62.0);
+    style::label(info.name, 96, 63, 23, 146, White);
+    style::label(view::label(captions::Level), 247, 68, 15, 26, Gold);
+    style::label(format::decimal(info.level), 274, 66, 17, 42, White);
+    gauge(false, member.hp, stats.max_hp, 96);
+    gauge(true, member.tp, stats.max_tp, 212);
+    style::line(30, 130, 280);
+    if focus == Focus::List && selected != 0 {
+        compare(member, slot, selected, stats);
+        return;
+    }
+    let step = 186 / member.slots;
+    for row in 0 .. member.slots {
+        let id = loadout::slot(row);
+        let y = 135 + row * step;
+        if focus == Focus::Slots && id == slot {
+            style::focus(22, y, 298, step);
+        }
+        equipped(id, equip::slot(member.position, id).equipped, y +(step - 18) / 2);
+    }
+}
+fn inventory(position: i32, focus: Focus, slot: i32, count: i32) {
+    let portrait = party::formation_at(position);
+    // Portraits draw above text within a plane. Keep this one behind the list.
+    paint::plane(0);
+    if focus != Focus::List && focus != Focus::Slots {
+        paint::status_portrait(portrait, 344, 56, 264, 386, 164, 270, 255);
+        paint::plane(1);
+        if focus == Focus::Character && party::summary().members > 1 {
+            paint::prompt(Button::Previous, 343.0, 180.0, 24.0, false);
+            paint::prompt(Button::Next, 594.0, 180.0, 24.0, false);
+        }
+        return;
+    }
+    style::panel(336, 56, 284, 270);
+    paint::status_portrait(portrait, 360, 92, 236, 345, 135, 234, skin::pick(count == 0, 255, 36));
+    paint::plane(1);
+    let heading = view::label(captions::Items);
+    style::label(heading, 350, 65, 20, 84, White);
+    let row = equip_state::row;
+    let first = equip_state::first;
+    let mut counter = format::decimal(count);
+    if focus == Focus::List {
+        counter = format::ratio(row + 1, count);
+    }
+    style::label(counter, 362 + math::min(layout::width(heading, 20), 84), 68, 16, 64, Gold);
+    if count > 1 {
+        let mode = skin::pick_text(equip_state::parameter, view::label(captions::Parameter), view::label(captions::Alphabetical));
+        aligned(mode, 606, 68, 15, 90, Gold);
+    }
+    style::line(350, 92, 256);
+    if count == 0 {
+        return;
+    }
+    let visible = loadout::Visible;
+    if focus == Focus::List {
+        style::focus(342, Top +(row - first) * Pitch, 264, Pitch);
+    }
+    let time = paint::prediction(true);
+    let other = skin::sample(time, equip_state::first, equip_state::scroll);
+    paint::prediction(false);
+    let rows = skin::scroll(first, equip_state::scroll, other, visible, 1, Pitch, loadout::ScrollTicks);
+    let height = visible * Pitch;
+    paint::scroll(f32(Top), f32(Top + height), rows.shift);
+    for index in rows.first .. math::min(count, rows.first + rows.count) {
+        let candidate = equip::item(position, slot, equip_state::parameter, index);
+        let y = Top +(index - rows.first) * Pitch - rows.offset;
+        item(candidate.id, 350, y + 3, 560);
+        let quantity = text::concat(text::literal("×"), format::decimal(candidate.quantity));
+        aligned(quantity, 602, y + 4, 16, 40, Gold);
+    }
+    paint::end_clip();
+    if count > visible {
+        let h = math::max(12, height * visible / count);
+        let y = Top +(height - h) * first /(count - visible);
+        style::fill(611, y, 2, h, style::rgba(143, 226, 218, 172));
+    }
+}
+fn optimal(focus: Focus) {
+    style::label(view::label(captions::OptimalSelection), 40, 372, 22, 270, Gold);
+    let choices = [captions::ItemSlash, captions::ItemThrust];
+    for row in 0 .. 2 {
+        let y = 350 + row * 34;
+        if (row == 0) ==(focus == Focus::Slash) {
+            style::focus(342, y, 264, 32);
+        }
+        style::label(view::label(choices[row]), 358, y + 6, 19, 232, White);
+    }
+}
+fn footer(focus: Focus, member: equip::Wearer, stats: party::Stats, selected: i32, opacity: i32) {
+    style::panel(16, 336, 604, 96);
+    if focus == Focus::Slash || focus == Focus::Thrust {
+        optimal(focus);
+        return;
+    }
+    let blend = equip_state::blend;
+    if equip_state::previous != 0 && blend < 255 {
+        paint::opacity(math::min(opacity, 255 - blend));
+        iteminfo::information(equip_state::previous, item_state::statistics);
+    }
+    paint::opacity(math::min(opacity, blend));
+    if selected != 0 {
+        iteminfo::information(selected, item_state::statistics);
+    } else {
+        let split = gear::show_thrust(member.offers_thrust, member.doll, - 1);
+        let values = gear::attributes(stats);
+        let span = 588 / skin::pick(split, 7, 6);
+        let mut center = 24 + span / 2;
+        for stat in 0 .. 7 {
+            if stat != 1 || split {
+                layout::centered(gear::stat_label(stat, split), center, 357, 16, 16, span, 16, Gold);
+                layout::centered(format::decimal(values[stat]), center, 382, 22, 22, span, 22, White);
+                center += span;
+            }
+        }
+    }
+}
+pub task run() {
+    let fade = equip_state::fade;
+    if view::frame().battle {
+        paint::plane(0);
+        paint::opacity(255 - fade);
+        style::backdrop();
+        paint::plane(1);
+    } else {
+        skin::background();
+    }
+    let focus = equip_state::focus;
+    let slot = loadout::slot(equip_state::slot);
+    let selected = equip_state::selected;
+    let member = equip::wearer(equip::Target::Current);
+    let stats = equip::stats(member.position, Projection::Current);
+    let mut count = 0;
+    if focus == Focus::Slots || focus == Focus::List {
+        count = equip::item(member.position, slot, equip_state::parameter, 0).count;
+    }
+    let shift = fade * 20 / 255;
+    paint::opacity(255 - fade);
+    paint::offset(0.0, f32(- shift));
+    header(focus, slot, selected, count);
+    paint::offset(f32(- shift), 0.0);
+    wearer(member, focus, slot, selected, stats);
+    paint::offset(f32(shift), 0.0);
+    inventory(member.position, focus, slot, count);
+    paint::offset(0.0, f32(shift));
+    footer(focus, member, stats, selected, 255 - fade);
+    paint::offset(0.0, 0.0);
+    paint::opacity(255);
+    popup::draw();
+}

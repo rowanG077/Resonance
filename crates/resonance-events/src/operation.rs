@@ -31,6 +31,10 @@ impl Operation {
     pub fn id(&self) -> u64 {
         self.id
     }
+    /// Predictions retain the ID, but have independent completion tokens.
+    pub(crate) fn same_token(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
     pub fn is_pending(&self) -> bool {
         self.progress().outcome.is_none()
     }

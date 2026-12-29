@@ -369,11 +369,17 @@ pub struct SurfaceKey {
     depth_equal: bool,
     depth_write: bool,
     blend: Option<Blend>,
+    preserve_alpha: bool,
     multiply_alpha_only: bool,
     cull: resonance_content::CullFace,
 }
 
 impl SurfaceKey {
+    pub(crate) fn for_composite(mut self) -> Self {
+        self.preserve_alpha = matches!(self.blend, Some(Blend::Additive | Blend::AdditiveUnscaled));
+        self
+    }
+
     fn blend_state(self) -> Option<BlendState> {
         if self.blend == Some(Blend::Subtractive) {
             // GX_BM_SUBTRACT sets both factors to one, including stored alpha.
@@ -411,7 +417,16 @@ impl SurfaceKey {
         };
         Some(BlendState {
             color: component,
-            alpha: component,
+            // Transparent previews are composited as premultiplied images.
+            // Additive light contributes RGB without covering the background.
+            alpha: if self.preserve_alpha {
+                BlendComponent {
+                    src_factor: BlendFactor::Zero,
+                    ..component
+                }
+            } else {
+                component
+            },
         })
     }
 }
@@ -471,6 +486,7 @@ impl From<&TitleSurface> for SurfaceKey {
             depth_equal: material.depth_equal,
             depth_write: material.depth_write,
             blend: material.blend,
+            preserve_alpha: false,
             multiply_alpha_only: material.multiply_alpha_only,
             cull: material.cull,
         }
@@ -583,6 +599,23 @@ mod blend_tests {
             ..surface
         });
         assert_ne!(ordinary.blend_state(), Some(state));
+    }
+
+    #[test]
+    fn additive_preview_light_preserves_coverage_without_changing_scene_draws() {
+        for blend in [Blend::Additive, Blend::AdditiveUnscaled] {
+            let key = SurfaceKey::from(&TitleSurface {
+                blend: Some(blend),
+                ..default()
+            });
+            let scene = key.blend_state().unwrap();
+            let preview = key.for_composite().blend_state().unwrap();
+            assert_eq!(preview.color, scene.color);
+            assert_eq!(scene.alpha, scene.color);
+            assert_eq!(preview.alpha.src_factor, BlendFactor::Zero);
+            assert_eq!(preview.alpha.dst_factor, BlendFactor::One);
+            assert_eq!(preview.alpha.operation, BlendOperation::Add);
+        }
     }
 
     #[test]

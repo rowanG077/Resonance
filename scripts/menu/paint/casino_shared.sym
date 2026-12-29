@@ -1,0 +1,123 @@
+script library;
+use std::math;
+use menu::widgets;
+use menu::casino_state;
+use game::paint;
+use game::paint::Button;
+use game::paint::Sprite;
+use game::view;
+use menu::skin;
+use menu::layout;
+use std;
+use std::format;
+use std::text::Text;
+const Rank: i32 = 70;
+pub fn single_line(caption: Text) -> Text {
+    return std::text::replace(caption, "\n", std::text::literal(" "));
+}
+pub fn portrait(character: i32, expression: i32, x: i32, y: i32, w: i32, h: i32) {
+    // Neutral and surprised expressions have a blink frame. Offset the dealer's cycle.
+    let tick = casino_state::view.tick % 256;
+    let mut phase = tick;
+    if character == 0 {
+        phase =(tick % 128 + 60) % 128;
+    }
+    let blink =(expression == 0 || expression == 2) && phase < 4;
+    let face =(character * 4 + expression) * 3 + skin::flag(blink);
+    layout::scaled_sprite(Sprite::CasinoPortraits, face, x - w / 2, y - h / 2, w, h);
+}
+pub fn balance(bet_label: Text, chips_label: Text, bet: i32, chips: i32, x: i32, y: i32, w: i32, h: i32) {
+    layout::frame(x, y, w, h);
+    let labels = [bet_label, chips_label];
+    let amounts = [bet, chips];
+    for row in 0 .. 2 {
+        let top = y + 5 + row *(h - 6) / 2;
+        layout::fitted(labels[row], x + 8, top, 18, 22, 77, 8);
+        let value = format::decimal(amounts[row]);
+        let left = x + w - 8 - layout::fitted_length(value, 20, 91);
+        layout::fitted(value, left, top, 20, 22, 91, 9);
+    }
+}
+pub fn choices(yes: Text, no: Text, selected: i32, center: i32, y: f32) {
+    let labels = [yes, no];
+    for index in 0 .. 2 {
+        let x = f32(center - 107 + index * 126);
+        if selected == index {
+            widgets::highlight(x - 3.0, y, 96.0, 24.0, 255);
+            widgets::cursor(x - 5.0, y - 6.0, paint::Cursor::Trail(255));
+        }
+        paint::text(labels[index], x, y, layout::fitted_width(labels[index], 22.0, 93.0), 24.0, 9);
+    }
+}
+// Measure only the letters when fitting a localized line. Movement and stick
+// tokens take two input glyphs each, and a card rank occupies a square.
+fn inline_line(text: Text, left: f32, y: f32, maximum: f32, height: f32, color: i32) {
+    let tags = std::text::literal("move stick ok cancel repeat max ten spin help card:A card:2 card:3 card:4 card:5 card:6 card:7 card:8 card:9 card:10 card:J card:Q card:K card:1 card:11 card:12 card:13");
+    let first = view::fragment(text, 0, tags);
+    let mut width = math::min_f32(height, 20.0);
+    let mut letters = paint::measure(first.text, width);
+    let mut fixed = 0.0;
+    let step = height + 2.0;
+    for index in 1 .. first.count {
+        let part = view::fragment(text, index, tags);
+        letters += paint::measure(part.text, width);
+        let tag = part.token;
+        fixed += step * f32(skin::pick(tag == 0 || tag == 1, 2, 1));
+    }
+    width *= math::min_f32(1.0,(maximum - fixed) /(letters + width));
+    if width < 0.0 {
+        width = 0.0;
+    }
+    let mut x = left;
+    for index in 0 .. first.count {
+        let part = view::fragment(text, index, tags);
+        let tag = part.token;
+        if tag >= 9 {
+            // The final four spellings are numeric aliases for A, J, Q, K.
+            let ranks = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 10, 11, 12];
+            layout::draw(Sprite::Blackjack, Rank + ranks[tag - 9],[x, y, x + height, y + height]);
+            x += step;
+        } else if tag >= 0 {
+            let actions = [Button::MoveUp, Button::MoveLeft, Button::Confirm, Button::Cancel, Button::Menu, Button::Menu, Button::Next, Button::Alternate, Button::Skit];
+            paint::prompt(actions[tag], x, y, height, false);
+            x += step;
+            if tag < 2 {
+                let opposite = [Button::MoveDown, Button::MoveRight];
+                paint::prompt(opposite[tag], x, y, height, false);
+                x += step;
+            }
+        }
+        paint::text(part.text, x, y, width, height, color);
+        x += paint::measure(part.text, width);
+    }
+}
+pub fn instructions(text: Text, x: i32, y: i32, maximum: i32, pitch: i32, height: i32, color: i32) {
+    for row in 0 .. std::text::lines(text) {
+        inline_line(std::text::line(text, row), f32(x), f32(y + row * pitch), f32(maximum), f32(height), color);
+    }
+}
+pub fn help(text: Text, offset: i32) {
+    paint::plane(5);
+    paint::quad(paint::Area::Rect(0.0, 0.0, 800.0, 448.0), paint::Brush::Shade(false), 0.0);
+    paint::plane(6);
+    let x = 100;
+    let y = 22;
+    let w = 600;
+    let h = 404;
+    layout::frame(x, y, w, h);
+    let count = std::text::parts(text, "{page}");
+    let page =(offset % count + count) % count;
+    let body = std::text::part(text, "{page}", page);
+    let rows = std::text::lines(body);
+    let pitch = math::min_f32(29.0, f32(h - 50) / f32(math::max(1, rows)));
+    for row in 0 .. rows {
+        let top = f32(y + 11) + pitch * f32(row);
+        inline_line(std::text::line(body, row), f32(x + 18), top, f32(w - 34), pitch - 1.0, skin::pick(row == 0, 8, 9));
+    }
+    if count > 1 {
+        paint::prompt(Button::MoveLeft, f32(x + w - 136), f32(y + h - 31), 24.0, false);
+        let page_number = std::text::concat(format::decimal(page + 1), std::text::literal(" / "));
+        layout::text(std::text::concat(page_number, format::decimal(count)), x + w - 106, y + h - 29, 17, 21, 8);
+        paint::prompt(Button::MoveRight, f32(x + w - 41), f32(y + h - 31), 24.0, false);
+    }
+}

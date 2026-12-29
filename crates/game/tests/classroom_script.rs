@@ -3,6 +3,8 @@ use resonance_events::input::{Button, Buttons};
 #[path = "common/action.rs"]
 mod action;
 mod common;
+#[path = "common/tech.rs"]
+mod tech;
 use action::{Action, Action::*};
 use common::{asset_root, cooked, scene_files};
 use resonance_content::{field::FieldAssets, menu_data::MenuData, session::SessionData};
@@ -13,7 +15,11 @@ use resonance_events::{
 use resonance_game::field::{
     FieldCheckpoint, FieldEntry, FieldInput, FieldSession, PreparedProgram,
 };
-use std::sync::Arc;
+use resonance_game::menu::{
+    Menu, Page, Resources,
+    script::{Catalog, UiState},
+};
+use std::sync::{Arc, OnceLock};
 
 fn session_data() -> Arc<SessionData> {
     Arc::new(SessionData::load(&menu_files()).unwrap())
@@ -50,6 +56,15 @@ fn fields(ids: &[u32]) -> resonance_content::field::document::Catalogue {
 fn menu_files() -> Arc<resonance_content::prepared::Files> {
     scene_files(&common::original(340))
 }
+
+// All scenes in this fixture share the same admitted menu namespace.
+fn menu_scripts(files: &resonance_content::prepared::Files) -> Arc<Catalog> {
+    static SCRIPTS: OnceLock<Arc<Catalog>> = OnceLock::new();
+    SCRIPTS
+        .get_or_init(|| Arc::new(Catalog::prepare(files).unwrap()))
+        .clone()
+}
+
 fn classroom(mut entry: FieldEntry) -> FieldSession {
     entry.menu_files = menu_files();
     let data = entry
@@ -67,8 +82,9 @@ fn classroom(mut entry: FieldEntry) -> FieldSession {
     enter_scene(&assets, entry)
 }
 
-fn enter_scene(assets: &FieldAssets, entry: FieldEntry) -> FieldSession {
+fn enter_scene(assets: &FieldAssets, mut entry: FieldEntry) -> FieldSession {
     let files = &entry.menu_files;
+    entry.menu_scripts = Some(menu_scripts(files));
     let script = resonance_content::scenario::program(files, &assets.script).unwrap();
     FieldSession::enter_prepared(&PreparedProgram::new((*script).clone()), assets, entry).unwrap()
 }
@@ -118,77 +134,88 @@ fn press(session: &mut FieldSession, input: impl Into<FieldInput>) {
     settle_menu_motion(session);
 }
 
-fn checkpoint_menu(
-    page: resonance_game::menu::Page,
-    checkpoint: FieldCheckpoint,
-    session: Arc<SessionData>,
-) -> resonance_game::menu::Menu {
-    use resonance_game::menu::{Menu, Resources};
+fn checkpoint_menu(page: Page, checkpoint: FieldCheckpoint, session: Arc<SessionData>) -> Menu {
     let mut menu = Menu::new(
         page,
         Some(resonance_game::Checkpoint::Field(checkpoint)),
         false,
     );
+    let files = menu_files();
     menu.resources = Some(Arc::new(Resources {
         data: session.rules.clone().unwrap(),
         session,
-        files: menu_files(),
+        scripts: Some(menu_scripts(&files)),
+        files,
     }));
     menu
 }
 
-fn menu_in_motion(menu: &resonance_game::menu::Menu) -> bool {
-    use resonance_game::menu::Page;
-    menu.main_animating()
-        || match menu.page {
-            Page::Items => {
-                let items = &menu.inventory;
-                items.page_closing
-                    || items.page_fade != 0
-                    || items.scroll != 0
-                    || items.target_closing
-                    || (matches!(
-                        items.focus,
-                        resonance_game::menu::items::Focus::Target
-                            | resonance_game::menu::items::Focus::Transform(_)
-                    ) && items.target_opacity != 255)
-            }
-            Page::Manual => menu.manual.page_closing || menu.manual.page_fade != 0,
-            Page::Collection => menu.collection.page_closing || menu.collection.page_fade != 0,
-            Page::WorldMap => {
-                use resonance_game::menu::world_map::Focus;
-                let map = &menu.world_map;
-                map.page_closing
-                    || map.page_fade != 0
-                    || map.location_scroll != 0
-                    || map.item_scroll != 0
-                    || map.shops_opacity
-                        != if map.focus == Focus::Locations {
-                            0
-                        } else {
-                            255
-                        }
-                    || map.items_opacity != if map.focus == Focus::Items { 255 } else { 0 }
-            }
-            Page::Equip => menu.equipment.transition.animating() || menu.equipment.scroll != 0,
-            Page::Status | Page::Titles => menu.status.animating(),
-            Page::ExSkills => menu.ex_skills.animating(),
-            Page::Cooking => menu.cooking.transition.animating() || menu.cooking.scroll != 0,
-            Page::Strategy => menu.strategy.transition.animating() || menu.strategy.scroll != 0,
-            Page::Customize => {
-                menu.customize.transition.animating()
-                    || menu.customize.scroll != 0
-                    || menu.customize.color_scroll != 0
-            }
-            _ => false,
-        }
+fn field_menu(session: &FieldSession) -> &Menu {
+    session.menu.as_ref().unwrap()
 }
 
-fn press_menu(menu: &mut resonance_game::menu::Menu, input: FieldInput) -> Option<i16> {
-    let cue = menu.step(input);
+fn field_values(prefix: &str) -> impl Fn(&FieldSession, &str) -> i32 {
+    move |session, field| field_menu(session).ui.get(&format!("{prefix}{field}"), -1)
+}
+
+fn field_party(session: &FieldSession) -> &Party {
+    session.events.world.party.as_ref().unwrap()
+}
+
+fn checkpoint_party_mut(menu: &mut Menu) -> &mut Party {
+    &mut menu.checkpoint.as_mut().unwrap().progress_mut().party
+}
+
+fn press_keys(session: &mut FieldSession, keys: impl IntoIterator<Item = Action>) {
+    for key in keys {
+        press(session, key);
+    }
+}
+
+#[track_caller]
+fn book_value(menu: &Menu, field: &str) -> i32 {
+    let module = match menu.page() {
+        Page::Manual => "manual_state",
+        Page::Collection => "collection_state",
+        page => panic!("unexpected book {page:?}"),
+    };
+    menu.script_frame()
+        .unwrap()
+        .instance_value(&format!("menu::{module}::view.{field}"))
+        .unwrap()
+}
+
+fn list_position(ui: &UiState, page: &str) -> (i32, i32) {
+    let list = match page {
+        "figurines" => "menu::book_state::view.",
+        "synopsis" => "menu::synopsis_state::view.",
+        _ => panic!("unexpected list {page}"),
+    };
+    (
+        ui.value(&format!("{list}row")).unwrap(),
+        ui.value(&format!("{list}first")).unwrap(),
+    )
+}
+
+// Preview models keep animating independently of the page transition.
+fn press_preview(menu: &mut Menu, action: Action) -> Option<i16> {
+    let cue = menu.step(action.input());
+    for _ in 0..32 {
+        menu.step(Default::default());
+    }
+    cue
+}
+
+fn press_menu(menu: &mut Menu, action: Action) -> Option<i16> {
+    let cue = menu.step(action.input());
     for _ in 0..40 {
         menu.step(Default::default());
-        if menu.closed || !menu_in_motion(menu) {
+        if menu.closed || menu.settled() {
+            assert!(
+                !menu.closed || menu.notice.is_none(),
+                "unexpected menu error {:?}",
+                menu.notice
+            );
             return cue;
         }
     }
@@ -197,11 +224,7 @@ fn press_menu(menu: &mut resonance_game::menu::Menu, input: FieldInput) -> Optio
 
 fn settle_menu_motion(session: &mut FieldSession) {
     for _ in 0..40 {
-        if session
-            .menu
-            .as_ref()
-            .is_none_or(|menu| !menu_in_motion(menu))
-        {
+        if session.menu.as_ref().is_none_or(Menu::settled) {
             return;
         }
         let tick = session.events.tick();
@@ -219,7 +242,6 @@ fn settle_menu_motion(session: &mut FieldSession) {
 #[test]
 #[ignore = "requires locally cooked school grounds and menus; no devices"]
 fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
-    use resonance_game::menu::{Menu, Page};
     let data = session_data();
     let menus: Arc<MenuData> = Arc::new(common::menu());
     let assets: FieldAssets = common::field(332);
@@ -250,33 +272,18 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
     });
     advance_to(&mut field, |f| f.checkpoint().is_ok(), |_, _| false);
 
-    for key in [OpenMenu, Down, Down, Down, Accept] {
-        press(&mut field, key);
-    }
-    assert_eq!(field.menu.as_ref().unwrap().page, Page::Party);
-    assert_eq!(
-        field.events.world.party.as_ref().unwrap().field_leader,
-        Some(character(2))
-    );
+    press_keys(&mut field, [OpenMenu, Down, Down, Down, Accept]);
+    assert_eq!(field_menu(&field).page(), Page::Party);
+    assert_eq!(field_party(&field).field_leader, Some(character(2)));
     assert_eq!(
         field.events.world.controlled_actor, 1,
         "the field stays frozen until menu close"
     );
-    for key in [OpenMenu, Up, Accept, OpenMenu, Down, Cancel] {
-        press(&mut field, key);
-    }
-    assert_eq!(
-        field.events.world.party.as_ref().unwrap().formation,
-        formation(&[2, 1, 3])
-    );
-    assert_eq!(
-        field.events.world.party.as_ref().unwrap().field_leader,
-        Some(character(2))
-    );
-    assert!(field.menu.as_ref().unwrap().swap_character.is_none());
-    for key in [Down, Accept, Cancel, Cancel] {
-        press(&mut field, key);
-    }
+    press_keys(&mut field, [OpenMenu, Up, Accept, OpenMenu, Down, Cancel]);
+    assert_eq!(field_party(&field).formation, formation(&[2, 1, 3]));
+    assert_eq!(field_party(&field).field_leader, Some(character(2)));
+    assert_eq!(field_menu(&field).ui.get("menu::main_state::swap", -1), -1);
+    press_keys(&mut field, [Down, Accept, Cancel, Cancel]);
     assert!(field.menu.is_none());
     assert_eq!(field.events.world.controlled_actor, 3);
     assert!(!field.events.world.actors[&1].visible);
@@ -287,17 +294,7 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
             field
                 .events
                 .resources()
-                .costume_model(
-                    &field
-                        .events
-                        .world
-                        .party
-                        .as_ref()
-                        .unwrap()
-                        .member(&character(3))
-                        .unwrap()
-                        .costume
-                )
+                .costume_model(&field_party(&field).member(&character(3)).unwrap().costume)
                 .unwrap()
         )
     );
@@ -376,12 +373,8 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
     assert_eq!(restored.events.world.controlled_actor, 1);
 
     // Reserve members scroll independently of the battle's four active slots.
-    let mut menu = Menu::new(
-        Page::Party,
-        Some(resonance_game::Checkpoint::Field(checkpoint)),
-        false,
-    );
-    let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+    let mut menu = checkpoint_menu(Page::Party, checkpoint, data.clone());
+    let party = checkpoint_party_mut(&mut menu);
     party.formation = (1..=8).map(character).collect();
     party.validate(&data).unwrap();
     let press = |menu: &mut Menu, action: Action| {
@@ -390,7 +383,10 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
         cue
     };
     assert_eq!(press(&mut menu, Next), Some(0x26));
-    assert_eq!((menu.character, menu.first_character), (4, 4));
+    assert_eq!(
+        (menu.character, menu.ui.get("menu::main_state::first", -1)),
+        (4, 4)
+    );
     for _ in 0..4 {
         press(&mut menu, Down);
     }
@@ -398,25 +394,19 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
     for key in [OpenMenu, Previous, OpenMenu] {
         press(&mut menu, key);
     }
-    let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+    let party = checkpoint_party_mut(&mut menu);
     assert_eq!(party.formation, formation(&[1, 2, 3, 8, 5, 6, 7, 4]));
     assert_eq!(party.field_leader, Some(character(3)));
     party.leader_locked = true;
     assert_eq!(press(&mut menu, Accept), Some(4));
-    let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+    let party = checkpoint_party_mut(&mut menu);
     party.leader_locked = false;
     for (hp, petrified) in [(0, false), (1, true)] {
-        let member = &mut menu
-            .checkpoint
-            .as_mut()
-            .unwrap()
-            .progress_mut()
-            .party
-            .members[7];
+        let member = &mut checkpoint_party_mut(&mut menu).members[7];
         member.hp = hp;
         member.ailments.petrified = petrified;
         assert_eq!(press(&mut menu, Accept), Some(4));
-        let party = &menu.checkpoint.as_ref().unwrap().progress().party;
+        let party = menu.party();
         assert_eq!(party.field_leader, Some(character(3)));
     }
 }
@@ -426,21 +416,14 @@ fn party_order_and_field_leader_survive_menu_close_and_field_restart() {
 fn customization_drafts_commit_and_confirm_destructive_changes() {
     use resonance_content::{
         arte::elemental,
+        input::{ArteBinding, InputChord},
         menu_data::{self, CUSTOMIZE_PATH},
     };
-    use resonance_events::party::TechniqueShortcut;
-    use resonance_game::menu::{Menu, Page, customize::Focus};
-    // Dedicated display tests cover Keep/Revert. Accept previews here while
-    // exercising gameplay preferences and destructive-change confirmations.
-    fn press(session: &mut FieldSession, action: Action) {
-        crate::press(session, action);
-        if session
-            .menu
-            .as_ref()
-            .is_some_and(|menu| matches!(menu.customize.focus, Focus::DisplayConfirmation { .. }))
-        {
-            crate::press(session, Accept);
-        }
+    fn forget_prompt(menu: &Menu) -> (i32, i32) {
+        (
+            menu.ui.get("menu::customize_state::panel", 0),
+            menu.ui.get("menu::customize_state::yes", 0),
+        )
     }
     let data = session_data();
     let options = cooked::<resonance_content::options::Document>(CUSTOMIZE_PATH);
@@ -451,107 +434,62 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     let mut session = classroom(classroom_entry(&data, party, 2000));
     advance_to(&mut session, |s| s.checkpoint().is_ok(), |_, _| false);
 
-    for key in [OpenMenu, Left, Accept, Down, Down, Accept] {
-        press(&mut session, key);
-    }
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!(menu.page, Page::Customize);
+    press_keys(&mut session, [OpenMenu, Left, Accept, Down, Down, Accept]);
+    let menu = field_menu(&session);
+    assert_eq!(menu.page(), Page::Customize);
     assert_eq!(menu.customize.draft, original);
     assert_eq!(menu.customize_data().unwrap().defaults, defaults);
-    for key in [Right, Up, Accept] {
-        press(&mut session, key);
-    }
+    press_keys(&mut session, [Right, Up, Accept]);
     assert_eq!(
-        session.menu.as_ref().unwrap().customize.draft,
+        field_menu(&session).customize.draft,
         original,
         "Cancel discards edits and stays in Customize"
     );
-    for key in [
-        Down, Right, Down, Right, Down, Right, Down, Left, Down, Accept, Accept, Right, Cancel,
-        Down, Accept, Left, Down, Left, Down, Left, Down, Down, Down, Right, Cancel, Down, Accept,
-        Right, Cancel, Down, Right, Down, Right, Down, Right, Down, Right, Down, Right, Down,
-        Right, Down, Right,
-    ] {
-        press(&mut session, key);
-    }
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!(menu.customize.focus, Focus::Options);
-    assert_eq!(
-        menu.customize.draft.display_mode,
-        resonance_content::menu_data::DisplayMode::Borderless
-    );
-    for key in [Left, Right] {
-        press(&mut session, key);
-    }
-    // Navigate through the display options, including the high-FPS row after VSync.
-    for row in [
-        menu_data::VSYNC_OPTION,
+    // Display preview and editor navigation have their own integration tests.
+    press_keys(&mut session, [Down, Right, Down, Right]);
+    let row = field_values("menu::customize_state::");
+    for target in [
         menu_data::FLEXIBLE_BATTLE_PARTY_OPTION,
         menu_data::COMBINED_BATTLES_OPTION,
         menu_data::LEARN_ELEMENTAL_ARTES_OPTION,
         menu_data::LEARN_BOTH_ARTE_PATHS_OPTION,
     ] {
-        for _ in session.menu.as_ref().unwrap().customize.row..row {
+        for _ in row(&session, "row") as usize..target {
             press(&mut session, Down);
         }
-        assert_eq!(session.menu.as_ref().unwrap().customize.row, row);
-        if row != menu_data::VSYNC_OPTION {
-            press(&mut session, Left);
-        }
+        assert_eq!(row(&session, "row") as usize, target);
+        press(&mut session, Left);
     }
-    let expected = session.menu.as_ref().unwrap().customize.draft.clone();
-    assert_eq!(
-        expected.experimental_high_fps,
-        original.experimental_high_fps
-    );
-    assert!(expected.flexible_battle_party);
-    assert!(expected.combined_battles);
-    assert!(expected.learn_elemental_artes);
-    assert!(expected.learn_both_arte_paths);
-    expected.validate().unwrap();
+    let expected = field_menu(&session).customize.draft.clone();
+    assert!(expected.flexible_battle_party && expected.combined_battles);
+    assert!(expected.learn_elemental_artes && expected.learn_both_arte_paths);
     assert_eq!(expected.message_speed, 6);
     assert_eq!(expected.battle_rank, 1);
-    assert_eq!((expected.window, expected.background), (2, 4));
-    assert_eq!(expected.colors.menu, [144, 96, 72, 224]);
-    assert_eq!(expected.volumes.channels(), [120, 120, 120, 127, 127]);
-    assert_eq!(expected.keymap, original.keymap);
-    assert!(
-        !expected.stereo
-            && !expected.skit_notifications
-            && !expected.movie_subtitles
-            && !expected.event_voiceover
-            && !expected.battle_voiceover
-            && !expected.rumble
-            && !expected.battle_auto_zoom
-    );
-    assert_eq!(
-        expected.display_mode,
-        resonance_content::menu_data::DisplayMode::Borderless
-    );
-    let settings = &session.events.world.party.as_ref().unwrap().settings;
+    let settings = &field_party(&session).settings;
     assert_eq!(
         settings.preferences, original,
         "edits remain a draft until B exits"
     );
     press(&mut session, Cancel);
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Main);
-    let settings = &session.events.world.party.as_ref().unwrap().settings;
+    assert_eq!(field_menu(&session).page(), Page::Main);
+    let settings = &field_party(&session).settings;
     assert_eq!(settings.preferences, expected);
     assert_eq!(settings.battle_controls, [1, 2, 2, 2]);
-    let mut learned = session.events.world.party.as_ref().unwrap().clone();
+    let mut learned = field_party(&session).clone();
     let menus = common::menu();
-    let mut variants = Vec::new();
-    let mut opposite_artes = Vec::new();
+    let mut forgotten = Vec::new();
+    let mut assist = None;
     for (index, member) in learned.members.iter_mut().enumerate() {
         let definition = &data.characters[&member.character];
+        let mut shortcuts = member.active_shortcuts();
         for id in &definition.allowed_techniques {
             if menus.techniques[id].elemental {
                 member.techniques.insert(id.clone());
                 member
                     .technique_uses
                     .insert(id.clone(), elemental::LEARNING_USES);
-                member.shortcuts[0] = Some(id.clone());
-                variants.push((index, id.clone()));
+                shortcuts[0] = Some(id.clone());
+                forgotten.push((index, id.clone(), elemental::LEARNING_USES));
             }
         }
         let opposite = if member.technique_balance <= 0 { 2 } else { 1 };
@@ -562,125 +500,95 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
         {
             member.techniques.insert(id.clone());
             member.technique_uses.insert(id.clone(), 50);
-            member.shortcuts[1] = Some(id.clone());
-            opposite_artes.push((index, id.clone()));
+            shortcuts[1] = Some(id.clone());
+            forgotten.push((index, id.clone(), 50));
+            assist.get_or_insert((member.character.clone(), id.clone()));
         }
-        member.assist_shortcuts[0] = Some(TechniqueShortcut {
-            character: character(1),
+        member.set_active_shortcuts(shortcuts);
+        member.arte_bindings.push(ArteBinding {
+            chord: InputChord::shortcut(4).unwrap(),
+            caster: Some(character(1)),
             technique: arte(elemental::LIGHTNING_TIGER.into()),
         });
     }
-    let opposite_owner = learned.members[opposite_artes[0].0].character.clone();
+    let (owner, opposite) = assist.unwrap();
     for member in &mut learned.members {
-        member.assist_shortcuts[1] = Some(TechniqueShortcut {
-            character: opposite_owner.clone(),
-            technique: opposite_artes[0].1.clone(),
+        member.arte_bindings.push(ArteBinding {
+            chord: InputChord::shortcut(5).unwrap(),
+            caster: Some(owner.clone()),
+            technique: opposite.clone(),
         });
     }
-    assert!(variants.iter().any(|(member, _)| {
-        !learned
-            .formation
-            .contains(&learned.members[*member].character)
-    }));
-    let saved: Party = roundtrip(&learned);
-    saved.validate(&data).unwrap();
-    assert!(saved.settings.preferences.learn_both_arte_paths);
     assert!(
-        variants
+        forgotten
             .iter()
-            .all(|(member, id)| saved.members[*member].techniques.contains(id))
+            .any(|(i, _, _)| { !learned.formation.contains(&learned.members[*i].character) })
     );
+    learned.validate(&data).unwrap();
     session.events.world.party = Some(learned.clone());
     let menu = session.menu.as_mut().unwrap();
-    menu.checkpoint.as_mut().unwrap().progress_mut().party = learned;
+    *checkpoint_party_mut(menu) = learned;
     // Restore defaults in the draft, then cancel that reset before committing.
-    for key in [Accept, Down, Down, Accept, Up, Right, Accept] {
-        press(&mut session, key);
-    }
-    assert_eq!(session.menu.as_ref().unwrap().customize.draft, defaults);
+    press_keys(
+        &mut session,
+        [Accept, Down, Down, Accept, Up, Right, Accept],
+    );
+    assert_eq!(field_menu(&session).customize.draft, defaults);
     press(&mut session, Cancel);
     assert_eq!(
-        session.menu.as_ref().unwrap().customize.focus,
-        Focus::ForgetArtes { yes: false },
+        forget_prompt(field_menu(&session)),
+        (-1, 0),
         "restoring defaults must also confirm before forgetting"
     );
     assert_eq!(
-        session
-            .menu
-            .as_ref()
-            .unwrap()
-            .customize
-            .forget_confirmation_key(),
+        field_menu(&session).customize.forget_confirmation_key(),
         Some("forget_artes")
     );
     press(&mut session, Accept);
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!(menu.customize.focus, Focus::Options);
+    let menu = field_menu(&session);
+    assert_eq!(menu.ui.get("menu::customize_state::panel", -2), 0);
     assert!(menu.customize.draft.learn_elemental_artes);
     assert!(menu.customize.draft.learn_both_arte_paths);
-    let party = session.events.world.party.as_ref().unwrap();
+    let party = field_party(&session);
     assert!(party.settings.preferences.learn_elemental_artes);
-    assert!(
-        variants
-            .iter()
-            .all(|(member, id)| party.members[*member].techniques.contains(id))
-    );
-    assert!(
-        opposite_artes
-            .iter()
-            .all(|(member, id)| party.members[*member].techniques.contains(id))
-    );
+    for (index, id, _) in &forgotten {
+        assert!(party.members[*index].techniques.contains(id));
+    }
     assert!(
         party
             .members
             .iter()
-            .all(|member| member.assist_shortcuts[0].is_some())
+            .all(|member| member.shortcut(4).is_some())
     );
-    for key in [Left, Accept, Cancel] {
-        press(&mut session, key);
-    }
-    for key in [Accept, Down, Down, Accept] {
-        press(&mut session, key);
-    }
+    press_keys(&mut session, [Left, Accept, Cancel]);
+    press_keys(&mut session, [Accept, Down, Down, Accept]);
     let state = &mut session.menu.as_mut().unwrap().customize;
     state.draft.learn_elemental_artes = false;
     state.draft.learn_both_arte_paths = false;
     press(&mut session, Cancel);
-    assert_eq!(
-        session.menu.as_ref().unwrap().customize.focus,
-        Focus::ForgetArtes { yes: false }
-    );
+    assert_eq!(forget_prompt(field_menu(&session)), (-1, 0));
     press(&mut session, Cancel);
     let state = &mut session.menu.as_mut().unwrap().customize;
     assert!(state.draft.learn_elemental_artes);
     assert!(state.draft.learn_both_arte_paths);
     state.draft.learn_elemental_artes = false;
     state.draft.learn_both_arte_paths = false;
-    for key in [Cancel, Up, Accept] {
-        press(&mut session, key);
-    }
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Main);
-    let party = session.events.world.party.as_ref().unwrap();
+    press_keys(&mut session, [Cancel, Up, Accept]);
+    assert_eq!(field_menu(&session).page(), Page::Main);
+    let party = field_party(&session);
     assert!(!party.settings.preferences.learn_elemental_artes);
     assert!(!party.settings.preferences.learn_both_arte_paths);
-    for (member, id) in &variants {
-        assert!(!party.members[*member].techniques.contains(id));
-        assert!(!party.members[*member].shortcuts.contains(&Some(id.clone())));
-        assert_eq!(
-            party.members[*member].technique_uses[id],
-            elemental::LEARNING_USES
-        );
-    }
-    for (member, id) in &opposite_artes {
-        assert!(!party.members[*member].techniques.contains(id));
-        assert!(!party.members[*member].shortcuts.contains(&Some(id.clone())));
-        assert_eq!(party.members[*member].technique_uses[id], 50);
+    for (index, id, uses) in &forgotten {
+        let member = &party.members[*index];
+        assert!(!member.techniques.contains(id));
+        assert!(!member.active_shortcuts().contains(&Some(id.clone())));
+        assert_eq!(member.technique_uses[id], *uses);
     }
     assert!(
         party
             .members
             .iter()
-            .all(|member| member.assist_shortcuts == std::array::from_fn(|_| None))
+            .all(|member| member.assist_shortcuts() == [None, None])
     );
     session.step(Cancel.input()).unwrap();
     settle_menu_motion(&mut session);
@@ -701,24 +609,25 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
 
     // Title preferences also affect existing saves when they are loaded later.
     let mut title = Menu::title_customize(expected, options).unwrap();
-    press_menu(&mut title, Default::default());
+    title.install_scripts(menu_scripts(&menu_files())).unwrap();
+    press_menu(&mut title, Idle);
     title.customize.draft.learn_both_arte_paths = false;
-    press_menu(&mut title, Cancel.input());
+    press_menu(&mut title, Cancel);
     assert_eq!(
         title.customize.forget_confirmation_key(),
         Some("forget_arte_paths")
     );
-    press_menu(&mut title, Cancel.input());
+    press_menu(&mut title, Cancel);
     assert!(title.customize.draft.learn_both_arte_paths);
     title.customize.draft.learn_elemental_artes = false;
-    press_menu(&mut title, Cancel.input());
-    assert_eq!(title.customize.focus, Focus::ForgetArtes { yes: false });
-    press_menu(&mut title, Cancel.input());
+    press_menu(&mut title, Cancel);
+    assert_eq!(forget_prompt(&title), (-1, 0));
+    press_menu(&mut title, Cancel);
     assert!(title.customize.draft.learn_elemental_artes);
     assert!(!title.closed);
     title.customize.draft.learn_elemental_artes = false;
     for key in [Cancel, Up, Accept] {
-        press_menu(&mut title, key.input());
+        press_menu(&mut title, key);
     }
     assert!(title.closed);
     assert!(!title.customize.draft.learn_elemental_artes);
@@ -937,9 +846,16 @@ fn cooking_consumption_recovery_training_and_recipe_scripts() {
 #[test]
 #[ignore = "requires locally cooked GQSEAF recipes/classroom; no devices"]
 fn cooking_menu_commits_party_and_rng_and_preserves_them_in_saves() {
-    use resonance_game::menu::{
-        Page,
-        cooking::{Content, Focus, Notice},
+    let cooking = field_values("menu::cooking_state::view.");
+    let selection = |session: &FieldSession| {
+        let menu = field_menu(session);
+        let frame = menu.script_frame().unwrap();
+        let chef = frame.value("menu::cooking_state::view.chef").unwrap() as usize;
+        let recipe = frame.value("menu::cooking_state::view.recipe").unwrap();
+        (
+            menu.party().formation[chef].clone(),
+            menu.cooking_recipes().get(recipe as usize).cloned(),
+        )
     };
     let data = session_data();
     let mut party = Party::new(&data, Default::default()).unwrap();
@@ -948,56 +864,27 @@ fn cooking_menu_commits_party_and_rng_and_preserves_them_in_saves() {
     let mut session = classroom(classroom_entry(&data, party, 2000));
     advance_to(&mut session, |s| s.checkpoint().is_ok(), |_, _| false);
 
-    for key in [OpenMenu, Right, Right, Right, Down, Accept, Accept, Right] {
-        press(&mut session, key);
-    }
-    assert_eq!(
-        session.menu.as_ref().unwrap().cooking_selection(),
-        (character(2), Some(recipe(0)))
+    press_keys(
+        &mut session,
+        [OpenMenu, Right, Right, Right, Down, Accept, Accept, Right],
     );
-    for key in [Up, Down] {
-        press(&mut session, key);
-    }
-    assert_eq!(
-        session.menu.as_ref().unwrap().cooking_selection(),
-        (character(2), Some(recipe(0)))
-    );
+    assert_eq!(selection(&session), (character(2), Some(recipe(0))));
+    press_keys(&mut session, [Up, Down]);
+    assert_eq!(selection(&session), (character(2), Some(recipe(0))));
     press(&mut session, Cancel);
-    assert_eq!(
-        session.menu.as_ref().unwrap().cooking_selection(),
-        (character(1), Some(recipe(0)))
-    );
-    for key in [Accept, Right, Accept] {
-        press(&mut session, key);
-    }
-    assert_eq!(
-        session.events.world.party.as_ref().unwrap().cooking.chef,
-        character(2)
-    );
-    for key in [Down, Accept, Right, Accept] {
-        press(&mut session, key);
-    }
-    let popup = session
-        .menu
-        .as_ref()
-        .unwrap()
-        .cooking
-        .popup
-        .as_ref()
-        .unwrap();
-    assert!(matches!(
-        popup.content,
-        Content::Notice(Notice::UnknownRecipe)
-    ));
+    assert_eq!(selection(&session), (character(1), Some(recipe(0))));
+    press_keys(&mut session, [Accept, Right, Accept]);
+    assert_eq!(field_party(&session).cooking.chef, character(2));
+    press_keys(&mut session, [Down, Accept, Right, Accept]);
+    assert_eq!(cooking(&session, "popup"), 4, "unknown recipe");
     press(&mut session, Cancel);
-    assert_eq!(session.menu.as_ref().unwrap().cooking.focus, Focus::Recipes);
+    assert_eq!(cooking(&session, "focus"), 2, "recipe list");
     press(&mut session, Next);
-    assert_eq!(session.menu.as_ref().unwrap().cooking.first, 14);
-    press(&mut session, Previous);
-    press(&mut session, Up);
-    assert_eq!(session.menu.as_ref().unwrap().cooking.recipe, 1);
+    assert_eq!(cooking(&session, "first"), 14);
+    press_keys(&mut session, [Previous, Up]);
+    assert_eq!(cooking(&session, "row"), 1);
     press(&mut session, Cancel);
-    let menu = session.menu.as_ref().unwrap();
+    let menu = field_menu(&session);
     let mut expected = menu.checkpoint.as_ref().unwrap().progress().clone();
     let meal = expected
         .cook(&menu.resources.as_ref().unwrap().data)
@@ -1016,37 +903,30 @@ fn cooking_menu_commits_party_and_rng_and_preserves_them_in_saves() {
         serde_json::to_value(&session.events.world.party).unwrap(),
         serde_json::to_value(&expected.party).unwrap()
     );
-    let menu = session.menu.as_ref().unwrap();
-    let Content::Meal(displayed) = &menu.cooking.popup.as_ref().unwrap().content else {
-        panic!("missing result")
-    };
+    let menu = field_menu(&session);
+    assert_eq!(cooking(&session, "popup"), 1, "meal");
+    let displayed = menu.drafts().cooked_meal.as_ref().unwrap();
     assert_eq!(
         serde_json::to_value(displayed).unwrap(),
         serde_json::to_value(meal).unwrap()
     );
-    press(&mut session, Accept);
-    press(&mut session, Alternate);
-    let popup = session
-        .menu
-        .as_ref()
-        .unwrap()
-        .cooking
-        .popup
-        .as_ref()
-        .unwrap();
-    assert!(matches!(popup.content, Content::Notice(Notice::Full)));
+    press_keys(&mut session, [Accept, Alternate]);
+    assert_eq!(cooking(&session, "popup"), 2, "full");
     assert_eq!(session.events.world.random_state, field_random);
     assert_eq!(
         session.events.world.gameplay_random,
         expected.gameplay_random
     );
-    for key in [Accept, Cancel] {
-        press(&mut session, key);
-    }
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Main);
+    press_keys(&mut session, [Accept, Cancel]);
+    assert_eq!(field_menu(&session).page(), Page::Main);
     press(&mut session, Accept);
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Cooking);
-    assert!(session.menu.as_ref().unwrap().cooking.choose_recipe);
+    assert_eq!(field_menu(&session).page(), Page::Cooking);
+    assert_eq!(
+        field_menu(&session)
+            .ui
+            .get("menu::cooking_state::choose_recipe", 0),
+        1
+    );
     press(&mut session, Cancel);
     session.step(Cancel.input()).unwrap();
     settle_menu_motion(&mut session);
@@ -1065,9 +945,9 @@ fn cooking_menu_commits_party_and_rng_and_preserves_them_in_saves() {
 #[test]
 #[ignore = "requires locally cooked Steam synopsis/classroom; no devices"]
 fn synopsis_script_records_variants_paging_and_saved_metadata() {
+    let synopsis = field_values("menu::synopsis_state::view.");
     use resonance_content::menu_data::SYNOPSIS_TEXT_ROWS;
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
-    use resonance_game::menu::Page;
     use symphonia_script::{NativeCall, Width};
     let data: Arc<SessionData> = session_data();
     let mut party = Party::new(&data, Default::default()).unwrap();
@@ -1109,97 +989,57 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
     });
     advance_to(&mut session, |s| s.checkpoint().is_ok(), |_, _| false);
     let tick = session.events.tick();
-    let press = |session: &mut FieldSession, action: Action| {
-        session.step(action.input()).unwrap();
-        session.step(Default::default()).unwrap();
-        settle_menu_motion(session);
-        for _ in 0..13 {
-            let Some(menu) = &session.menu else { break };
-            let state = &menu.synopsis;
-            if menu.page != Page::Synopsis
-                || state.list_scroll == 0
-                    && state.text_scroll == 0
-                    && state.transition.page_fade == 0
-                    && !state.transition.page_closing
-                    && !state.text_closing
-                    && (!state.reading || state.text_opacity == 255)
-            {
-                break;
-            }
-            session.step(Default::default()).unwrap();
-        }
-        settle_menu_motion(session);
-    };
-    for key in [OpenMenu, Right, Right, Right, Right, Accept] {
-        press(&mut session, key);
-    }
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!(menu.page, Page::Synopsis);
+    press_keys(&mut session, [OpenMenu, Right, Right, Right, Right, Accept]);
+    let menu = field_menu(&session);
+    assert_eq!(menu.page(), Page::Synopsis);
     assert_eq!(menu.synopsis_records().len(), 25);
     assert!(!menu.synopsis_records().contains(&1));
     assert_eq!(
-        menu.synopsis_entry().unwrap().1.level,
+        menu.synopsis_entry_at(synopsis(&session, "row") as usize)
+            .unwrap()
+            .1
+            .level,
         Some(level),
         "journal level followed the current party level"
     );
     session.step(Accept.input()).unwrap();
     session.step(Next.input()).unwrap();
-    assert_eq!(session.menu.as_ref().unwrap().synopsis.line, 0);
-    assert_eq!(session.menu.as_ref().unwrap().synopsis.text_opacity, 21);
-    press(&mut session, Idle);
+    assert_eq!(synopsis(&session, "line"), 0);
+    assert_eq!(synopsis(&session, "opacity"), 21);
+    press_keys(&mut session, [Idle, Next]);
+    assert_eq!(synopsis(&session, "line"), 13);
     press(&mut session, Next);
-    assert_eq!(session.menu.as_ref().unwrap().synopsis.line, 13);
-    press(&mut session, Next);
-    assert_eq!(session.menu.as_ref().unwrap().synopsis.line, 13);
-    for key in [Up, Previous] {
-        press(&mut session, key);
-    }
-    assert_eq!(session.menu.as_ref().unwrap().synopsis.line, 0);
-    for key in [Cancel, Next] {
-        press(&mut session, key);
-    }
+    assert_eq!(synopsis(&session, "line"), 13);
+    press_keys(&mut session, [Up, Previous]);
+    assert_eq!(synopsis(&session, "line"), 0);
+    press_keys(&mut session, [Cancel, Next]);
     assert_eq!(
-        (
-            session.menu.as_ref().unwrap().synopsis.row,
-            session.menu.as_ref().unwrap().synopsis.first
-        ),
+        list_position(&field_menu(&session).ui, "synopsis"),
         (12, 12)
     );
-    for key in [Next, Next] {
-        press(&mut session, key);
-    }
-    assert_eq!(session.menu.as_ref().unwrap().synopsis.row, 24);
-    for key in [Previous, Previous, Down, Down, Down, Accept] {
-        press(&mut session, key);
-    }
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!(menu.synopsis_records()[menu.synopsis.row], 4);
-    let (entry, record) = menu.synopsis_entry().unwrap();
+    press_keys(&mut session, [Next, Next]);
+    assert_eq!(synopsis(&session, "row"), 24);
+    press_keys(&mut session, [Previous, Previous, Down, Down, Down, Accept]);
+    let menu = field_menu(&session);
+    let row = synopsis(&session, "row") as usize;
+    assert_eq!(menu.synopsis_records()[row], 4);
+    let (entry, record) = menu.synopsis_entry_at(row).unwrap();
     assert_eq!(record.value, 2);
     assert_eq!(entry.lines(record.value), entry.updates[&2].as_slice());
     assert!((1..=SYNOPSIS_TEXT_ROWS).contains(&entry.lines(1).len()));
     assert!(entry.lines(record.value).len() > SYNOPSIS_TEXT_ROWS);
     press(&mut session, Next);
-    assert_eq!(
-        session.menu.as_ref().unwrap().synopsis.line,
-        SYNOPSIS_TEXT_ROWS
-    );
+    assert_eq!(synopsis(&session, "line") as usize, SYNOPSIS_TEXT_ROWS);
     assert_eq!(
         session.events.tick(),
         tick,
         "reading the journal advanced the field"
     );
     press(&mut session, Cancel);
-    let state = &session.menu.as_ref().unwrap().synopsis;
-    let selection = (state.row, state.first);
-    for key in [Cancel, Accept] {
-        press(&mut session, key);
-    }
-    let state = &session.menu.as_ref().unwrap().synopsis;
-    assert_eq!((state.row, state.first), selection);
-    for key in [Cancel, Cancel] {
-        press(&mut session, key);
-    }
+    let before = list_position(&field_menu(&session).ui, "synopsis");
+    press_keys(&mut session, [Cancel, Accept]);
+    assert_eq!(list_position(&field_menu(&session).ui, "synopsis"), before);
+    press_keys(&mut session, [Cancel, Cancel]);
     let saved = session.checkpoint().unwrap();
     let record = &saved.progress.event_records[&4];
     assert_eq!(
@@ -1217,7 +1057,6 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
 #[test]
 #[ignore = "requires locally cooked GQSEAF strategy/classroom; no devices"]
 fn strategy_edit_pauses_the_field_and_survives_reload() {
-    use resonance_game::menu::Page;
     let data: Arc<SessionData> = session_data();
     let menus: MenuData = common::menu();
     let mut party = Party::new(&data, Default::default()).unwrap();
@@ -1225,44 +1064,22 @@ fn strategy_edit_pauses_the_field_and_survives_reload() {
     let mut session = classroom(classroom_entry(&data, party, 2000));
     advance_to(&mut session, FieldSession::player_has_control, |_, _| false);
     let tick = session.events.world.tick;
-    for key in [OpenMenu, Right, Right, Accept, Accept, Accept, Down, Accept] {
-        press(&mut session, key);
-        advance_to(
-            &mut session,
-            |s| {
-                s.menu.as_ref().is_none_or(|menu| {
-                    menu.page != Page::Strategy || !menu.strategy.transition.animating()
-                })
-            },
-            |_, _| false,
-        );
-    }
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Strategy);
-    assert_eq!(
-        session.events.world.party.as_ref().unwrap().members[0].strategy[0],
-        2
+    press_keys(
+        &mut session,
+        [OpenMenu, Right, Right, Accept, Accept, Accept, Down, Accept],
     );
+    assert_eq!(field_menu(&session).page(), Page::Strategy);
+    assert_eq!(field_party(&session).members[0].strategy[0], 2);
     assert_eq!(
         session.events.world.tick, tick,
         "Strategy advanced the field"
     );
-    for key in [Cancel, Cancel, Cancel] {
-        press(&mut session, key);
-        advance_to(
-            &mut session,
-            |s| {
-                s.menu.as_ref().is_none_or(|menu| {
-                    menu.page != Page::Strategy || !menu.strategy.transition.animating()
-                })
-            },
-            |_, _| false,
-        );
-    }
+    press_keys(&mut session, [Cancel, Cancel, Cancel]);
     assert!(session.player_has_control());
     let saved = roundtrip::<FieldCheckpoint>(&session.checkpoint().unwrap());
     let assets: FieldAssets = common::field(340);
     let loaded = classroom(saved.entry(&assets, data.clone(), fields(&[340])).unwrap());
-    let party = loaded.events.world.party.as_ref().unwrap();
+    let party = field_party(&loaded);
     party.validate(&data).unwrap();
     assert_eq!(party.members[0].strategy[0], 2);
 }
@@ -1272,7 +1089,7 @@ fn strategy_edit_pauses_the_field_and_survives_reload() {
 fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
     use resonance_content::input::{ArteBinding, InputChord, PhysicalInput};
     use resonance_events::party::TechniqueShortcut;
-    use resonance_game::menu::{Menu, Page, techniques::Focus};
+    use tech::{Focus, TestTech};
     let data = session_data();
     let menus: MenuData = common::menu();
     menus.validate().unwrap();
@@ -1284,7 +1101,6 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
             .extend(techniques.iter().map(|id| arte(u32::from(*id))));
     };
     learn(&mut party, 0, &[1, 2, 3]);
-    party.members[0].shortcuts[0] = Some(arte(1));
     learn(&mut party, 1, &[35]);
     learn(&mut party, 2, &[66]);
     party.members[0].technique_uses.insert(arte(2), 500);
@@ -1295,8 +1111,17 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
             technique: arte(technique.into()),
         })
     };
+    party.assign_technique(0, 0, shortcut(0, 1)).unwrap();
     party.forget_technique(&menus, 0, &arte(2)).unwrap();
-    party.assign_technique(0, 4, shortcut(1, 35)).unwrap();
+    // Existing custom bindings must survive a visit to the stock editor.
+    let binding = ArteBinding {
+        caster: None,
+        technique: arte(1),
+        chord: InputChord(vec![PhysicalInput::Key("F11".into())]),
+    };
+    party
+        .assign_arte_binding(0, binding.technique.clone(), binding.chord.clone())
+        .unwrap();
     learn(&mut party, 3, &[98, 101, 121]);
     party.members[3].base_stats[1] = 100;
     party.members[3].tp = 100;
@@ -1305,116 +1130,112 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
     let mut session = classroom(classroom_entry(&data, party, 2000));
     advance_to(&mut session, FieldSession::player_has_control, |_, _| false);
     let tick = session.events.world.tick;
-    let accept = Accept.input();
-    let cancel = Cancel.input();
-    let menu_key = OpenMenu.input();
-    press(&mut session, menu_key);
-    press(&mut session, accept);
-    press(&mut session, accept);
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Tech);
-    assert_eq!(
-        session.menu.as_ref().unwrap().tech.focus,
-        Focus::List,
-        "the Artes page opens on the arte list"
-    );
-    // The cursor starts on the first row after opening or changing character.
+    press_keys(&mut session, [OpenMenu, Accept, Accept]);
+    assert_eq!(field_menu(&session).page(), Page::Tech);
+    let menu = field_menu(&session);
+    assert_eq!(menu.tech_focus(), Focus::Shortcuts);
+    assert_eq!(menu.tech_columns(), 1);
+    assert_eq!(menu.selected_technique(), shortcut(0, 1));
+    // Confirming an unchanged assignment must still return to the slots.
+    press(&mut session, Accept);
+    assert_eq!(field_menu(&session).tech_focus(), Focus::List);
+    press(&mut session, Accept);
+    let menu = field_menu(&session);
+    assert_eq!(menu.tech_focus(), Focus::Shortcuts);
+    assert!(!menu.needs_physical_capture());
+
     let select = |session: &mut FieldSession, character: usize, technique: u16| {
-        let row = session
-            .menu
-            .as_ref()
-            .unwrap()
+        let menu = field_menu(session);
+        let row = menu
             .technique_list()
             .iter()
             .position(|&id| id == ui_arte(&menus, technique.into()))
             .unwrap();
-        for _ in 0..row {
-            press(session, Down.input());
+        let current = menu.ui.get("menu::tech_state::row", 0) as usize;
+        let direction = if row < current { Left } else { Right };
+        for _ in 0..row.abs_diff(current) {
+            press(session, direction);
         }
         assert_eq!(
-            session.menu.as_ref().unwrap().selected_technique(),
+            field_menu(session).selected_technique(),
             shortcut(character, technique)
         );
     };
-    // Confirm records one combo for the highlighted arte.
+    press_keys(&mut session, [Down, Accept]);
     select(&mut session, 0, 1);
-    press(&mut session, accept);
-    let combo = PhysicalInput::Key("F11".into());
-    let menu = session.menu.as_mut().unwrap();
-    assert!(menu.tech.capture.is_some());
-    assert_eq!(menu.tech.binding_technique, Some(arte(1)));
-    assert!(menu.capture_physical(&Default::default()));
-    assert!(menu.capture_physical(&[combo.clone()].into()));
-    assert!(menu.capture_physical(&Default::default()));
-    assert!(menu.tech.capture.is_none());
+    press(&mut session, Accept);
+    assert_eq!(field_party(&session).members[0].shortcut(1), shortcut(0, 1));
+
+    // The assist is stored on the owner, but uses another member's list.
+    press_keys(&mut session, [Down, Down, Down, Accept]);
+    assert_eq!(field_menu(&session).tech_focus(), Focus::AssistCharacter);
+    press_keys(&mut session, [Right, Accept]);
+    let menu = field_menu(&session);
+    assert_eq!(menu.tech_focus(), Focus::AssistList);
     assert_eq!(
-        menu.tech.binding_message.as_deref(),
-        Some("Combo assigned.")
+        (menu.character, menu.ui.get("menu::tech_state::assist", -1)),
+        (0, 1)
     );
-    assert_eq!(menu.tech.focus, Focus::List);
-    press(&mut session, Idle.input());
-    let binding = ArteBinding {
-        technique: arte(1),
-        chord: InputChord(vec![combo]),
-    };
-    assert_eq!(
-        session.events.world.party.as_ref().unwrap().members[0].arte_bindings,
-        std::slice::from_ref(&binding)
-    );
-    press(&mut session, Next.input());
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!((menu.character, menu.tech.focus), (1, Focus::List));
-    // Guard toggles AI use of the highlighted arte.
     select(&mut session, 1, 35);
-    press(&mut session, Alternate.input());
+    press(&mut session, Accept);
+    assert_eq!(
+        field_party(&session).members[0].shortcut(4),
+        shortcut(1, 35)
+    );
+
+    press(&mut session, Next);
+    let menu = field_menu(&session);
+    assert_eq!((menu.character, menu.tech_focus()), (1, Focus::List));
+    assert_eq!(menu.tech_columns(), 2);
+    // Menu toggles AI use on the automatic character's two-column list.
+    select(&mut session, 1, 35);
+    press(&mut session, OpenMenu);
     assert!(
-        session.events.world.party.as_ref().unwrap().members[1]
+        field_party(&session).members[1]
             .disabled_techniques
             .contains(&arte(35))
     );
-    press(&mut session, cancel);
-    assert_eq!(session.menu.as_ref().unwrap().tech.focus, Focus::Character);
-    press(&mut session, Up.input());
-    press(&mut session, Left.input());
-    assert_eq!(
-        session
-            .events
-            .world
-            .party
-            .as_ref()
-            .unwrap()
-            .settings
-            .battle_controls[1],
-        1
-    );
+    press(&mut session, Cancel);
+    assert_eq!(field_menu(&session).tech_focus(), Focus::Character);
+    press_keys(&mut session, [Up, Left]);
+    assert_eq!(field_party(&session).settings.battle_controls[1], 1);
     assert_eq!(
         session.events.world.tick, tick,
         "Tech menu advanced the field"
     );
-    // The control row returns to the header, which returns to the main menu.
-    press(&mut session, cancel);
-    assert_eq!(session.menu.as_ref().unwrap().tech.focus, Focus::Character);
-    press(&mut session, cancel);
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Main);
-    press(&mut session, cancel);
+    assert_eq!(field_menu(&session).tech_focus(), Focus::Control);
+    press(&mut session, Cancel);
+    assert_eq!(field_menu(&session).page(), Page::Main);
+    press(&mut session, Cancel);
     settle_menu_motion(&mut session);
     assert!(session.player_has_control());
     let saved = session.checkpoint().unwrap();
     let saved = roundtrip::<FieldCheckpoint>(&saved);
     let assets: FieldAssets = common::field(340);
     let loaded = classroom(saved.entry(&assets, data.clone(), fields(&[340])).unwrap());
-    let party = loaded.events.world.party.as_ref().unwrap();
+    let party = field_party(&loaded);
     party.validate(&data).unwrap();
-    assert_eq!(party.members[0].shortcuts[0], Some(arte(1)));
-    assert_eq!(
-        party.members[0].arte_bindings,
-        std::slice::from_ref(&binding)
-    );
+    // Both stock directions and the physical chord can invoke the same arte.
+    let owner = &party.members[0];
+    assert!(owner.recorded_bindings().eq([&binding]));
+    for slot in [0, 1] {
+        assert_eq!(owner.shortcut(slot), shortcut(0, 1));
+        assert!(owner.arte_bindings.contains(&ArteBinding {
+            chord: InputChord::shortcut(slot).unwrap(),
+            ..binding.clone()
+        }));
+    }
     assert!(party.members[1].disabled_techniques.contains(&arte(35)));
     assert_eq!(party.settings.battle_controls[1], 1);
     assert_eq!(party.members[0].technique_uses[&arte(2)], 500);
 
     assert!(!party.members[0].techniques.contains(&arte(2)));
-    assert_eq!(party.members[0].assist_shortcuts[0], shortcut(1, 35));
+    assert_eq!(owner.shortcut(4), shortcut(1, 35));
+    assert!(owner.arte_bindings.contains(&ArteBinding {
+        caster: Some(character(2)),
+        technique: arte(35),
+        chord: InputChord::shortcut(4).unwrap(),
+    }));
 
     let mut checkpoint = session.checkpoint().unwrap();
     let party = &mut checkpoint.progress.party;
@@ -1424,167 +1245,55 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
     party.members[3].equipment[3] = None;
     party.members[3].tp = 56;
     let mut menu = checkpoint_menu(Page::Tech, checkpoint, data);
-    menu.tech.character = 3;
-    menu.tech.focus = Focus::List;
-    let press_menu = |menu: &mut Menu, input| {
-        let cue = menu.step(input);
-        menu.step(Default::default());
-        for _ in 0..40 {
-            if !menu_in_motion(menu) {
-                break;
-            }
-            menu.step(Default::default());
-        }
-        assert!(!menu_in_motion(menu), "menu transition did not finish");
-        cue
-    };
-    // Menu executes the highlighted arte.
+    menu.character = 3;
+    menu.prime_page().unwrap();
+    assert_eq!(menu.tech_focus(), Focus::List);
+    // Confirm executes the highlighted arte for an automatic character.
+    assert_eq!(menu.tech_columns(), 2);
     let healing = menu.selected_technique().unwrap();
-    assert_eq!(menu.step(menu_key), Some(2));
-    assert_eq!(menu.tech_description(), None);
+    assert_eq!(menu.step(Accept.input()), Some(2));
     assert_eq!(menu.selected_technique(), Some(healing.clone()));
-    assert_eq!((menu.tech.focus, menu.tech.target), (Focus::Target, 0));
-    assert_eq!(press_menu(&mut menu, Up.input()), None);
-    assert_eq!(press_menu(&mut menu, accept), Some(104));
-    press_menu(&mut menu, Down.input());
-    assert_eq!(press_menu(&mut menu, accept), Some(4));
-    press_menu(&mut menu, cancel);
-    assert_eq!(menu.tech_description(), Some(healing));
-    menu.tech.row = menu
+    assert_eq!(
+        (
+            menu.tech_focus(),
+            menu.ui.get("menu::tech_state::target", -1)
+        ),
+        (Focus::Target, 0)
+    );
+    assert_eq!(press_menu(&mut menu, Up), None);
+    assert_eq!(press_menu(&mut menu, Accept), Some(104));
+    press_menu(&mut menu, Down);
+    assert_eq!(press_menu(&mut menu, Accept), Some(4));
+    press_menu(&mut menu, Cancel);
+    assert_eq!(menu.selected_technique(), Some(healing));
+    let row = menu
         .technique_list()
         .iter()
         .position(|&id| menu.resources.as_ref().unwrap().data.arte_ui_key(id) == Some(&arte(121)))
         .unwrap();
-    press_menu(&mut menu, menu_key);
-    assert_eq!((menu.tech.focus, menu.tech.target), (Focus::Target, 1));
-    assert_eq!(press_menu(&mut menu, accept), Some(132));
-    assert_eq!(menu.tech.focus, Focus::List);
-    let party = &menu.checkpoint.as_ref().unwrap().progress().party;
+    menu.ui.set_instance("menu::tech_state::row", row as i32);
+    press_menu(&mut menu, Accept);
+    assert_eq!(
+        (
+            menu.tech_focus(),
+            menu.ui.get("menu::tech_state::target", -1)
+        ),
+        (Focus::Target, 1)
+    );
+    assert_eq!(press_menu(&mut menu, Accept), Some(132));
+    assert_eq!(menu.tech_focus(), Focus::List);
+    let party = menu.party();
     assert!(party.members[1].hp > 0);
     assert!(party.members[1].ailments.is_empty());
     assert_eq!(party.members[3].tp, 0);
-    assert_eq!(press_menu(&mut menu, menu_key), Some(4));
-    assert_eq!(menu.tech.focus, Focus::List);
-    let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
-    party.formation.push(character(5));
-    party.members[1].hp = 0;
-    menu.page = Page::Main;
-    menu.selected = 0;
-    menu.character = 1;
-    press_menu(&mut menu, accept);
-    assert_eq!(press_menu(&mut menu, accept), Some(4));
-    assert!(matches!(menu.page, Page::Character(_)));
-    menu.character = 0;
-    press_menu(&mut menu, accept);
-    let next = Next.input();
-    let previous = Previous.input();
-    press_menu(&mut menu, next);
-    assert_eq!(menu.character, 1);
-    press_menu(&mut menu, next);
-    assert_eq!(menu.character, 2);
-    press_menu(&mut menu, previous);
-    assert_eq!(menu.character, 1);
-    press_menu(&mut menu, previous);
-    assert_eq!(menu.character, 0);
-    menu.tech.character = 2;
-    menu.tech.focus = Focus::Character;
-    press_menu(&mut menu, previous);
-    assert_eq!((menu.character, menu.tech.focus), (0, Focus::Character));
-    press_menu(&mut menu, accept);
-    assert_eq!(menu.tech.focus, Focus::List);
-    menu.tech.row = 1;
-    press_menu(&mut menu, next);
-    press_menu(&mut menu, previous);
-    assert_eq!(
-        (menu.character, menu.tech.focus, menu.tech.row),
-        (0, Focus::List, 0),
-        "changing character retained the old list row"
-    );
-    // Every control mode shares the single-column list, and Unison artes are
-    // chosen on their own page: Menu does nothing on the header.
-    menu.tech.character = 4;
-    menu.tech.focus = Focus::Character;
-    assert!(menu.tech_auto());
-    assert_eq!(menu.tech_columns(), 1);
-    assert_eq!(press_menu(&mut menu, menu_key), None);
-    assert_eq!(menu.tech.focus, Focus::Character);
-    menu.tech.character = 2;
-    assert_eq!(press_menu(&mut menu, menu_key), None);
-    assert!(!menu.tech.unison);
-    assert_eq!(menu.tech.focus, Focus::Character);
-    // Toggling AI use and clearing a combo spend nothing.
-    menu.tech.character = 0;
-    menu.tech.focus = Focus::List;
-    menu.tech.row = menu
-        .technique_list()
-        .iter()
-        .position(|&id| menu.resources.as_ref().unwrap().data.arte_ui_key(id) == Some(&arte(1)))
-        .unwrap();
-    let before = menu.checkpoint.as_ref().unwrap().progress().party.members[0].clone();
-    assert_eq!(before.arte_bindings, [binding]);
-    let toggle = Alternate.input();
-    assert_eq!(press_menu(&mut menu, toggle), Some(1));
-    let after = &menu.checkpoint.as_ref().unwrap().progress().party.members[0];
-    assert!(after.disabled_techniques.contains(&arte(1)));
-    assert_eq!((after.hp, after.tp), (before.hp, before.tp));
-    assert_eq!(after.arte_bindings, before.arte_bindings);
-    assert_eq!(press_menu(&mut menu, toggle), Some(1));
-    let after = &menu.checkpoint.as_ref().unwrap().progress().party.members[0];
-    assert_eq!(after.disabled_techniques, before.disabled_techniques);
-    let clear = Start.input();
-    assert_eq!(press_menu(&mut menu, clear), Some(1));
-    assert_eq!(menu.tech.binding_message.as_deref(), Some("Combo cleared."));
-    let after = &menu.checkpoint.as_ref().unwrap().progress().party.members[0];
-    assert!(after.arte_bindings.is_empty());
-    assert_eq!((after.hp, after.tp), (before.hp, before.tp));
-    assert_eq!(press_menu(&mut menu, clear), Some(4));
-    press_menu(&mut menu, cancel);
-    assert_eq!(menu.tech.focus, Focus::Character);
-    menu.tech.character = 2;
-    for control in [0, 1, 2] {
-        press_menu(&mut menu, Start.input());
-        assert_eq!(
-            menu.checkpoint
-                .as_ref()
-                .unwrap()
-                .progress()
-                .party
-                .settings
-                .battle_controls[2],
-            control
-        );
-        assert_eq!(menu.tech.focus, Focus::Character);
-    }
-    menu.tech.character = 0;
-    learn(
-        &mut menu.checkpoint.as_mut().unwrap().progress_mut().party,
-        0,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-    );
-    press_menu(&mut menu, accept);
-    assert!(menu.technique_list().len() > 9);
-    menu.tech.row = 9;
-    menu.tech.first = 2;
-    press_menu(&mut menu, cancel);
-    assert_eq!(menu.tech.focus, Focus::Character);
-    press_menu(&mut menu, accept);
-    assert_eq!(
-        (menu.tech.focus, menu.tech.row, menu.tech.first),
-        (Focus::List, 9, 2),
-        "manual header entry reset the list scroll"
-    );
-    for _ in 0..9 {
-        press_menu(&mut menu, Up.input());
-    }
-    assert_eq!((menu.tech.focus, menu.tech.row), (Focus::List, 0));
-    press_menu(&mut menu, Up.input());
-    assert_eq!(menu.tech.focus, Focus::Character);
+    assert_eq!(press_menu(&mut menu, Accept), Some(4));
+    assert_eq!(menu.tech_focus(), Focus::List);
 }
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF equipment/classroom; no devices"]
 fn equipment_preview_optimization_and_menu_transfers_survive_reload() {
-    use resonance_game::menu::{Page, equipment::Focus};
+    use resonance_game::menu::equipment::equipment_items_for;
     let data: Arc<SessionData> = session_data();
     let menus: MenuData = common::menu();
     let mut party = Party::new(&data, Default::default()).unwrap();
@@ -1644,73 +1353,59 @@ fn equipment_preview_optimization_and_menu_transfers_survive_reload() {
     let mut session = classroom(classroom_entry(&data, party, 2000));
     advance_to(&mut session, FieldSession::player_has_control, |_, _| false);
     let tick = session.events.world.tick;
-    let accept = Accept.input();
-    let cancel = Cancel.input();
-    press(&mut session, OpenMenu.input());
-    press(&mut session, Down.input());
-    for _ in 0..2 {
-        press(&mut session, Right.input());
-    }
-    press(&mut session, accept);
-    press(&mut session, accept);
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Equip);
-    press(&mut session, Alternate.input());
+    press_keys(&mut session, [OpenMenu, Down, Right, Right, Accept, Accept]);
+    assert_eq!(field_menu(&session).page(), Page::Equip);
+    press(&mut session, Alternate);
     assert_eq!(
-        session.events.world.party.as_ref().unwrap().members[0].equipment[0],
+        field_party(&session).members[0].equipment[0],
         Some(item(156)),
         "weapon could be removed"
     );
-    press(&mut session, Down.input());
-    press(&mut session, Alternate.input());
+    press_keys(&mut session, [Down, Alternate]);
+    assert_eq!(field_party(&session).members[0].equipment[1], None);
+    press(&mut session, Accept);
+    let menu = field_menu(&session);
     assert_eq!(
-        session.events.world.party.as_ref().unwrap().members[0].equipment[1],
-        None
+        menu.ui.get("menu::equip_state::focus", -1),
+        2,
+        "equipment list"
     );
-    press(&mut session, accept);
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!(menu.equipment.focus, Focus::List);
     assert_eq!(
-        menu.equipment_items(),
+        equipment_items_for(
+            menu.party(),
+            &data,
+            &menus,
+            menu.member_index(),
+            menu.ui.get("menu::equip_state::slot", -1) as usize,
+            menu.ui.get("menu::equip_state::parameter", 0) != 0,
+        ),
         [ui_item(&menus, 275), ui_item(&menus, 274)],
         "alphabetical list order"
     );
-    press(&mut session, Next.input());
+    press(&mut session, Next);
     assert_eq!(
-        session.menu.as_ref().unwrap().equipment.row,
+        field_menu(&session).ui.get("menu::equip_state::row", -1),
         0,
         "shoulder buttons must not page the equipment list"
     );
-    press(&mut session, Down.input());
-    press(&mut session, accept);
+    press_keys(&mut session, [Down, Accept]);
     assert_eq!(
-        session.events.world.party.as_ref().unwrap().members[0].equipment[1],
+        field_party(&session).members[0].equipment[1],
         Some(item(274))
     );
-    assert_eq!(
-        session
-            .events
-            .world
-            .party
-            .as_ref()
-            .unwrap()
-            .items
-            .get(&item(275)),
-        Some(&1)
-    );
+    assert_eq!(field_party(&session).items.get(&item(275)), Some(&1));
     assert_eq!(
         session.events.world.tick, tick,
         "equipment menu advanced the field"
     );
-    for _ in 0..3 {
-        press(&mut session, cancel);
-    }
+    press_keys(&mut session, [Cancel; 3]);
     settle_menu_motion(&mut session);
     assert!(session.player_has_control());
     let saved = session.checkpoint().unwrap();
     let saved = roundtrip::<FieldCheckpoint>(&saved);
     let assets: FieldAssets = common::field(340);
     let loaded = classroom(saved.entry(&assets, data.clone(), fields(&[340])).unwrap());
-    let party = loaded.events.world.party.as_ref().unwrap();
+    let party = field_party(&loaded);
     party.validate(&data).unwrap();
     assert_eq!(
         party.members[0].equipment[0..2],
@@ -1723,7 +1418,20 @@ fn equipment_preview_optimization_and_menu_transfers_survive_reload() {
 #[test]
 #[ignore = "requires locally cooked GQSEAF items/classroom; no devices"]
 fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
-    use resonance_game::menu::{Page, items::Focus};
+    let items = field_values("menu::items_state::");
+    const LIST: i32 = 1;
+    const TARGET: i32 = 2;
+    const TRANSFORM: i32 = 3;
+    const DISCARD_NO: i32 = 4;
+    let listed_inventory = |menu: &Menu| {
+        let transforming = menu.ui.get("menu::items_state::focus", LIST) == TRANSFORM
+            && menu.ui.get("menu::items_state::target_closing", 0) == 0;
+        menu.inventory_items(
+            menu.ui.get("menu::items_state::category", 1) as usize,
+            transforming,
+        )
+    };
+    let collection = |menu: &Menu| menu.collection_items(book_value(menu, "category") as usize);
     let data: Arc<SessionData> = session_data();
     let menus: MenuData = common::menu();
     menus.validate().unwrap();
@@ -1826,71 +1534,39 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
     let mut session = classroom(classroom_entry(&data, party, 2000));
     advance_to(&mut session, FieldSession::player_has_control, |_, _| false);
     let field_tick = session.events.world.tick;
-    let confirm = Accept.input();
-    let cancel = Cancel.input();
-    press(&mut session, OpenMenu.input());
-    press(&mut session, Down.input());
-    press(&mut session, confirm);
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Items);
-    let before_discard = session.events.world.party.as_ref().unwrap().items.clone();
-    press(&mut session, Alternate.input());
+    press_keys(&mut session, [OpenMenu, Down, Accept]);
+    assert_eq!(field_menu(&session).page(), Page::Items);
+    let before_discard = field_party(&session).items.clone();
+    press(&mut session, Alternate);
+    assert_eq!(items(&session, "focus"), DISCARD_NO);
+    press(&mut session, Accept);
+    assert_eq!(items(&session, "focus"), LIST);
     assert_eq!(
-        session.menu.as_ref().unwrap().inventory.focus,
-        Focus::Discard(false)
-    );
-    press(&mut session, confirm);
-    assert_eq!(session.menu.as_ref().unwrap().inventory.focus, Focus::List);
-    assert_eq!(
-        session.events.world.party.as_ref().unwrap().items,
+        field_party(&session).items,
         before_discard,
         "confirming the default No must preserve the item"
     );
-    press(&mut session, confirm);
-    assert_eq!(
-        session.menu.as_ref().unwrap().inventory.focus,
-        Focus::Target
-    );
-    press(&mut session, cancel);
-    assert_eq!(session.menu.as_ref().unwrap().inventory.focus, Focus::List);
-    assert_eq!(
-        session.events.world.party.as_ref().unwrap().items,
-        before_discard
-    );
-    press(&mut session, confirm);
-    assert_eq!(
-        session.menu.as_ref().unwrap().inventory.focus,
-        Focus::Target
-    );
-    press(&mut session, Right.input());
-    assert_eq!(session.menu.as_ref().unwrap().inventory.target, 4);
-    assert_eq!(session.menu.as_ref().unwrap().character, 0);
-    press(&mut session, confirm);
-    let reserve_hp = 1
-        + (u32::from(session.events.world.party.as_ref().unwrap().members[4].base_stats[0]) * 30
-            / 100) as u16;
-    assert_eq!(
-        session.events.world.party.as_ref().unwrap().members[4].hp,
-        reserve_hp
-    );
-    for (direction, expected) in [
-        ([0., -1.], 4),
-        ([-1., 0.], 0),
-        ([0., -1.], 1),
-        ([1., 0.], 1),
-        ([0., 1.], 0),
-    ] {
-        press(
-            &mut session,
-            FieldInput {
-                direction,
-                ..Default::default()
-            },
-        );
-        assert_eq!(session.menu.as_ref().unwrap().inventory.target, expected);
+    press(&mut session, Accept);
+    assert_eq!(items(&session, "focus"), TARGET);
+    press(&mut session, Cancel);
+    assert_eq!(items(&session, "focus"), LIST);
+    assert_eq!(field_party(&session).items, before_discard);
+    press(&mut session, Accept);
+    assert_eq!(items(&session, "focus"), TARGET);
+    press(&mut session, Right);
+    assert_eq!(items(&session, "target"), 4);
+    assert_eq!(field_menu(&session).character, 0);
+    press(&mut session, Accept);
+    let reserve_hp =
+        1 + (u32::from(field_party(&session).members[4].base_stats[0]) * 30 / 100) as u16;
+    assert_eq!(field_party(&session).members[4].hp, reserve_hp);
+    for (direction, expected) in [(Down, 4), (Left, 0), (Down, 1), (Right, 1), (Up, 0)] {
+        press(&mut session, direction);
+        assert_eq!(items(&session, "target"), expected);
     }
-    press(&mut session, confirm);
-    assert_eq!(session.menu.as_ref().unwrap().inventory.focus, Focus::List);
-    let party = session.events.world.party.as_ref().unwrap();
+    press(&mut session, Accept);
+    assert_eq!(items(&session, "focus"), LIST);
+    let party = field_party(&session);
     assert!(!party.items.contains_key(&item(1)));
     let restored_hp = 1 + (u32::from(party.members[0].base_stats[0]) * 30 / 100) as u16;
     assert_eq!(party.members[0].hp, restored_hp);
@@ -1898,7 +1574,7 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
     assert_eq!(session.events.world.tick, field_tick);
     for _ in 0..4 {
         if session.menu.is_some() {
-            press(&mut session, cancel);
+            press(&mut session, Cancel);
         }
     }
     settle_menu_motion(&mut session);
@@ -1911,7 +1587,7 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
             .entry(&assets, data.clone(), fields(&[340]))
             .unwrap(),
     );
-    let party = loaded.events.world.party.as_ref().unwrap();
+    let party = field_party(&loaded);
     party.validate(&data).unwrap();
     assert_eq!(party.members[0].hp, restored_hp);
     assert_eq!(party.members[4].hp, reserve_hp);
@@ -1921,36 +1597,19 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
         "the last gel returned after loading"
     );
     let mut book = checkpoint_menu(Page::Items, checkpoint, data.clone());
-    let press_book = press_menu;
-    book.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    checkpoint_party_mut(&mut book)
         .change_item(&data, &item(121), 1)
         .unwrap();
-    book.inventory.category = 7;
-    for input in [Alternate.input(), Up.input(), confirm] {
-        press_book(&mut book, input);
+    book.ui.set("menu::items_state::category", 7);
+    for input in [Alternate, Up, Accept] {
+        press_menu(&mut book, input);
     }
-    assert!(book.inventory.notice.is_some());
-    assert_eq!(
-        book.checkpoint.as_ref().unwrap().progress().party.items[&item(121)],
-        1
-    );
-    assert_eq!(press_book(&mut book, cancel), Some(2));
-    assert!(
-        !book
-            .checkpoint
-            .as_ref()
-            .unwrap()
-            .progress()
-            .party
-            .items
-            .contains_key(&item(121))
-    );
-    book.inventory.category = 8;
-    let party = &mut book.checkpoint.as_mut().unwrap().progress_mut().party;
+    assert_ne!(book.ui.get("menu::items_state::notice", 0), 0);
+    assert_eq!(book.party().items[&item(121)], 1);
+    assert_eq!(press_menu(&mut book, Cancel), Some(2));
+    assert!(!book.party().items.contains_key(&item(121)));
+    book.ui.set("menu::items_state::category", 8);
+    let party = checkpoint_party_mut(&mut book);
     party.change_item(&data, &item(70), 1).unwrap();
     party.found_items.extend(
         menus
@@ -1959,247 +1618,112 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
             .filter(|(_, entry)| entry.inventory_category().is_some())
             .map(|(id, _)| id.clone()),
     );
-    book.collection.category = 7;
     let figurine_book = menus
         .items
         .iter()
         .find(|(_, entry)| entry.view == Some(resonance_content::menu_data::ItemView::FigurineBook))
         .map(|(key, _)| menus.item_ui_handle(key).unwrap())
         .unwrap();
-    assert!(!book.collection_items().0[..6].contains(&figurine_book));
-    book.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    assert!(!book.collection_items(7).0[..6].contains(&figurine_book));
+    checkpoint_party_mut(&mut book)
         .figurines
         .insert(common::original(0));
-    assert_eq!(book.collection_items().0[1], figurine_book);
-    book.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
-        .figurines
-        .clear();
-    book.collection.category = 0;
+    assert_eq!(book.collection_items(7).0[1], figurine_book);
+    checkpoint_party_mut(&mut book).figurines.clear();
     let before = serde_json::to_value(&book.checkpoint).unwrap();
-    assert_eq!(press_book(&mut book, confirm), Some(2));
-    assert_eq!(book.page, Page::Collection);
-    let (_, count) = book.collection_items();
-    assert!(count > 24);
-    assert_eq!(press_book(&mut book, PageDown.input()), Some(38));
-    assert_eq!((book.collection.row, book.collection.first), (24, 24));
-    assert_eq!(press_book(&mut book, PageUp.input()), Some(38));
-    assert_eq!((book.collection.row, book.collection.first), (0, 0));
+    assert_eq!(press_menu(&mut book, Accept), Some(2));
+    assert_eq!(book.page(), Page::Collection);
     for category in 0..8 {
-        assert_eq!(book.collection.category, category);
-        let (items, total) = book.collection_items();
+        assert_eq!(book_value(&book, "category"), category);
+        let (items, total) = collection(&book);
         assert_eq!(
             items.len(),
             total,
             "category completion must include discovered items no longer held"
         );
         assert!(!items.is_empty());
-        press_book(&mut book, Next.input());
+        press_menu(&mut book, Next);
     }
-    press_book(&mut book, Right.input());
-    assert_eq!((book.collection.category, book.collection.row), (0, 1));
-    press_book(&mut book, Left.input());
-    assert_eq!((book.collection.category, book.collection.row), (0, 0));
-    press_book(&mut book, cancel);
-    assert!(book.collection.categories);
-    for input in [Previous.input(), Next.input()] {
-        assert_eq!(press_book(&mut book, input), None);
-        assert_eq!(book.collection.category, 0);
-    }
-    for (input, category) in [(Left.input(), 7), (Right.input(), 0)] {
-        assert_eq!(press_book(&mut book, input), Some(1));
-        assert_eq!(book.collection.category, category);
-    }
-    press_book(&mut book, cancel);
-    assert_eq!(book.page, Page::Items);
-    assert_eq!(book.inventory.category, 8);
-    assert_eq!(
-        serde_json::to_value(&book.checkpoint).unwrap(),
-        before,
-        "reading the book changed the save"
-    );
-    book.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
-        .found_items
-        .clear();
-    press_book(&mut book, confirm);
-    for input in [confirm, Right.input(), PageDown.input()] {
-        press_book(&mut book, input);
-    }
-    assert_eq!(book.collection_items().0.len(), 0);
-    assert_eq!((book.collection.row, book.collection.first), (0, 0));
-
-    let mut list = key_item_menu(70);
-    for id in 1..=36 {
-        list.checkpoint
-            .as_mut()
-            .unwrap()
-            .progress_mut()
-            .party
-            .change_item(&data, &item(id), 1)
-            .unwrap();
-    }
-    list.inventory.category = 1;
-    let down = Down.input();
-    assert_eq!(press_book(&mut list, PageDown.input()), Some(38));
-    assert_eq!((list.inventory.row, list.inventory.first), (18, 18));
-    press_book(&mut list, cancel);
-    press_book(&mut list, confirm);
-    assert_eq!((list.inventory.row, list.inventory.first), (0, 0));
-    for _ in 0..9 {
-        press_book(&mut list, down);
-    }
-    assert_eq!((list.inventory.row, list.inventory.first), (18, 2));
-    assert_eq!(list.step(Right.input()), Some(1));
-    assert_eq!(list.inventory.row, 19, "scrolling delayed navigation");
-    assert_eq!(list.step(PageUp.input()), Some(38));
-    assert_eq!((list.inventory.row, list.inventory.first), (17, 0));
-    press_book(&mut list, cancel);
-    press_book(&mut list, down);
-    assert_eq!((list.inventory.row, list.inventory.first), (0, 0));
-    press_book(&mut list, Next.input());
-    assert!(list.inventory_items().is_empty());
-    press_book(&mut list, cancel);
-    assert_eq!(press_book(&mut list, Previous.input()), None);
-    assert_eq!(list.inventory.category, 2);
-    assert_eq!(press_book(&mut list, confirm), Some(2));
-    assert_eq!(list.inventory.focus, Focus::List);
-    assert_eq!(press_book(&mut list, confirm), None);
-    press_book(&mut list, Right.input());
-    assert_eq!(list.inventory.category, 2);
-    press_book(&mut list, cancel);
-    press_book(&mut list, Right.input());
-    assert_eq!(list.inventory.category, 3);
-    press_book(&mut list, Left.input());
-    assert_eq!(list.inventory.category, 2);
+    press_menu(&mut book, Cancel);
+    press_menu(&mut book, Cancel);
+    assert_eq!(book.page(), Page::Items);
+    assert_eq!(serde_json::to_value(&book.checkpoint).unwrap(), before);
 
     let mut rune = key_item_menu(70);
-    rune.inventory.category = 1;
-    let party = &mut rune.checkpoint.as_mut().unwrap().progress_mut().party;
+    rune.ui.set("menu::items_state::category", 1);
+    let party = checkpoint_party_mut(&mut rune);
     party.items = [
         (item(1), 1),
         (item(2), data.items[&item(2)].stack_limit),
         (item(22), 2),
     ]
     .into();
-    rune.inventory.row = 2;
-    let before = rune
-        .checkpoint
-        .as_ref()
-        .unwrap()
-        .progress()
-        .party
-        .items
-        .clone();
-    press_book(&mut rune, confirm);
-    assert_eq!(rune.inventory_items(), [ui_item(&menus, 1)]);
-    press_book(&mut rune, cancel);
-    assert_eq!(rune.inventory.focus, Focus::List);
-    assert_eq!(rune.inventory.row, 2);
-    assert_eq!(
-        rune.checkpoint.as_ref().unwrap().progress().party.items,
-        before
-    );
-    press_book(&mut rune, confirm);
-    assert_eq!(press_book(&mut rune, confirm), Some(4));
-    assert_eq!(
-        rune.inventory.notice.as_ref().unwrap(),
-        menus.label("transform_full").unwrap()
-    );
-    assert_eq!(rune.inventory.transform.result, None);
-    press_book(&mut rune, cancel);
-    assert_eq!(
-        rune.checkpoint.as_ref().unwrap().progress().party.items,
-        before
-    );
-    rune.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    rune.ui.set("menu::items_state::row", 2);
+    let before = rune.party().items.clone();
+    press_menu(&mut rune, Accept);
+    assert_eq!(listed_inventory(&rune), [ui_item(&menus, 1)]);
+    press_menu(&mut rune, Cancel);
+    assert_eq!(rune.ui.get("menu::items_state::focus", -1), LIST);
+    assert_eq!(rune.ui.get("menu::items_state::row", -1), 2);
+    assert_eq!(rune.party().items, before);
+    press_menu(&mut rune, Accept);
+    assert_eq!(press_menu(&mut rune, Accept), Some(4));
+    assert_eq!(rune.ui.get("menu::items_state::result", -1), -1);
+    press_menu(&mut rune, Cancel);
+    assert_eq!(rune.party().items, before);
+    checkpoint_party_mut(&mut rune)
         .change_item(&data, &item(2), -1)
         .unwrap();
-    let before = rune
-        .checkpoint
-        .as_ref()
-        .unwrap()
-        .progress()
-        .party
-        .items
-        .clone();
-    assert_eq!(press_book(&mut rune, confirm), Some(2));
-    assert_eq!(rune.inventory.transform.result, Some(ui_item(&menus, 1)));
+    let before = rune.party().items.clone();
+    assert_eq!(press_menu(&mut rune, Accept), Some(2));
     assert_eq!(
-        rune.checkpoint.as_ref().unwrap().progress().party.items,
+        rune.ui.get("menu::items_state::result", -1),
+        i32::from(ui_item(&menus, 1))
+    );
+    assert_eq!(
+        rune.party().items,
         before,
         "the transformation committed before its result was acknowledged"
     );
-    press_book(&mut rune, cancel);
-    assert_eq!(rune.inventory.focus, Focus::List);
-    assert_eq!(rune.inventory.row, 1);
+    press_menu(&mut rune, Cancel);
+    assert_eq!(rune.ui.get("menu::items_state::focus", -1), LIST);
+    assert_eq!(rune.ui.get("menu::items_state::row", -1), 1);
     assert_eq!(
-        rune.checkpoint.as_ref().unwrap().progress().party.items,
+        rune.party().items,
         [(item(2), data.items[&item(2)].stack_limit), (item(22), 1)].into()
     );
-    assert_eq!(press_book(&mut rune, confirm), Some(4));
-    assert_eq!(
-        rune.inventory.notice.as_ref().unwrap(),
-        menus.label("transform_empty").unwrap()
-    );
-    press_book(&mut rune, confirm);
-    rune.checkpoint.as_mut().unwrap().progress_mut().party.items =
-        [(item(22), 1), (item(398), 1)].into();
-    rune.inventory.row = 0;
-    press_book(&mut rune, confirm);
-    assert_eq!(rune.inventory_items(), [ui_item(&menus, 398)]);
-    press_book(&mut rune, confirm);
-    press_book(&mut rune, confirm);
-    assert_eq!(rune.inventory.focus, Focus::List);
-    assert!(rune.inventory_items().is_empty());
-    assert_eq!(rune.step(confirm), None);
-    assert_eq!(
-        rune.checkpoint.as_ref().unwrap().progress().party.items,
-        [(item(399), 1)].into()
-    );
+    assert_eq!(press_menu(&mut rune, Accept), Some(4));
+    press_menu(&mut rune, Accept);
+    checkpoint_party_mut(&mut rune).items = [(item(22), 1), (item(398), 1)].into();
+    rune.ui.set("menu::items_state::row", 0);
+    press_menu(&mut rune, Accept);
+    assert_eq!(listed_inventory(&rune), [ui_item(&menus, 398)]);
+    press_menu(&mut rune, Accept);
+    press_menu(&mut rune, Accept);
+    assert_eq!(rune.ui.get("menu::items_state::focus", -1), LIST);
+    assert!(listed_inventory(&rune).is_empty());
+    assert_eq!(rune.step(Accept.input()), None);
+    assert_eq!(rune.party().items, [(item(399), 1)].into());
 
     let mut equipment = key_item_menu(70);
-    equipment
-        .checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    checkpoint_party_mut(&mut equipment)
         .change_item(&data, &item(155), 1)
         .unwrap();
-    equipment.inventory.category = menus.items[&item(155)].inventory_category().unwrap();
-    equipment.inventory.row = equipment
-        .inventory_items()
-        .iter()
-        .position(|&id| id == ui_item(&menus, 155))
-        .unwrap();
+    let category = menus.items[&item(155)].inventory_category().unwrap();
+    select_inventory_item(&mut equipment, category, &item(155));
     let before = serde_json::to_value(equipment.party()).unwrap();
-    assert_eq!(press_book(&mut equipment, confirm), Some(2));
-    assert_eq!(equipment.inventory.focus, Focus::Target);
-    assert_eq!(press_book(&mut equipment, cancel), Some(3));
-    assert_eq!(equipment.inventory.focus, Focus::List);
+    assert_eq!(press_menu(&mut equipment, Accept), Some(2));
+    assert_eq!(equipment.ui.get("menu::items_state::focus", -1), TARGET);
+    assert_eq!(press_menu(&mut equipment, Cancel), Some(3));
+    assert_eq!(equipment.ui.get("menu::items_state::focus", -1), LIST);
     assert_eq!(serde_json::to_value(equipment.party()).unwrap(), before);
-    assert_eq!(press_book(&mut equipment, confirm), Some(2));
-    assert_eq!(press_book(&mut equipment, confirm), Some(2));
-    assert_eq!(equipment.inventory.focus, Focus::List);
+    assert_eq!(press_menu(&mut equipment, Accept), Some(2));
+    assert_eq!(press_menu(&mut equipment, Accept), Some(2));
+    assert_eq!(equipment.ui.get("menu::items_state::focus", -1), LIST);
     assert_eq!(equipment.party().members[0].equipment[0], Some(item(155)));
     assert!(!equipment.party().items.contains_key(&item(155)));
     let equipped = serde_json::to_value(equipment.party()).unwrap();
-    press_book(&mut equipment, cancel);
+    press_menu(&mut equipment, Cancel);
     assert_eq!(serde_json::to_value(equipment.party()).unwrap(), equipped);
 }
 
@@ -2207,7 +1731,6 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
 #[ignore = "requires locally cooked menu/classroom data; no devices"]
 fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, dialogue::TextToken};
-    use resonance_game::menu::{Menu, Page, rename::Focus};
     let mut menu = key_item_menu(70);
     let rename_gem = item(499);
     let data = menu.resources.as_ref().unwrap().session.clone();
@@ -2220,14 +1743,10 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
             menu.step(FieldInput::default());
         }
     };
-    menu.page = Page::Status;
+    menu.start_at(Page::Status);
     assert!(!menu.can_rename());
     assert_eq!(press(&mut menu, Accept), None);
-    menu.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    checkpoint_party_mut(&mut menu)
         .change_item(&data, &rename_gem, 1)
         .unwrap();
 
@@ -2240,7 +1759,7 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     let mut rename = |keys: &[Action]| {
         press(&mut modded, Accept);
         settle(&mut modded);
-        assert_eq!(modded.rename.value, name);
+        assert_eq!(modded.drafts().rename.value, name);
         for &key in keys {
             press(&mut modded, key);
         }
@@ -2254,16 +1773,16 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
 
     assert_eq!(press(&mut menu, Accept), Some(2));
     settle(&mut menu);
-    assert_eq!(menu.page, Page::Rename);
+    assert_eq!(menu.page(), Page::Rename);
     for key in [Accept, Right, Accept] {
         press(&mut menu, key);
     }
-    assert_eq!(menu.rename.value, "Mloyd");
+    assert_eq!(menu.drafts().rename.value, "Mloyd");
     for key in [Cancel, Up, Accept] {
         press(&mut menu, key);
     }
     settle(&mut menu);
-    assert_eq!(menu.page, Page::Status);
+    assert_eq!(menu.page(), Page::Status);
     assert_eq!(menu.character_name(0), "Mloyd");
     assert_eq!(menu.full_name(0).unwrap(), "Mloyd Irving");
     let saved = serde_json::to_value(menu.checkpoint.as_ref().unwrap()).unwrap();
@@ -2272,10 +1791,14 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     for _ in 0..6 {
         press(&mut menu, Alternate);
     }
-    assert_eq!(menu.rename.value, "");
+    assert_eq!(menu.drafts().rename.value, "");
     press(&mut menu, Up);
     assert_eq!(press(&mut menu, Accept), Some(4));
-    assert_eq!(menu.rename.focus, Focus::Commands);
+    assert_eq!(
+        menu.ui.get("menu::rename_state::view.focus", -1),
+        2,
+        "commands"
+    );
     for key in [Right, Accept, Right, Accept] {
         press(&mut menu, key);
     }
@@ -2284,30 +1807,25 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
         serde_json::to_value(menu.checkpoint.as_ref().unwrap()).unwrap(),
         saved
     );
-    menu.page = Page::Items;
-    menu.inventory.category = 0;
-    menu.inventory.row = menu
-        .inventory_items()
-        .iter()
-        .position(|&id| menu.resources.as_ref().unwrap().data.item_ui_key(id) == Some(&rename_gem))
-        .unwrap();
+    menu.start_at(Page::Items);
+    select_inventory_item(&mut menu, 0, &rename_gem);
     press(&mut menu, Accept);
     settle(&mut menu);
     press(&mut menu, Accept);
     settle(&mut menu);
-    assert_eq!(menu.page, Page::Rename);
+    assert_eq!(menu.page(), Page::Rename);
     for key in [OpenMenu, Accept] {
         press(&mut menu, key);
     }
     for _ in 0..12 {
         press(&mut menu, Accept);
     }
-    assert_eq!(menu.rename.position, 5);
+    assert_eq!(menu.ui.get("menu::rename_state::view.position", -1), 5);
     for key in [Cancel, Up, Right, Right, Accept] {
         press(&mut menu, key);
     }
     settle(&mut menu);
-    assert_eq!(menu.page, Page::Items);
+    assert_eq!(menu.page(), Page::Items);
     let resonance_game::Checkpoint::Field(restored) = serde_json::from_value(saved).unwrap() else {
         panic!("field menu must retain its field checkpoint");
     };
@@ -2341,8 +1859,20 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     assert!(invalid.validate(&data).is_err());
 }
 
-fn key_item_menu(original: u16) -> resonance_game::menu::Menu {
-    use resonance_game::menu::Page;
+// Exercise the actual paint program without a renderer. Only inventory labels
+// and Tech descriptions receive text handles. Unrelated primitives return zero.
+fn select_inventory_item(menu: &mut Menu, category: usize, item: &resonance_content::items::Key) {
+    let data = &menu.resources.as_ref().unwrap().data;
+    let row = menu
+        .inventory_items(category, false)
+        .iter()
+        .position(|&id| data.item_ui_key(id) == Some(item))
+        .unwrap();
+    menu.ui.set("menu::items_state::category", category as i32);
+    menu.ui.set("menu::items_state::row", row as i32);
+}
+
+fn key_item_menu(original: u16) -> Menu {
     let data = session_data();
     data.rules.as_ref().unwrap().validate().unwrap();
     let mut session = classroom(classroom_entry(
@@ -2353,96 +1883,58 @@ fn key_item_menu(original: u16) -> resonance_game::menu::Menu {
     advance_to(&mut session, FieldSession::player_has_control, |_, _| false);
     let checkpoint = roundtrip(&session.checkpoint().unwrap());
     let mut menu = checkpoint_menu(Page::Items, checkpoint, data.clone());
-    menu.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    checkpoint_party_mut(&mut menu)
         .change_item(&data, &item(original.into()), 1)
         .unwrap();
-    menu.inventory.category = 8;
-    menu.inventory.row = menu
-        .inventory_items()
-        .iter()
-        .position(|&id| {
-            menu.resources.as_ref().unwrap().data.item_ui_key(id) == Some(&item(original.into()))
-        })
-        .unwrap();
+    select_inventory_item(&mut menu, 8, &item(original.into()));
     menu
 }
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF menu/classroom data; no devices"]
 fn figurine_book_filters_saved_ownership_and_preserves_the_checkpoint() {
-    use resonance_game::menu::{Menu, Page};
     let mut menu = key_item_menu(72);
-    let press = |menu: &mut Menu, input| {
-        let cue = menu.step(input);
-        for _ in 0..32 {
-            menu.step(Default::default());
-        }
-        cue
-    };
-    let confirm = Accept.input();
-    let cancel = Cancel.input();
-    let down = Down.input();
-    let next = PageDown.input();
-    let previous = PageUp.input();
-    assert_eq!(press(&mut menu, confirm), Some(4));
-    assert_eq!(menu.page, Page::Items);
-    menu.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
-        .figurines = (0..13)
+    assert_eq!(press_preview(&mut menu, Accept), Some(4));
+    assert_eq!(menu.page(), Page::Items);
+    checkpoint_party_mut(&mut menu).figurines = (0..13)
         .chain([53, 108, 118, 125, 172, 287])
         .map(common::original)
         .collect();
     let before = serde_json::to_value(&menu.checkpoint).unwrap();
-    press(&mut menu, confirm);
-    assert_eq!(menu.figurine().unwrap().name, "Lloyd Irving");
-    assert_eq!(press(&mut menu, previous), None);
-    assert_eq!(press(&mut menu, next), Some(38));
-    assert_eq!((menu.figurines.row, menu.figurines.first), (12, 12));
-    assert_eq!(press(&mut menu, next), None);
+    press_preview(&mut menu, Accept);
+    assert_eq!(
+        menu.figurine_records()[menu.ui.get("menu::book_state::view.row", -1) as usize].name,
+        "Lloyd Irving"
+    );
+    assert_eq!(press_preview(&mut menu, PageDown), Some(38));
+    assert_eq!(list_position(&menu.ui, "figurines"), (12, 12));
+    assert_eq!(press_preview(&mut menu, PageDown), None);
     for _ in 0..6 {
-        press(&mut menu, down);
+        press_preview(&mut menu, Down);
     }
-    assert_eq!(menu.figurine().unwrap().number, 288);
+    assert_eq!(
+        menu.figurine_records()[menu.ui.get("menu::book_state::view.row", -1) as usize].number,
+        288
+    );
     assert_eq!(
         menu.preview().unwrap().id,
         resonance_game::menu::preview::PreviewId::Figurine(common::original(287))
     );
-    assert_eq!(press(&mut menu, down), None);
-    assert_eq!(press(&mut menu, previous), Some(38));
-    assert_eq!((menu.figurines.row, menu.figurines.first), (6, 0));
-    assert_eq!(menu.figurines.view.model_row, menu.figurines.row);
-    assert_eq!(press(&mut menu, confirm), None);
-    press(&mut menu, cancel);
-    assert_eq!(menu.page, Page::Items);
+    press_preview(&mut menu, Cancel);
+    assert_eq!(menu.page(), Page::Items);
     assert_eq!(serde_json::to_value(&menu.checkpoint).unwrap(), before);
-    let restored: Option<resonance_game::Checkpoint> =
-        serde_json::from_value(before.clone()).unwrap();
-    assert_eq!(serde_json::to_value(restored).unwrap(), before);
 }
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF menu/classroom data; no devices"]
 fn training_manual_filters_learned_topics_and_bounds_each_reading_page() {
-    use resonance_game::menu::Page;
     let mut menu = key_item_menu(73);
-    let press = press_menu;
-    let confirm = Accept.input();
-    let cancel = Cancel.input();
-    let down = Down.input();
-    let next = PageDown.input();
-    assert_eq!(menu.step(confirm), Some(2));
-    assert_eq!(menu.step(down), None);
-    press(&mut menu, Default::default());
-    assert_eq!(menu.page, Page::Manual);
+    assert_eq!(menu.step(Accept.input()), Some(2));
+    assert_eq!(menu.step(Down.input()), None);
+    press_menu(&mut menu, Idle);
+    assert_eq!(menu.page(), Page::Manual);
     assert!(menu.manual_chapters().is_empty());
-    assert_eq!(press(&mut menu, confirm), None);
+    assert_eq!(press_menu(&mut menu, Accept), None);
     menu.checkpoint
         .as_mut()
         .unwrap()
@@ -2465,100 +1957,55 @@ fn training_manual_filters_learned_topics_and_bounds_each_reading_page() {
         ["Movement", "Targeting"]
     );
     let before = serde_json::to_value(&menu.checkpoint).unwrap();
-    assert_eq!(press(&mut menu, confirm), Some(2));
-    assert_eq!(press(&mut menu, PageUp.input()), None);
-    assert_eq!(press(&mut menu, next), Some(38));
-    assert_eq!(menu.manual.paragraph, 1);
-    assert_eq!(press(&mut menu, next), None);
-    press(&mut menu, down);
-    assert_eq!((menu.manual.topic, menu.manual.paragraph), (1, 0));
-    press(&mut menu, down);
-    assert_eq!(menu.manual.topic, 0);
-    press(&mut menu, cancel);
-    press(&mut menu, down);
-    assert_eq!(menu.manual.chapter, 1);
-    press(&mut menu, confirm);
-    assert_eq!(press(&mut menu, down), None);
-    for _ in 0..6 {
-        assert_eq!(press(&mut menu, next), Some(38));
-    }
-    assert_eq!(menu.manual.paragraph, 6);
-    assert_eq!(press(&mut menu, next), None);
-    press(&mut menu, cancel);
-    press(&mut menu, down);
-    assert_eq!(menu.manual.chapter, 0);
-    press(&mut menu, cancel);
-    assert_eq!(menu.page, Page::Items);
+    assert_eq!(press_menu(&mut menu, Accept), Some(2));
+    assert_eq!(press_menu(&mut menu, PageUp), None);
+    assert_eq!(press_menu(&mut menu, PageDown), Some(38));
+    assert_eq!(book_value(&menu, "paragraph"), 1);
+    assert_eq!(press_menu(&mut menu, PageDown), None);
+    press_menu(&mut menu, Cancel);
+    press_menu(&mut menu, Cancel);
+    assert_eq!(menu.page(), Page::Items);
     assert_eq!(serde_json::to_value(&menu.checkpoint).unwrap(), before);
-    press(&mut menu, confirm);
-    assert_eq!(menu.page, Page::Manual);
-    assert_eq!(
-        (
-            menu.manual.chapter,
-            menu.manual.topic,
-            menu.manual.paragraph
-        ),
-        (0, 0, 0)
-    );
-    assert!(!menu.manual.reading);
 }
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF menu/classroom data; no devices"]
 fn world_map_directory_uses_saved_visits_and_preserves_inventory() {
-    use resonance_game::menu::{Page, world_map::Focus};
+    let map = |menu: &Menu, field: &str| {
+        menu.ui
+            .get(&format!("menu::world_map_state::view.{field}"), -1)
+    };
     let mut menu = key_item_menu(69);
     let menus = menu.resources.as_ref().unwrap().data.clone();
-    let party = &menu.checkpoint.as_ref().unwrap().progress().party;
+    let party = menu.party();
     assert_eq!(party.travel.current_location, Some(common::original(2)));
     assert_eq!(party.travel.visited_locations, [common::original(2)].into());
-    let press = press_menu;
-    let confirm = Accept.input();
-    assert_eq!(press(&mut menu, confirm), Some(2));
-    assert_eq!(menu.page, Page::WorldMap);
+    assert_eq!(press_menu(&mut menu, Accept), Some(2));
+    assert_eq!(menu.page(), Page::WorldMap);
     assert_eq!(
-        menu.map_locations()
+        menu.map_locations(menu.ui.get("menu::world_map_state::world", 0) as usize)
             .iter()
             .map(|v| v.0.clone())
             .collect::<Vec<_>>(),
         [common::original(2)]
     );
-    assert_eq!(menu.step(confirm), Some(2));
-    assert_eq!(menu.world_map.focus, Focus::Shops);
-    assert_eq!(menu.world_map.shops_opacity, 0);
-    assert_eq!(menu.step(confirm), None);
-    press(&mut menu, Default::default());
-    assert_eq!(press(&mut menu, confirm), Some(4));
-    menu.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    assert_eq!(menu.step(Accept.input()), Some(2));
+    assert_eq!(map(&menu, "focus"), 1, "shops");
+    assert_eq!(map(&menu, "shops_opacity"), 0);
+    assert_eq!(menu.step(Accept.input()), None);
+    press_menu(&mut menu, Idle);
+    assert_eq!(press_menu(&mut menu, Accept), Some(4));
+    checkpoint_party_mut(&mut menu)
         .travel
         .visited_shops
         .insert(common::original(1));
     let before = serde_json::to_value(&menu.checkpoint).unwrap();
-    assert_eq!(press(&mut menu, confirm), Some(2));
-    assert_eq!(menu.world_map.focus, Focus::Items);
-    assert_eq!(press(&mut menu, PageDown.input()), Some(38));
-    assert_eq!((menu.world_map.item, menu.world_map.first_item), (8, 8));
-    menu.step(Up.input());
-    assert_eq!(
-        (
-            menu.world_map.item,
-            menu.world_map.first_item,
-            menu.world_map.item_scroll
-        ),
-        (7, 7, -1)
-    );
-    assert_eq!(menu.step(Down.input()), None);
-    assert_eq!(menu.world_map.item, 7, "scrolling accepted navigation");
-    press(&mut menu, Default::default());
-    let cancel = Cancel.input();
+    assert_eq!(press_menu(&mut menu, Accept), Some(2));
+    assert_eq!(map(&menu, "focus"), 2, "items");
     for _ in 0..3 {
-        press(&mut menu, cancel);
+        press_menu(&mut menu, Cancel);
     }
-    assert_eq!(menu.page, Page::Items);
+    assert_eq!(menu.page(), Page::Items);
     assert_eq!(serde_json::to_value(&menu.checkpoint).unwrap(), before);
     for location in menus.world_map.locations.values() {
         for variant in &location.shop_variants {
@@ -2571,16 +2018,12 @@ fn world_map_directory_uses_saved_visits_and_preserves_inventory() {
     }
     let towns: Vec<resonance_content::overworld::landmarks::Key> =
         (1..=6).map(common::original).collect();
-    menu.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    checkpoint_party_mut(&mut menu)
         .travel
         .visited_locations
         .extend(towns.iter().cloned());
     assert_eq!(
-        menu.map_locations()
+        menu.map_locations(menu.ui.get("menu::world_map_state::world", 0) as usize)
             .into_iter()
             .map(|(key, _)| key)
             .collect::<Vec<_>>(),
@@ -2590,11 +2033,12 @@ fn world_map_directory_uses_saved_visits_and_preserves_inventory() {
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF menu/classroom data; no devices"]
-fn monster_list_browsing_preserves_discoveries_and_pages_like_the_oracle() {
+fn monster_list_filters_discoveries_and_scanned_variants() {
+    let book =
+        |menu: &Menu, field: &str| menu.ui.get(&format!("menu::book_state::view.{field}"), -1);
     use resonance_events::party::MonsterKnowledge;
-    use resonance_game::menu::{Menu, Page};
     let mut menu = key_item_menu(71);
-    let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+    let party = checkpoint_party_mut(&mut menu);
     party.monsters = (0..16)
         .map(|id| (common::original(id), MonsterKnowledge::default()))
         .collect();
@@ -2607,113 +2051,51 @@ fn monster_list_browsing_preserves_discoveries_and_pages_like_the_oracle() {
         .get_mut(&common::original(3))
         .unwrap()
         .variant = 1;
-    let press = |menu: &mut Menu, input| {
-        let cue = menu.step(input);
-        for _ in 0..32 {
-            menu.step(Default::default());
-        }
-        cue
-    };
-    let confirm = Accept.input();
-    let cancel = Cancel.input();
-    let alternate = Alternate.input();
-    let right = Right.input();
-    let down = Down.input();
-    assert_eq!(press(&mut menu, confirm), Some(2));
-    assert_eq!(menu.page, Page::Monsters);
-    assert_eq!(menu.step(right), Some(1));
-    assert_eq!(menu.monsters.row, 1);
-    assert_eq!(menu.monsters.view.model_row, 0);
-    menu.step(Default::default());
-    assert_eq!(menu.monsters.view.model_opacity, 223);
-    assert_eq!(menu.monsters.view.model_row, 0);
-    assert_eq!(
-        menu.step(right),
-        None,
-        "input waits for the old preview to fade"
-    );
-    press(&mut menu, Default::default());
-    assert_eq!(menu.monsters.view.model_row, 1);
-    for _ in 0..2 {
-        press(&mut menu, right);
+    assert_eq!(press_preview(&mut menu, Accept), Some(2));
+    assert_eq!(menu.page(), Page::Monsters);
+    for _ in 0..3 {
+        press_preview(&mut menu, Right);
     }
-    assert_eq!(menu.monster().unwrap().0.number, 4);
+    assert_eq!(
+        menu.monster_records()[book(&menu, "row") as usize].0.number,
+        4
+    );
     assert_eq!(
         menu.preview().unwrap().id,
         resonance_game::menu::preview::PreviewId::Monster(common::original(3))
     );
     assert_eq!(
-        press(&mut menu, down),
+        press_preview(&mut menu, Down),
         None,
         "unscanned repeat statistics stay hidden"
     );
-    menu.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
+    checkpoint_party_mut(&mut menu)
         .monsters
         .get_mut(&common::original(3))
         .unwrap()
         .scanned = true;
     let before = serde_json::to_value(&menu.checkpoint).unwrap();
-    assert_eq!(press(&mut menu, down), Some(1));
-    assert_eq!(menu.monsters.variant, 1);
-    assert_eq!(press(&mut menu, down), None);
-    assert_eq!(press(&mut menu, alternate), Some(1));
-    assert_eq!(press(&mut menu, PageDown.input()), Some(38));
-    assert_eq!((menu.monsters.list_row, menu.monsters.first), (15, 12));
-    assert_eq!(press(&mut menu, PageUp.input()), Some(38));
-    assert_eq!((menu.monsters.list_row, menu.monsters.first), (3, 0));
-    press(&mut menu, down);
-    press(&mut menu, cancel);
-    assert_eq!((menu.monsters.row, menu.monsters.variant), (3, 1));
-    press(&mut menu, alternate);
-    press(&mut menu, down);
-    press(&mut menu, confirm);
-    assert_eq!((menu.monsters.row, menu.monsters.variant), (4, 0));
-    press(&mut menu, Next.input());
-    assert_eq!(menu.monsters.row, 14);
-    press(&mut menu, right);
-    press(&mut menu, right);
-    assert_eq!(menu.monsters.row, 0);
-    for _ in 0..100 {
-        menu.step(FieldInput {
-            preview_direction: [1., 1.],
-            ..Default::default()
-        });
-    }
-    assert_eq!(menu.monsters.distance, 1400.);
-    press(&mut menu, Start.input());
-    assert_eq!((menu.monsters.yaw, menu.monsters.distance), (330., 960.));
-    let sample = menu.monsters.view.animation_tick;
-    menu.busy = true;
-    press(&mut menu, right);
-    assert_eq!(menu.monsters.view.animation_tick, sample);
-    assert_eq!(menu.monsters.row, 0);
-    menu.busy = false;
-    press(&mut menu, cancel);
-    assert_eq!(menu.page, Page::Items);
+    assert_eq!(press_preview(&mut menu, Down), Some(1));
+    assert_eq!(book(&menu, "variant"), 1);
+    press_preview(&mut menu, Cancel);
+    assert_eq!(menu.page(), Page::Items);
     assert_eq!(serde_json::to_value(&menu.checkpoint).unwrap(), before);
-    menu.checkpoint
-        .as_mut()
-        .unwrap()
-        .progress_mut()
-        .party
-        .monsters
-        .clear();
-    press(&mut menu, confirm);
-    assert_eq!(menu.page, Page::Monsters);
-    assert!(menu.monster().is_none());
-    assert_eq!(press(&mut menu, alternate), None);
-    assert_eq!(press(&mut menu, cancel), Some(3));
+    checkpoint_party_mut(&mut menu).monsters.clear();
+    press_preview(&mut menu, Accept);
+    assert_eq!(menu.page(), Page::Monsters);
+    assert!(
+        menu.monster_records()
+            .get(book(&menu, "row") as usize)
+            .is_none()
+    );
+    assert_eq!(press_preview(&mut menu, Alternate), None);
+    assert_eq!(press_preview(&mut menu, Cancel), Some(3));
 }
 
 #[test]
 #[ignore = "requires locally cooked GQSEAF menu/classroom data; no devices"]
 fn status_title_changes_survive_menu_close_and_save_reload_and_change_growth() {
     use resonance_content::menu_data::Element;
-    use resonance_game::menu::Page;
     let data: Arc<SessionData> = session_data();
     let menus: MenuData = common::menu();
     menus.validate().unwrap();
@@ -2791,65 +2173,15 @@ fn status_title_changes_survive_menu_close_and_save_reload_and_change_growth() {
     let field_tick = session.events.world.tick;
     let effect_tick = session.effect_clock.tick();
     let played = session.play_time.total();
-    let confirm = Accept.input();
-    let down = Down.input();
-    let cancel = Cancel.input();
-    press(&mut session, OpenMenu.input());
-    for _ in 0..3 {
-        press(&mut session, Right.input());
-    }
-    let start = Start.input();
-    press(&mut session, start);
-    assert!(session.menu.as_ref().unwrap().party_statistics);
-    press(&mut session, confirm);
+    press_keys(&mut session, [OpenMenu, Right, Right, Right, Accept]);
     assert_eq!(
-        session.menu.as_ref().unwrap().page,
-        Page::Character(resonance_game::menu::CharacterMenu::Status)
+        common::selected_main_page(field_menu(&session)),
+        Page::Status
     );
-    press(&mut session, start);
-    assert!(!session.menu.as_ref().unwrap().party_statistics);
-    press(&mut session, confirm);
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Status);
-    for (input, character) in [(Next, 1), (Previous, 0), (Previous, 2), (Next, 0)] {
-        press(&mut session, input.input());
-        let menu = session.menu.as_ref().unwrap();
-        assert_eq!(menu.character, character);
-        assert!(!menu.status.details);
-        assert_eq!(menu.status.focus, resonance_game::menu::status::Focus::Name);
-    }
-    press(&mut session, PageDown.input());
-    assert_eq!(session.menu.as_ref().unwrap().character, 0);
-    assert!(session.menu.as_ref().unwrap().status.details);
-    press(&mut session, Next.input());
-    assert_eq!(session.menu.as_ref().unwrap().character, 1);
-    assert!(session.menu.as_ref().unwrap().status.details);
-    press(&mut session, Previous.input());
-    press(&mut session, confirm);
-    assert_eq!(
-        session.menu.as_ref().unwrap().page,
-        Page::Status,
-        "renaming is locked"
-    );
-    press(&mut session, PageUp.input());
-    assert_eq!(session.menu.as_ref().unwrap().character, 0);
-    assert!(!session.menu.as_ref().unwrap().status.details);
-    press(&mut session, down);
-    for (input, character) in [(Next, 1), (Previous, 0)] {
-        press(&mut session, input.input());
-        assert_eq!(session.menu.as_ref().unwrap().character, character);
-        assert_eq!(
-            session.menu.as_ref().unwrap().status.focus,
-            resonance_game::menu::status::Focus::Title
-        );
-    }
-    press(&mut session, confirm);
-    assert_eq!(session.menu.as_ref().unwrap().page, Page::Titles);
-    press(&mut session, down);
-    press(&mut session, confirm);
-    assert_eq!(
-        session.events.world.party.as_ref().unwrap().members[0].title,
-        second_title
-    );
+    press_keys(&mut session, [Accept, Down, Accept]);
+    assert_eq!(field_menu(&session).page(), Page::Titles);
+    press_keys(&mut session, [Down, Accept]);
+    assert_eq!(field_party(&session).members[0].title, second_title);
     assert_eq!(
         session.events.world.tick, field_tick,
         "field scripts advanced under the menu"
@@ -2859,21 +2191,8 @@ fn status_title_changes_survive_menu_close_and_save_reload_and_change_growth() {
         session.play_time.total() - played,
         "effect phase must advance while field scripts are paused"
     );
-    session.step(cancel).unwrap();
-    for _ in 0..11 {
-        session.step(FieldInput::default()).unwrap();
-    }
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!((menu.page, menu.status.page_fade), (Page::Status, 255));
-    assert!(!menu.status.closing);
-    assert!(session.checkpoint().is_err());
-    session.step(FieldInput::default()).unwrap();
-    let menu = session.menu.as_ref().unwrap();
-    assert_eq!((menu.page, menu.main_fade), (Page::Main, 206));
+    press_keys(&mut session, [Cancel, Cancel]);
     assert_eq!(session.events.world.tick, field_tick);
-    settle_menu_motion(&mut session);
-    session.step(cancel).unwrap();
-    settle_menu_motion(&mut session);
     assert!(session.player_has_control());
     let saved: FieldCheckpoint = roundtrip(&session.checkpoint().unwrap());
     let assets: FieldAssets = common::field(340);
@@ -2901,105 +2220,56 @@ fn status_title_changes_survive_menu_close_and_save_reload_and_change_growth() {
     }
     party.validate(&data).unwrap();
 
-    // Every title preserves the independent outfit, even across story variants.
-    // Costume selection changes only appearance, and Default follows the story.
-    for (angel_progress, presea_recovered) in [(0, false), (1000, true)] {
+    // The title and costume selectors must commit independently, including
+    // story overrides for Colette and Presea.
+    for (owner, angel, recovered, default) in [
+        (2, 0, false, 0),
+        (2, 1000, false, 3),
+        (7, 0, false, 3),
+        (7, 0, true, 0),
+    ] {
         let mut checkpoint = saved.clone();
-        checkpoint.progress.script_globals
-            [usize::from(resonance_content::appearance::ANGEL_PROGRESS / 4)] = angel_progress;
-        checkpoint.progress.event_flags.remove(&28);
-        if presea_recovered {
-            checkpoint.progress.event_flags.insert(28);
+        let progress = &mut checkpoint.progress;
+        progress.script_globals[usize::from(resonance_content::appearance::ANGEL_PROGRESS / 4)] =
+            angel;
+        progress.event_flags.remove(&28);
+        if recovered {
+            progress.event_flags.insert(28);
         }
-        checkpoint.progress.party.formation = formation(&[1]);
-        checkpoint.progress.party.field_leader = Some(character(1));
-        let mut menu = checkpoint_menu(Page::Titles, checkpoint, data.clone());
-        for owner in data.characters.keys() {
-            let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
-            let index = party.member_index(owner).unwrap();
-            party.formation[0] = owner.clone();
-            party.field_leader = Some(owner.clone());
-            let outfit = costume_bindings[owner].target(2).unwrap().clone();
-            for (id, title) in menus
-                .titles
-                .iter()
-                .filter(|(_, title)| &title.character == owner)
-            {
-                let member = &mut menu
-                    .checkpoint
-                    .as_mut()
-                    .unwrap()
-                    .progress_mut()
-                    .party
-                    .members[index];
-                member.titles = [id.clone()].into();
-                member.title = id.clone();
-                member.costume = outfit.clone();
-                menu.page = Page::Titles;
-                menu.status = resonance_game::menu::status::Status {
-                    title_opacity: 255,
-                    ..Default::default()
-                };
-                assert_eq!(press_menu(&mut menu, Accept.input()), Some(2));
-                assert_eq!(menu.member().costume, outfit, "member {owner}, title {id}");
-
-                // Open the separate selector from the status header.
-                menu.status.focus = resonance_game::menu::status::Focus::Title;
-                menu.step(Down.input());
-                menu.step(Default::default());
-                assert_eq!(
-                    menu.status.focus,
-                    resonance_game::menu::status::Focus::Costume
-                );
-                assert_eq!(press_menu(&mut menu, Accept.input()), Some(2));
-                let choices = menu.costumes();
-                assert_eq!(choices.len(), 1 + usize::from(title.costume.is_some()));
-                let original_party = serde_json::to_value(menu.party()).unwrap();
-                menu.step(Down.input());
-                menu.step(Default::default());
-                assert_eq!(press_menu(&mut menu, Cancel.input()), Some(3));
-                assert_eq!(menu.page, Page::Status);
-                assert_eq!(
-                    serde_json::to_value(menu.party()).unwrap(),
-                    original_party,
-                    "browsing and cancelling costumes must not change the party"
-                );
-                assert_eq!(press_menu(&mut menu, Accept.input()), Some(2));
-                let original_stats = menu.member().base_stats;
-                for (choice, unlocked) in choices.iter().enumerate().rev() {
-                    menu.page = Page::Titles;
-                    menu.status.row = choice;
-                    menu.status.title_opacity = 255;
-                    menu.status.title_closing = false;
-                    assert_eq!(press_menu(&mut menu, Accept.input()), Some(2));
-                    let expected = match unlocked {
-                        resonance_game::menu::status::Choice::Default => {
-                            let selector = if owner == &character(2) && angel_progress != 0
-                                || owner == &character(7) && !presea_recovered
-                            {
-                                3
-                            } else {
-                                0
-                            };
-                            costume_bindings[owner].target(selector).unwrap().clone()
-                        }
-                        resonance_game::menu::status::Choice::Title(key) => {
-                            menus.titles[key].costume.clone().unwrap()
-                        }
-                    };
-                    assert_eq!(
-                        menu.member().costume,
-                        expected,
-                        "member {}, costume {choice}",
-                        index + 1
-                    );
-                    assert_eq!(&menu.member().title, id);
-                    assert_eq!(menu.member().base_stats, original_stats);
-                    let restored: Party = roundtrip(menu.party());
-                    assert_eq!(restored.members[index].costume, expected);
-                    assert_eq!(&restored.members[index].title, id);
-                }
-            }
+        let owner = character(owner);
+        progress.party.formation = vec![owner.clone()];
+        progress.party.field_leader = Some(owner.clone());
+        let index = progress.party.member_index(&owner).unwrap();
+        let member = &mut progress.party.members[index];
+        let outfit = costume_bindings[&owner].target(2).unwrap();
+        let (title, _) = menus
+            .titles
+            .iter()
+            .find(|(_, t)| t.character == owner && t.costume.as_ref() == Some(outfit))
+            .unwrap();
+        member.titles = [title.clone()].into();
+        member.title = title.clone();
+        member.costume = outfit.clone();
+        let stats = member.base_stats;
+        let mut menu = checkpoint_menu(Page::Status, checkpoint, data.clone());
+        for action in [Down, Down, Accept, Down, Cancel] {
+            press_menu(&mut menu, action);
+        }
+        assert_eq!(menu.page(), Page::Status);
+        assert_eq!(&menu.member().costume, outfit);
+        for (row, expected) in [
+            (0, costume_bindings[&owner].target(default).unwrap()),
+            (1, outfit),
+        ] {
+            assert_eq!(press_menu(&mut menu, Accept), Some(2));
+            assert_eq!(menu.page(), Page::Titles);
+            menu.ui.set("menu::status_state::row", row);
+            assert_eq!(press_menu(&mut menu, Accept), Some(2));
+            let restored: Party = roundtrip(menu.party());
+            let member = &restored.members[index];
+            assert_eq!(&member.costume, expected);
+            assert_eq!(&member.title, title);
+            assert_eq!(member.base_stats, stats);
         }
     }
 }

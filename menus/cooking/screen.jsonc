@@ -1,0 +1,11 @@
+{
+  "access": "cooking",
+  "module": "menu::cooking",
+  "paint": "menu::paint::cooking",
+  "entries": {
+    "menus/main": {
+      "label": "cooking",
+      "order": 90
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "access": "equip",
+  "module": "menu::equip",
+  "paint": "menu::paint::equip",
+  "entries": {
+    "menus/main": {
+      "label": "equip",
+      "order": 80,
+      "pick_character": true
+    }
+  }
+}

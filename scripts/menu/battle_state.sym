@@ -1,0 +1,9 @@
+script library;
+pub encounter actor: i32 = 0;
+pub encounter selected: i32 = 0;
+pub instance anchor: i32 = - 1;
+pub instance previous: i32 = - 1;
+pub instance selection_age: i32 = 0;
+pub instance trail_age: i32 = 28;
+pub instance pending: i32 = - 2;
+pub session character: i32 = 0;

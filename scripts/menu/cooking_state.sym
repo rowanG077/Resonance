@@ -1,0 +1,44 @@
+script library;
+use game::cooking::Selection;
+use menu::paint::cooking_grid::Focus;
+use menu::paint::cooking_grid::Popup;
+// Keep the selected header row while revisiting Cooking from Main.
+pub visit choose_recipe: bool = false;
+pub struct Cursor {
+    saved: Selection,
+    focus: Focus,
+    slot: i32,
+    row: i32,
+    first: i32,
+    scroll: i32,
+    fade: i32,
+    closing: bool,
+    previous: i32,
+    caption: i32,
+    popup: Popup,
+    active: bool,
+    opacity: i32,
+    chef: i32,
+    recipe: i32,
+}
+pub instance view: Cursor = Cursor {
+    saved: Selection {
+        chef: 0,
+        recipe: - 1,
+        count: 0,
+    },
+    focus: Focus::Header,
+    slot: 0,
+    row: 0,
+    first: 0,
+    scroll: 0,
+    fade: 0,
+    closing: false,
+    previous: - 1,
+    caption: 0,
+    popup: Popup::None,
+    active: false,
+    opacity: 0,
+    chef: 0,
+    recipe: - 1,
+};

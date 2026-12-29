@@ -21,7 +21,6 @@ pub(super) fn controlled_prepared(control: Control, duration: u16, tp: u16) -> P
     let normals = crate::tests::normal_controls(&mut actions, crate::tests::attack(20), [0., 100.]);
     let controls = [0, 2].map(|_| crate::ControlDefinition {
         normals,
-        shortcuts: [None; 4],
         walk_speed: 1.,
         run_speed: 2.,
         turn_ticks: 1,

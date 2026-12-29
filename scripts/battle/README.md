@@ -5,8 +5,7 @@ prepare native records for normal attacks, maintained martial techniques, Specia
 Guard, supported enemy attacks, casting, Fire Ball, and result notices. Lightning
 and Nurse also have native releases used by integration scenarios. Battle
 preparation consumes native definitions without a script compiler cache or named
-resource declarations. The battle VM and compiled battle fixtures are gone;
-SymphoniaScript supports field and model hosts only.
+resource declarations. The battle VM and compiled battle fixtures are gone.
 
 Rust owns admission, companion policy, conditions, spell lifetimes, and encounter
 progression. Each encounter prepares the assets needed by its party and enemies.
