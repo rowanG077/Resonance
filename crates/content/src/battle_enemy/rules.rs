@@ -299,7 +299,7 @@ pub(crate) mod tests {
     fn physical_tracks_own_their_callbacks_and_require_named_artes() -> Result<()> {
         use crate::{battle_voice::Sound, resources::Resource};
         let mut document = json!({"execution":{"kind":"enemy","track":{"physical":{
-            "callbacks":{"arte":"battle/artes/finisher","opening_blend":4,
+            "callbacks":{"arte":"battle/artes/finisher",
                 "callback_hits":{"1":{"kind":"slash","power":"normal","sound":17}}},
             "attack":{"duration":20,"recovery_ticks":1,"recovery_pose":{"clip":"idle"},
                 "events":[[0,{"sound":8}],[0,{"release_spell":{

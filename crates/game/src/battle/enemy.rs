@@ -409,33 +409,6 @@ impl super::encounter::resources::Resources<'_> {
             physical: common, ..
         } = execution
         {
-            // These callbacks run after the opening blend. The shared launch
-            // includes the party pose's blend, but enemy poses can differ.
-            let release = |mut at: u16| {
-                at = at.saturating_sub(common.opening_blend);
-                for (start, event) in &attack.events {
-                    if let EnemyEvent::Pose(pose) = event
-                        && *start < at
-                    {
-                        at += u16::from(if *start == 0 {
-                            pose.blend
-                        } else {
-                            pose.blend.saturating_sub(1)
-                        });
-                    }
-                }
-                at
-            };
-            let burst = if let Some(burst) = &common.contact_burst {
-                let at = common
-                    .launches
-                    .first()
-                    .context("missing physical arte release")?
-                    .at;
-                Some((release(at), burst.clone()))
-            } else {
-                None
-            };
             const ARTE_BRAKING: f32 = 0.55;
             events.push((0, Event::Braking(ARTE_BRAKING)));
             if let Some(member) = common.effect {
@@ -452,16 +425,14 @@ impl super::encounter::resources::Resources<'_> {
                 ));
             }
             if let Some(seal) = common.seal {
-                self.seal_events(
-                    &common.launches,
-                    &common.callback_hits,
-                    seal,
-                    release,
-                    &mut events,
-                )?;
+                self.seal_events(&common.launches, &common.callback_hits, seal, &mut events)?;
             }
-            if let Some((at, burst)) = burst {
-                events.push((at, self.contact_burst(&burst)?));
+            if let Some(burst) = &common.contact_burst {
+                let launch = common
+                    .launches
+                    .first()
+                    .context("missing physical arte release")?;
+                events.push((launch.at, self.contact_burst(burst)?));
             }
             self.shockwaves(&common.shockwaves, &mut events)?;
         }

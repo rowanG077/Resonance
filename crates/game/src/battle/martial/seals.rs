@@ -11,12 +11,11 @@ impl Resources<'_> {
         launches: &[Launch],
         hits: &std::collections::BTreeMap<u8, resonance_content::battle_action::ActionHit>,
         seal: Seal,
-        clock: impl Fn(u16) -> u16,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
         let release = |index: usize| -> Result<u16> {
             let launch = launches.get(index).context("missing seal release")?;
-            Ok(clock(launch.at))
+            Ok(launch.at)
         };
         let tint = || -> Result<[u8; 3]> {
             let [r, g, b, _] = self

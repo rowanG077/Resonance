@@ -13,9 +13,6 @@ pub mod rules;
 pub struct Physical {
     /// Also supplies the default artwork for callback projectiles and presentation.
     pub arte: crate::arte::document::Key,
-    /// Blend time already included in callback ages, before applying enemy poses.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub opening_blend: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<u16>,
     /// Use this arte's skill artwork for the opening effect and melee hits.

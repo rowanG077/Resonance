@@ -132,6 +132,8 @@ Follow a row's `execution` key to `action.jsonc`. For an `enemy`
 action, edit `execution.track.attack` for a regular attack. Physical
 artes have their own `execution.track.physical.attack` timeline and
 `execution.track.physical.callbacks` for the arte key and extra hits.
+Set `callbacks.launches` on the same elapsed clock as the attack events.
+Changing an animation blend leaves those release times unchanged.
 The model supplies the motion slots. The physical track uses the artwork
 of `callbacks.arte` when `skill_effects` is enabled. An event's optional
 `skill` overrides the artwork for that event alone. A regular attack needs

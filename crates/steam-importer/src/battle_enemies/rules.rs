@@ -317,7 +317,7 @@ pub(super) enum Execution {
     Track(Box<EnemyExecution>),
 }
 
-fn physical_callbacks(artes: &Artes, technique: u16) -> Result<Physical> {
+fn physical_callbacks(artes: &Artes, technique: u16, timing: &Timing) -> Result<Physical> {
     let common = artes.martial.variant(Binding::enemy(technique))?;
     let opening_blend = common
         .events
@@ -329,18 +329,21 @@ fn physical_callbacks(artes: &Artes, technique: u16) -> Result<Physical> {
             _ => None,
         })
         .fold(0, u16::saturating_add);
+    // The shared releases include the party opener. Store them once on
+    // the same elapsed clock as this enemy's own attack events.
+    let mut launches = Vec::new();
+    if common.seal.is_some() || common.contact_burst.is_some() {
+        launches.clone_from(&common.launches);
+        for launch in &mut launches {
+            launch.at = timing.elapsed(launch.at.saturating_sub(opening_blend));
+        }
+    }
     Ok(Physical {
         arte: artes.keys.target(u32::from(technique))?.clone(),
-        opening_blend,
         effect: common.effect,
         skill_effects: common.skill_effects,
         callback_hits: common.callback_hits.clone(),
-        // Enemy callbacks only consume release times for seals and contact bursts.
-        launches: if common.seal.is_some() || common.contact_burst.is_some() {
-            common.launches.clone()
-        } else {
-            Vec::new()
-        },
+        launches,
         landing: common.landing,
         shockwaves: common.shockwaves.clone(),
         contact_burst: common.contact_burst.clone(),
@@ -427,9 +430,6 @@ pub(super) fn decode(
             continue;
         }
         let physical = technique != 0;
-        let physical_track = physical
-            .then(|| physical_callbacks(artes, technique))
-            .transpose()?;
         let (hit, recovery_ticks) = if physical {
             crate::battle_martial::enemy_rules(technique, common)?
         } else {
@@ -437,6 +437,9 @@ pub(super) fn decode(
         };
         let poses = poses::poses(data, half(row, 24)?, library, &name, physical)?;
         let timing = Timing::new(&poses, physical)?;
+        let physical_track = physical
+            .then(|| physical_callbacks(artes, technique, &timing))
+            .transpose()?;
         let (raw_events, native_duration) = commands::commands(
             data,
             half(row, 26)?,

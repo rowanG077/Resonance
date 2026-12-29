@@ -517,13 +517,7 @@ impl Technique<'_> {
             events.push((at, resources.contact_burst(burst)?));
         }
         if let Some(seal) = attack.seal {
-            resources.seal_events(
-                &attack.launches,
-                &attack.callback_hits,
-                seal,
-                |at| at,
-                events,
-            )?;
+            resources.seal_events(&attack.launches, &attack.callback_hits, seal, events)?;
         }
         for (at, event) in attack.presentation.take().into_iter().flatten() {
             events.push((
