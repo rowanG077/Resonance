@@ -379,17 +379,22 @@ impl Battle {
             TechniqueTarget::Ally => allied,
             TechniqueTarget::SelfTarget => target == actor,
         };
-        side_matches
-            && if row.capabilities.revives {
-                recipient.availability == crate::ActorAvailability::Dead
-            } else {
-                recipient.available()
-                    || self.prepared.casting(row.action).is_some_and(|cast| {
-                        cast.release
-                            .targeted_recovery(owner, recipient)
-                            .any(|pulse| pulse.accepts(recipient))
-                    })
-            }
+        let revival = row.capabilities.revives;
+        if !side_matches || (revival && recipient.availability != crate::ActorAvailability::Dead) {
+            return false;
+        }
+        if recipient.available() {
+            return true;
+        }
+        let Some(cast) = self.prepared.casting(row.action) else {
+            return revival;
+        };
+        let center = cast.release.recovery_center(owner, recipient);
+        cast.release.recovery.iter().any(|pulse| {
+            pulse.allied() == allied
+                && pulse.accepts(recipient)
+                && pulse.covers(actor, target, center, target, recipient)
+        })
     }
 
     pub(crate) fn queued_technique(

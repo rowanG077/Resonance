@@ -314,6 +314,17 @@ fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
             actor.position = [x, 0., 0.];
         }
         let battle = prepared.finish()?;
+        if let Some(benefit) = benefit {
+            let caster = ActorId(2);
+            let action = battle.prepared.actor_setup[caster.index()].techniques[0].action;
+            for (id, x) in positions.into_iter().enumerate() {
+                assert_eq!(
+                    battle.technique_target_eligible(caster, action, ActorId(id as u8)),
+                    x <= 10. && benefit != heal,
+                    "manual revival with {benefit:?} at {x}",
+                );
+            }
+        }
         let mut random = battle.random;
         let request = selector(&battle, ActorId(2), &mut random, None).revival();
         assert_eq!(
