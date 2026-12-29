@@ -1,5 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use resonance_content::battle_projectile::Projectile;
 use resonance_importer::{augment::Disc, check_separate_directory};
 use std::{
     io::Read,
@@ -69,6 +70,15 @@ enum Action {
     },
 }
 
+/// Compare native rows with the same expanded defaults as observed action tracks.
+fn observed_projectiles(rows: &[Projectile]) -> Result<serde_json::Value> {
+    let mut graph = symphonia_script::schema::Graph::default();
+    let schema = graph.register::<Vec<Projectile>>();
+    graph
+        .normalize(schema, serde_json::to_value(rows)?)
+        .map_err(anyhow::Error::msg)
+}
+
 fn main() -> Result<()> {
     let args = Args::parse();
     let assets = Path::new("local/steam-assets");
@@ -113,6 +123,7 @@ fn main() -> Result<()> {
                     )
                 })
                 .collect::<std::collections::BTreeMap<_, _>>();
+            let rows = observed_projectiles(&rows)?;
             println!("{}", serde_json::json!({"projectiles":rows,"files":pins}));
         }
         Action::Steam {
@@ -176,5 +187,23 @@ fn main() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn native_projectiles_expand_sparse_defaults_and_keep_explicit_values() -> Result<()> {
+    use serde_json::json;
+    let effect = json!({"bank":0, "member":0});
+    let rows: Vec<Projectile> = serde_json::from_value(json!([{
+        "velocity":[0,0,1], "motion":{"velocity_jitter":[0,2,0]},
+        "contact":{"shape":{"kind":"box"}, "recoil_direction":"travel", "radius":1,"height":1},
+        "birth_effect":effect, "ground_effect":effect, "trail_effect":effect
+    }]))?;
+    let observed = observed_projectiles(&rows)?;
+    let row = &observed[0];
+    assert_eq!(row["clamp_ground"], false);
+    assert_eq!(row["contact"]["survives_contact"], false);
+    assert_eq!(row["spawn_offset"], json!([0.0, 0.0, 0.0]));
+    assert_eq!(row["motion"]["velocity_jitter"], json!([0.0, 2.0, 0.0]));
     Ok(())
 }

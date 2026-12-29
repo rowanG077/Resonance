@@ -95,7 +95,8 @@ pub struct Captured {
     pub definition: Rules,
     pub artwork: Option<crate::battle_model::document::enemy::Captured>,
     pub effects: Option<(EffectsKey, crate::battle_effect::SourceBank)>,
-    pub actions: BTreeMap<crate::action::Key, crate::action::Captured>,
+    /// The encounter captures action media once across enemies and party members.
+    pub actions: BTreeMap<crate::action::Key, crate::action::Definition>,
     pub presentation_effects: BTreeMap<EffectsKey, crate::battle_effect::SourceBank>,
 }
 pub fn capture(
@@ -121,10 +122,7 @@ pub fn capture(
         .chain(&spells)
     {
         if !actions.contains_key(action) {
-            actions.insert(
-                action.clone(),
-                crate::action::capture(snapshot, action, cancelled)?,
-            );
+            actions.insert(action.clone(), snapshot.capture_resource(action)?);
         }
     }
     let artwork = if let Some(artwork) = entry.artwork {

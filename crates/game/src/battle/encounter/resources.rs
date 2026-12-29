@@ -13,10 +13,9 @@ pub(in crate::battle) type SelectedActions = BTreeMap<action::Key, action::Defin
 
 pub(crate) struct Resources<'a> {
     pub files: &'a Files,
+    pub menus: Option<&'a resonance_content::menu_data::MenuData>,
     pub costumes:
         BTreeMap<&'a resonance_content::characters::Key, &'a resonance_content::costumes::Key>,
-    pub menus: &'a resonance_content::menu_data::MenuData,
-    pub party: &'a resonance_events::party::Party,
     pub enemies: &'a [super::EnemyResource],
     pub catalogue: &'a resonance_content::arte::Catalogue,
     pub recoil: &'a battle::recoil::Parameters,
@@ -60,15 +59,14 @@ impl Resources<'_> {
     }
     pub(super) fn party(
         &mut self,
-        owner: &resonance_events::party::Member,
+        form: Option<(usize, &resonance_content::menu_data::BattleForm)>,
         model: Option<&ModelDefinition>,
         input: &super::assets::PartyInput,
         bindings: &mut battle::ActionDefinitions,
     ) -> Result<PartyActions> {
         use resonance_content::{action::Execution, battle_normal::document::Role};
         let null_motions = &input.source.null_motions;
-        let character = &owner.character;
-        let form = owner.battle_form();
+        let character = &input.character;
         let source = ModelSource::Party(character.clone());
         let member = self.voices.party_table().member(character)?;
         let mut normals = Vec::new();
@@ -96,7 +94,7 @@ impl Resources<'_> {
         let techniques = self.prepare_techniques(
             character,
             model,
-            null_motions,
+            &input.action_profile,
             form,
             self.catalogue.learned_by(character)?,
             bindings,
@@ -114,15 +112,23 @@ impl Resources<'_> {
         &mut self,
         character: &resonance_content::characters::Key,
         model: Option<&ModelDefinition>,
-        null_motions: &BTreeSet<u16>,
-        form: Option<&resonance_content::menu_data::BattleForm>,
+        profile: &resonance_content::battle_rules::ProfileKey,
+        form: Option<(usize, &resonance_content::menu_data::BattleForm)>,
         keys: &[resonance_content::arte::document::Key],
         bindings: &mut battle::ActionDefinitions,
     ) -> Result<BTreeMap<u16, battle::ActionKey>> {
         use resonance_content::action::Execution;
-        let source = battle::model::ModelSource::Party(character.clone());
+        let source = ModelSource::Party(character.clone());
+        let null_motions = self
+            .party_null_motions
+            .get(character)
+            .copied()
+            .context("missing party motion bindings")?;
         let member = self.voices.party_table().member(character)?;
-        let guard = form.map(|form| &form.guard).or_else(|| member.special_guard.as_ref().map(|g| &g.arte));
+        let guard = match form {
+            Some((_, form)) => Some(&form.guard),
+            None => member.special_guard.as_ref().map(|guard| &guard.arte),
+        };
         let mut techniques = BTreeMap::new();
         let entries = self.catalogue.entries();
         for key in keys {
@@ -142,11 +148,9 @@ impl Resources<'_> {
                     ),
                 "special guard {key} must be a martial action"
             );
-            let cutin = if let Some(cutin) = form.and_then(|f| f.cutins.get(key)) {
-                let owner = self
-                    .party
-                    .member_index(character)
-                    .map_err(anyhow::Error::msg)?;
+            let cutin = if let Some((owner, form)) = form
+                && let Some(cutin) = form.cutins.get(key)
+            {
                 Some((
                     ArteScene::Form {
                         arte: core,
@@ -187,7 +191,7 @@ impl Resources<'_> {
                 }
                 Execution::Technique { .. } => {
                     let (track, alternate) = selected
-                        .technique_tracks(Some(&input.action_profile))
+                        .technique_tracks(Some(profile))
                         .context("missing party technique")?;
                     let motions = self.authored_motions.overrides(
                         model.context("missing martial action model")?,

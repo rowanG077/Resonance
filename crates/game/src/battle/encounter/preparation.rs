@@ -178,16 +178,6 @@ pub(super) struct PartyArt<'a> {
     pub source: &'a battle_model::Party,
 }
 
-/// Thrown weapons occupy a model slot in the resident or stored skill bank.
-pub(super) fn thrown_weapon(role: Option<Character>) -> Option<(Option<u16>, u8)> {
-    const CRIMSON_DEVASTATION: u16 = 261;
-    match role {
-        Some(Character::Colette) => Some((None, 0)),
-        Some(Character::Presea) => Some((Some(CRIMSON_DEVASTATION), 14)),
-        _ => None,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct CostumeDetails {
     hidden: Option<&'static str>,
@@ -2108,13 +2098,12 @@ impl Assets {
         let item_policies = Arc::new(battle::items::policies(menus)?);
         let mut resources = Resources {
             files: &self.files,
+            menus: Some(menus),
             costumes: party
                 .members
                 .iter()
                 .map(|member| (&member.character, &member.costume))
                 .collect(),
-            menus,
-            party,
             enemies: &self.enemies.resources,
             recoil: &self.recoil,
             catalogue,
@@ -2162,9 +2151,10 @@ impl Assets {
         for (row_index, row) in rows.iter_mut().enumerate() {
             match row.source.clone() {
                 model::ModelSource::Party(character) => {
-                    let member = party.member(&character).context("missing party member")?;
+                    let owner = party.member_index(&character).map_err(anyhow::Error::msg)?;
+                    let member = &party.members[owner];
                     let actions = resources.party(
-                        member,
+                        member.battle_form().map(|form| (owner, form)),
                         row.model.as_deref(),
                         &self.party_actors[row_index],
                         &mut bindings,
@@ -2424,6 +2414,10 @@ impl Assets {
                 slot,
                 battle::unison::HostMember {
                     form: input.form_unison.as_ref(),
+                    selected: party
+                        .member(&input.character)
+                        .context("missing Unison party owner")?
+                        .active_unison_arte(),
                     actor: ids[slot],
                     character: &input.character,
                     model,

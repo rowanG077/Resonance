@@ -26,12 +26,7 @@ impl EnemyEvidence {
             .rows
             .get(row)
             .context("missing enemy action row")?;
-        Ok(row
-            .execution
-            .as_ref()
-            .and_then(|choice| choice.action())
-            .and_then(|key| self.actions.get(key))
-            .and_then(action::Definition::enemy))
+        Ok(super::enemy_track(row.execution.as_ref(), &self.actions))
     }
 
     pub fn spell_scene(&self, row: usize) -> Option<&battle_scene::document::Key> {

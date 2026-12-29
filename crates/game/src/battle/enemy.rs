@@ -282,7 +282,8 @@ impl super::encounter::resources::Resources<'_> {
             && let Some(cutin) = &mut std::sync::Arc::make_mut(&mut spell).cutin
             && let Some((tick, duration)) = cutin.deferred_notice.take()
         {
-            cutin.reveal = Some((tick, self.menus.technique_text(key)?.name.clone(), duration));
+            let menus = self.menus.context("missing enemy spell menu data")?;
+            cutin.reveal = Some((tick, menus.technique_text(key)?.name.clone(), duration));
         }
         Ok(spell)
     }

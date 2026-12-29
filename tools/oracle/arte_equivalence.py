@@ -132,18 +132,19 @@ def has_requested_body_contacts(names, groups):
                for name in names)
 
 
-def presentation_requirements(events, body=None, null_motions=()):
+def presentation_requirements(events, body, null_motions, motion_slots):
     poses, effects, groups = [], [], set()
     retained_pose = False
     for _, event in events:
         if "pose" in event:
-            if event["pose"]["clip"] in null_motions:
+            clip = motion_slots[event["pose"]["clip"]]
+            if clip in null_motions:
                 retained_pose = True
             else:
-                poses.append(dict(clip=event["pose"]["clip"], first_bone=None))
+                poses.append(dict(clip=clip, first_bone=None))
         elif "partial_pose" in event:
             part = event["partial_pose"]
-            poses.append(dict(clip=part["pose"]["clip"], first_bone=part["first_bone"]))
+            poses.append(dict(clip=motion_slots[part["pose"]["clip"]], first_bone=part["first_bone"]))
         elif "effect" in event:
             effects.append(event["effect"])
         elif event in ({"offset_position": {"height": 0, "retreat": 0}},
@@ -266,9 +267,11 @@ def resolve_cases(assets, descriptors, packages=None):
             raise ValueError("departure context requires an authored leave-arena action")
         if resolved["context"] == "presentation":
             if "enemy" in resolved:
-                body = content.enemy_inputs(enemy)["body"]
+                inputs = content.enemy_inputs(enemy)
+                body = inputs["body"]
                 body = dict(body, rig=body["body"])
-                resolved["presentation"] = presentation_requirements(events, body, enemy_definition["null_motions"])
+                resolved["presentation"] = presentation_requirements(
+                    events, body, enemy_definition["null_motions"], inputs["motion_slots"])
             elif resolved["arte"] == 222:  # Sacred Light only presents its stored scene.
                 resolved["presentation"] = dict(poses=[], effects=[1])
             else:
@@ -1006,16 +1009,19 @@ def stored_effect_banks(case, rows, setup, terminal_path, assets, usual, evidenc
     release_ids = case.get("released_spells", [])
     physical_release = len(release_ids) == 1
     requested_native = release_ids[0] if physical_release else case.get("native")
-    content = ContentSnapshot(assets, evidence_directory)
     observed = {(slot, row[f"battle_stored_{slot}_resource_word"],
                  row[f"battle_stored_{slot}_flags_technique_word"] & 65535)
                 for row in rows for slot in range(2)
                 if row.get(f"battle_stored_{slot}_resource_word") and
                    row[f"battle_stored_{slot}_owner_word"] == owner and
                    row["battle_stored_slots_word"] & (0xff00 >> (slot * 8))}
+    if not observed and requested_native is None:
+        return {}
+    content = ContentSnapshot(assets, evidence_directory)
+    skill, path = content.stored_scene_path(requested_native, case.get("arte"))
     attached_banks = set()
     if not observed:
-        if requested_native is None or content.scene_path(requested_native) is None:
+        if not skill and path is None:
             return {}
         counts = observation_counts(rows[0]) if rows else {}
         for row in rows:
@@ -1028,7 +1034,8 @@ def stored_effect_banks(case, rows, setup, terminal_path, assets, usual, evidenc
             return {}
         observed = {(None, None, requested_native)}
     module = Path(usual).parent.parent / "US_r_Top2Btl.rel"
-    skill = case.get("arte") is not None and content.scene_path(case["arte"], skill=True) is not None
+    if path is None:
+        raise ValueError("observed stored scene has no current ID mapping")
     archive = Path(usual).with_name("BTLskill.dat" if skill else "BTLmagic.dat")
     raw = module.read_bytes()
     table = struct.unpack_from(">I", raw, 0x10)[0]
@@ -1039,10 +1046,6 @@ def stored_effect_banks(case, rows, setup, terminal_path, assets, usual, evidenc
     for slot, resource, native in sorted(observed):
         if native != requested_native or not skill and not 201 <= native < 200 + len(offsets):
             raise ValueError("loaded stored scene does not match the requested physical action")
-        content = ContentSnapshot(assets, evidence_directory)
-        path = content.scene_path(case["arte"] if skill else native, skill=skill)
-        if path is None:
-            raise ValueError("observed stored scene has no current ID mapping")
         scene, _ = content.scene(path)
         candidates = range(1, len(offsets)) if skill else [native - 200]
         matches = []
@@ -3627,7 +3630,7 @@ def normalize(case, rows, setup, banks, expected, images):
     if required and not any(e["kind"] == required for e in semantics):
         limits.add(f"intended {outcome} outcome was not attributed to the requested action")
     if outcome == "presentation":
-        expected_presentation = case.get("presentation") or presentation_requirements(authored)
+        expected_presentation = case["presentation"]
         if groups := expected_presentation.get("empty_contact_groups"):
             observed = setup.get("presentation_contact_bindings")
             if observed != dict(groups=groups, samples=[dict(stage=stage, counts=[0] * len(groups))

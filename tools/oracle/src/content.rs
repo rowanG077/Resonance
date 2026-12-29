@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     self as content,
+    battle_action::EnemyEvent,
     battle_enemy::document as enemy,
     diagnostics::Diagnostics,
     library::{Library, Snapshot},
@@ -148,15 +149,24 @@ pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
         .target(u32::from(original))?
         .clone();
     let captured = enemy::capture(snapshot, &key, &Diagnostics::new(true), &|| false)?;
-    let actions = captured
+    // Poses use named clips in documents and numeric slots in native observations.
+    let motion_slots = captured
         .actions
-        .into_iter()
-        .map(|(key, action)| (key, action.definition))
+        .values()
+        .filter_map(content::action::Definition::enemy)
+        .flat_map(|track| track.events())
+        .filter_map(|(_, event)| match event {
+            EnemyEvent::Pose(pose) | EnemyEvent::PartialPose { pose, .. } => {
+                Some((content::battle_motion::name(pose.clip), pose.clip))
+            }
+            _ => None,
+        })
         .collect::<BTreeMap<_, _>>();
     Ok(json!({
         "entry": key.entry_path(),
         "rules": normalized(&captured.definition)?,
-        "actions": normalized(&actions)?,
+        "actions": normalized(&captured.actions)?,
+        "motion_slots": motion_slots,
         "body": captured.artwork.as_ref().map(|artwork| &artwork.source),
         "preview": captured.artwork.as_ref().map(|artwork| &artwork.preview),
     }))

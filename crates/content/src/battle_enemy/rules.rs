@@ -200,7 +200,7 @@ pub(crate) mod tests {
                 .as_ref()
                 .and_then(Execution::action)
                 .context("missing action")?];
-            let keyed::Execution::Martial(attack) = &action.definition.execution else {
+            let keyed::Execution::Martial(attack) = &action.execution else {
                 panic!("missing attack")
             };
             assert_eq!(
@@ -256,7 +256,6 @@ pub(crate) mod tests {
                 .as_ref()
                 .and_then(Execution::action)
                 .context("missing enemy action")?]
-            .definition
             .enemy()
             .context("missing enemy track")?;
             let EnemyExecution::Attack(attack) = execution else {

@@ -988,6 +988,8 @@ mod tests {
                 serde_json::to_value(&fresh.stage)?,
                 serde_json::to_value(&cached.stage)?
             );
+            assert!(fresh.arte_scenes.keys().eq(cached.arte_scenes.keys()));
+            let mut shared_banks = 0;
             for (&id, bank) in &cached.arte_scenes {
                 let (key, _) = cached.catalogue.entries().entry(usize::from(id.arte()))?;
                 let mut selected = assets::SelectedArtes::default();
@@ -997,12 +999,17 @@ mod tests {
                 {
                     assert!(Arc::ptr_eq(&bank.choreography, &warmed.choreography));
                     assert!(Arc::ptr_eq(bank.bank.as_ref().unwrap(), shared));
+                    shared_banks += 1;
                 }
                 assert_eq!(
                     serde_json::to_value(fresh.arte_scenes[&id].bank.as_deref())?,
                     serde_json::to_value(bank.bank.as_deref())?
                 );
             }
+            assert!(
+                shared_banks > 0,
+                "formation did not exercise a warmed scene"
+            );
             for (path, bytes) in fresh.files.iter() {
                 assert_eq!(
                     bytes.as_ref(),
@@ -1041,6 +1048,31 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap())?;
             Ok(std::fs::write(path, bytes)?)
         };
+        let arte = common
+            .rules
+            .techniques
+            .learned_by(&lloyd)?
+            .first()
+            .context("party technique missing")?;
+        let action = &library
+            .catalogue::<resonance_content::arte::document::Entry>()?
+            .get(arte)?
+            .action;
+        let effect = resonance_content::action::EffectKey::new("battle/effects/test")?;
+        write(
+            &effect.entry_path(),
+            br#"{
+            "templates":{"fire":{"kind":"unsupported","reason":"prototype"}},
+            "programs":{"launch":[{"kind":"spawn","particle":"fire"}]}
+        }"#,
+        )?;
+        write(
+            &action.entry_path(),
+            br#"{
+            "execution":{"kind":"martial","duration":12,"recovery":2,
+                "events":[[0,{"effect":"battle/effects/test#launch"}]]}
+        }"#,
+        )?;
         write(&broken, b"invalid unused party")?;
         let different = reopen()?;
         let tolerant = Diagnostics::default();
@@ -1072,7 +1104,7 @@ mod tests {
         party.members[lloyd_index].costume = default_costume.clone();
         party.formation = (1..=4).map(owner).collect::<Result<_>>()?;
         party.field_leader = party.formation.first().cloned();
-        Assets::capture_with_common(
+        let cached = Assets::capture_with_common(
             &mut different.snapshot_with(&warmed.files)?,
             menus,
             &data,
@@ -1082,6 +1114,10 @@ mod tests {
             &|| false,
             &warmed,
         )?;
+        assert!(Arc::ptr_eq(
+            &cached.authored_effects[&effect],
+            &warmed.banks[&effect.entry_path()]
+        ));
         party.formation = vec![last_owner.clone()];
         party.field_leader = Some(last_owner.clone());
         let error = Assets::capture_with_common(
@@ -1103,16 +1139,6 @@ mod tests {
 
         // Action-local media is selected independently of immutable body inputs.
         std::fs::remove_file(overlay.path().join(&broken))?;
-        let arte = common
-            .rules
-            .techniques
-            .learned_by(&lloyd)?
-            .first()
-            .context("party technique missing")?;
-        let action = &library
-            .catalogue::<resonance_content::arte::document::Entry>()?
-            .get(arte)?
-            .action;
         let missing = "battle/artes/broken-test/missing.glb";
         write(
             &action.entry_path(),

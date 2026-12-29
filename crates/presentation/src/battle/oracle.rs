@@ -8,6 +8,7 @@ use resonance_battle::{
     EffectFollow, Effects, ParticleId, ProjectileId, ResourceId, Side,
 };
 use resonance_content::{
+    action,
     arte::{self, Catalogue, RegalArteFamily, TechniqueTarget},
     battle_action::{EnemyEvent, EnemyExecution, TargetPolicy},
     battle_enemy, battle_rules, battle_stage, characters, costumes,
@@ -176,6 +177,13 @@ fn initial_navigation_target(
         .position(|actor| actor["address"].as_u64() == Some(pointer))
         .context("source initial target is outside its actor roster")?;
     Ok(Some(ActorId::from_index(index)?))
+}
+
+fn enemy_track<'a>(
+    choice: Option<&battle_enemy::rules::Execution>,
+    actions: &'a BTreeMap<action::Key, action::Definition>,
+) -> Option<&'a EnemyExecution> {
+    actions.get(choice?.action()?)?.enemy()
 }
 
 fn presentation_requirements(
@@ -461,10 +469,7 @@ impl Oracle {
             let body = captured.artwork.context("enemy artwork is missing")?.source;
             for (row, action) in definition.actions.rows.iter().enumerate() {
                 let selected = action.execution.as_ref();
-                let execution = selected
-                    .and_then(|choice| choice.action())
-                    .and_then(|key| captured.actions.get(key))
-                    .and_then(|action| action.definition.enemy());
+                let execution = enemy_track(selected, &captured.actions);
                 let attack = match execution {
                     Some(
                         EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. },
@@ -614,12 +619,10 @@ impl Oracle {
                 Binding::Enemy { enemy, row } => {
                     let captured = self.enemy(enemy)?;
                     let definition = &captured.definition;
-                    let execution = definition.actions.rows[row]
-                        .execution
-                        .as_ref()
-                        .and_then(|choice| choice.action())
-                        .and_then(|key| captured.actions.get(key))
-                        .and_then(|action| action.definition.enemy());
+                    let execution = enemy_track(
+                        definition.actions.rows[row].execution.as_ref(),
+                        &captured.actions,
+                    );
                     let attack = match execution {
                         Some(
                             EnemyExecution::Attack(attack)
@@ -747,12 +750,10 @@ impl Oracle {
             };
             let captured = self.enemy(enemy)?;
             let definition = &captured.definition;
-            let execution = definition.actions.rows[row]
-                .execution
-                .as_ref()
-                .and_then(|choice| choice.action())
-                .and_then(|key| captured.actions.get(key))
-                .and_then(|action| action.definition.enemy());
+            let execution = enemy_track(
+                definition.actions.rows[row].execution.as_ref(),
+                &captured.actions,
+            );
             let attack = match execution {
                 Some(EnemyExecution::Attack(attack) | EnemyExecution::Physical { attack, .. }) => {
                     attack

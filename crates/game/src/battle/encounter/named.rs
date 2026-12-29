@@ -455,8 +455,6 @@ impl Assets {
         };
         let mut event_audio = Selection::default();
         let mut actions = BTreeMap::new();
-        let mut authored_effects = BTreeMap::new();
-        let mut captured_actions = BTreeMap::new();
         let mut enemy_definitions = BTreeMap::new();
         let mut enemy_models = BTreeMap::new();
         let mut enemy_effects = BTreeMap::new();
@@ -472,7 +470,10 @@ impl Assets {
             for key in captured.definition.spells() {
                 selected.select(snapshot.library(), &rules.techniques, key)?;
             }
-            captured_actions.extend(captured.actions);
+            for (key, action) in captured.actions {
+                selected.actions.insert(key);
+                selected.enemy(snapshot.library(), &rules.techniques, &action)?;
+            }
             presentation_effects.extend(
                 captured
                     .presentation_effects
@@ -595,10 +596,6 @@ impl Assets {
         let tints = snapshot.read(battle_effect::TINTS_PATH, JSON_LIMIT);
         diagnostics.attempt(battle_effect::TINTS_PATH, tints)?;
         let catalogue = Arc::new(rules.techniques);
-        for (key, action) in &captured_actions {
-            selected.actions.insert(key.clone());
-            selected.enemy(snapshot.library(), &catalogue, &action.definition)?;
-        }
         let unison_plan = crate::battle::unison::select(
             &rules.unison,
             &catalogue,
@@ -640,17 +637,24 @@ impl Assets {
             }
             scenes.insert(key, scene);
         }
+        let mut authored_effects = BTreeMap::new();
         for key in action_keys {
             ensure!(!cancelled(), "action capture cancelled");
-            let captured = match captured_actions.remove(&key) {
-                Some(captured) => captured,
-                None => resonance_content::action::capture_additional(
-                    snapshot,
-                    &key,
-                    cancelled,
-                    |effect| authored_effects.contains_key(effect),
-                )?,
-            };
+            let captured = resonance_content::action::capture_additional(
+                snapshot,
+                &key,
+                cancelled,
+                |effect| {
+                    if authored_effects.contains_key(effect) {
+                        return true;
+                    }
+                    if let Some(bank) = common.and_then(|c| c.banks.get(&effect.entry_path())) {
+                        authored_effects.insert(effect.clone(), bank.clone());
+                        return true;
+                    }
+                    false
+                },
+            )?;
             for sound in captured.sounds {
                 audio.select_key(&mut event_audio, &sound, Role::ActionVoice)?;
             }

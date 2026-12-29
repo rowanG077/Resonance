@@ -4,19 +4,18 @@ use super::{Appearance, Common, RenderModel};
 use crate::battle::{
     self, EffectResource,
     encounter::{
-        preparation::{Handles, PartyArt, thrown_weapon},
+        assets::SelectedArtes,
+        preparation::{Handles, PartyArt},
         render,
-        resources::{NativeTechnique, Resources, SelectedAction, native_technique},
+        resources::Resources,
     },
 };
 use anyhow::{Context, Result};
-use resonance_battle::{ActionExecution, ModelDefinition, ResourceId, Sound, TechniqueTarget};
+use resonance_battle::{ActionExecution, ArteScene, ModelDefinition, ResourceId, TechniqueTarget};
 use resonance_content::{
     action, arte, battle_audio,
     battle_effect::{EffectOperation, Tints, declaration::Declaration, document as effects},
     battle_model::{Attachment, ModelPart},
-    battle_scene::document as scenes,
-    resources::NativeBindings,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -46,82 +45,79 @@ pub(super) fn prepare(
     let rules = &common.rules;
     let entry = rules.techniques.entries().get(key)?;
     let action = files.resource(&entry.action)?;
+    if matches!(action.execution, action::Execution::Unavailable) {
+        return Ok(None);
+    }
+    let library = files.library().context("missing menu preview library")?;
+    let profile = library
+        .catalogue()?
+        .get(&appearance.who)?
+        .battle
+        .as_ref()
+        .context("missing menu battle profile")?;
+    let mut selection = SelectedArtes::default();
+    selection.select(library, &rules.techniques, key)?;
     let mut motions = battle::authored::MotionBindings::default();
-    motions.bind(files, &entry.action, action, definition)?;
+    motions.bind(
+        files,
+        &entry.action,
+        action,
+        Some(profile),
+        &art.source.null_motions,
+        definition,
+    )?;
     let mut bank = |bank| EffectResource {
         bank,
         resource: handles.resource(),
         members: Vec::new(),
         models: BTreeMap::new(),
     };
-    let mut spell_scenes = BTreeMap::new();
-    let mut skill_scenes = BTreeMap::new();
+    let mut arte_scenes = BTreeMap::new();
+    for (id, scene_key) in selection.scenes {
+        let scene = common
+            .scenes
+            .get(&scene_key)
+            .with_context(|| format!("missing preview scene {scene_key} for {key}"))?;
+        let scene = scene.map_bank(|source| Ok(source.clone().map(|source| bank(Some(source)))))?;
+        arte_scenes.insert(id, scene);
+    }
     let mut authored_effects = BTreeMap::new();
-    if let action::Execution::NativeRecipe { original_arte } = action.execution {
-        let native = appearance
-            .role
-            .and_then(|role| native_technique(&rules.party, role, original_arte, &entry.rules));
-        let (kind, id, scenes) = match native {
-            Some(NativeTechnique::Spell(id)) => (scenes::Kind::Technique, id, &mut spell_scenes),
-            Some(NativeTechnique::Martial(_)) => {
-                (scenes::Kind::Skill, original_arte, &mut skill_scenes)
-            }
-            // Some prototype rows have catalogue text but no battle track.
-            None => return Ok(None),
-        };
-        // Resident actions do not have a stored scene.
-        let bindings = files.document::<NativeBindings<scenes::Definition>>(kind.mapping())?;
-        if let Some(scene) = bindings
-            .find(id.into())
-            .and_then(|key| common.scenes.get(key))
-        {
-            scenes.insert(id, scene.map_bank(|source| Ok(bank(source.clone())))?);
-        }
-    } else {
-        // Named effects may also be reached through a projectile or rebound.
-        for (key, _) in files.catalogue::<action::Effect>()?.iter() {
-            if let Some(source) = common.banks.get(&key.entry_path()) {
-                authored_effects.insert(key.clone(), bank(Some(source.clone())));
-            }
+    // Named effects may also be reached through a projectile or rebound.
+    for (key, _) in files.catalogue::<action::Effect>()?.iter() {
+        if let Some(source) = common.banks.get(&key.entry_path()) {
+            authored_effects.insert(key.clone(), bank(Some(source.clone())));
         }
     }
     let common_effects = bank(common.banks.get(effects::COMMON).cloned());
     let techniques = bank(common.banks.get(effects::TECHNIQUES).cloned());
     let mut models = Vec::new();
     let mut skill_weapons = BTreeMap::new();
-    for (&id, scene) in &skill_scenes {
-        if let Some(weapon) = &scene.choreography.weapon {
-            let prepared =
-                art.equipment(appearance.role, weapon, false, handles, |_, _| Ok(None))?;
+    for (&id, scene) in &arte_scenes {
+        if let ArteScene::Skill(id) = id
+            && let Some(weapon) = &scene.choreography.weapon
+            && battle::authored::equips_skill_weapon(action, profile)
+        {
+            let member = rules.party.member(&appearance.who)?;
+            let prepared = art.equipment(
+                member.combat.weapon_attachment,
+                weapon,
+                false,
+                handles,
+                |_, _| Ok(None),
+            )?;
             models.extend(prepared.models);
             skill_weapons.insert((appearance.who.clone(), id), prepared.weapons);
         }
     }
-    let actions = BTreeMap::from([(
-        entry.action.clone(),
-        SelectedAction {
-            definition: action.clone(),
-            native_enemy: None,
-        },
-    )]);
+    let actions = BTreeMap::from([(entry.action.clone(), action.clone())]);
     let tints = battle::effect_program::load_tints(files)?;
     let mut feedback = battle::feedback::Feedback::default();
     let mut audio = battle_audio::Selection::default();
     let mut sound = |id| common.audio.collect(&mut audio, files.diagnostics(), id);
-    // Stored scene projectiles retain their native hit cues, including
-    // variants. They do not pass through the martial action's sound resolver.
-    for scene in spell_scenes.values() {
-        for shot in &scene.choreography.projectiles {
-            for hit in shot.hit.iter().chain(shot.hits.iter().flatten()) {
-                if let Some(id) = hit.sound {
-                    sound(Sound::Cue(id))?;
-                }
-            }
-        }
-    }
     let voices = battle::voice::Resolver::new(files, &rules.party, [])?;
     let mut resources = Resources {
         files,
+        menus: None,
         costumes: BTreeMap::from([(&appearance.who, &appearance.costume)]),
         enemies: &[],
         catalogue: &rules.techniques,
@@ -136,12 +132,9 @@ pub(super) fn prepare(
         authored_effects,
         actions: &actions,
         authored_motions: &motions,
-        current_source: None,
-        current_arte: None,
         unison_scenes: BTreeMap::new(),
         enemy_effects: BTreeMap::new(),
-        spell_scenes,
-        skill_scenes,
+        arte_scenes,
         skill_weapons,
         prepared: Default::default(),
         feedback: &mut feedback,
@@ -152,7 +145,7 @@ pub(super) fn prepare(
     let selected = resources.prepare_techniques(
         &appearance.who,
         Some(definition),
-        &art.source.null_motions,
+        profile,
         None,
         std::slice::from_ref(key),
         &mut bindings,
@@ -161,17 +154,29 @@ pub(super) fn prepare(
         .into_values()
         .next()
         .with_context(|| format!("no action for {} using {key}", appearance.who))?;
-    let thrown = thrown_weapon(appearance.role).and_then(|(skill, slot)| {
-        let resource = match skill {
-            Some(id) => resources.skill_scenes.get(&id)?.bank.resource,
-            None => resources.techniques.resource,
-        };
-        let part = equipment.iter().find_map(|item| match item {
-            Attachment::Weapon(weapon) => weapon.parts.get(&0),
-            _ => None,
-        })?;
-        Some((resource, slot, part))
-    });
+    // One selected action can bind at most one thrown weapon model.
+    let thrown = selection
+        .weapon_models
+        .into_iter()
+        .next()
+        .and_then(|(skill, slot)| {
+            let resource = match skill {
+                Some(id) => {
+                    resources
+                        .arte_scenes
+                        .get(&ArteScene::Skill(id))?
+                        .bank
+                        .as_ref()?
+                        .resource
+                }
+                None => resources.techniques.resource,
+            };
+            let part = equipment.iter().find_map(|item| match item {
+                Attachment::Weapon(weapon) => weapon.parts.get(&0),
+                _ => None,
+            })?;
+            Some((resource, slot, part))
+        });
     for request in resources.prepared.effects.values_mut() {
         bind_models(common, art, request, thrown, handles, &mut models)?;
     }

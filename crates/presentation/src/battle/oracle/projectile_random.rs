@@ -108,17 +108,17 @@ impl AuthoredAction {
     pub(super) fn emission(&self) -> Result<(Projectile, ActionHit)> {
         self.content.source_digest()?;
         let enemy = self.content.enemy(self.enemy)?.0;
-        let Some(EnemyExecution::Attack(attack)) = enemy.track(self.index)? else {
-            anyhow::bail!("launch has no authored enemy attack");
-        };
-        let (definition, hit) = emission_at(&attack.events, self.clock)
+        let track = enemy
+            .track(self.index)?
+            .context("launch has no authored enemy attack")?;
+        let (definition, hit) = emission_at(track, self.clock)
             .context("launch does not identify a unique authored emission")?;
         Ok((definition.clone(), *hit))
     }
 }
 
-fn emission_at(events: &[(u16, EnemyEvent)], clock: u64) -> Option<(&Projectile, &ActionHit)> {
-    super::exactly_one(events.iter().filter_map(|(at, event)| match event {
+fn emission_at(track: &EnemyExecution, clock: u64) -> Option<(&Projectile, &ActionHit)> {
+    super::exactly_one(track.events().iter().filter_map(|(at, event)| match event {
         EnemyEvent::Projectile {
             definition, hit, ..
         } if u64::from(*at) == clock => Some((definition.as_ref(), hit)),
@@ -909,22 +909,31 @@ mod contact_tests {
     #[test]
     fn authored_projectile_defaults_require_a_unique_matching_emission() {
         let effect = json!({"bank":0,"member":0});
-        let event: EnemyEvent = serde_json::from_value(json!({"projectile":{
+        let event = json!({"projectile":{
             "definition":{"velocity":[0.,0.,1.],"motion":{},"lifetime":5,
                 "birth_effect":effect,"trail_effect":effect,"ground_effect":effect,
                 "contact":{"recoil_direction":"travel","shape":{"kind":"box"},"radius":1,"height":1}},
             "hit":{"kind":"slash","power":"normal"}
-        }})).unwrap();
-        let mut events = vec![(2, event)];
-        let (definition, hit) = emission_at(&events, 2).unwrap();
-        let (_, mut launch) = sample();
-        assert!(launch.matches(definition));
-        assert_eq!((hit.cooldown, definition.contact.repeat_limit), (30, 0));
-        launch.clamp_ground = true;
-        assert!(!launch.matches(definition));
-        assert!(emission_at(&events, 1).is_none());
-        events.push(events[0].clone());
-        assert!(emission_at(&events, 2).is_none());
+        }});
+        let attack = json!({"duration":5,"recovery_ticks":0,"recovery_pose":{"clip":"idle"},
+            "events":[[2,event]]});
+        for value in [
+            json!({"attack":attack}),
+            json!({"physical":{"callbacks":{"arte":"battle/artes/test/strike"},"attack":attack}}),
+        ] {
+            let track = serde_json::from_value(value).unwrap();
+            let (definition, hit) = emission_at(&track, 2).unwrap();
+            let (_, mut launch) = sample();
+            assert!(launch.matches(definition));
+            assert_eq!((hit.cooldown, definition.contact.repeat_limit), (30, 0));
+            launch.clamp_ground = true;
+            assert!(!launch.matches(definition));
+            assert!(emission_at(&track, 1).is_none());
+        }
+        let mut duplicate = attack;
+        duplicate["events"] = json!([[2, event], [2, event]]);
+        let track = serde_json::from_value(json!({"attack":duplicate})).unwrap();
+        assert!(emission_at(&track, 2).is_none());
     }
 
     #[test]

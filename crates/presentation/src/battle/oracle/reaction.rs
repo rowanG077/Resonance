@@ -6,6 +6,7 @@
 use super::{Trace, exactly_one};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_content::battle_action::{ActionHit, EnemyEvent, EnemyExecution};
+use resonance_content::battle_scene::{Scene, SpellRecipe};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,13 +116,34 @@ fn authored_rule(source: &Trace, native: &Trace) -> Result<Option<Rule>> {
     else {
         return Ok(None);
     };
+    scene_rule(source, native, &scene)
+}
+
+fn scene_rule<W>(source: &Trace, native: &Trace, scene: &Scene<W>) -> Result<Option<Rule>> {
+    // Repeated strikes can share a hit. Different variants with the same lifetime
+    // must remain separate so vertical_rule cannot guess the recoil.
+    let contacts: BTreeSet<_> = match &scene.spell_recipe {
+        Some(SpellRecipe::FixedPattern(pattern)) => pattern
+            .contacts
+            .iter()
+            .map(|contact| (usize::from(contact.projectile), contact.hit_variant))
+            .collect(),
+        Some(SpellRecipe::Summon(summon)) => summon
+            .contacts
+            .iter()
+            .map(|contact| (usize::from(contact.projectile), contact.hit_variant))
+            .collect(),
+        None => return Ok(None),
+    };
     let mut projectiles = Vec::new();
-    for row in &scene.projectiles {
-        // A missing or unsupported default disqualifies the whole table.
+    for (index, variant) in contacts {
+        let Some(row) = scene.projectiles.get(index) else {
+            return Ok(None);
+        };
         if row.projectile.bindings.unsupported_reason.is_some() {
             return Ok(None);
         }
-        let Ok(hit) = row.hit(None) else {
+        let Ok(hit) = row.hit(variant.map(usize::from)) else {
             return Ok(None);
         };
         projectiles.push((row.projectile.lifetime, hit));
@@ -1050,6 +1072,37 @@ mod tests {
         let rule = attack_rule(&serde_json::from_value(serialized).unwrap()).unwrap();
         assert_eq!((rule.ordinary, rule.hurt_clip, rule.hitstun), (true, 3, 20));
         rule
+    }
+
+    #[test]
+    fn scene_reactions_follow_scheduled_hit_variants() -> Result<()> {
+        let effect = json!({"bank":0,"member":0});
+        let mut scene = json!({
+            "duration":100,
+            "spell_recipe":{"kind":"fixed_pattern","origin":{"kind":"caster"},
+                "heading_offset":0,"startup_member":0,"startup_deferred":false,
+                "contacts":[{"tick":1,"projectile":0},{"tick":2,"projectile":0,"hit_variant":0}]},
+            "projectiles":[{"projectile":{"velocity":[0,0,1],"motion":{},
+                "birth_effect":effect,"trail_effect":effect,"ground_effect":effect,
+                "contact":{"recoil_direction":"travel","shape":{"kind":"box"},"radius":1,"height":1}},
+                "default_hit":1,"hits":[
+                    {"kind":"magic","power":"normal","suppress_reaction":true},
+                    {"kind":"magic","power":"normal"}]}]
+        });
+        let qualifies = |value: &Value| -> Result<bool> {
+            let scene: resonance_content::battle_scene::document::Definition =
+                serde_json::from_value(value.clone())?;
+            scene.validate()?;
+            Ok(scene_rule(&trace(true), &trace(false), &scene)?.is_some())
+        };
+        assert!(!qualifies(&scene)?);
+        scene["spell_recipe"]["contacts"][1]["hit_variant"] = json!(1);
+        assert!(qualifies(&scene)?);
+        scene["projectiles"][0]["default_hit"] = json!(0);
+        assert!(!qualifies(&scene)?);
+        scene["spell_recipe"]["contacts"][0]["hit_variant"] = json!(1);
+        assert!(qualifies(&scene)?);
+        Ok(())
     }
 
     #[test]

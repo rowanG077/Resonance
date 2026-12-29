@@ -57,6 +57,25 @@ def mesh(name):
 
 
 class NamedContentTests(unittest.TestCase):
+    def test_native_skill_uses_the_current_arte_scene(self):
+        arte = "battle/artes/test/strike"
+        original, replacement = "battle/skills/strike", "battle/skills/replacement"
+        with tempfile.TemporaryDirectory() as directory:
+            root = library(directory)
+            write(root, "bindings/artes.jsonc", {"1":arte})
+            write(root, "bindings/skills.jsonc", {"1":original})
+            for scene in (original, replacement):
+                write(root, f"{scene}/scene.jsonc", dict(duration=100))
+            write(root, f"{arte}/action.jsonc",
+                  dict(execution=dict(kind="martial", duration=20, recovery=1, events=[])))
+            entry = f"{arte}/arte.jsonc"
+            write(root, entry, dict(action=arte, rules={}, skill=replacement))
+            snapshot = Snapshot(root)
+            self.assertEqual(snapshot.stored_scene_path(10, 1), (True, f"{replacement}/scene.jsonc"))
+            self.assertIn(entry, snapshot.files)
+            write(root, entry, dict(action=arte, rules={}))
+            self.assertEqual(Snapshot(root).stored_scene_path(10, 1), (True, None))
+
     def test_unison_placement_groups_keep_matching_aliases_and_zero_durations(self):
         thrust, other, spell = (f"battle/artes/{name}" for name in ("thrust", "other-thrust", "spell"))
         placement = dict(distance=350, duration=65, altitude=0)
@@ -177,7 +196,9 @@ class NamedContentTests(unittest.TestCase):
             attack = dict(duration=20, recovery_ticks=1, recovery_pose=dict(clip="walk", rate=1, blend=0),
                           events=[[1,dict(projectile=dict(definition=shot, hit=hit))], [2,dict(contact=contact)],
                                   [3,dict(continue_contact=contact)],
-                                  [4,dict(ground_projectiles=dict(definitions=[shot,shot], hit=hit, retreat=2))]])
+                                  [4,dict(ground_projectiles=dict(definitions=[shot,shot], hit=hit, retreat=2))],
+                                  [5,dict(pose=dict(clip="slot-43"))],
+                                  [6,dict(partial_pose=dict(first_bone=1, pose=dict(clip="walk")))]])
             spit = dict(execution=dict(kind="enemy", track=dict(attack=attack)))
             write(root, f"{action}/action.jsonc", spit)
             # A physical callback names the arte. Its party action is independent of the enemy track.
@@ -218,7 +239,12 @@ class NamedContentTests(unittest.TestCase):
                 query.assert_not_called()
             self.assertEqual(snapshot.enemy_artwork(0)["model"], entry["artwork"]["model"])
             events = first["attack"]["events"]
-            self.assertEqual([at for at, _ in events], [1,2,3,4])
+            self.assertEqual([at for at, _ in events], [1,2,3,4,5,6])
+            from arte_equivalence import presentation_requirements
+            slots = snapshot.enemy_inputs(0)["motion_slots"]
+            self.assertEqual(presentation_requirements(events[4:], None, [], slots)["poses"],
+                             [dict(clip=43, first_bone=None), dict(clip=1, first_bone=1)])
+            self.assertTrue(presentation_requirements(events[4:5], None, [43], slots)["retained_pose"])
             projectile = events[0][1]["projectile"]
             self.assertEqual(projectile["definition"]["velocity"], [0,0,1])
             self.assertEqual(projectile["definition"]["acceleration"], [0,0,0])

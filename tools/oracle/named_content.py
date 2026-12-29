@@ -267,8 +267,16 @@ class Snapshot:
     def item(self, key):
         return self.observe("items")["items"][key]
 
-    def scene_path(self, identity, *, skill=False):
-        return self.resolve("bindings/skills.jsonc" if skill else "bindings/scenes.jsonc", identity, "scene.jsonc")
+    def scene_path(self, identity):
+        return self.resolve("bindings/scenes.jsonc", identity, "scene.jsonc")
+
+    def stored_scene_path(self, native, arte):
+        """Use the native skill binding for archive identity and the current arte for artwork."""
+        if arte is None or str(arte) not in self.mapping("bindings/skills.jsonc"):
+            return False, self.scene_path(native)
+        entry = self.resolve("bindings/artes.jsonc", arte, "arte.jsonc")
+        skill = self.json(entry).get("skill") if entry else None
+        return True, logical(f"{skill}/scene.jsonc") if skill else None
 
     def arena_path(self, identity):
         return self.resolve("bindings/arenas.jsonc", identity, "arena.jsonc")

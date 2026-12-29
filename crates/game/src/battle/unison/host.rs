@@ -14,6 +14,7 @@ use symphonia_constants::{BattleCue, CommonEffect};
 
 pub(crate) struct HostMember<'a> {
     pub form: Option<&'a FormTracks>,
+    pub selected: Option<&'a arte::document::Key>,
     pub actor: ActorId,
     pub character: &'a characters::Key,
     pub model: &'a ModelDefinition,
@@ -79,10 +80,6 @@ pub(crate) fn prepare_host(
     let mut variant_durations = BTreeMap::new();
     let mut prelude_voices = Vec::new();
     for (&slot, actor) in party {
-        let owner = resources
-            .party
-            .member(actor.character)
-            .context("missing Unison party owner")?;
         let settings = catalogue
             .members
             .get(actor.character)
@@ -135,8 +132,8 @@ pub(crate) fn prepare_host(
             },
             windup_voice,
             artes,
-            selected: owner
-                .active_unison_arte()
+            selected: actor
+                .selected
                 .map(arte_id)
                 .transpose()?
                 .filter(|id| repertoire.contains_key(&id.0)),
