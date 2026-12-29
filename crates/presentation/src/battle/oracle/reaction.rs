@@ -5,6 +5,7 @@
 //! exact comparisons; an unqualified trace gets no exemption.
 use super::{Trace, exactly_one};
 use anyhow::{Context as ContextExt, Result, ensure};
+use resonance_content::battle_action::{ActionHit, EnemyEvent, EnemyExecution};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,120 +90,105 @@ fn authored_rule(source: &Trace, native: &Trace) -> Result<Option<Rule>> {
         .next()
         .context("missing action row")?
         .parse()?;
-    let definition = if source.case.starts_with("party:") {
-        super::content_evidence::technique(source, u16::try_from(row)?)?
-    } else {
-        Value::Null
-    };
-    let party_spell = source.case.starts_with("party:")
-        && definition["capabilities"]["spell"] == true
-        && source.setup["input"]["selection_arte"].as_u64() == Some(row as u64);
-    if !source.case.starts_with("enemy:") && !party_spell {
-        return Ok(None);
-    }
-    let execution = if source.case.starts_with("enemy:") {
-        let Some(execution) = super::content_evidence::enemy_execution(source, row)? else {
-            return Ok(None);
-        };
-        execution
-    } else {
-        Value::Null
-    };
-    let mut rules = Vec::new();
-    let mut vertical = None;
-    if party_spell || execution["spell"].as_u64().is_some() {
-        let Some(registrations) = source.setup["stored_scenes"]["registrations"].as_array() else {
-            return Ok(None);
-        };
-        let Some(registration) = exactly_one(registrations.iter().filter(|entry| {
-            entry["kind"] == "spell"
-                && entry["physical_release"] == false
-                && (party_spell || entry["native"] == execution["spell"])
-        })) else {
-            return Ok(None);
-        };
-        ensure!(
-            source.setup["stored_scenes"] == native.setup["stored_scenes"],
-            "reaction scene differs"
-        );
-        if !registered_owner(source, registration) {
+    let expected_scene = if source.case.starts_with("party:") {
+        let definition = super::content_evidence::technique(source, u16::try_from(row)?)?;
+        if definition["capabilities"]["spell"] != true
+            || source.setup["input"]["selection_arte"].as_u64() != Some(row as u64)
+        {
             return Ok(None);
         }
-        let (scene, _) = super::content_evidence::registered_scene(registration)?;
-        let mut projectiles = Vec::new();
-        for row in &scene.projectiles {
-            // A missing or unsupported default must still disqualify the whole table.
-            let hit = serde_json::to_value(row.hit(None).ok())?;
-            projectiles.push((row.projectile.lifetime, hit));
+        None
+    } else if source.case.starts_with("enemy:") {
+        let enemy = super::content_evidence::selected_enemy(source)?;
+        if let Some(track) = enemy.track(row)? {
+            return Ok(attack_rule(track));
         }
-        vertical = vertical_rule(source, native, &projectiles)?;
-        rules.extend(projectiles.into_iter().map(|(_, hit)| hit));
+        let Some(scene) = enemy.spell_scene(row) else {
+            return Ok(None);
+        };
+        Some(scene.clone())
     } else {
-        let attack = execution
-            .get("attack")
-            .unwrap_or(&execution["physical"]["attack"]);
-        if let Some(events) = attack["events"].as_array() {
-            for event in events {
-                for kind in ["contact", "projectile"] {
-                    if let Some(hit) = event[1][kind].get("hit") {
-                        rules.push(hit.clone());
-                    }
-                }
-            }
-        }
-    }
-    let Some(first) = rules.first() else {
         return Ok(None);
     };
-    let alternate = first["alternate_motion"].as_bool();
-    if alternate.is_none()
-        || !rules.iter().all(|rule| {
-            rule["stun_chance"]
-                .as_u64()
-                .is_some_and(|chance| (1..100).contains(&chance))
-                && rule["suppress_reaction"] == false
-                && rule["hitstun"]
-                    .as_u64()
-                    .is_some_and(|duration| duration > 0)
-        })
-    {
+    let Some(scene) =
+        super::content_evidence::registered_spell(source, native, expected_scene.as_ref())?
+    else {
         return Ok(None);
+    };
+    let mut projectiles = Vec::new();
+    for row in &scene.projectiles {
+        // A missing or unsupported default disqualifies the whole table.
+        if row.projectile.bindings.unsupported_reason.is_some() {
+            return Ok(None);
+        }
+        let Ok(hit) = row.hit(None) else {
+            return Ok(None);
+        };
+        projectiles.push((row.projectile.lifetime, hit));
     }
-    let ordinary = rules.iter().all(|rule| {
-        rule["launch"] == false
-            && rule["knock_down"] == false
-            && rule["alternate_motion"].as_bool() == alternate
-    });
-    Ok(Some(Rule {
-        hurt_clip: if alternate == Some(true) { 4 } else { 3 },
-        ordinary,
-        hitstun: rules
-            .iter()
-            .map(|rule| rule["hitstun"].as_u64().unwrap() as usize)
-            .min()
-            .unwrap(),
+    let vertical = vertical_rule(source, native, &projectiles)?;
+    Ok(hit_rule(
+        projectiles.into_iter().map(|(_, hit)| hit),
         vertical,
-    }))
+    ))
 }
 
-fn registered_owner(trace: &Trace, registration: &Value) -> bool {
-    trace.setup["source_actor_map"]
-        .as_array()
-        .and_then(|actors| {
-            actors
-                .iter()
-                .find(|actor| actor["actor"] == trace.setup["owner"])
-        })
-        .is_some_and(|owner| {
-            trace.setup["initial_battle"]["actors"]
-                .as_array()
-                .is_some_and(|actors| {
-                    actors.iter().any(|actor| {
-                        actor["slot"] == owner["source_slot"]
-                            && actor["address"] == registration["owner"]
-                    })
-                })
-        })
+fn attack_rule(track: &EnemyExecution) -> Option<Rule> {
+    // A second source of contacts would make attribution to the attack's own rules ambiguous.
+    if let EnemyExecution::Physical { physical, .. } = track
+        && (!physical.callback_hits.is_empty()
+            || !physical.shockwaves.is_empty()
+            || physical.contact_burst.is_some())
+    {
+        return None;
+    }
+    let mut hits = Vec::new();
+    for (_, event) in track.events() {
+        match event {
+            EnemyEvent::Contact(contact) | EnemyEvent::ContinueContact(contact) => {
+                hits.push(&contact.hit)
+            }
+            EnemyEvent::Projectile {
+                hit, definition, ..
+            } if definition.bindings.unsupported_reason.is_none() => hits.push(hit),
+            EnemyEvent::AuthoredCallback { event, .. }
+                if matches!(
+                    event.as_ref(),
+                    resonance_content::battle_normal::Event::EmitProjectile { .. }
+                ) =>
+            {
+                return None;
+            }
+            EnemyEvent::Projectile { .. }
+            | EnemyEvent::GroundProjectiles { .. }
+            | EnemyEvent::ReleaseSpell { .. } => return None,
+            _ => {}
+        }
+    }
+    hit_rule(hits.into_iter(), None)
+}
+
+fn hit_rule<'a>(
+    hits: impl Iterator<Item = &'a ActionHit>,
+    vertical: Option<Vertical>,
+) -> Option<Rule> {
+    let mut hits = hits.peekable();
+    let alternate = hits.peek()?.alternate_motion;
+    let mut ordinary = true;
+    let mut hitstun = u8::MAX;
+    for hit in hits {
+        if !(1..100).contains(&hit.stun_chance) || hit.suppress_reaction || hit.hitstun == 0 {
+            return None;
+        }
+        ordinary &= !hit.launch && !hit.knock_down && hit.alternate_motion == alternate;
+        hitstun = hitstun.min(hit.hitstun);
+    }
+    Some(Rule {
+        hurt_clip: if alternate { 4 } else { 3 },
+        ordinary,
+        hitstun: usize::from(hitstun),
+        vertical,
+    })
 }
 
 /// Bind enemy reaction roles to its formation, captured package and cooked body.
@@ -293,30 +279,20 @@ fn recipient_rule(
             })),
         "reaction recipient package differs"
     );
-    let definition = serde_json::to_value(definition.rules)?;
-    let profile = &definition["profile"];
-    if !["immunities", "intrinsic_conditions"]
-        .iter()
-        .all(|key| profile[*key].as_array().is_some_and(Vec::is_empty))
-        || profile["stun_resistance"] != 0
-        || [
-            "body_motion_disabled",
-            "suppress_hurt_motion",
-            "flying",
-            "fixed_height",
-        ]
-        .iter()
-        .any(|key| profile["traits"][*key] != false)
+    let profile = &definition.rules.profile;
+    if !profile.immunities.is_empty()
+        || !profile.intrinsic_conditions.is_empty()
+        || profile.stun_resistance != 0
+        || profile.traits.body_motion_disabled
+        || profile.traits.suppress_hurt_motion
+        || profile.traits.flying
+        || profile.traits.fixed_height
     {
         return Ok(None);
     }
+    // Evidence::enemy rejects populated clips declared as null motions.
     let clips = &preview.parts[0].scene.clips;
-    let has_clip = |id: u64| {
-        clips.iter().any(|clip| u64::from(clip.resource_slot) == id)
-            && definition["null_motions"]
-                .as_array()
-                .is_some_and(|nulls| !nulls.iter().any(|clip| clip == id))
-    };
+    let has_clip = |id: u64| clips.iter().any(|clip| u64::from(clip.resource_slot) == id);
     if !has_clip(STUN_CLIP) || !has_clip(3) {
         return Ok(None);
     }
@@ -329,7 +305,7 @@ fn recipient_rule(
 fn vertical_rule(
     source: &Trace,
     native: &Trace,
-    projectiles: &[(Option<u32>, Value)],
+    projectiles: &[(Option<u32>, &ActionHit)],
 ) -> Result<Option<Vertical>> {
     let Some(pin) = source.setup.get("reaction_recoil") else {
         return Ok(None);
@@ -384,29 +360,17 @@ fn vertical_rule(
     ) else {
         return Ok(None);
     };
-    let Some(row) = hit["recoil"].as_u64() else {
+    let Some(&[horizontal, impulse]) = recoil.impulses.get(usize::from(hit.recoil)) else {
         return Ok(None);
     };
-    let Some(delay) = hit["recoil_delay"].as_u64().filter(|delay| *delay > 0) else {
-        return Ok(None);
-    };
-    let impulse = &recoil["impulses"][row as usize];
-    if impulse[0].as_f64() != Some(0.) {
+    if hit.recoil_delay == 0 || horizontal != 0. || !impulse.is_finite() || impulse <= 0. {
         return Ok(None);
     }
-    let Some(impulse) = impulse[1]
-        .as_f64()
-        .filter(|value| value.is_finite() && *value > 0.)
-    else {
-        return Ok(None);
-    };
     Ok(Some(Vertical {
-        delay: delay as usize,
-        impulse,
+        delay: usize::from(hit.recoil_delay),
+        impulse: f64::from(impulse),
         projectile,
-        hitstun: hit["hitstun"]
-            .as_u64()
-            .context("missing vertical hitstun")? as usize,
+        hitstun: usize::from(hit.hitstun),
     }))
 }
 
@@ -1071,21 +1035,45 @@ mod tests {
         }
     }
 
+    fn ordinary_rule() -> Rule {
+        let attack: EnemyExecution = serde_json::from_value(json!({"attack":{
+            "duration":10,"recovery_ticks":0,"recovery_pose":{"clip":"idle"},
+            "events":[[2,{"contact":{"duration":1,"groups":[0],"shape":{"kind":"box"},
+                "radius":1.0,"height":1.0,"hit":{"kind":"slash","power":"normal"}}}]]
+        }}))
+        .unwrap();
+        let serialized = serde_json::to_value(attack).unwrap();
+        assert_eq!(
+            serialized["attack"]["events"][0][1]["contact"]["hit"],
+            json!({"kind":"slash","power":"normal"})
+        );
+        let rule = attack_rule(&serde_json::from_value(serialized).unwrap()).unwrap();
+        assert_eq!((rule.ordinary, rule.hurt_clip, rule.hitstun), (true, 3, 20));
+        rule
+    }
+
+    #[test]
+    fn one_unsupported_hit_disqualifies_the_whole_table() {
+        let ordinary = json!({"kind":"slash","power":"normal"});
+        for (field, value) in [
+            ("stun_chance", json!(0)),
+            ("stun_chance", json!(100)),
+            ("suppress_reaction", json!(true)),
+            ("hitstun", json!(0)),
+        ] {
+            let mut other = ordinary.clone();
+            other[field] = value;
+            let hits: [ActionHit; 2] = serde_json::from_value(json!([ordinary, other])).unwrap();
+            assert!(hit_rule(hits.iter(), None).is_none());
+        }
+    }
+
     #[test]
     fn only_proved_recipient_stun_pose_and_declaration_can_differ() {
+        let rule = ordinary_rule();
         let source = trace(true);
         let native = trace(false);
-        let result = qualify(
-            &source,
-            &native,
-            Rule {
-                hurt_clip: 3,
-                ordinary: true,
-                hitstun: 20,
-                vertical: None,
-            },
-        )
-        .unwrap();
+        let result = qualify(&source, &native, rule).unwrap();
         assert!(result.permits(3, 0));
         assert!(result.permits(5, 0));
         assert!(!result.permits(6, 0));
@@ -1094,103 +1082,31 @@ mod tests {
         assert!(result.retain_event(0, &source.events[0]));
         let mut missing = trace(false);
         missing.events.remove(0);
-        assert!(
-            !qualify(
-                &source,
-                &missing,
-                Rule {
-                    hurt_clip: 3,
-                    ordinary: true,
-                    hitstun: 20,
-                    vertical: None,
-                }
-            )
-            .unwrap()
-            .permits(3, 0)
-        );
+        assert!(!qualify(&source, &missing, rule).unwrap().permits(3, 0));
         let mut wrong_pose = trace(true);
         wrong_pose.frames[4]["models"][0]["clip"] = json!(4);
-        assert!(
-            qualify(
-                &wrong_pose,
-                &native,
-                Rule {
-                    hurt_clip: 3,
-                    ordinary: true,
-                    hitstun: 20,
-                    vertical: None,
-                }
-            )
-            .is_err()
-        );
+        assert!(qualify(&wrong_pose, &native, rule).is_err());
         let mut short = trace(true);
         short.frames[5]["particles"] = json!([]);
-        assert!(
-            qualify(
-                &short,
-                &native,
-                Rule {
-                    hurt_clip: 3,
-                    ordinary: true,
-                    hitstun: 20,
-                    vertical: None,
-                }
-            )
-            .is_err()
-        );
+        assert!(qualify(&short, &native, rule).is_err());
         let mut wrong_owner = trace(false);
         wrong_owner.frames[3]["models"][1]["clip"] = json!(99);
-        assert!(
-            !qualify(
-                &source,
-                &wrong_owner,
-                Rule {
-                    hurt_clip: 3,
-                    ordinary: true,
-                    hitstun: 20,
-                    vertical: None,
-                }
-            )
-            .unwrap()
-            .permits(3, 1)
-        );
+        assert!(!qualify(&source, &wrong_owner, rule).unwrap().permits(3, 1));
         let mut moved = trace(false);
         moved.frames[3]["actors"][0]["position"][0] = json!(1.);
-        assert!(
-            !qualify(
-                &source,
-                &moved,
-                Rule {
-                    hurt_clip: 3,
-                    ordinary: true,
-                    hitstun: 20,
-                    vertical: None,
-                }
-            )
-            .unwrap()
-            .permits(3, 0)
-        );
+        assert!(!qualify(&source, &moved, rule).unwrap().permits(3, 0));
     }
 
     #[test]
     fn enemy_recipient_cannot_borrow_party_reaction_roles_without_pins() {
+        let rule = ordinary_rule();
         let mut source = trace(true);
         let mut native = trace(false);
         for trace in [&mut source, &mut native] {
             trace.case = "party:3:67".into();
             trace.setup["actors"][0]["side"] = json!(1);
         }
-        let qualified = qualify(
-            &source,
-            &native,
-            Rule {
-                hurt_clip: 3,
-                ordinary: true,
-                hitstun: 20,
-                vertical: None,
-            },
-        )
-        .unwrap();
+        let qualified = qualify(&source, &native, rule).unwrap();
         assert!(!qualified.permits(3, 0));
         assert!(qualified.retain_event(0, &source.events[2]));
     }
@@ -1208,6 +1124,19 @@ mod tests {
         assert_eq!(witnessed_stuns(&source, 0, false).unwrap()[0].end, 183);
         source.frames[181]["particles"] = json!([]);
         assert!(witnessed_stuns(&source, 0, false).is_err());
+    }
+
+    fn delayed_rule() -> Rule {
+        let rule = ordinary_rule();
+        Rule {
+            vertical: Some(Vertical {
+                delay: 7,
+                impulse: 10.,
+                projectile: 1,
+                hitstun: rule.hitstun,
+            }),
+            ..rule
+        }
     }
 
     fn vertical_trace(stunned: bool) -> Trace {
@@ -1256,17 +1185,7 @@ mod tests {
     fn delayed_vertical_recoil_requires_complete_own_recurrence_and_landing() {
         let source = vertical_trace(false);
         let native = vertical_trace(true);
-        let rule = Rule {
-            hurt_clip: 3,
-            ordinary: true,
-            hitstun: 20,
-            vertical: Some(Vertical {
-                delay: 7,
-                impulse: 10.,
-                projectile: 1,
-                hitstun: 20,
-            }),
-        };
+        let rule = delayed_rule();
         let qualified = qualify(&source, &native, rule).unwrap();
         assert!(qualified.permits_height(20, 0));
         assert!(!qualified.permits_height(20, 1));
@@ -1310,17 +1229,7 @@ mod tests {
     fn landing_feedback_requires_own_crossing_recipe_and_retirement() {
         let source = vertical_trace(false);
         let native = vertical_trace(true);
-        let rule = Rule {
-            hurt_clip: 3,
-            ordinary: true,
-            hitstun: 20,
-            vertical: Some(Vertical {
-                delay: 7,
-                impulse: 10.,
-                projectile: 1,
-                hitstun: 20,
-            }),
-        };
+        let rule = delayed_rule();
         let qualified = qualify(&source, &native, rule).unwrap();
         for (side, trace) in [&source, &native].iter().enumerate() {
             assert!(!qualified.retain_event(side, trace.events.last().unwrap()));
@@ -1353,12 +1262,13 @@ mod tests {
                 frame["models"][0]["clip"] = json!(3);
             }
         }
-        let rule = Rule {
-            hurt_clip: 3,
-            ordinary: false,
-            hitstun: 20,
-            vertical: None,
-        };
+        let hits: [ActionHit; 2] = serde_json::from_value(json!([
+            {"kind":"slash","power":"normal"},
+            {"kind":"slash","power":"normal","launch":true}
+        ]))
+        .unwrap();
+        let rule = hit_rule(hits.iter(), None).unwrap();
+        assert!(!rule.ordinary);
         let result = qualify(&source, &native, rule).unwrap();
         assert!(!result.retain_event(0, &source.events[2]));
         assert!(result.poses.is_empty() && result.heights.is_empty());

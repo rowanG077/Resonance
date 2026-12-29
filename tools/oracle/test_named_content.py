@@ -193,8 +193,8 @@ class NamedContentTests(unittest.TestCase):
             write(root, "battle/scenes/rain/scene.jsonc", dict(
                 duration=120, effects="battle/scenes/rain/effects.jsonc", stage_color=[64] * 3,
                 camera=dict(minimum_distance=300, minimum_elevation=10),
-                recovery=dict(ticks=[1], duration=1, origin="center", targets=dict(kind="living_allies"),
-                              benefits=[dict(kind="hp", percent=20)])))
+                recovery=[dict(ticks=[1], duration=1, origin="center", targets=dict(kind="living_allies"),
+                               benefits=[dict(kind="hp", percent=20)])]))
             write(root, f"{cast}/action.jsonc", cast_action)
             snapshot = Snapshot(root)
             self.assertEqual([row["execution"] for row in snapshot.enemy_rules(0)["actions"]["rows"]],
@@ -221,7 +221,11 @@ class NamedContentTests(unittest.TestCase):
             self.assertEqual([at for at, _ in events], [1,2,3,4])
             projectile = events[0][1]["projectile"]
             self.assertEqual(projectile["definition"]["velocity"], [0,0,1])
+            self.assertEqual(projectile["definition"]["acceleration"], [0,0,0])
+            self.assertFalse(projectile["definition"]["clamp_ground"])
+            self.assertFalse(projectile["definition"]["contact"]["survives_contact"])
             self.assertEqual(projectile["hit"]["power"], "normal")
+            self.assertEqual(projectile["hit"]["cooldown"], 30)
             self.assertEqual(events[1][1]["contact"]["radius"], 3)
             self.assertEqual(events[2][1]["continue_contact"], events[1][1]["contact"])
             ground = events[3][1]["ground_projectiles"]

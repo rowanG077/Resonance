@@ -1,7 +1,10 @@
 //! Validate ballistic launch variation without requiring identical random draws.
 use super::Trace;
 use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_content::battle_projectile::{ProjectileMotion, ProjectileOrigin};
+use resonance_content::{
+    battle_action::{ActionHit, EnemyEvent, EnemyExecution},
+    battle_projectile::{Projectile, ProjectileMotion, ProjectileOrigin},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,11 +88,54 @@ struct Contact {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AuthoredAction {
+pub(super) struct AuthoredAction {
     enemy: u16,
     content: super::content_evidence::Evidence,
     index: usize,
     clock: u64,
+}
+
+impl AuthoredAction {
+    pub(super) fn verify_catalogue(&self, trace: &Trace) -> Result<()> {
+        ensure!(
+            trace.case == format!("enemy:{}:{}", self.enemy, self.index),
+            "projectile does not belong to the selected enemy action"
+        );
+        self.content.validate()?;
+        self.content.verify_catalogue(trace)
+    }
+
+    pub(super) fn emission(&self) -> Result<(Projectile, ActionHit)> {
+        self.content.source_digest()?;
+        let enemy = self.content.enemy(self.enemy)?.0;
+        let Some(EnemyExecution::Attack(attack)) = enemy.track(self.index)? else {
+            anyhow::bail!("launch has no authored enemy attack");
+        };
+        let (definition, hit) = emission_at(&attack.events, self.clock)
+            .context("launch does not identify a unique authored emission")?;
+        Ok((definition.clone(), *hit))
+    }
+}
+
+fn emission_at(events: &[(u16, EnemyEvent)], clock: u64) -> Option<(&Projectile, &ActionHit)> {
+    super::exactly_one(events.iter().filter_map(|(at, event)| match event {
+        EnemyEvent::Projectile {
+            definition, hit, ..
+        } if u64::from(*at) == clock => Some((definition.as_ref(), hit)),
+        _ => None,
+    }))
+}
+
+impl Launch {
+    fn matches(&self, definition: &Projectile) -> bool {
+        definition.bindings.unsupported_reason.is_none()
+            && definition.velocity.map(f64::from) == self.velocity
+            && definition.acceleration.map(f64::from) == self.acceleration
+            && definition.motion == self.motion
+            && definition.clamp_ground == self.clamp_ground
+            && definition.lifetime == Some(self.lifetime)
+            && definition.contact.survives_contact == self.survives_contact
+    }
 }
 
 #[derive(Deserialize)]
@@ -125,42 +171,10 @@ pub(super) struct Validated {
 /// birth, retirement and actual contact target.
 pub(super) fn stationary_area_targets(source: &Trace, native: &Trace) -> Result<BTreeSet<u64>> {
     let ids = BTreeSet::new();
-    let Some(registrations) = source.setup["stored_scenes"]["registrations"].as_array() else {
+    let Some(scene) = super::content_evidence::registered_spell(source, native, None)? else {
         return Ok(ids);
     };
-    let [registration] = registrations.as_slice() else {
-        return Ok(ids);
-    };
-    if registration["kind"] != "spell" || registration["physical_release"] != false {
-        return Ok(ids);
-    }
     let owner = &source.setup["owner"];
-    let Some(slot) = source.setup["source_actor_map"]
-        .as_array()
-        .and_then(|actors| {
-            actors
-                .iter()
-                .find(|actor| &actor["actor"] == owner)
-                .map(|actor| &actor["source_slot"])
-        })
-    else {
-        return Ok(ids);
-    };
-    if !source.setup["initial_battle"]["actors"]
-        .as_array()
-        .is_some_and(|actors| {
-            actors
-                .iter()
-                .any(|actor| &actor["slot"] == slot && actor["address"] == registration["owner"])
-        })
-    {
-        return Ok(ids);
-    }
-    ensure!(
-        source.setup["stored_scenes"] == native.setup["stored_scenes"],
-        "stationary scene registration differs"
-    );
-    let (scene, _) = super::content_evidence::registered_scene(registration)?;
     if scene.projectiles.is_empty()
         || !scene.projectiles.iter().all(|entry| {
             let definition = &entry.projectile;
@@ -352,16 +366,8 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Validated> {
                     "deterministic flight scene is not registered"
                 );
             }
-            let definition = launch_definition(launch)?;
             ensure!(
-                definition["unsupported_reason"].is_null()
-                    && vector(&definition, "velocity")? == launch.velocity
-                    && vector(&definition, "acceleration")? == launch.acceleration
-                    && serde_json::from_value::<ProjectileMotion>(definition["motion"].clone())?
-                        == *motion
-                    && definition["lifetime"].as_u64() == Some(u64::from(launch.lifetime))
-                    && definition["clamp_ground"] == launch.clamp_ground
-                    && definition["contact"]["survives_contact"] == launch.survives_contact,
+                launch.matches(&launch_definition(launch)?),
                 "deterministic flight differs from its registered template"
             );
         }
@@ -647,42 +653,14 @@ fn validate_authored_action(launch: &Launch) -> Result<()> {
         );
         return Ok(());
     };
-    action.content.source_digest()?;
-    let enemy = action.content.enemy(action.enemy)?.0;
-    let execution = serde_json::to_value(
-        enemy
-            .track(action.index)?
-            .context("launch has no enemy action track")?,
-    )?;
-    let events = execution["attack"]["events"]
-        .as_array()
-        .context("launch has no authored attack events")?;
-    let emissions: Vec<_> = events
-        .iter()
-        .filter(|event| {
-            event[0].as_u64() == Some(action.clock) && event[1].get("projectile").is_some()
-        })
-        .collect();
-    let [emission] = emissions.as_slice() else {
-        anyhow::bail!("launch does not identify a unique authored emission");
+    let (definition, hit) = action.emission()?;
+    let contact = Contact {
+        cooldown: u64::from(hit.cooldown),
+        repeat_limit: u64::from(definition.contact.repeat_limit),
+        active: definition.active.map(|bounds| bounds.map(u64::from)),
     };
-    let recipe = &emission[1]["projectile"];
-    let definition = &recipe["definition"];
-    let motion: ProjectileMotion = serde_json::from_value(definition["motion"].clone())?;
-    let contact: Contact = serde_json::from_value(serde_json::json!({
-        "cooldown": recipe["hit"]["cooldown"],
-        "repeat_limit": definition["contact"]["repeat_limit"],
-        "active": definition["active"],
-    }))?;
     ensure!(
-        definition["unsupported_reason"].is_null()
-            && vector(definition, "velocity")? == launch.velocity
-            && vector(definition, "acceleration")? == launch.acceleration
-            && motion == launch.motion
-            && definition["clamp_ground"] == launch.clamp_ground
-            && definition["lifetime"].as_u64() == Some(u64::from(launch.lifetime))
-            && definition["contact"]["survives_contact"] == launch.survives_contact
-            && launch.contact.as_ref() == Some(&contact),
+        launch.matches(&definition) && launch.contact.as_ref() == Some(&contact),
         "launch parameters differ from the pinned authored action"
     );
     Ok(())
@@ -926,6 +904,27 @@ mod contact_tests {
             "contact":{"cooldown":2,"repeat_limit":2,"active":[1,3]}}))
         .unwrap();
         (trace, launch)
+    }
+
+    #[test]
+    fn authored_projectile_defaults_require_a_unique_matching_emission() {
+        let effect = json!({"bank":0,"member":0});
+        let event: EnemyEvent = serde_json::from_value(json!({"projectile":{
+            "definition":{"velocity":[0.,0.,1.],"motion":{},"lifetime":5,
+                "birth_effect":effect,"trail_effect":effect,"ground_effect":effect,
+                "contact":{"recoil_direction":"travel","shape":{"kind":"box"},"radius":1,"height":1}},
+            "hit":{"kind":"slash","power":"normal"}
+        }})).unwrap();
+        let mut events = vec![(2, event)];
+        let (definition, hit) = emission_at(&events, 2).unwrap();
+        let (_, mut launch) = sample();
+        assert!(launch.matches(definition));
+        assert_eq!((hit.cooldown, definition.contact.repeat_limit), (30, 0));
+        launch.clamp_ground = true;
+        assert!(!launch.matches(definition));
+        assert!(emission_at(&events, 1).is_none());
+        events.push(events[0].clone());
+        assert!(emission_at(&events, 2).is_none());
     }
 
     #[test]
@@ -1563,23 +1562,12 @@ mod response_contract_tests {
     }
 }
 
-fn pinned_json(template: &Template) -> Result<Value> {
-    template.content.source_digest()?;
-    match template.kind {
-        TemplateKind::Projectiles => template.content.projectiles(),
-        TemplateKind::Scene => Ok(serde_json::to_value(template.content.scene()?.0)?),
-        TemplateKind::Enemy(id) => {
-            let original =
-                u8::try_from(id).context("enemy ID exceeds the GameCube source range")?;
-            let records = resonance_importer::inspect_enemy_projectiles(
-                &template.content.source()?,
-                original,
-                |path| template.content.read(path),
-            )?;
-            Ok(serde_json::json!({"records": records}))
-        }
-        TemplateKind::Effects => super::content_evidence::effect_value(template.content.effects()?),
-    }
+fn pinned_effects(template: &Template) -> Result<Value> {
+    ensure!(
+        matches!(template.kind, TemplateKind::Effects),
+        "expected an effects template"
+    );
+    super::content_evidence::effect_value(template.content.effects()?)
 }
 
 fn validate_static_model_lifetime(
@@ -1613,7 +1601,7 @@ fn validate_static_model_lifetime(
     let [binding] = matches.as_slice() else {
         return Ok(false);
     };
-    let bank = pinned_json(&binding.template)?;
+    let bank = pinned_effects(&binding.template)?;
     ensure!(
         binding.template.content.source_digest()? == binding.bank
             && binding.member == u64::from(binding.template.index),
@@ -1711,40 +1699,39 @@ fn validate_static_model_samples(
     Ok(expected.is_some())
 }
 
-fn launch_definition(launch: &Launch) -> Result<Value> {
+fn launch_definition(launch: &Launch) -> Result<Projectile> {
     if let Some(action) = &launch.authored_action {
-        action.content.source_digest()?;
-        let enemy = action.content.enemy(action.enemy)?.0;
-        let execution = serde_json::to_value(
-            enemy
-                .track(action.index)?
-                .context("launch has no enemy action track")?,
-        )?;
-        let events = execution["attack"]["events"]
-            .as_array()
-            .context("missing authored launch events")?;
-        let matching: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event[0].as_u64() == Some(action.clock) && event[1]["projectile"].is_object()
-            })
-            .collect();
-        ensure!(matching.len() == 1, "ambiguous authored launch");
-        Ok(matching[0][1]["projectile"]["definition"].clone())
-    } else {
-        let bank = pinned_json(&launch.template)?;
-        let index = launch.template.index as usize;
-        let definition = match launch.template.kind {
-            TemplateKind::Projectiles | TemplateKind::Enemy(_) => bank["records"].get(index),
-            TemplateKind::Scene => bank["projectiles"]
-                .get(index)
-                .and_then(|row| row.get("projectile")),
-            TemplateKind::Effects => None,
-        };
-        definition
-            .cloned()
-            .context("missing authored projectile template")
+        return Ok(action.emission()?.0);
     }
+    let Template {
+        content,
+        kind,
+        index,
+    } = &launch.template;
+    content.source_digest()?;
+    let index = *index as usize;
+    match *kind {
+        TemplateKind::Projectiles => content.projectiles()?.records.into_iter().nth(index),
+        TemplateKind::Scene => {
+            let (scene, _) = content.scene()?;
+            scene
+                .projectiles
+                .into_iter()
+                .nth(index)
+                .map(|row| row.projectile)
+        }
+        TemplateKind::Enemy(id) => {
+            let original =
+                u8::try_from(id).context("enemy ID exceeds the GameCube source range")?;
+            resonance_importer::inspect_enemy_projectiles(&content.source()?, original, |path| {
+                content.read(path)
+            })?
+            .into_iter()
+            .nth(index)
+        }
+        TemplateKind::Effects => None,
+    }
+    .context("missing authored projectile template")
 }
 
 fn trail_event_key(event: &Value) -> Option<String> {
@@ -1825,20 +1812,20 @@ fn validate_trail(
     ground: bool,
     validated: &mut Validated,
 ) -> Result<()> {
-    let definition = launch_definition(launch)?;
+    let bindings = launch_definition(launch)?.bindings;
+    let effect = if ground {
+        bindings.ground_effect
+    } else {
+        bindings.trail_effect
+    };
     ensure!(
         (ground
-            || trail.interval > 0 && definition["trail_interval"].as_u64() == Some(trail.interval))
-            && definition[if ground {
-                "ground_effect"
-            } else {
-                "trail_effect"
-            }]["member"]
-                .as_u64()
-                == Some(u64::from(trail.template.index)),
+            || trail.interval > 0
+                && bindings.trail_interval.map(u64::from) == Some(trail.interval))
+            && u32::from(effect.member) == trail.template.index,
         "trail schedule differs from authored projectile"
     );
-    let bank = pinned_json(&trail.template)?;
+    let bank = pinned_effects(&trail.template)?;
     ensure!(
         trail.template.content.source_digest()? == trail.bank,
         "trail bank differs from its source bytes"

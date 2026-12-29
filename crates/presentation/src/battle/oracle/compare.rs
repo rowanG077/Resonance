@@ -1882,13 +1882,16 @@ fn optional_enemy_conditions(trace: &Trace, events: &mut Vec<Value>) -> Result<(
         return Ok(());
     }
     let row: usize = trace.case.rsplit(':').next().unwrap().parse()?;
-    let Some(execution) = super::content_evidence::enemy_execution(trace, row)? else {
+    let enemy = super::content_evidence::selected_enemy(trace)?;
+    let Some(super::EnemyExecution::Attack(attack)) = enemy.track(row)? else {
         return Ok(());
     };
-    let Some(authored) = execution["attack"]["events"].as_array() else {
-        return Ok(());
-    };
-    optional_contact_conditions(trace, authored, events)
+    let authored = attack
+        .events
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    optional_contact_conditions(trace, &authored, events)
 }
 
 fn optional_contact_conditions(

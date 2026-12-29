@@ -256,8 +256,7 @@ pub fn rules(snapshot: &mut Snapshot, domain: Domain) -> Result<Value> {
             json!({"unison":normalized(snapshot.document::<content::battle_rules::Unison>(content::battle_unison::PATH)?)?,
             "matching":bindings::<content::arte::document::Entry>(snapshot,content::battle_rules::UNISON_MATCHING)?})
         }
-        Domain::Items => json!({"items":catalogue::<content::items::Entry>(snapshot)?,
-            "bindings":bindings::<content::items::Entry>(snapshot,"bindings/items.jsonc")?}),
+        Domain::Items => json!({"items":catalogue::<content::items::Entry>(snapshot)?}),
         Domain::Monsters => {
             json!({"monsters":catalogue::<content::monster::Monster>(snapshot)?,
             "bindings":bindings::<content::monster::Monster>(snapshot,content::monster::BINDINGS)?})
