@@ -87,6 +87,10 @@ pub struct EnemyDecisionDefinition {
 }
 
 impl EnemyDecisionDefinition {
+    fn targets_allies(&self, row: &EnemyChoice) -> bool {
+        row.target_allies || row.target_policy.unwrap_or(self.strategy) == TargetPolicy::SelfTarget
+    }
+
     fn approach_parameters(
         &self,
         row: &EnemyChoice,
@@ -198,8 +202,7 @@ impl Battle {
             .context("requested enemy action has no authored entry")?;
         let parameters = definition
             .approach_parameters(row, self.runtime[request.actor.index()].enemy_walk_override);
-        let allied_recipient = row.target_allies
-            || row.target_policy.unwrap_or(definition.strategy) == TargetPolicy::SelfTarget;
+        let allied_recipient = definition.targets_allies(row);
         ensure!(
             allied_recipient || request.target == combat_target,
             "hostile action recipient differs from its approach target"
@@ -407,6 +410,35 @@ impl Battle {
             })
     }
 
+    fn select_enemy_recipient(
+        &mut self,
+        owner: ActorId,
+        index: EnemyChoiceId,
+        previous: Option<ActorId>,
+    ) -> Result<Option<ActorId>> {
+        let definition = self.enemy_decision(owner)?;
+        let row = &definition.choices[index.0];
+        let strategy = row.target_policy.unwrap_or(definition.strategy);
+        let guard_chance = row.guard_chance;
+        // A chain keeps its opponent. Each step chooses its own support recipient.
+        let recipient = match previous {
+            Some(target) if !definition.targets_allies(row) => {
+                Some(self.aimed_target(owner, crate::TechniqueTarget::Enemy, target))
+            }
+            _ => self.decision_target_pool(owner, strategy, row.target_allies)?,
+        };
+        if let Some(target) = recipient {
+            if self.actors[target.index()].side == self.actors[owner.index()].side {
+                self.runtime[owner.index()].support_target = target;
+            } else {
+                self.runtime[owner.index()].support_target = owner;
+                self.set_decision_target(owner, target)?;
+            }
+            self.actors[owner.index()].guard.enemy_chance = guard_chance;
+        }
+        Ok(recipient)
+    }
+
     pub(crate) fn choose_enemy_action(&mut self, owner: ActorId) -> Result<Option<EnemyChoiceId>> {
         if self.target(owner).is_none_or(|target| {
             self.actors[target.index()].side == self.actors[owner.index()].side
@@ -419,21 +451,10 @@ impl Battle {
         let selected = self.choose_enemy_row(owner)?;
         self.runtime[owner.index()].enemy_choice = selected;
         if let Some(index) = selected {
-            let definition = self.enemy_decision(owner)?;
-            let row = &definition.choices[index.0];
-            let strategy = row.target_policy.unwrap_or(definition.strategy);
-            let target_allies = row.target_allies;
-            let guard_chance = row.guard_chance;
-            let Some(target) = self.decision_target_pool(owner, strategy, target_allies)? else {
+            let Some(target) = self.select_enemy_recipient(owner, index, None)? else {
                 self.runtime[owner.index()].enemy_choice = None;
                 return Ok(None);
             };
-            if self.actors[target.index()].side == self.actors[owner.index()].side {
-                self.runtime[owner.index()].support_target = target;
-            } else {
-                self.set_decision_target(owner, target)?;
-            }
-            self.actors[owner.index()].guard.enemy_chance = guard_chance;
             let direction = crate::distance::planar_direction(
                 self.actors[target.index()].position,
                 self.actors[owner.index()].position,
@@ -757,15 +778,16 @@ impl Battle {
                 }
             })
             .expect("positive candidate total must select a row");
-        let row = &self.enemy_decision(actor)?.choices[index.0];
-        let action = row.action;
-        let guard_chance = row.guard_chance;
+        let Some(target) = self.select_enemy_recipient(actor, index, Some(sequence.target))? else {
+            return Ok(false);
+        };
+        let action = self.enemy_decision(actor)?.choices[index.0].action;
         self.runtime[actor.index()].enemy_choice = Some(index);
         self.start_admitted_action(
             crate::ActionRequest {
                 actor,
                 action,
-                target: sequence.target,
+                target,
             },
             cues,
         )?;
@@ -779,7 +801,6 @@ impl Battle {
                 .saturating_sub(crate::damage::CHAIN_POWER_REDUCTION)
                 .max(crate::damage::MIN_ATTACK_POWER);
         }
-        self.actors[actor.index()].guard.enemy_chance = guard_chance;
         cues.push(crate::Cue::Completed { action: id });
         Ok(true)
     }
@@ -877,8 +898,7 @@ impl Battle {
         }
         let parameters =
             definition.approach_parameters(row, self.runtime[owner.index()].enemy_walk_override);
-        let allied_recipient = row.target_allies
-            || row.target_policy.unwrap_or(definition.strategy) == TargetPolicy::SelfTarget;
+        let allied_recipient = definition.targets_allies(row);
         if self.request_approach(
             crate::ActionRequest {
                 actor: owner,
@@ -956,22 +976,44 @@ mod tests {
     #[test]
     fn allied_recipient_is_distinct_from_the_opponent_used_for_approach() -> Result<()> {
         let heal = crate::tests::heal(30);
-        for (policy, target_allies, recipient, benefit) in [
-            (TargetPolicy::LowestHp, true, ActorId(2), Some(heal)),
-            (TargetPolicy::SelfTarget, false, ActorId(1), Some(heal)),
+        for (policy, target_allies, recipient, benefit, chained) in [
+            (TargetPolicy::LowestHp, true, ActorId(2), Some(heal), false),
+            (
+                TargetPolicy::SelfTarget,
+                false,
+                ActorId(1),
+                Some(heal),
+                false,
+            ),
             (
                 TargetPolicy::NearestIncapacitated,
                 true,
                 ActorId(2),
                 Some(RecoveryBenefit::Resurrect { percent: 30 }),
+                false,
             ),
-            (TargetPolicy::SelfTarget, true, ActorId(1), None),
-            (TargetPolicy::LowestHp, true, ActorId(2), None),
+            (TargetPolicy::SelfTarget, true, ActorId(1), None, false),
+            (TargetPolicy::LowestHp, true, ActorId(2), None, false),
+            (TargetPolicy::LowestHp, true, ActorId(2), None, true),
         ] {
             let mut row = choice(crate::ActionKey(0), 1);
             row.target_allies = target_allies;
             row.target_policy = Some(policy);
-            let mut prepared = prepared(vec![row], 2)?;
+            let mut prepared = if chained {
+                let mut opener = choice(crate::ActionKey(1), 1);
+                opener.chain_group = 1;
+                opener.followup_chance = 100;
+                row.chain_group = 2;
+                row.requirements.followup_only = true;
+                let mut prepared = prepared(vec![row, opener], 2)?;
+                crate::tests::attack_mut(std::sync::Arc::make_mut(
+                    &mut prepared.resources.actions.entries[1],
+                ))
+                .chain_at = Some(2);
+                prepared
+            } else {
+                prepared(vec![row], 2)?
+            };
             let mut action = crate::tests::cast(1, 0);
             let cast = crate::tests::cast_mut(&mut action);
             cast.recovery = 1;
@@ -1001,7 +1043,6 @@ mod tests {
             battle.runtime[1].target = owner;
             battle.advance_enemy_ai(owner, &mut Vec::new())?;
             assert_eq!(battle.target(owner), Some(ActorId(0)));
-            assert_eq!(battle.runtime[1].support_target, recipient);
             let initial_hp = battle.actors[recipient.index()].hp;
             let mut released = false;
             for _ in 0..40 {
@@ -1020,6 +1061,7 @@ mod tests {
                 }
             }
             assert!(released, "allied action did not release after approach");
+            assert_eq!(battle.runtime[1].support_target, recipient);
             if benefit.is_none() {
                 // Changing the next order cannot redirect an already released heal.
                 battle.runtime[1].support_target = owner;
