@@ -437,10 +437,7 @@ impl Technique<'_> {
                     start: 0.,
                     end: None,
                     rate: 0.5,
-                    blend: attack
-                        .recovery
-                        .try_into()
-                        .context("martial recovery exceeds limit")?,
+                    blend: u8::try_from(attack.recovery).unwrap_or(u8::MAX),
                     repeat: true,
                 })?),
             ));

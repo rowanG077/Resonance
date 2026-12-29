@@ -257,7 +257,8 @@ fn copied_artes_run_their_own_recovery_and_projectile_schedules() -> Result<()> 
     let genis = character(3);
     let rook = add_fighter(root, &lloyd)?;
 
-    const EXTRA_RECOVERY: u16 = 17;
+    // The automatic return to idle has an 8-bit blend, but recovery uses the full clock.
+    const EXTRA_RECOVERY: u16 = 300;
     let [fang, slow_fang] = copy_arte(root, &lloyd, &rook, 1, "slow-fang", |execution| {
         let Execution::Technique {
             track, variants, ..
