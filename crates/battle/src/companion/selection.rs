@@ -75,6 +75,12 @@ impl Selection<'_, '_> {
             })
     }
 
+    fn can_open(&self, row: &PreparedTechnique) -> bool {
+        self.battle
+            .action_candidate(self.owner, row.action, row.ai_range)
+            .is_ok()
+    }
+
     pub(super) fn opening(&mut self) -> Result<OpeningDecision> {
         let battle = self.battle;
         let owner = self.owner;
@@ -250,6 +256,7 @@ impl Selection<'_, '_> {
                     && !row.capabilities.revives
                     && !row.capabilities.spell
                     && row.capabilities.healing
+                    && self.can_open(row)
                     && self.battle.autonomous_technique(self.owner, *row).is_some()
             })
         {
@@ -299,7 +306,7 @@ impl Selection<'_, '_> {
                 continue;
             };
             let caps = effective.capabilities;
-            if matches!(need, Support::Healing) && !caps.healing {
+            if (matches!(need, Support::Healing) && !caps.healing) || !self.can_open(row) {
                 continue;
             }
             let selected = match caps.target {
@@ -368,10 +375,7 @@ impl Selection<'_, '_> {
                     .policy
                     .opening_spell
                     .is_none_or(|v| v == row.capabilities.spell)
-                && self
-                    .battle
-                    .action_candidate(self.owner, row.action, row.ai_range)
-                    .is_ok()
+                && self.can_open(row)
         })
     }
 
@@ -428,6 +432,13 @@ impl Selection<'_, '_> {
             .filter_map(move |row| {
                 // Score the altered arte, but submit the original command.
                 let effective = self.battle.autonomous_technique(self.owner, *row)?;
+                if effective.capabilities.target == TechniqueTarget::Enemy
+                    && !self
+                        .battle
+                        .prepared_target_eligible(self.owner, &effective, target)
+                {
+                    return None;
+                }
                 Some(PreparedTechnique {
                     action: row.action,
                     element: effective.element.or(inherited),

@@ -497,7 +497,6 @@ impl Battle {
                 crate::Control::Auto | crate::Control::SemiAuto
             )
             && let Some(row) = self.prepared.technique(actor, approach.action)
-            && self.prepared.actor_setup[index].uses_elemental_range(row)
         {
             let autonomous = matches!(approach.origin, Origin::TargetRequest)
                 && self.actors[index].control == crate::Control::Auto
@@ -520,6 +519,7 @@ impl Battle {
             };
             let range = effective.adjusted_range(&self.actors[index], reach);
             if row.capabilities.target == crate::TechniqueTarget::Enemy
+                && self.prepared.actor_setup[index].uses_elemental_range(row)
                 && range != [approach.parameters.minimum, approach.parameters.maximum]
             {
                 [approach.parameters.minimum, approach.parameters.maximum] = range;

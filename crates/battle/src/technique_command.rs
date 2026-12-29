@@ -266,12 +266,15 @@ impl Battle {
         actor: ActorId,
         row: PreparedTechnique,
     ) -> PreparedTechnique {
-        if self.prepared.actor_setup[actor.index()].uses_elemental_range(&row)
-            && let Some((variant, _)) = self.elemental_variant(actor, &row)
-        {
-            return variant;
+        let Some((mut variant, _)) = self.elemental_variant(actor, &row) else {
+            return row;
+        };
+        if !self.prepared.actor_setup[actor.index()].uses_elemental_range(&row) {
+            variant.ai_range = row.ai_range;
+            variant.player_range = row.player_range;
+            variant.capabilities.uses_weapon_reach = row.capabilities.uses_weapon_reach;
         }
-        row
+        variant
     }
 
     /// Combo checks preview the same attack that admission will record. Only
