@@ -257,9 +257,11 @@ impl Selection<'_, '_> {
                 row.capabilities.target == TechniqueTarget::SelfTarget
                     && !row.capabilities.revives
                     && !row.capabilities.spell
-                    && row.capabilities.healing
+                    && self
+                        .battle
+                        .autonomous_technique(self.owner, *row)
+                        .is_some_and(|effective| effective.capabilities.healing)
                     && self.can_open(row)
-                    && self.battle.autonomous_technique(self.owner, *row).is_some()
             })
         {
             return Some(self.request(row.action, self.owner));

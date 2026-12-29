@@ -1093,14 +1093,12 @@ fn martial_self_healing_checks_posture_element_and_the_weak_recovery_cap() -> Re
     let setup = &mut prepared.resources.actor_setup[2];
     setup.techniques[0].capabilities = crate::TechniqueCapabilities {
         target: crate::TechniqueTarget::SelfTarget,
-        healing: true,
         ..Default::default()
     };
     let base = setup.techniques[0];
     let mut buff = base;
     buff.action = prepared.resources.actions.insert(crate::tests::action(10));
     buff.catalogue = TechniqueId(11);
-    buff.capabilities.healing = false;
     buff.element = Some(ice);
     setup.techniques.push(buff);
     prepared.actors[2].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
@@ -1109,18 +1107,27 @@ fn martial_self_healing_checks_posture_element_and_the_weak_recovery_cap() -> Re
     });
     let mut battle = prepared
         .with_elemental_variants([(base.catalogue, ice, buff.catalogue, 1)])?
+        .with_technique_learning_members(vec![crate::tests::counted_techniques(
+            owner,
+            &[10],
+            &[(10, 0), (11, 0)],
+        )])?
         .finish()?;
     battle.refresh_strategy(&rows(&battle, [1, 1, 1]))?;
     let mut random = battle.random;
-    for (hp, element, family, heal) in [
-        (49, None, None, true),
-        (50, None, None, false),
-        (49, Some(ice), None, false),
-        (49, None, Some(crate::RegalArteFamily::Aerial), false),
+    for (hp, element, family, variant_heals, heal) in [
+        (49, None, None, false, true),
+        (50, None, None, false, false),
+        (49, Some(ice), None, false, false),
+        (49, Some(ice), None, true, true),
+        (49, None, Some(crate::RegalArteFamily::Aerial), false, false),
     ] {
         battle.actors[2].hp = hp;
         battle.actors[2].equipment.base_element = element;
-        for row in &mut battle.prepared.actor_setup[2].techniques {
+        let rows = &mut battle.prepared.actor_setup[2].techniques;
+        rows[0].capabilities.healing = !variant_heals;
+        rows[1].capabilities.healing = variant_heals;
+        for row in rows {
             row.capabilities.regal_family = family;
         }
         let opening = selector(&battle, owner, &mut random, None).opening()?;
