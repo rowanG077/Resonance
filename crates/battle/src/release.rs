@@ -428,9 +428,9 @@ impl SpellBenefit {
                         }
                     }
                 }
-                Self::Hp(percent) => battle.recover(target, i16::from(percent), cues)?,
+                Self::Hp(percent) => battle.recover(target, i16::from(percent), true, cues)?,
                 Self::HpWithoutLuck(percent) => {
-                    battle.recover_vitals(target, i16::from(percent), false, true, cues)?
+                    battle.recover(target, i16::from(percent), false, cues)?
                 }
                 Self::Haste { percent, updates } => {
                     battle.set_haste(target, crate::ActionRate::new(percent, updates))
@@ -448,7 +448,12 @@ impl SpellBenefit {
                     let penalty = steps
                         .saturating_mul(u32::from(penalty_per_step))
                         .min(u32::from(maximum_penalty)) as u8;
-                    battle.recover(target, i16::from(percent.saturating_sub(penalty)), cues)?;
+                    battle.recover(
+                        target,
+                        i16::from(percent.saturating_sub(penalty)),
+                        true,
+                        cues,
+                    )?;
                 }
                 Self::Tp(amount) => {
                     let actor = &mut battle.actors[target.index()];
@@ -1738,6 +1743,7 @@ impl Volley {
                         recovery.accepts(actor)
                     })
                 }
+                RecoveryTargets::OpponentTarget if !has_recipient => continue,
                 RecoveryTargets::OpponentTarget => aim,
                 _ => self.target,
             };
@@ -2698,12 +2704,18 @@ mod advanced_tests {
             fixture(SpellPolicy::CaptureRecipient { at: 3, radius: 10. });
         battle.actors[1].position = [10., 0., 0.];
         battle.actors[2].position = [11., 0., 0.];
+        Arc::make_mut(&mut volley.definition).recovery = vec![
+            recovery(4, RecoveryTargets::OpponentTarget, SpellBenefit::Stop(30)),
+            recovery(4, RecoveryTargets::Caster, SpellBenefit::Hp(10)),
+        ];
         for _ in 0..6 {
             volley
                 .step(&mut battle, ActionId(402), &mut Vec::new())
                 .unwrap();
         }
         assert!(volley.recipient.is_none() && battle.projectiles.is_empty());
+        assert_eq!(battle.actors[2].time_stop, 0);
+        assert_eq!(battle.actors[0].hp, 60);
     }
 
     #[test]
@@ -2759,7 +2771,7 @@ mod advanced_tests {
         for index in [0, 1] {
             assert!(restore.accepts(&battle.actors[index]));
             SpellBenefit::apply_all(
-                &[restore],
+                &[SpellBenefit::HpWithoutLuck(10), restore],
                 &mut battle,
                 ActorId(0),
                 ActorId(index as u8),
@@ -2772,7 +2784,7 @@ mod advanced_tests {
                     .contains(crate::conditions::Condition::Revive)
             );
         }
-        assert_eq!([battle.actors[0].hp, battle.actors[1].hp], [60, 50]);
+        assert_eq!([battle.actors[0].hp, battle.actors[1].hp], [70, 50]);
         Ok(())
     }
 

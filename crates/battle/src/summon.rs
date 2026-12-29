@@ -312,7 +312,7 @@ impl ActiveSummon {
                     scale: actor.effect_scale,
                     tint: Default::default(),
                 }));
-                battle.recover(target, i16::from(percent), cues)?;
+                battle.recover(target, i16::from(percent), true, cues)?;
                 cues.push(Cue::DeferredFlash {
                     actor: target,
                     color: definition.blessing_flash,

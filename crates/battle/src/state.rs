@@ -3501,8 +3501,7 @@ impl Battle {
         ensure!(
             self.phase() == crate::BattlePhase::Combat
                 && owner.side == Side::Party
-                && owner.available()
-                && !owner.conditions.effective().contains(Condition::Curse)
+                && owner.can_perform_unison_arte()
                 && target.side == Side::Enemy
                 && target.available(),
             "invalid Unison arte participants"
@@ -4083,12 +4082,18 @@ impl Battle {
         Ok((position, direction))
     }
 
-    pub(crate) fn recover(&mut self, id: ActorId, percent: i16, cues: &mut Vec<Cue>) -> Result<()> {
+    pub(crate) fn recover(
+        &mut self,
+        id: ActorId,
+        percent: i16,
+        lucky: bool,
+        cues: &mut Vec<Cue>,
+    ) -> Result<()> {
         let actor = self.actor(id)?;
         if actor.hp <= 0 && !actor.available() {
             return Ok(());
         }
-        self.recover_vitals(id, percent, true, true, cues)
+        self.recover_vitals(id, percent, lucky, true, cues)
     }
 
     pub(crate) fn recover_vitals(

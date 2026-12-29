@@ -278,17 +278,21 @@ fn revival_prefers_the_player_controlled_fallen_ally_then_the_formation_leader()
 
 #[test]
 fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
-    use crate::SpellBenefit::{Hp, Resurrect};
+    use crate::SpellBenefit::{Hp, Restore, Resurrect};
+    use resonance_content::arte::AiTargetScope::{Group, Single};
 
-    for (benefit, positions, expected) in [
-        (Some(Resurrect(30)), [10., 5.], Some(ActorId(0))),
-        (Some(Resurrect(30)), [11., 5.], Some(ActorId(1))),
-        (Some(Resurrect(30)), [11., 12.], None),
-        (Some(Hp(30)), [10., 5.], None),
-        (None, [10., 5.], None),
+    for (benefit, scope, positions, expected) in [
+        (Some(Resurrect(30)), Single, [10., 5.], Some(ActorId(0))),
+        (Some(Resurrect(30)), Single, [11., 5.], Some(ActorId(1))),
+        (Some(Resurrect(30)), Single, [11., 12.], None),
+        (Some(Hp(30)), Single, [10., 5.], None),
+        (None, Single, [10., 5.], None),
+        (Some(Restore(30)), Single, [10., 5.], Some(ActorId(0))),
+        (Some(Resurrect(30)), Group, [10., 5.], Some(ActorId(0))),
     ] {
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
-            revives: true,
+            revives: !matches!(benefit, Some(Restore(_))),
+            ai_target_scope: scope,
             ..spell_capabilities(true)
         })?;
         if let Some(benefit) = benefit {
@@ -305,7 +309,11 @@ fn revival_prefers_a_reachable_leader_without_extra_draws() -> Result<()> {
         let battle = prepared.finish()?;
         let mut random = battle.random;
         let request = selector(&battle, ActorId(2), &mut random, None).revival();
-        assert_eq!(request.map(|request| request.target), expected);
+        assert_eq!(
+            request.map(|request| request.target),
+            expected,
+            "{benefit:?} {scope:?}"
+        );
         let mut draws = battle.random;
         draws.next_u16();
         if expected.is_some() {

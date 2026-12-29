@@ -331,6 +331,38 @@ fn shared_ingredient_skips_unbound_actors_and_respects_role_order() {
 }
 
 #[test]
+fn combination_skips_a_caster_defeated_by_their_own_spell() {
+    let mut battle = party_fixture(true, [0, 1, 2]);
+    let mut spell = crate::tests::cast(1, 9);
+    let release = Arc::make_mut(&mut crate::tests::cast_mut(&mut spell).release);
+    release.defeat_caster_at = Some(1);
+    release.recovery = vec![crate::tests::recovery(
+        1,
+        crate::RecoveryTargets::OtherAllies,
+        crate::SpellBenefit::Tp(1),
+    )];
+    let action = battle.prepared.actions.insert(spell);
+    let technique = &mut battle.prepared.actor_setup[0].techniques[0];
+    technique.action = action;
+    technique.capabilities.spell = true;
+    let definition = definition_mut(&mut battle);
+    let arte = &mut definition.members[0].artes[0];
+    arte.action = action;
+    arte.duration = 48;
+    let first = &mut definition.recipes[0].execution.as_mut().unwrap().roles[0];
+    first.push(UnisonRole {
+        actor: ActorId(2),
+        ..first[0].clone()
+    });
+
+    assert_eq!(
+        complete_unison(battle.clone(), &[0, 1]),
+        UnisonCompletion::NoCombination
+    );
+    assert_eq!(complete_unison(battle, &[0, 1, 2]), executed(1, [2, 1]));
+}
+
+#[test]
 fn canonical_ingredient_selects_the_matching_recipe_in_role_order() {
     let mut battle = fixture(true);
     let definition = definition_mut(&mut battle);

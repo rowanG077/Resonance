@@ -540,6 +540,12 @@ impl State {
     }
 }
 
+impl crate::Actor {
+    pub(crate) fn can_perform_unison_arte(&self) -> bool {
+        self.available() && self.conditions.arte_queue_allowed()
+    }
+}
+
 impl Battle {
     pub fn unison_arte(&self, actor: ActorId) -> Option<TechniqueId> {
         self.unison
@@ -935,7 +941,10 @@ impl State {
             for member in &definition.members {
                 let actor = &battle.actors[member.actor.index()];
                 let button = 1 << actor.control_slot.index();
-                if pressed_slots & button == 0 || run.blocked & button != 0 || !actor.available() {
+                if pressed_slots & button == 0
+                    || run.blocked & button != 0
+                    || !actor.can_perform_unison_arte()
+                {
                     continue;
                 }
                 let Some(mut arte) = member.selected_arte(battle) else {
@@ -1093,13 +1102,7 @@ impl State {
         let mut blocked = u8::MAX;
         for member in &definition.members {
             let actor = &battle.actors[member.actor.index()];
-            if actor.available()
-                && !actor
-                    .conditions
-                    .effective()
-                    .contains(crate::conditions::Condition::Curse)
-                && member.selected_arte(battle).is_some()
-            {
+            if actor.can_perform_unison_arte() && member.selected_arte(battle).is_some() {
                 blocked &= !(1 << actor.control_slot.index());
             }
         }
@@ -1272,6 +1275,7 @@ impl Run {
                 .iter()
                 .filter(move |selection| selection.arte.ingredient == ingredient)
                 .map(|selection| selection.actor)
+                .filter(|actor| battle.actors[actor.index()].can_perform_unison_arte())
         };
         let mut pending = None;
         for (recipe_index, recipe) in definition.recipes.iter().enumerate() {

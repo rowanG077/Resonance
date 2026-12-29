@@ -229,9 +229,10 @@ impl Selection<'_, '_> {
         let sampled = sample(&fallen, self.random)?;
         let leader = self.battle.preferred_party_leader();
         fallen.sort_unstable_by_key(|&id| (Some(id) != leader, id != sampled));
+        let group = fallen.len() >= 2;
         fallen
             .into_iter()
-            .find_map(|target| self.support_spell(target, Support::Revival, false))
+            .find_map(|target| self.support_spell(target, Support::Revival, group))
     }
 
     fn healing(&mut self, threshold: u8) -> Option<ActionRequest> {
@@ -292,7 +293,6 @@ impl Selection<'_, '_> {
             )
         };
         let actors = &self.battle.actors;
-        let revival = matches!(need, Support::Revival);
         let mut choices = Vec::new();
         for row in self.techniques() {
             // Check the actual spell's coverage but issue the affordable base command.
@@ -300,14 +300,20 @@ impl Selection<'_, '_> {
                 continue;
             };
             let caps = effective.capabilities;
-            if caps.revives != revival || matches!(need, Support::Healing) && !caps.healing {
+            if matches!(need, Support::Healing) && !caps.healing {
                 continue;
             }
             let selected = match caps.target {
                 TechniqueTarget::Ally => target,
-                TechniqueTarget::SelfTarget if !revival => self.owner,
+                TechniqueTarget::SelfTarget => self.owner,
                 _ => continue,
             };
+            if !self
+                .battle
+                .prepared_target_eligible(self.owner, &effective, selected)
+            {
+                continue;
+            }
             let Some(cast) = self.battle.prepared.casting(effective.action) else {
                 continue;
             };

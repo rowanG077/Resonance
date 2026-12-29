@@ -600,7 +600,7 @@ fn boosted_recovery_reports_full_amount_without_signed_narrowing() {
     recipient.equipment.recovery.boost = true;
     let mut battle = prepare_actors(vec![recipient], 1).finish().unwrap();
     let mut cues = vec![];
-    battle.recover(ActorId(0), 40, &mut cues).unwrap();
+    battle.recover(ActorId(0), 40, true, &mut cues).unwrap();
     assert!(matches!(
         cues.as_slice(),
         [Cue::Recovered {
