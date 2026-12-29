@@ -272,6 +272,28 @@ pub(crate) struct Weapon {
 
 pub(super) struct PreparedPlay(Vec<Option<(u16, Clock)>>);
 
+/// Linked body layers use the scene's exact frame and blend, including on seeks.
+#[derive(Clone, Copy)]
+pub(super) enum PoseStep {
+    Clock(bool),
+    Scene(super::ModelSample),
+}
+
+impl PoseStep {
+    fn apply(
+        self,
+        animation: &mut AnimatedPose,
+        skeleton: &Skeleton,
+        motion: &Motion,
+    ) -> Result<()> {
+        match self {
+            Self::Clock(true) => animation.advance(skeleton, motion, None).map(|_| ()),
+            Self::Clock(false) => animation.sample_pending(skeleton, motion, None).map(|_| ()),
+            Self::Scene(sample) => sample.apply(animation, skeleton, motion, None),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "item_preflight_tests.rs"]
 mod item_preflight_tests;
@@ -442,12 +464,11 @@ impl Weapon {
             if matches!(definition.playback, WeaponPlayback::Body { .. })
                 && let Some((clip, animation)) = &mut layer.animation
             {
-                let motion = &definition.motions[clip];
-                if advance {
-                    animation.advance(&definition.skeleton, motion, None)?;
-                } else {
-                    animation.sample_pending(&definition.skeleton, motion, None)?;
-                }
+                PoseStep::Clock(advance).apply(
+                    animation,
+                    &definition.skeleton,
+                    &definition.motions[clip],
+                )?;
             }
         }
         Ok(())
@@ -656,7 +677,7 @@ impl Weapon {
     }
 
     pub fn step(&mut self, owner: &ModelFrame, advance: bool) -> Result<()> {
-        self.step_with_clocks(owner, advance, advance, advance, [0.; 3])
+        self.step_with_clocks(owner, advance, advance, PoseStep::Clock(advance), [0.; 3])
     }
 
     pub(super) fn step_with_clocks(
@@ -664,7 +685,7 @@ impl Weapon {
         owner: &ModelFrame,
         advance: bool,
         carried_advance: bool,
-        body_advance: bool,
+        body_step: PoseStep,
         draw_offset: [f32; 3],
     ) -> Result<()> {
         if !self.enabled {
@@ -712,18 +733,14 @@ impl Weapon {
             };
             let mut bones = if let Some((clip, animation)) = &mut layer.animation {
                 let motion = &definition.motions[clip];
-                let advance_pose = if animation.linked_body {
-                    body_advance
+                let step = if animation.linked_body {
+                    body_step
                 } else if layer.action_pose {
-                    carried_advance
+                    PoseStep::Clock(carried_advance)
                 } else {
-                    advance
+                    PoseStep::Clock(advance)
                 };
-                if advance_pose {
-                    animation.advance(&definition.skeleton, motion, None)?;
-                } else {
-                    animation.sample_pending(&definition.skeleton, motion, None)?;
-                }
+                step.apply(animation, &definition.skeleton, motion)?;
                 layer.shown.clip = Some(*clip);
                 layer.shown.frame = animation.clock.frame;
                 animation.pose(&definition.skeleton, [false; 3])?.0

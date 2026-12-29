@@ -2720,8 +2720,20 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
         assert_eq!(pose.bones[1][3][0], expected);
         assert_eq!(pose.world[3][1], 5.);
         assert_eq!(weapons[0].world, pose.world);
+        assert_eq!(weapons[0].bones[1], pose.bones[1]);
         assert_eq!(scene.0.shown.world, world(&actor));
         assert_eq!(scene.0.animation.clock.rate, 0.5);
+        let resumed = ModelSample {
+            restart: false,
+            frame: 9.,
+            blend_weight: 1.,
+            ..next
+        };
+        for advance in [true, false] {
+            let (body, layers) = scene.sample(&actor, resumed, advance, &|_, _, local| local)?;
+            assert_eq!(layers[0].frame, resumed.frame);
+            assert_eq!(layers[0].bones[1], body.bones[1]);
+        }
     }
     let complete = ModelSample {
         blend_weight: 1.,

@@ -2477,7 +2477,7 @@ impl Model {
         self.present_weapons(
             advance_presentation,
             carried_advance,
-            advance_pose,
+            weapon::PoseStep::Clock(advance_pose),
             draw_offset,
         )
     }
@@ -2542,7 +2542,7 @@ impl Model {
         &mut self,
         advance: bool,
         carried_advance: bool,
-        body_advance: bool,
+        body_step: weapon::PoseStep,
         draw_offset: [f32; 3],
     ) -> Result<()> {
         for weapon in &mut self.weapons {
@@ -2550,7 +2550,7 @@ impl Model {
                 &self.shown,
                 advance,
                 carried_advance,
-                body_advance,
+                body_step,
                 draw_offset,
             )?;
         }
@@ -2675,6 +2675,23 @@ pub struct ModelSample {
 }
 
 impl ModelSample {
+    fn apply(
+        self,
+        pose: &mut AnimatedPose,
+        skeleton: &Skeleton,
+        motion: &Motion,
+        selected: Option<(&ModelDefinition, u16)>,
+    ) -> Result<()> {
+        pose.clock.frame = self.frame;
+        pose.sample(
+            skeleton,
+            motion,
+            self.blend_weight,
+            self.blend_weight < 1.,
+            selected,
+        )
+    }
+
     fn prepare(self, model: &Model) -> Result<PreparedPlay> {
         model.prepare_play(
             MotionBinding {
@@ -2728,12 +2745,10 @@ impl ModelSampler {
         let motion = model.definition.motion(bound)?;
         model.clip = sample.clip;
         model.bound_clip = bound;
-        model.animation.clock.frame = sample.frame;
-        model.animation.sample(
+        sample.apply(
+            &mut model.animation,
             &model.definition.skeleton,
             motion,
-            sample.blend_weight,
-            sample.blend_weight < 1.,
             Some((&model.definition, model.bound_clip)),
         )?;
         if sample.blend_weight > 0. {
@@ -2753,7 +2768,7 @@ impl ModelSampler {
             *value = adjust(index as u16, bone, *value);
         }
         model.present_body(actor, Some(advance), [0.; 3], local)?;
-        model.present_weapons(advance, advance, advance, [0.; 3])?;
+        model.present_weapons(advance, advance, weapon::PoseStep::Scene(sample), [0.; 3])?;
         model.sample_shadow(actor);
         let mut body = model.shown.clone();
         let mut weapons = model.weapon_frames();
