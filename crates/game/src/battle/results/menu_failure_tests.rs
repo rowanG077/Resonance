@@ -62,7 +62,7 @@ fn assert_resumed(mut f: PreparedFixture, failed: bool) -> Result<()> {
 #[test]
 fn editor_returning_before_its_first_yield_preserves_the_strip() -> Result<()> {
     let f = select_tech(
-        include_str!("../../../../../scripts/menu/tech.sym"),
+        &include_str!("../../../../../scripts/menu/tech.sym").replace("\r\n", "\n"),
         r#"script menu;
         use game::battle;
         use game::battle::MenuPage;
