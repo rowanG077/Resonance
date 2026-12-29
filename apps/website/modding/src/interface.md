@@ -985,15 +985,6 @@ let stats = party::stats(actor);
 Draw the portrait with `paint::portrait(Portrait::Party(slot), x, y)`.
 Status uses `Portrait::Member(person.index)` for the full roster.
 
-The file browser in `scripts/menu/paint/file_browser.sym` imports
-`game::slots` and `game::slots::Status`. Read `let entry = slots::entry(bank, row);`
-and check `entry.status == Status::Saved` before showing its `time`, `gald`,
-`battles` and `combo`. For each index in `0 .. entry.members`,
-`slots::saved_member(bank, row, index)` returns a `party::Member` from
-the save. Draw the portrait with
-`paint::portrait(Portrait::Saved(bank, row, index), x, y)`. These reads
-also work on the title screen without a live party.
-
 To supply a custom panel, copy `scripts/menu/party_panel.sym`. In `draw`,
 put the replacement drawing between `paint::begin_panel(x, y)` and
 `paint::end_panel()`.
@@ -1003,6 +994,58 @@ with the foreground fade. The painter can check `view::frame().panel`
 before drawing fallback content. This is how [Animated Party](language-reference.md#draw-a-party-member)
 inserts a 3D viewport. Party and Character call `party_panel::navigation` to map
 the action before `roster.sym` moves the cursor.
+
+### Draw a save preview
+
+Save and Load share `scripts/menu/paint/file_browser.sym`. The painter
+imports `game::slots`, `game::slots::Status`, `menu::slots_state` and
+`menu::file_list`. In the controller's layout pass, request the visible
+rows before calling `page::paint()`. The stock controller does this for
+both layouts.
+
+```text
+if slots::directory().ready {
+    let first = file_list::first(slots_state::first, slots_state::row);
+    slots::preview(first, file_list::rows());
+}
+```
+
+The range starts at a zero-based row and spans 1 to 32 slots. Visible
+rows load first, followed by one page on either side. Read the selected
+row with `slots::entry(slots_state::row)`. For `Status::Loading`, show a
+placeholder and keep navigation available. The file cannot be loaded
+or overwritten until its preview is ready.
+
+An empty directory is ready as soon as the scan succeeds. Missing rows
+then read as `Status::Empty`. Visiting a high row allocates no intervening
+slots. Use `file_list::number(row)` to display its one-based number with
+at least three digits. Keep that number within the positive `i32` range
+and reserve enough room for the whole page when computing its first row.
+`occupied` counts all files except those already found damaged. The
+directory's `latest` field gives the newest dated row, or `-1` if none
+has a timestamp. Both hints are directory-wide. File modification times
+stand in for recorded save times until the corresponding files are read.
+
+Check `entry.status == Status::Saved` before drawing the preview. The
+entry includes `location`, `time`, `gald`, `battles` and `combo`. The
+`synopsis` field holds the latest unlocked synopsis title.
+Use `file_list::timestamp(entry.saved_at)` to show the local save date and
+time, or format the `year`, `month`, `day`, `hour` and `minute` fields of
+`game::slots::DateTime` yourself. A zero year means the time is unknown. Import
+`game::paint::Texture` to draw the saved image when available. Previews load
+on demand. A frame can draw a screenshot for every slot on a full page
+(up to 32 distinct slots).
+
+```text
+if entry.screenshot {
+    paint::texture(Texture::Screenshot(row), x, y, width, height);
+}
+```
+
+For each index in `0 .. entry.members`, `slots::saved_member(row, index)`
+returns a `party::Member` from the save. Draw the portrait with
+`paint::portrait(Portrait::Saved(row, index), x, y)`. The preview also
+works on the title screen without a live party.
 
 ### Drawing calls
 

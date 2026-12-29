@@ -155,7 +155,7 @@ player screens. It draws the backdrop on plane 0 and selects plane 1 for
 the screen's content. The [prompt controller](../scripts/menu/prompt.sym)
 handles notice input and advances the popup fade. Its
 [paint helper](../scripts/menu/paint/popup.sym) draws notices and
-bank-specific save and load prompts last. Keep a visible prompt whenever
+save and load prompts last. Keep a visible prompt whenever
 the controller waits for a decision.
 
 ## How a frame works
@@ -514,14 +514,23 @@ open a child screen when `battle::sample().page == MenuPage::Strip`.
 Editors can open their own script children. Only the root task submits
 combat commands. See [adding a battle command](../apps/website/modding/src/interface.md#add-a-battle-command).
 
-The [file browser](../scripts/menu/file_browser.sym) shows how the host
-checks a request across ticks. When Yes is selected, the script
-calls `slots::prepare(bank, row)`. A later Confirm can call
-`slots::submit(bank, row)` for that same file. Selecting No or cancelling
-calls `slots::withdraw()`. Editing the prompt or remembered cursor cannot
-authorize a save. While a directory read, save or load is pending, the
-browser must yield with `await ui::next_tick()`. Returning or navigating
-away during that operation fails the controller.
+Save and Load open the same [file browser](../scripts/menu/file_browser.sym).
+The controller and [painter](../scripts/menu/paint/file_browser.sym) share
+the selected row (`slots_state::row`) and first visible row
+(`slots_state::first`). Both are zero-based. Use `file_list::number(row)` for
+the displayed slot number and `file_list::rows()` for the page size.
+Declare the visible range with `slots::preview(first, rows)` during layout.
+Rows with `Status::Loading` are occupied. Their previews load in the
+background while the controller continues accepting navigation.
+See [Draw a save preview](../apps/website/modding/src/interface.md#draw-a-save-preview)
+for the screenshot, location, synopsis title and saved party.
+
+When Yes is selected, the script calls `slots::prepare(row)`. A later
+Confirm can call `slots::submit(row)` for that same file. Selecting No or
+cancelling calls `slots::withdraw()`. Editing the prompt or remembered
+cursor cannot authorize a save. While a directory read, save or load is
+pending, the browser must yield with `await ui::next_tick()`. Returning
+or navigating away during that operation fails the controller.
 
 Field and overworld landmark tasks can read a choice from a plain screen
 with script access using `await ui::open(screen)`. They can also pass a
@@ -688,12 +697,16 @@ build. The [replay tests](../crates/game/tests/menu_equivalence.rs) compare
 cues, intermediate state and changes to saved progress against per-screen
 digests recorded before the Rust controllers were removed.
 [Test helpers](../crates/game/tests/common/archive) translate script values
-into the historical format for comparison. The generated fixture and
-Steam import together cover all 24 player screens.
+into the historical format for comparison. Save and Load use a new layout
+and input sequence, so their tests compare the bundled and installed
+scripts directly. The [file browser tests](../crates/game/src/menu/script/slots.rs)
+check paging, shared selection and confirmation separately.
 
 The [presentation replay](../crates/presentation/src/field_ui_menu/script_equivalence.rs)
-compares preview requests and CPU draw batches against
+compares preview requests and CPU draw batches outside the new file browser against
 [recorded frames](../crates/presentation/src/field_ui_menu/fixtures/menu-native-draw.sha256).
+The [save probe](../crates/presentation/src/saves/menu_probe.rs) writes a
+numbered file, checks its screenshot and reloads the scene.
 The [battle replay](../crates/game/src/battle/results/menu_trace_tests.rs)
 checks each tick against a visit recorded before the command strip and
 editors shared an instance. It opens all four editors, changes Tech and

@@ -152,8 +152,8 @@ The test directory starts empty. For a chapter that takes place later in
 the story, you can bring over a save from just before the event.
 
 1. Close the game. Find your [usual player directory](https://github.com/rowanG077/Resonance/blob/main/docs/installation.md#play)
-   and open its `saves/` folder. For example, the first slot in bank A
-   is `slot-a-001.json`.
+   and open its `saves/` folder. Match the three-digit number in the game
+   to the filename. For example, slot 001 is `slot-001.json`.
 2. Copy the file into `local/modding-player/saves/` under your game
    directory. Create the folders if needed. Keep the filename and use a
    fresh test directory if that slot is taken.
