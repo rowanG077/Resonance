@@ -1,4 +1,4 @@
-//! Shared Steam import codecs, asset publication and optional GameCube visuals.
+//! Shared Steam import codecs, asset publication and optional GameCube enhancements.
 pub mod augment;
 pub mod authoring;
 mod diagnostics;

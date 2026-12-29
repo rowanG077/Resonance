@@ -12,6 +12,7 @@ glam.workspace = true
 nod = "=2.0.0-alpha.9"
 resonance-asset-writer = { workspace = true, features = ["encode"] }
 resonance-audio.workspace = true
+resonance-audio-cook.workspace = true
 resonance-content.workspace = true
 resonance-script-content.workspace = true
 same-file = "1"

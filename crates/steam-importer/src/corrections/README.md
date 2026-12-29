@@ -46,6 +46,6 @@ Keep the library private. The importer builds it from your own Steam files.
 * [Menus](../menu_art.rs) use GameCube window dimensions and number colors
   with Steam artwork.
 
-The [optional GameCube mod](../../../../docs/installation.md#optional-gamecube-visuals)
+The [optional GameCube mod](../../../../docs/installation.md#optional-gamecube-augmentation)
 can replace approximations with original disc artwork, including wing layers
 and selected battle effects.

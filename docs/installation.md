@@ -3,7 +3,7 @@
 Use your installed Steam copy of *Tales of Symphonia*. The download includes
 Resonance, its importer and `resonance-texture`, an optional tool for editing
 artwork. Allow about 15 GiB for the imported files. You can also add
-[GameCube visuals](#optional-gamecube-visuals) from one disc image.
+[GameCube music and visuals](#optional-gamecube-augmentation) from one disc image.
 
 ## Choose a download
 
@@ -59,7 +59,7 @@ The [smaller asset layout](https://github.com/rowanG077/Resonance/blob/main/docs
 requires a fresh import.
 The importer preserves an existing `local/mods/000100-ghost-wolf` folder.
 Move it outside `local/mods` before importing to get the current example
-and keep any edits. If you use the optional GameCube visuals, regenerate
+and keep any edits. If you use the optional GameCube enhancements, regenerate
 that mod too.
 
 ## Install a mod
@@ -76,12 +76,18 @@ Run `./resonance --check-mods` (`.\resonance.exe --check-mods` in
 PowerShell) to see the enabled mods in load order. Move a mod out of
 `local/mods` to disable it.
 
-## Optional GameCube visuals
+## Optional GameCube augmentation
 
 Use your own image of **either North American disc** (`GQSEAF` revision 0,
-RVZ, ISO, GCM or GCZ). Both supply the same angel wings, sharper Sylvarant
-terrain, world textures, scenery masks, heat haze, refraction and selected
-battle effects. Steam supplies the gameplay, scripts, languages and audio.
+RVZ, ISO, GCM or GCZ). Both supply the same music, angel wings, sharper
+Sylvarant terrain, world textures, scenery masks, heat haze, refraction and
+selected battle effects.
+
+The importer renders 103 music tracks from the disc's instruments and
+arrangements. Allow several minutes and about 3 GiB for the mod, plus up to
+7 GiB on the same drive for temporary files during import.
+Steam still supplies gameplay, scripts, languages, voices, sound effects,
+movie audio and music that has no GameCube equivalent.
 
 - **During the Steam import**, append `--gamecube "/path/to/Disc1.rvz"` to
   the import command.

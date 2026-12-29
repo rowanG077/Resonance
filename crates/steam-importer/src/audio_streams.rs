@@ -384,7 +384,7 @@ fn muted_slots(image: &pe::Image) -> Result<std::ops::RangeInclusive<usize>> {
 }
 
 pub(crate) fn music(library: &Path, key: &music::Key, bytes: &[u8]) -> Result<()> {
-    let file = format!("{key}.flac");
+    let file = authoring::music_recording(key);
     let (flac, _) = wave(bytes, false)?;
     output::write(&library.join(&file), &flac)?;
     output::resource(library, key, &music::Definition { file, reverb: None })

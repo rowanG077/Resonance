@@ -2,6 +2,7 @@
 //! the same inputs. Everything generated here belongs to one ordinary mod.
 mod battle;
 mod field;
+mod music;
 mod scenery;
 mod terrain;
 mod wings;
@@ -67,8 +68,17 @@ impl Disc {
     }
 
     fn read(&mut self, name: &str) -> Result<Vec<u8>> {
+        self.read_limited(name, u64::MAX)
+    }
+
+    fn read_limited(&mut self, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let mut file = self.file(name)?;
+        ensure!(
+            file.len() <= max_bytes,
+            "oversized GameCube resource {name}"
+        );
         let mut data = Vec::new();
-        self.file(name)?.read_to_end(&mut data)?;
+        file.read_to_end(&mut data)?;
         Ok(data)
     }
 
@@ -78,7 +88,7 @@ impl Disc {
             let manifest = Manifest::new(
                 "gamecube-augmentation",
                 "GameCube Augmentation",
-                "Adds GameCube terrain, scenery, angel wings and battle effects to the Steam library.",
+                "Adds GameCube music, terrain, scenery, angel wings and battle effects to the Steam library.",
             );
             output::json(&stage.join(MANIFEST), &manifest)?;
             output::write(
@@ -87,13 +97,14 @@ impl Disc {
             )?;
 
             type Pass = fn(&mut Disc, &Path, &Path) -> Result<usize>;
-            let passes: [(&str, Pass); 6] = [
+            let passes: [(&str, Pass); 7] = [
                 ("terrain textures", terrain::install),
                 ("world assets", world::install),
                 ("field effects", field::install),
                 ("scenery masks", scenery::install),
                 ("wing models", wings::install),
                 ("battle enhancements", battle::install),
+                ("music tracks", music::install),
             ];
             for (name, install) in passes {
                 let count =

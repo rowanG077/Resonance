@@ -3,8 +3,9 @@
 This Rust crate reads original `.snd`/`.song` resources, decodes ADPCM, and
 compiles instruments, layered notes and controls into
 [`resonance-audio`](../audio/README.md) packages. It also cooks effect envelope PCM
-and gain automation. This is an offline reference tool. The Steam importer
-and GameCube visual mod both use Steam audio.
+and gain automation. The [GameCube augmentation](../importer/src/augment/music.rs)
+uses this crate to render the disc's music to stereo FLAC at 32,028 Hz.
+Only the recordings change. Steam's track keys and mixer settings still apply.
 
 | Modules | Responsibility |
 |---|---|
