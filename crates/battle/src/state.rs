@@ -3119,7 +3119,7 @@ impl Battle {
                 }
             }
             if run == AttackRun::Starting {
-                self.choose_attack_entry(sequence);
+                self.choose_attack_entry(id, sequence);
                 self.unison.attack_track(id, sequence);
                 if waiting {
                     sequence.execution = Execution::Attack(AttackRun::WaitingToStart);
@@ -3473,7 +3473,7 @@ impl Battle {
 
     /// The Unison scene has selected and placed this actor. Run its prepared arte
     /// without ordinary TP admission, learning rolls or player action chaining.
-    /// Return the elemental action whose chosen track can extend the scene.
+    /// Return the action if its selected track can extend the scene.
     pub(crate) fn start_unison_arte(
         &mut self,
         request: ActionRequest,

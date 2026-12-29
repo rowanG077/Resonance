@@ -785,9 +785,7 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
         assert_eq!(battle.random, expected);
         assert_eq!(run.deadline, duration + 12);
         let selection = &run.selections[0];
-        let sequence = battle
-            .sequence(&selection.elemental_action.unwrap())
-            .unwrap();
+        let sequence = battle.sequence(&selection.tracked_action.unwrap()).unwrap();
         assert_eq!((sequence.actor, sequence.action), (ActorId(0), ice));
         assert_eq!(selection.arte.ingredient, TechniqueId(1));
         assert_eq!(battle.actors[0].tp, 0);
@@ -832,7 +830,7 @@ fn elemental_unison_keeps_the_successful_steal_timeline() -> Result<()> {
     battle.step(Default::default())?;
     let run = battle.unison.run.as_ref().unwrap();
     assert_eq!(run.deadline, 42);
-    let id = run.selections[0].elemental_action.unwrap();
+    let id = run.selections[0].tracked_action.unwrap();
     battle.sequence_mut(&id).unwrap().struck_target = Some(ActorId(2));
     let cues = battle.update(Default::default(), &mut Loot)?;
     assert!(cues.iter().any(|cue| matches!(cue, Cue::Stole { .. })));
@@ -841,29 +839,38 @@ fn elemental_unison_keeps_the_successful_steal_timeline() -> Result<()> {
 }
 
 #[test]
-fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
-    for (prior, minimum_uses, luck, toss) in [
-        (199, 200, 0, false),
-        (199, 200, 800, true),
-        (199, 201, 800, false),
-        (999, 1000, 800, false),
+fn unison_hammer_rolls_once_and_keeps_the_lucky_toss_until_its_last_hit() -> Result<()> {
+    for (prior, minimum_uses, luck, ice_weapon, toss) in [
+        (199, 200, 0, true, false),
+        (199, 200, 800, true, true),
+        (199, 201, 800, true, false),
+        (999, 1000, 800, true, false),
+        (199, 200, 800, false, true),
+        (199, 200, 0, false, false),
+        (198, 199, 800, true, true),
     ] {
         let (mut battle, ice) = elemental_unison(crate::tests::action(30), prior, false);
+        if !ice_weapon {
+            battle.actors[0].equipment.base_element = None;
+        }
         battle.actors[0].equipment.luck = luck;
+        let mut alternate = crate::tests::action(40);
+        alternate.tp_cost = 7;
+        crate::tests::attack_mut(&mut alternate)
+            .events
+            .push((38, strike(hit(50, false), 1)));
         let base = Arc::make_mut(&mut battle.prepared.actions.entries[0]);
         base.tp_cost = 7;
         *crate::tests::attack_mut(base) = PreparedAttack {
             entry: Some(AttackEntry {
-                alternate: Arc::new(ActionDefinition {
-                    tp_cost: 7,
-                    ..crate::tests::action(40)
-                }),
+                alternate: Arc::new(alternate),
                 condition: EntryCondition::Lucky {
                     minimum_uses,
-                    luck_divisor: 8u16.try_into().unwrap(),
+                    luck_divisor: 8u16.try_into()?,
                 },
             }),
-            ..PreparedAttack::new(24)
+            // A failed roll must keep the authored 24-tick placement.
+            ..PreparedAttack::new(60)
         };
         select_members(&mut battle, &[0]);
         let mut expected_random = battle.random;
@@ -872,25 +879,39 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
         if minimum_uses <= uses {
             expected_random.next_u16();
         }
-        battle.step(Default::default()).unwrap();
+        battle.step(Default::default())?;
         assert_eq!(battle.random, expected_random);
         let run = battle.unison.run.as_ref().unwrap();
-        let sequence = battle
-            .sequence(&run.selections[0].elemental_action.unwrap())
-            .unwrap();
-        assert_eq!(sequence.action, if toss { ActionKey(0) } else { ice });
-        assert_eq!(run.deadline, if toss { 52 } else { 42 });
-        let ActionExecution::Attack(attack) = &sequence.definition.execution else {
-            unreachable!()
+        let duration = match (toss, ice_weapon) {
+            (true, _) => 40,
+            (false, true) => 30,
+            (false, false) => 24,
         };
-        assert_eq!(attack.end_at, if toss { 40 } else { 30 });
-        assert!(attack.entry.is_none());
+        assert_eq!(run.deadline, u32::from(duration) + 12);
+        if toss || ice_weapon {
+            let id = run.selections[0].tracked_action.unwrap();
+            let sequence = battle.sequence(&id).unwrap();
+            assert_eq!(sequence.action, if toss { ActionKey(0) } else { ice });
+            let ActionExecution::Attack(attack) = &sequence.definition.execution else {
+                unreachable!()
+            };
+            assert_eq!(attack.end_at, duration);
+            assert!(attack.entry.is_none());
+        }
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(1)),
             Some(uses)
         );
         assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(2)), Some(49));
+        if toss {
+            let hp = battle.actors[2].hp;
+            for _ in 0..42 {
+                battle.step(Default::default())?;
+            }
+            assert!(battle.actors[2].hp < hp, "late contact lost");
+        }
     }
+    Ok(())
 }
 
 #[test]

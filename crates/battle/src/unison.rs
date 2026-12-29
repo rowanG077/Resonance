@@ -254,7 +254,7 @@ struct Selection {
     actor: ActorId,
     arte: UnisonArte,
     started_at: u32,
-    elemental_action: Option<ActionId>,
+    tracked_action: Option<ActionId>,
 }
 
 #[derive(Clone)]
@@ -367,7 +367,17 @@ impl State {
         self.run.is_some()
     }
 
-    /// An elemental arte may select a longer timeline at entry or after a successful steal.
+    /// Without an elemental substitution, luck is rolled at playback, after launch.
+    pub(crate) fn track_lucky_entry(&mut self, actor: ActorId, action: ActionId) {
+        if let Some(run) = &mut self.run
+            && run.phase == UnisonPhase::Executing
+            && let Some(selection) = run.selections.iter_mut().find(|s| s.actor == actor)
+        {
+            selection.tracked_action = Some(action);
+        }
+    }
+
+    /// Keep a longer elemental or lucky track alive through its final hit and recovery.
     pub(crate) fn attack_track(&mut self, action: ActionId, sequence: &crate::action::Sequence) {
         let (Some(run), ActionExecution::Attack(attack)) =
             (&mut self.run, &sequence.definition.execution)
@@ -377,7 +387,7 @@ impl State {
         if let Some(selection) = run
             .selections
             .iter_mut()
-            .find(|s| s.elemental_action == Some(action))
+            .find(|s| s.tracked_action == Some(action))
             && attack.end_at > selection.arte.duration
         {
             selection.arte.duration = attack.end_at;
@@ -940,7 +950,7 @@ impl State {
                     actor: member.actor,
                     arte,
                     started_at: 0,
-                    elemental_action: None,
+                    tracked_action: None,
                 });
                 if run.phase == UnisonPhase::Selecting {
                     run.stage(battle, definition, cues)?;
@@ -1218,7 +1228,7 @@ impl Run {
             selection.arte.altitude,
         )?;
         selection.started_at = self.elapsed;
-        selection.elemental_action = battle.start_unison_arte(
+        selection.tracked_action = battle.start_unison_arte(
             ActionRequest {
                 actor: selection.actor,
                 action: selection.arte.action,
@@ -1228,9 +1238,7 @@ impl Run {
         )?;
         // The spell's placement includes its release gesture and volley. Keep
         // the selected ingredient and allow a longer substitution to finish.
-        if let Some(spell) = selection
-            .elemental_action
-            .and_then(|id| battle.sequence(&id))
+        if let Some(spell) = selection.tracked_action.and_then(|id| battle.sequence(&id))
             && spell.elemental_change
             && matches!(spell.definition.execution, ActionExecution::Casting(_))
             && let Some(&duration) = definition.variant_durations.get(&spell.action)

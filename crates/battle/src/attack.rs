@@ -1073,7 +1073,11 @@ impl Traversal {
 
 impl Battle {
     /// Resolve the entry once before sampling the first combo input.
-    pub(crate) fn choose_attack_entry(&mut self, sequence: &mut crate::action::Sequence) {
+    pub(crate) fn choose_attack_entry(
+        &mut self,
+        id: ActionId,
+        sequence: &mut crate::action::Sequence,
+    ) {
         let ActionExecution::Attack(attack) = &sequence.definition.execution else {
             unreachable!("attack entry needs a prepared attack")
         };
@@ -1090,6 +1094,9 @@ impl Battle {
             ),
         };
         if alternate {
+            if sequence.unison && matches!(entry.condition, EntryCondition::Lucky { .. }) {
+                self.unison.track_lucky_entry(sequence.actor, id);
+            }
             sequence.select_attack_track(Arc::clone(&entry.alternate));
         }
     }
