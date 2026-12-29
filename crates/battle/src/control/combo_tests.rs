@@ -400,7 +400,7 @@ fn linked_arte_samples_its_first_input_against_the_selected_track() -> Result<()
         assert_eq!(actor_sequence(&battle).1.age, 0);
 
         battle.actors[0].hit_stop = stop;
-        battle.step(player_buttons(false, true, false, [0, 80]))?;
+        battle.step(player_arte(Some(TechniqueId(35)), [0, 80]))?;
         until_age(&mut battle, 3)?;
         battle.step(BattleInput::default())?;
         assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(8));
@@ -1174,6 +1174,49 @@ fn landing_carries_only_techniques_still_waiting_for_the_aerial_chain_opening() 
         assert_eq!(battle.actors()[0].tp, tp - tp_cost);
         if !technique && !jump_combo {
             assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn elemental_combo_checks_the_executed_family_and_repeated_attack() -> Result<()> {
+    use crate::ArteFamily::{Advanced, Basic};
+    let actor = ActorId(0);
+    for form in [false, true] {
+        for (command, ability_plus) in [(Advanced, false), (Basic, true)] {
+            let mut prepared = shared_prepared(Control::Manual);
+            let equipment = &mut prepared.actors[0].equipment;
+            equipment.base_element = Some(crate::Element::Ice);
+            equipment.combo_traits.ability_plus = ability_plus;
+            let setup = &mut prepared.resources.actor_setup[0];
+            setup.battle_form = form;
+            setup.techniques[0].capabilities.family = Some(command);
+            setup.techniques[1].capabilities.family = Some(Basic);
+            setup.techniques[1].element = equipment.base_element;
+            let base = setup.techniques[0];
+            let variant = setup.techniques[1];
+            let mut battle = prepared
+                .with_elemental_variants([(
+                    base.catalogue,
+                    crate::Element::Ice,
+                    variant.catalogue,
+                    1,
+                )])?
+                .finish()?;
+            let old = martial(&mut battle, base.action)?;
+            assert_eq!(actor_sequence(&battle).1.action, variant.action);
+            let tp = battle.actors[0].tp;
+            battle.step(player_buttons(false, true, false, [0; 2]))?;
+            until_age(&mut battle, 3)?;
+            battle.step(BattleInput::default())?;
+            assert!(battle.sequence(&old).is_some(), "{form} {command:?}");
+            assert_eq!(battle.actors[0].tp, tp);
+            assert_eq!(battle.technique_uses(actor, base.catalogue), Some(50));
+            assert_eq!(battle.technique_uses(actor, variant.catalogue), Some(50));
+            // Removing the element makes the same shortcut a different, legal follow-up.
+            battle.actors[0].equipment.base_element = None;
+            assert!(battle.chain_technique_available(actor, base.action));
         }
     }
     Ok(())

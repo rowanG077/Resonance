@@ -2129,7 +2129,9 @@ pub(crate) fn step(
                     repeat: *repeat,
                 }),
             AttackEvent::WeaponVisibility(slots) | AttackEvent::ActionWeaponVisibility(slots) => {
-                if matches!(event, AttackEvent::ActionWeaponVisibility(_)) {
+                // Unison can miss before the scene takes its weapon snapshot.
+                // Scope even an opener's initial show to the action.
+                if sequence.unison || matches!(event, AttackEvent::ActionWeaponVisibility(_)) {
                     battle
                         .models
                         .as_mut()

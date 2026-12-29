@@ -412,6 +412,70 @@ fn companion_uses_elemental_heal_scope_and_coverage_for_the_base_command() -> Re
 }
 
 #[test]
+fn autonomous_heal_reconsiders_a_changed_spell_but_player_orders_still_cast() -> Result<()> {
+    let owner = ActorId(2);
+    let ally = ActorId(0);
+    let ice = crate::Element::Ice;
+    for (benefit, targets, healing) in [
+        (
+            crate::SpellBenefit::Haste {
+                percent: 20,
+                updates: 1800,
+            },
+            crate::RecoveryTargets::Target,
+            false,
+        ),
+        (
+            crate::SpellBenefit::Hp(40),
+            crate::RecoveryTargets::Caster,
+            true,
+        ),
+    ] {
+        let mut prepared = prepared_with_spell(spell_capabilities(true))?;
+        prepared.actors[0].hp = 1;
+        let action = prepared
+            .resources
+            .actions
+            .insert(recovery_cast(benefit, targets, 0));
+        let mut variant = technique(
+            action,
+            67,
+            crate::TechniqueCapabilities {
+                healing,
+                ..spell_capabilities(true)
+            },
+        );
+        variant.element = Some(ice);
+        let setup = &mut prepared.resources.actor_setup[2];
+        setup.companion.as_mut().unwrap().initial_policy = [1, 8, 2];
+        let base = setup.techniques[0];
+        setup.techniques.push(variant);
+        let mut battle = prepared
+            .with_elemental_variants([(base.catalogue, ice, variant.catalogue, 1)])?
+            .finish()?;
+        // Haste is disabled. The caster-only heal is enabled but misses the ally.
+        battle.set_technique_enabled(owner, action, healing)?;
+        let mut explicit = battle.clone();
+        battle.advance_companion_ai(owner, &mut Vec::new())?;
+        assert_eq!(battle.runtime[2].support_target, ally);
+        assert!(battle.runtime[2].task().approach().is_some());
+        battle.actors[2].equipment.base_element = Some(ice);
+        battle.update_approach(owner, &mut Vec::new())?;
+        assert!(battle.runtime[2].task().approach().is_none());
+        assert!(battle.runtime[2].task().action().is_none());
+
+        explicit.actors[2].equipment.base_element = Some(ice);
+        assert!(explicit.queue_technique_target(owner, base.action, ally)?);
+        explicit.advance_companion_ai(owner, &mut Vec::new())?;
+        assert_eq!(
+            explicit.runtime[2].task().action().unwrap().1.action,
+            action
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
     use crate::SpellOrigin::{SceneCasterRoot, SceneFixed};
     let fixed = SceneFixed { position: [0.; 3] };

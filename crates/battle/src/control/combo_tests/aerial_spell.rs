@@ -4,9 +4,6 @@ use crate::TechniqueId;
 fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
     let mut prepared = shared_prepared(mode);
 
-    let cast = &mut prepared.resources.actions.entries[8];
-    let cast = Arc::make_mut(cast);
-    cast.tp_cost = 7;
     let command = prepared.resources.actor_setup[0]
         .techniques
         .iter_mut()
@@ -27,25 +24,14 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
             &[(1, 49), (213, 49), (34, 49)],
         )])
         .unwrap();
-    let cast = &mut prepared.resources.actions.entries[8];
-    let cast = Arc::make_mut(cast);
+    let cast = Arc::make_mut(&mut prepared.resources.actions.entries[8]);
+    cast.tp_cost = 7;
     cast.execution = crate::ActionExecution::Casting(Arc::new(crate::CastingDefinition {
-        aim: crate::TechniqueTarget::Enemy,
         release_voice: Some(crate::Sound::Cue(0)),
-        armor: None,
-        incantation_lead: None,
-        self_incantation_lead: None,
-        fallback_incantation_lead: None,
-        chant: vec![],
-        release_pose: Default::default(),
-        hide_primary_weapons: false,
-        duration_override: None,
-        profile_ticks: 0,
-        spell_ticks: 0,
-        fixed_timing: false,
-        recovery: 0,
-        release: Arc::new(crate::tests::volley()),
-        threat: None,
+        ..crate::CastingDefinition::new(
+            crate::TechniqueTarget::Enemy,
+            Arc::new(crate::tests::volley()),
+        )
     }));
     prepared.resources.actor_setup[0].spell_charge = None;
     prepared.resources.actor_setup[0].aerial_spells = enabled;
@@ -156,30 +142,6 @@ fn aerial_spell_checks_activation_at_the_link_before_payment() -> Result<()> {
         );
         assert_eq!(battle.actors[0].overlimit.is_active(), active && !released);
     }
-    Ok(())
-}
-
-#[test]
-fn aerial_spell_cannot_substitute_an_arcane_attack_for_a_basic_cast() -> Result<()> {
-    let mut prepared = prepared_fixture(Control::Manual, true);
-    let setup = &mut prepared.resources.actor_setup[0];
-    setup.battle_form = true;
-    let variant = setup
-        .techniques
-        .iter_mut()
-        .find(|row| row.catalogue == TechniqueId(34))
-        .unwrap();
-    variant.element = Some(crate::Element::Fire);
-    prepared.actors[0].equipment.base_element = Some(crate::Element::Fire);
-    // A cast cannot become a martial attack.
-    let invalid = prepared.with_elemental_variants([(
-        TechniqueId(213),
-        crate::Element::Fire,
-        TechniqueId(34),
-        50,
-    )])?;
-    let error = invalid.finish().err().expect("spell substitution");
-    assert!(format!("{error:#}").contains("two martial artes or two spells"));
     Ok(())
 }
 

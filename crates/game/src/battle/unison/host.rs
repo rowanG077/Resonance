@@ -76,6 +76,7 @@ pub(crate) fn prepare_host(
     let sound = (resources.sound)(Sound::from(BattleCue::Acquisition))?
         .context("missing Unison start sound")?;
     let mut members = Vec::with_capacity(party.len());
+    let mut variant_durations = BTreeMap::new();
     let mut prelude_voices = Vec::new();
     for (&slot, actor) in party {
         let owner = resources
@@ -87,6 +88,16 @@ pub(crate) fn prepare_host(
             .get(actor.character)
             .context("missing Unison member")?;
         let opener = actor.attack(&settings.opener, Some(&common), resources)?;
+        // A form can cast a variant automatically even if only its base is assignable.
+        for (&handle, &action) in actor.techniques {
+            let (key, entry) = arte_catalogue.entry(usize::from(handle))?;
+            if entry.rules.capabilities.spell
+                && entry.menu.elemental_base.is_some()
+                && let Some(placement) = catalogue.placements.get(key)
+            {
+                variant_durations.insert(action, placement.duration);
+            }
+        }
         let mut artes = Vec::new();
         let repertoire = &plan.members[&slot];
         for (&handle, (ingredient, placement)) in repertoire {
@@ -152,9 +163,7 @@ pub(crate) fn prepare_host(
         }
         recipes.push(UnisonRecipe {
             id: UnisonRecipeId(u8::try_from(index + 1)?),
-            duration: combination
-                .duration
-                .saturating_add(host.combination_recovery),
+            duration: u32::from(combination.duration) + u32::from(host.combination_recovery),
             camera_pitch: combination.camera_pitch,
             prelude_x,
             ingredients,
@@ -165,6 +174,7 @@ pub(crate) fn prepare_host(
     let horizontal = x.hypot(z);
     Ok(UnisonDefinition {
         members,
+        variant_durations,
         placement: host.placement,
         minimum_distance: host.minimum_distance,
         short_weapon_penalty: host.short_weapon_penalty,

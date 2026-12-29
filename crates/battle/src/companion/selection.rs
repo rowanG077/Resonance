@@ -161,24 +161,17 @@ impl Selection<'_, '_> {
         let battle = self.battle;
         let owner = self.owner;
         let target = battle.runtime[owner.index()].target;
+        let combo = battle.runtime[owner.index()].combo;
         if let Some(action) = self.offensive_combo_choice(target, normal)
             && matches!(
-                self.battle.prepared.actions[action.action].execution,
+                battle.prepared.actions[action].execution,
                 crate::ActionExecution::Attack(_)
             )
-            && battle.chain_technique_available(owner, action.action)
-            && battle
-                .action_candidate(
-                    owner,
-                    action.action,
-                    battle.selection_range(owner, action.action),
-                )
-                .is_ok()
+            && battle.chain_count_available(owner, combo.normal_links)
         {
-            return Some(BufferedAction::Technique(action.action));
+            return Some(BufferedAction::Technique(action));
         }
         let normal = normal?;
-        let combo = battle.runtime[owner.index()].combo;
         let control = battle.prepared.actor_setup[owner.index()]
             .control
             .as_deref()
@@ -497,11 +490,11 @@ impl Selection<'_, '_> {
         ordinary || throwing && (!low_tp || self.random.next_u16() % 100 < 50)
     }
 
-    pub(super) fn offensive_combo_choice(
+    fn offensive_combo_choice(
         &mut self,
         target: ActorId,
         normal: Option<NormalState>,
-    ) -> Option<ActionRequest> {
+    ) -> Option<crate::ActionKey> {
         let form = self.battle_form();
         if form {
             // Explicit orders have already been handled. Do Not Use also
@@ -510,7 +503,10 @@ impl Selection<'_, '_> {
                 return None;
             }
             if let Some(action) = self.battle.overlimit_finisher(self.owner) {
-                return Some(self.request(action, target));
+                return self
+                    .battle
+                    .chain_descriptor_available_at(self.owner, action, *self.random)
+                    .then_some(action);
             }
         }
         if !self.offensive_combo_admitted(normal) {
@@ -519,22 +515,34 @@ impl Selection<'_, '_> {
         // A form's basic arte can chain on a miss, but its finishers require a hit.
         let combo = &self.battle.runtime[self.owner.index()].combo;
         let allow_finisher = !form || combo.confirmed_contact;
-        let choices: Vec<_> = self
+        let candidates: Vec<_> = self
             .offensive_candidates(target)
             .filter(|row| {
                 allow_finisher || row.capabilities.family != Some(crate::ArteFamily::Finisher)
             })
-            .filter(|row| {
-                self.battle
-                    .chain_descriptor_available(self.owner, row.action)
-            })
             .collect();
-        // Combo selection has bounded retries for candidates that are spells.
-        // The ordinary attack remains committed if all retries reject.
+        let can_change = candidates.iter().any(|row| {
+            matches!(
+                &self.battle.prepared.actions[row.action].execution,
+                crate::ActionExecution::Attack(attack) if attack.entry.is_some()
+            )
+        });
+        let mut choices: Vec<&PreparedTechnique> = Vec::with_capacity(candidates.len());
         for _ in 0..(100 * 9) {
+            // Admission rolls luck after the sample. A spell retry shifts that
+            // roll again, while an empty candidate set must spend no draw.
+            if choices.is_empty() || can_change {
+                let mut after_sample = *self.random;
+                after_sample.next_u16();
+                choices.clear();
+                choices.extend(candidates.iter().filter(|row| {
+                    self.battle
+                        .chain_descriptor_available_at(self.owner, row.action, after_sample)
+                }));
+            }
             let choice = sample(&choices, self.random)?;
             if !choice.capabilities.spell {
-                return Some(self.request(choice.action, target));
+                return Some(choice.action);
             }
         }
         None

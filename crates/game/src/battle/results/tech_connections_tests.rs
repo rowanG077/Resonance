@@ -473,7 +473,7 @@ fn tech_page_uses_live_cost_and_rejects_unaffordable_confirmation() -> Result<()
         anyhow::bail!("Tech did not request an enemy target");
     };
     assert_eq!(target.technique, id);
-    f.battle.project_command_target(None)?;
+    f.battle.clear_command_target();
     assert_eq!(
         f.battle.actors()[actor.index()].tp,
         3,

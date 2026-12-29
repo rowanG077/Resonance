@@ -141,6 +141,7 @@ fn configure<const N: usize>(
                     short_weapon: false,
                 })
                 .collect(),
+            variant_durations: Default::default(),
             placement: [[-1., 0., 0.], [1., 0., 0.], [0., 0., -1.], [0., 0., 1.]],
             minimum_distance: 1.,
             short_weapon_penalty: 0.,
@@ -281,7 +282,7 @@ fn unison_advances_past_maximum_and_extended_deadlines() -> Result<()> {
     let definition = definition_mut(&mut battle);
     definition.entry_recovery = u16::MAX - definition.members[0].artes[0].duration;
     definition.combination_prelude.duration = u16::MAX;
-    definition.recipes[0].duration = u16::MAX;
+    definition.recipes[0].duration = u32::from(u16::MAX) + 20;
     select_members(&mut battle, &[0]);
     advance_to_phase(&mut battle, UnisonPhase::Executing, 1);
 
@@ -294,7 +295,7 @@ fn unison_advances_past_maximum_and_extended_deadlines() -> Result<()> {
     for (phase, deadline) in [
         (UnisonPhase::Executing, 2 * max),
         (UnisonPhase::CombinationPose, max),
-        (UnisonPhase::Combined, max),
+        (UnisonPhase::Combined, max + 20),
     ] {
         let run = battle.unison.run.as_mut().unwrap();
         assert_eq!((run.phase, run.deadline), (phase, deadline));
@@ -528,6 +529,16 @@ fn elemental_spell_keeps_the_base_recipe_and_finishes_its_longer_volley() -> Res
         .elemental_variants
         .insert(variant.catalogue, (base.catalogue, crate::Element::Ice, 1));
     battle.actors[1].equipment.base_element = variant.element;
+    definition_mut(&mut battle)
+        .variant_durations
+        .insert(variant.action, 100);
+    // Both spells are learned on the doll, but only the base is assignable.
+    let mut doll = battle.clone();
+    doll.prepared.actor_setup[1].battle_form = true;
+    doll.learning_members[1] = crate::tests::counted_techniques(caster, &[1, 2], &[(2, 49)]);
+    assert!(doll.can_assign_unison_arte(caster, base.catalogue));
+    assert!(!doll.can_assign_unison_arte(caster, variant.catalogue));
+
     battle.learning_members[1] = crate::tests::counted_techniques(caster, &[1], &[(2, 49)]);
     let artes = &mut definition_mut(&mut battle).members[1].artes;
     artes.push(UnisonArte {
@@ -537,16 +548,64 @@ fn elemental_spell_keeps_the_base_recipe_and_finishes_its_longer_volley() -> Res
         ..artes[0]
     });
 
-    reach_selection(&mut battle);
-    let hp = battle.actors[2].hp;
-    battle.step(select(1))?;
-    battle.step(select(2))?;
-    let run = battle.unison.run.as_ref().unwrap();
-    assert_eq!(run.deadline, 100);
-    assert_eq!(battle.technique_uses(caster, base.catalogue), Some(1));
-    assert_eq!(battle.technique_uses(caster, variant.catalogue), Some(49));
-    advance_to_phase(&mut battle, UnisonPhase::CombinationPose, 110);
-    assert!(battle.actors[2].hp < hp, "late projectile did not hit");
+    for mut battle in [battle, doll] {
+        reach_selection(&mut battle);
+        let hp = battle.actors[2].hp;
+        battle.step(select(1))?;
+        battle.step(select(2))?;
+        let run = battle.unison.run.as_ref().unwrap();
+        assert_eq!(run.deadline, 100);
+        assert_eq!(battle.technique_uses(caster, base.catalogue), Some(1));
+        assert_eq!(battle.technique_uses(caster, variant.catalogue), Some(49));
+        advance_to_phase(&mut battle, UnisonPhase::CombinationPose, 110);
+        assert!(battle.actors[2].hp < hp, "late projectile did not hit");
+    }
+    Ok(())
+}
+
+#[test]
+fn opener_restores_carried_visibility_on_a_miss_and_at_staging() -> Result<()> {
+    let mut battle = fixture(false);
+    let member = &mut definition_mut(&mut battle).members[0];
+    member.opener_contact_ticks = 1;
+    let opener = member.opener;
+    let [sword, shield] = [0, 1].map(|slot| Some(crate::WeaponSlot(slot)));
+    attack_mut(&mut battle, opener).events = vec![
+        (
+            0,
+            AttackEvent::WeaponVisibility(vec![(sword, true), (shield, true)]),
+        ),
+        (0, AttackEvent::WeaponVisibility(vec![(sword, false)])),
+    ];
+    let mut body = crate::tests::model_definition(1, [(1, 30.)]);
+    crate::tests::attach_weapon(&mut body, sword, true);
+    crate::tests::attach_weapon(&mut body, shield, false);
+    battle.set_models(crate::tests::models(
+        battle.actors(),
+        [Some(Arc::new(body)), None, None],
+    )?);
+    let visible = |battle: &mut Battle| -> Result<_> {
+        let mut frame = battle.snapshot();
+        battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+        Ok([frame.weapons[0].visible, frame.weapons[1].visible])
+    };
+    let action = opening(&mut battle);
+    assert_eq!(visible(&mut battle)?, [false, true]);
+    let mut miss = battle.clone();
+    assert!(miss.step(Default::default())?.unison.is_none());
+    // On a miss the opener finishes as an ordinary action.
+    for _ in 0..8 {
+        miss.step(Default::default())?;
+    }
+    assert_eq!(visible(&mut miss)?, [true, false]);
+
+    battle.unison_opener_contact(ActorId(0), action, ActorId(2), true);
+    advance_to_phase(&mut battle, UnisonPhase::Selecting, 1);
+    assert_eq!(
+        battle.step(select(1))?.unison.unwrap().phase,
+        UnisonPhase::Staging
+    );
+    assert_eq!(visible(&mut battle)?, [true, false]);
     Ok(())
 }
 
@@ -806,18 +865,21 @@ fn unison_elemental_hammer_rolls_once_and_preserves_lucky_toss() {
             }),
             ..PreparedAttack::new(24)
         };
+        select_members(&mut battle, &[0]);
         let mut expected_random = battle.random;
+        Orbit::new(&mut expected_random, CAMERA_PITCH);
         let uses = (prior + 1).min(999);
         if minimum_uses <= uses {
             expected_random.next_u16();
         }
-        let elemental = battle
-            .start_unison_arte(arte_request(ActorId(0)), &mut vec![])
-            .unwrap();
+        battle.step(Default::default()).unwrap();
         assert_eq!(battle.random, expected_random);
-        let (&id, sequence) = battle.sequences().next().unwrap();
+        let run = battle.unison.run.as_ref().unwrap();
+        let sequence = battle
+            .sequence(&run.selections[0].elemental_action.unwrap())
+            .unwrap();
         assert_eq!(sequence.action, if toss { ActionKey(0) } else { ice });
-        assert_eq!(elemental, (!toss).then_some(id));
+        assert_eq!(run.deadline, if toss { 52 } else { 42 });
         let ActionExecution::Attack(attack) = &sequence.definition.execution else {
             unreachable!()
         };

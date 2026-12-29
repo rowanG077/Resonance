@@ -853,6 +853,26 @@ fn every_combined_unison_recipe_executes() -> Result<()> {
     let mut fixture = ColdEncounter::load()?;
     fixture.story = 1_403_000;
     let catalogue: Catalogue = resonance_content::battle_rules::unison(&fixture.files)?;
+    let artes = fixture.files.catalogue::<arte::Entry>()?;
+    let actions = fixture
+        .files
+        .catalogue::<resonance_content::action::Definition>()?;
+    let mut owners = std::collections::BTreeMap::new();
+    for (owner, character) in &fixture.session.characters {
+        for key in &character.allowed_techniques {
+            if !fixture.menus.can_assign_unison(owner, key) {
+                continue;
+            }
+            let entry = artes.get(key)?;
+            let (ingredient, _) = catalogue
+                .eligible_ingredient(key, entry, &actions.get(&entry.action)?.execution)
+                .context("assignable Unison arte has no ingredient")?;
+            owners
+                .entry(ingredient)
+                .or_insert_with(Vec::new)
+                .push((owner.clone(), key.clone()));
+        }
+    }
     let mut failures = Vec::new();
     let mut cases = 0;
     let selected_row = std::env::var("RESONANCE_TEST_UNISON_ROW")
@@ -864,31 +884,9 @@ fn every_combined_unison_recipe_executes() -> Result<()> {
             continue;
         }
         for recipe in &row.recipes {
-            let owners = |ingredient: &resonance_content::arte::document::Key| -> Result<Vec<_>> {
-                let artes = fixture
-                    .files
-                    .catalogue::<resonance_content::arte::document::Entry>()?;
-                let mut result = Vec::new();
-                for (owner, character) in &fixture.session.characters {
-                    for arte in &character.allowed_techniques {
-                        let entry = artes.get(arte)?;
-                        let base = entry.menu.elemental_base.as_ref().unwrap_or(arte);
-                        if catalogue
-                            .ingredient(base)
-                            .is_some_and(|(key, _)| key == ingredient)
-                            && fixture.menus.techniques[arte].unison_usable
-                        {
-                            result.push((owner.clone(), arte.clone()));
-                        }
-                    }
-                }
-                Ok(result)
-            };
-            let first = owners(&recipe[0])?;
-            let second = owners(&recipe[1])?;
             let before = cases;
-            for a in &first {
-                for b in &second {
+            for a in owners.get(&recipe[0]).into_iter().flatten() {
+                for b in owners.get(&recipe[1]).into_iter().flatten() {
                     if a.0 == b.0 {
                         continue;
                     }

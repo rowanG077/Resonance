@@ -304,7 +304,7 @@ impl Page {
                 }
                 candidate.leave_editor();
             }
-            Self::TechTarget(_) => battle.project_command_target(None)?,
+            Self::TechTarget(_) => battle.clear_command_target(),
             Self::Strip | Self::Items(_) => {}
         }
         Ok(())
@@ -312,7 +312,9 @@ impl Page {
 
     fn targets(&self, battle: &Battle) -> Result<Vec<ActorId>> {
         match self {
-            Self::TechTarget(target) => Ok(battle.targets_in_screen_order(target.issuer)),
+            Self::TechTarget(target) => {
+                Ok(battle.command_targets_in_screen_order(target.actor, target.technique))
+            }
             Self::Items(items) => items.targets(battle),
             _ => Ok(Vec::new()),
         }
@@ -685,7 +687,13 @@ impl Owner {
                     } => (actor, confirm, cancel),
                     _ => (previous, false, false),
                 };
-                let eligible = |id| battle.command_target_eligible(target.issuer, id);
+                let eligible = |id| {
+                    battle
+                        .prepared_technique(target.actor, target.technique)
+                        .is_some_and(|row| {
+                            battle.technique_target_eligible(target.actor, row.action, id)
+                        })
+                };
                 target.selected = actor.filter(|&id| eligible(id));
                 if target.selected != previous
                     && target.selected.is_some()
@@ -702,9 +710,17 @@ impl Owner {
                     result.cue(ServiceCue::Cancel);
                     Transition::Open(Page::Strip)
                 } else {
-                    battle.project_command_target(
-                        target.selected.map(|selected| (target.issuer, selected)),
-                    )?;
+                    if target.selected.is_some() {
+                        target.selected = battle.select_command_target(
+                            target.issuer,
+                            target.actor,
+                            target.technique,
+                            target.selected,
+                            0,
+                        )?;
+                    } else {
+                        battle.clear_command_target();
+                    }
                     result.paused = target.selected.is_none();
                     if confirm {
                         result.cue(ServiceCue::Error);

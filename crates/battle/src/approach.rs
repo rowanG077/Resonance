@@ -38,6 +38,8 @@ pub(crate) struct Approach {
     finisher: Option<crate::ActionKey>,
     target: ActorId,
     action_target: Option<ActorId>,
+    /// A companion chose its ally and checked coverage for this specific move.
+    support_action: Option<crate::ActionKey>,
     parameters: ApproachParameters,
     range_required: bool,
     /// An enemy completes its retreat independently of the forward threshold.
@@ -295,6 +297,9 @@ impl Battle {
                 finisher,
                 target,
                 action_target,
+                support_action: action_target
+                    .and_then(|_| self.prepared.technique(actor, action))
+                    .map(|row| self.selection_technique(actor, *row).action),
                 parameters,
                 range_required,
                 retreating,
@@ -462,16 +467,17 @@ impl Battle {
             self.cancel_approach(index);
             return Ok(false);
         }
-        let movement_target = explicit_target
-            .filter(|_| support_command.is_none())
-            .or_else(|| {
-                self.target(actor)
-                    .filter(|target| self.target_available(actor, *target))
-            });
-        if let Some(target) = movement_target {
+        // A validated explicit spell target can be fallen or petrified.
+        // Ordinary movement still follows a live opponent.
+        if let Some(target) = explicit_target.filter(|_| support_command.is_none()) {
             approach.target = target;
-        }
-        if !self.actors[approach.target.index()].available() {
+            self.runtime[index].set_target(target);
+        } else if let Some(target) = self
+            .target(actor)
+            .filter(|target| self.target_available(actor, *target))
+        {
+            approach.target = target;
+        } else if !self.actors[approach.target.index()].available() {
             self.cancel_approach(index);
             return Ok(false);
         }
@@ -491,23 +497,31 @@ impl Battle {
                 crate::Control::Auto | crate::Control::SemiAuto
             )
             && let Some(row) = self.prepared.technique(actor, approach.action)
-            && row.capabilities.target == crate::TechniqueTarget::Enemy
             && self.prepared.actor_setup[index].uses_elemental_range(row)
         {
-            let range = if matches!(approach.origin, Origin::TargetRequest)
+            let autonomous = matches!(approach.origin, Origin::TargetRequest)
                 && self.actors[index].control == crate::Control::Auto
-                && command.is_none()
-            {
-                let Some(effective) = self.autonomous_technique(actor, *row) else {
-                    self.cancel_approach(index);
-                    return Ok(false);
-                };
-                effective.adjusted_range(&self.actors[index], effective.ai_range)
+                && command.is_none();
+            let effective = if autonomous {
+                self.autonomous_technique(actor, *row)
+                    // A different support move needs a fresh target and coverage decision.
+                    .filter(|next| approach.support_action.is_none_or(|key| next.action == key))
             } else {
-                let effective = self.selection_technique(actor, *row);
-                effective.adjusted_range(&self.actors[index], effective.player_range)
+                Some(self.selection_technique(actor, *row))
             };
-            if range != [approach.parameters.minimum, approach.parameters.maximum] {
+            let Some(effective) = effective else {
+                self.cancel_approach(index);
+                return Ok(false);
+            };
+            let reach = if autonomous {
+                effective.ai_range
+            } else {
+                effective.player_range
+            };
+            let range = effective.adjusted_range(&self.actors[index], reach);
+            if row.capabilities.target == crate::TechniqueTarget::Enemy
+                && range != [approach.parameters.minimum, approach.parameters.maximum]
+            {
                 [approach.parameters.minimum, approach.parameters.maximum] = range;
                 if !(range[0]..=range[1]).contains(&gap) {
                     approach.range_required = true;

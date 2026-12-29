@@ -360,29 +360,33 @@ impl Battle {
         });
     }
 
-    /// Validate an actor handle supplied by the battle command script.
-    pub fn command_target_eligible(&self, actor: ActorId, target: ActorId) -> bool {
-        self.actors
-            .get(actor.index())
-            .is_some_and(|actor| actor.side == crate::Side::Party)
-            && self.actors.get(target.index()).is_some()
-            && self.target_available(actor, target)
+    /// The issuer owns the cursor, but the caster's effective arte decides
+    /// which opponents it can select. Keep the ordinary controller target intact.
+    pub fn select_command_target(
+        &mut self,
+        issuer: ActorId,
+        caster: ActorId,
+        technique: TechniqueId,
+        previous: Option<ActorId>,
+        step: i8,
+    ) -> Result<Option<ActorId>> {
+        ensure!(
+            self.phase() == crate::BattlePhase::Combat,
+            "command target requires combat"
+        );
+        ensure!(
+            self.actor(issuer)?.side == crate::Side::Party
+                && self.actor(caster)?.side == crate::Side::Party,
+            "command target requires a party member"
+        );
+        let candidates = self.command_targets_in_screen_order(caster, technique);
+        let selected = Self::target_step(&candidates, previous, step);
+        self.command_target = selected.map(|target| (issuer, target));
+        Ok(selected)
     }
 
-    /// Project a command page's selected target without consuming navigation.
-    pub fn project_command_target(&mut self, selected: Option<(ActorId, ActorId)>) -> Result<()> {
-        if let Some((actor, target)) = selected {
-            ensure!(
-                self.phase() == crate::BattlePhase::Combat,
-                "command target requires combat"
-            );
-            ensure!(
-                self.command_target_eligible(actor, target),
-                "command target is unavailable"
-            );
-        }
-        self.command_target = selected;
-        Ok(())
+    pub fn clear_command_target(&mut self) {
+        self.command_target = None;
     }
 
     pub(crate) fn assigned_action(
@@ -827,6 +831,7 @@ impl Battle {
         let definition = Arc::clone(self.prepared.actor_setup[index].control.as_ref().unwrap());
         let target = self.runtime[index].target;
         if (!self.actors[target.index()].available() || self.target_excluded(target))
+            && !self.recovering_opponent(actor, target)
             && let Some(target) = self.nearest_target(actor, None)
         {
             self.runtime[index].set_target(target);
@@ -1617,9 +1622,29 @@ impl Battle {
         if self.actors.get(actor.index()).is_none() {
             return Vec::new();
         }
+        self.targets_where(|target| self.target_available(actor, target))
+    }
+
+    /// The command script may also select fallen opponents when the arte can revive them.
+    pub fn command_targets_in_screen_order(
+        &self,
+        caster: ActorId,
+        technique: TechniqueId,
+    ) -> Vec<ActorId> {
+        let Some(&row) = self.prepared_technique(caster, technique) else {
+            return Vec::new();
+        };
+        let effective = self.selection_technique(caster, row);
+        self.targets_where(|target| {
+            effective.capabilities.target == crate::TechniqueTarget::Enemy
+                && self.prepared_target_eligible(caster, &effective, target)
+        })
+    }
+
+    fn targets_where(&self, eligible: impl Fn(ActorId) -> bool) -> Vec<ActorId> {
         let mut candidates: Vec<_> = self
             .actor_ids()
-            .filter(|&target| self.target_available(actor, target))
+            .filter(|&target| eligible(target))
             .collect();
         candidates.sort_by(|a, b| {
             self.target_screen_x(*a)
@@ -1636,7 +1661,10 @@ impl Battle {
         previous: Option<ActorId>,
         step: i8,
     ) -> Option<ActorId> {
-        let candidates = self.targets_in_screen_order(actor);
+        Self::target_step(&self.targets_in_screen_order(actor), previous, step)
+    }
+
+    fn target_step(candidates: &[ActorId], previous: Option<ActorId>, step: i8) -> Option<ActorId> {
         let index =
             previous.and_then(|selected| candidates.iter().position(|&target| target == selected));
         let Some(index) = index else {

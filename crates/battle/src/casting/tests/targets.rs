@@ -261,6 +261,50 @@ fn only_recovery_aimed_at_the_selected_actor_can_enable_a_fallen_target() -> Res
 }
 
 #[test]
+fn explicit_opponent_revival_survives_selection_and_approach() -> Result<()> {
+    let (issuer, fallen, caster) = (ActorId(0), ActorId(1), ActorId(3));
+    let mut prepared = support_cast()?;
+    prepared.actors[caster.index()].control = Control::Auto;
+    prepared.resources.actor_setup[caster.index()].techniques[0]
+        .capabilities
+        .target = crate::TechniqueTarget::Enemy;
+    let cast = casting_definition(&mut prepared);
+    // Pay for the cast and clear its queue before the actual release.
+    cast.release_pose = CastReleasePose::Anticipated {
+        release: None,
+        release_loop_start: 0.,
+    };
+    Arc::make_mut(&mut cast.release).recovery[0] = recovery(
+        5,
+        RecoveryTargets::OpponentTarget,
+        SpellBenefit::Revive { fallen_hp: 30 },
+    );
+    let mut actors: Vec<_> = prepared
+        .actors
+        .into_iter()
+        .zip(prepared.resources.actor_setup)
+        .collect();
+    actors.push((crate::tests::actor(Side::Enemy), Default::default()));
+    let mut battle = PreparedBattle::new(actors, prepared.resources.actions, 1)?.finish()?;
+    battle.actors[fallen.index()].hp = 0;
+    battle.enter_death(fallen, &mut Vec::new());
+    let live = battle.select_target_step(issuer, None, 0);
+    assert_eq!(live, Some(ActorId(4)));
+    assert_eq!(
+        battle.select_command_target(issuer, caster, TechniqueId(66), live, 1)?,
+        Some(fallen)
+    );
+    assert_eq!(battle.snapshot().targets[issuer.index()], Some(fallen));
+    battle.clear_command_target();
+    assert!(battle.queue_technique_target_from(caster, CAST, fallen, issuer)?);
+    assert!(battle.request_queued_technique(caster, &mut Vec::new())?);
+    crate::tests::step_idle(&mut battle, 20)?;
+    assert_eq!(battle.pending_technique(caster), None);
+    assert_eq!(battle.actor(fallen)?.hp, 30);
+    Ok(())
+}
+
+#[test]
 fn a_later_cure_keeps_a_petrified_ally_selected_through_release() -> Result<()> {
     let caster = ActorId(3);
     let ally = ActorId(0);

@@ -94,9 +94,10 @@ impl Battle {
         row: crate::PreparedTechnique,
     ) -> Option<crate::PreparedTechnique> {
         let effective = self.selection_technique(actor, row);
-        if effective.action != row.action
-            && (!self.technique_enabled(actor, effective.action)
-                || row.capabilities.healing && !effective.capabilities.healing)
+        if !self.technique_enabled(actor, row.action)
+            || effective.action != row.action
+                && (!self.technique_enabled(actor, effective.action)
+                    || row.capabilities.healing && !effective.capabilities.healing)
         {
             return None;
         }

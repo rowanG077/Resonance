@@ -191,21 +191,7 @@ mod tests {
             AttackEvent::ActionWeaponVisibility(vec![(Some(crate::WeaponSlot(0)), false)]),
         )];
         let mut body = crate::tests::model_definition(7, [(0, 30.)]);
-        body.weapons.push(Arc::new(crate::WeaponDefinition {
-            slot: Some(crate::WeaponSlot(0)),
-            initially_visible: true,
-            attachment: Some(0),
-            effect_interval: None,
-            layers: vec![crate::WeaponLayerDefinition {
-                resource: crate::ResourceId(8),
-                skeleton: body.skeleton.clone(),
-                motions: body.motions.clone(),
-                playback: crate::WeaponPlayback::Rigid,
-                secondary_motion: vec![],
-                texture_animation: None,
-            }],
-            links: vec![],
-        }));
+        crate::tests::attach_weapon(&mut body, Some(crate::WeaponSlot(0)), true);
         let mut battle = PreparedBattle::new(
             [Side::Party, Side::Enemy]
                 .into_iter()

@@ -146,7 +146,7 @@ Selecting a learned variant directly uses the variant's own TP cost.
 On the variant, set `menu.elemental_base` to the base key and
 `rules.element` to the triggering element. Set
 `menu.elemental_uses` to 200 to match Steam or omit it to allow the first
-use. The base link also controls permanent learning when enabled.
+use. The maximum is 999. The base link also controls permanent learning when enabled.
 
 The field Tech menu uses the active form's learned spells. A healing
 spell with `menu.field_use` works even if the wearer never learned it.

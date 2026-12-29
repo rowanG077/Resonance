@@ -222,6 +222,22 @@ impl crate::Battle {
         self.prepared.actor_setup[actor.index()].target_excluded
     }
 
+    // After payment the order is gone and the element can change. Only the
+    // admitted spell can decide which unavailable target to keep until release.
+    pub(crate) fn recovering_opponent(&self, actor: ActorId, target: ActorId) -> bool {
+        self.runtime[actor.index()]
+            .task()
+            .action()
+            .is_some_and(|(_, sequence)| {
+                sequence.target == target
+                    && self.prepared.casting(sequence.action).is_some_and(|cast| {
+                        cast.release
+                            .targeted_recovery(false)
+                            .any(|pulse| pulse.accepts(&self.actors[target.index()]))
+                    })
+            })
+    }
+
     pub(crate) fn retarget_after_defeat(&mut self, victim: crate::ActorId) -> Result<()> {
         let side = self.actors[victim.index()].side;
         if !self
@@ -234,7 +250,10 @@ impl crate::Battle {
         let actors = self.target_roster();
         for index in 0..self.actors.len() {
             let owner = crate::ActorId(index as u8);
-            if self.actors[index].side != side && self.target(owner) == Some(victim) {
+            if self.actors[index].side != side
+                && self.target(owner) == Some(victim)
+                && !self.recovering_opponent(owner, victim)
+            {
                 let Some(target) =
                     select_target(&actors, owner, TargetPolicy::Nearest, &mut || {
                         unreachable!("nearest target draws no RNG")

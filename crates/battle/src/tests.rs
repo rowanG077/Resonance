@@ -260,6 +260,28 @@ pub(crate) fn particle_definition(member: u16) -> ParticleDefinition {
     }
 }
 
+pub(crate) fn attach_weapon(
+    body: &mut ModelDefinition,
+    slot: Option<crate::WeaponSlot>,
+    initially_visible: bool,
+) {
+    body.weapons.push(Arc::new(crate::WeaponDefinition {
+        slot,
+        initially_visible,
+        attachment: Some(0),
+        effect_interval: None,
+        layers: vec![crate::WeaponLayerDefinition {
+            resource: ResourceId(body.resource.0 + 1),
+            skeleton: body.skeleton.clone(),
+            motions: body.motions.clone(),
+            playback: crate::WeaponPlayback::Rigid,
+            secondary_motion: vec![],
+            texture_animation: None,
+        }],
+        links: vec![],
+    }));
+}
+
 /// A single-root model for fixtures whose behavior does not depend on animation tracks.
 pub(crate) fn model_definition(
     resource: u32,

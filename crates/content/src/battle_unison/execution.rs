@@ -229,8 +229,7 @@ impl<V> Execution<V> {
             }
             if let Some(placement) = role.placement {
                 ensure!(
-                    placement.direction.into_iter().all(f32::is_finite)
-                        && placement.direction != [0.; 3]
+                    super::Host::valid_direction(&placement.direction)
                         && placement.distance.is_finite()
                         && placement.distance >= 0.,
                     "invalid authored Unison placement"

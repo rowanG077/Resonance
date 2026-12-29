@@ -214,7 +214,12 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
     let doc = document()?;
     admit(&files, &doc)?;
     let original = serde_json::to_value(doc)?;
-    let changes: [fn(&mut Value); 7] = [
+    let changes: [fn(&mut Value); 9] = [
+        |d| d["host"]["placement"][0] = json!([0, 0, 0]),
+        |d| {
+            d["combinations"][0]["execution"]["roles"][0]["placement"] =
+                json!({"direction":[0,1,0],"distance":1})
+        },
         |d| d["members"]["characters/first"]["opener"] = json!("battle/artes/missing"),
         |d| d["placements"]["battle/artes/thrust"]["matches"] = json!("battle/artes/missing"),
         |d| d["combinations"][0]["recipes"][0][0] = json!("battle/artes/missing"),

@@ -4,7 +4,10 @@ use crate::{
     EffectAppearance, EffectRequest, MotionBinding, Pose, Side, Sound, TechniqueId,
 };
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 const WINDUP_TICKS: u16 = 60;
 const OPENER_PROTECTION_TICKS: u32 = 60;
@@ -90,7 +93,8 @@ impl UnisonMember {
 #[derive(Debug, Clone)]
 pub struct UnisonRecipe {
     pub id: UnisonRecipeId,
-    pub duration: u16,
+    /// Authored duration plus the host's recovery.
+    pub duration: u32,
     pub camera_pitch: f32,
     /// Prelude positions in recipe order, independent of the attack placements.
     pub prelude_x: [f32; 2],
@@ -145,6 +149,8 @@ pub struct UnisonPrelude {
 pub struct UnisonDefinition {
     /// Formation order also determines simultaneous selection priority.
     pub members: Vec<UnisonMember>,
+    /// Explicit placement durations for automatic substitutions, independent of assignment.
+    pub variant_durations: BTreeMap<ActionKey, u16>,
     pub placement: [[f32; 3]; crate::PARTY_CAPACITY],
     pub minimum_distance: f32,
     pub short_weapon_penalty: f32,
@@ -617,8 +623,7 @@ impl Battle {
 
     /// Install already prepared artwork and action bindings before receiving battle input.
     pub fn configure_unison(&mut self, definition: UnisonDefinition) -> Result<()> {
-        let valid_direction =
-            |&[x, y, z]: &[f32; 3]| x.is_finite() && y == 0. && z.is_finite() && x.hypot(z) > 0.;
+        use resonance_content::battle_unison::Host;
         ensure!(
             self.update == 0 && self.unison.definition.is_none(),
             "Unison is already configured or battle has advanced"
@@ -633,7 +638,7 @@ impl Battle {
                 && definition.short_weapon_penalty.is_finite()
                 && definition.short_weapon_penalty >= 0.
                 && definition.restore_height.is_finite()
-                && definition.placement.iter().all(valid_direction),
+                && definition.placement.iter().all(Host::valid_direction),
             "invalid Unison placement"
         );
         let mut actors = BTreeSet::new();
@@ -720,7 +725,7 @@ impl Battle {
                         ensure!(
                             placement.distance.is_finite()
                                 && placement.distance >= 0.
-                                && valid_direction(&placement.direction),
+                                && Host::valid_direction(&placement.direction),
                             "invalid Unison combination placement"
                         );
                     }
@@ -1228,13 +1233,9 @@ impl Run {
             .and_then(|id| battle.sequence(&id))
             && spell.elemental_change
             && matches!(spell.definition.execution, ActionExecution::Casting(_))
-            && let Some(variant) = definition
-                .members
-                .iter()
-                .find(|member| member.actor == selection.actor)
-                .and_then(|member| member.artes.iter().find(|arte| arte.action == spell.action))
+            && let Some(&duration) = definition.variant_durations.get(&spell.action)
         {
-            selection.arte.duration = selection.arte.duration.max(variant.duration);
+            selection.arte.duration = selection.arte.duration.max(duration);
         }
         self.schedule_artes(definition.entry_recovery);
         Ok(())
@@ -1391,7 +1392,7 @@ impl Run {
         }
         self.phase = UnisonPhase::Combined;
         self.elapsed = 0;
-        self.deadline = u32::from(recipe.duration);
+        self.deadline = recipe.duration;
         self.color = execution.color;
         if let Some((_, speaker, sound)) = execution
             .voices

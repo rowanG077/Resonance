@@ -874,10 +874,15 @@ fn automatic_approach_can_admit_an_attack_without_optional_body_volumes() -> Res
 
 #[test]
 fn command_target_projection_does_not_consume_controller_navigation() -> Result<()> {
-    let mut battle = battle(Control::Manual);
+    let mut prepared = prepared(Control::Manual);
+    let attack = prepared.resources.actions.insert(crate::tests::action(6));
+    prepared.resources.actor_setup[0]
+        .techniques
+        .push(crate::tests::technique(attack, 150));
+    let mut battle = prepared.finish()?;
     let owner = ActorId(0);
     let ordinary = battle.target(owner);
-    battle.project_command_target(Some((owner, ActorId(2))))?;
+    battle.select_command_target(owner, owner, TechniqueId(150), Some(ActorId(2)), 0)?;
     let update = battle.snapshot().update;
     for direction in [-1, 1, -1] {
         let mut controllers = input([0, 0], false);
@@ -888,9 +893,14 @@ fn command_target_projection_does_not_consume_controller_navigation() -> Result<
         assert_eq!(battle.target(owner), ordinary);
         assert_eq!(frame.update, update);
     }
-    battle.project_command_target(None)?;
+    battle.clear_command_target();
     assert_eq!(battle.snapshot().target_selector, None);
     assert_eq!(battle.snapshot().targets[owner.index()], ordinary);
+    battle.actors[2].availability = crate::ActorAvailability::Dead;
+    assert_eq!(
+        battle.select_command_target(owner, owner, TechniqueId(150), Some(ActorId(2)), 0)?,
+        Some(ActorId(1))
+    );
     Ok(())
 }
 
@@ -930,11 +940,6 @@ fn target_navigation_cycles_live_targets_and_drops_unavailable_choices() -> Resu
     battle.actors[2].availability = crate::ActorAvailability::Dead;
     selected = battle.select_target_step(owner, selected, 0);
     assert_eq!(selected, Some(ActorId(1)));
-    assert!(
-        battle
-            .project_command_target(Some((owner, ActorId(2))))
-            .is_err()
-    );
     battle.actors[1].availability = crate::ActorAvailability::Dead;
     assert_eq!(battle.select_target_step(owner, selected, 1), None);
     Ok(())

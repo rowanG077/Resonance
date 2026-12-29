@@ -53,9 +53,10 @@ Check which version of an arte you edited. Several imported moves share
 a display name. Automatic elemental substitutions charge the base arte's
 TP cost. Selecting a learned elemental variant directly charges its own.
 
-Spells use the variant's range and combo family. The command still determines
-whether the arte can start in the air. A spell released during an aerial
-attack uses the learned spell directly.
+Combo limits and repeat checks follow the arte that executes. Spells and
+battle forms also use the variant's range. The command determines whether
+the arte can start in the air. A spell released during an aerial attack
+uses the learned spell directly.
 
 ## Give the player access
 
@@ -215,6 +216,8 @@ Impact sounds inside a hit rule still use effect cue numbers.
 For custom artwork on a copied technique, set the arte's `skill` to a
 scene in your mod. Its `effects` file supplies a private numbered bank.
 Set `track.skill_effects` to `true` for timeline effects and melee hits.
+If a character's track or its alternate requests skill effects, the
+linked scene must include that bank.
 For a custom projectile, use `emit_projectile` and set `bank` to 2 on
 its birth, trail or ground effect. Member 0 disables that effect.
 Projectile hit feedback still uses the shared technique bank.
@@ -288,8 +291,9 @@ requires Over Limit, the player must trigger it manually.
   move, point a new arte at either action and leave out
   `menu.elemental_base`. To enable automatic substitution, set that key
   to the original arte and set `rules.element` to the triggering element.
-  `menu.elemental_uses` sets the base use threshold, counting the current
-  use. With elemental learning enabled, the variant becomes permanent
+  `menu.elemental_uses` accepts 0 through 999 and counts the current
+  use. Omit it to allow the first use. With elemental learning enabled,
+  the variant becomes permanent
   after 50 uses of the variant itself. Each fighter can have one variant
   per base and element. Two fighters can use different variants for the
   same pair.
@@ -323,8 +327,10 @@ Limit. A variant cannot serve as the base of another substitution.
 
 An ordinary cast uses the variant's chant, name and release. A single-ally
 spell can become an area spell centered on that ally. The variant's
-`ai_target_scope` guides companion choices. The element is checked when
-casting starts. Both use counts advance together on release or storage.
+`ai_target_scope` guides companion choices. If the element changes while
+a companion approaches for a support cast, Auto reconsiders the spell
+and its recipient. Once chanting starts, the choice is fixed.
+Both use counts advance together on release or storage.
 Interrupting the chant advances neither count.
 
 For a chain or dive, the wait for landing starts one update after the
@@ -364,7 +370,8 @@ To change the opening strike, follow the character's `opener` key under
 poses and hit events in `execution.track`. The member's `contact_ticks`
 sets how long Unison waits for contact and can exceed the track duration.
 You can also assign a `normal` or `martial` action. A battle form uses
-its neutral attack for this strike.
+its neutral attack for this strike. The opener's weapon visibility
+changes end with the action, even on a miss.
 
 Read `mods/ghost-wolf/battle/unison.patch.sym`. It inserts the arte key
 into `placements` with `distance: 80` and `duration: 62`. A learned
@@ -383,8 +390,8 @@ guards, unavailable actions and artes that require low HP or Over Limit.
 A [battle form](equipment.md) can only assign moves in its `unison_artes`
 list. A listed base arte can still change element automatically. Unison
 uses the base arte's recipe and counts the use toward the base alone.
-When both spells have Unison placements, a longer placement for the
-variant extends the attack to that duration.
+A spell variant's longer placement extends the attack even when the
+form lists only the base. A lucky alternate can also extend the attack.
 
 Preserve recipe order and repeated ingredients. For example, Cross Thrust
 accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
@@ -425,7 +432,9 @@ benefits or give a local spell `{"kind":"tp","amount":10}` at its
 release tick. An `hp` benefit defaults to `lucky: true`. Use `cleanse`
 for ailments and temporary item boosts, or `cure_all` to remove blessings
 as well. The support spell format also handles inspection, enchantments
-and transferring TP to another character.
+and transferring TP to another character. An enchantment needs a
+`rules.element` on each arte that uses the action. A `restore` benefit
+takes a percentage from 1 through 100.
 
 A local spell needs at least one projectile, effect, benefit or sound.
 Keep each list in tick order, starting at zero or later and ending before
@@ -434,7 +443,8 @@ Keep each list in tick order, starting at zero or later and ending before
 Only effects aimed at the selected recipient can make a fallen or
 petrified actor selectable. For example, an ally spell can heal first
 and cure petrification later. A caster-only revival on an offensive
-spell leaves its enemy selection unchanged.
+spell leaves its enemy selection unchanged. An `opponent_target` revival
+lets the player select a fallen enemy while the battle is still active.
 
 ## Compare Haste
 

@@ -3522,16 +3522,17 @@ impl Battle {
         let (id, mut sequence) = self.allocate_sequence(action, request.actor, request.target)?;
         sequence.unison = true;
         sequence.combo = None;
-        if let Some(definition) = variation {
+        // A lucky alternate can outlast the base placement even when it
+        // wins over the automatic elemental change and keeps the base key.
+        let track_duration = if let Some(definition) = variation {
             sequence.select_attack_track(definition);
-        }
-        // A variant can extend the scene through its spell placement or attack track.
-        // Leave the attack's luck roll on the normal actor visit.
-        let elemental = arte
-            && self
+            true
+        } else {
+            arte && self
                 .technique_catalogue_for_action(request.actor, action)
                 .and_then(|id| self.prepared.elemental_base(id))
-                .is_some();
+                .is_some()
+        };
         sequence.elemental_change = action != request.action;
         self.cancel_pending_item(request.actor);
         self.interrupt_actor(request.actor, cues);
@@ -3556,7 +3557,7 @@ impl Battle {
             action: id,
             actor: request.actor,
         });
-        Ok(elemental.then_some(id))
+        Ok(track_duration.then_some(id))
     }
 
     pub(crate) fn select_weapon_trail_palette(&mut self, actor: ActorId, action: crate::ActionKey) {

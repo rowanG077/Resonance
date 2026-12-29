@@ -259,8 +259,8 @@ impl Battle {
         (uses >= minimum && !setup.guard_in_pair(base, variant)).then_some((*variant, uses))
     }
 
-    /// Spells and battle forms use the variant's reach and combo identity.
-    /// The command still names the requested arte for admission and payment.
+    /// Spells and battle forms use the variant's reach. Other martial commands
+    /// keep the original reach even when the attack changes at admission.
     pub(crate) fn selection_technique(
         &self,
         actor: ActorId,
@@ -274,6 +274,40 @@ impl Battle {
         row
     }
 
+    /// Combo checks preview the same attack that admission will record. Only
+    /// admission advances the gameplay stream for a lucky alternate.
+    pub(crate) fn combo_descriptor(
+        &self,
+        actor: ActorId,
+        command: PreparedTechnique,
+        mut random: crate::Random,
+    ) -> PreparedTechnique {
+        self.resolve_elemental(actor, command, &mut random).0
+    }
+
+    fn resolve_elemental(
+        &self,
+        actor: ActorId,
+        command: PreparedTechnique,
+        random: &mut crate::Random,
+    ) -> (
+        PreparedTechnique,
+        Option<&std::sync::Arc<crate::ActionDefinition>>,
+    ) {
+        let Some((variant, uses)) = self.elemental_variant(actor, &command) else {
+            return (command, None);
+        };
+        // A lucky alternate takes precedence over the weapon element.
+        if let crate::ActionExecution::Attack(attack) =
+            &self.prepared.actions[command.action].execution
+            && let Some(entry) = &attack.entry
+            && entry.roll_lucky(uses, self.actors[actor.index()].equipment.luck, random)
+        {
+            return (command, Some(&entry.alternate));
+        }
+        (variant, None)
+    }
+
     /// Elemental weapon bonuses select a complete arte before its use is counted.
     pub(crate) fn elemental_action(
         &mut self,
@@ -283,26 +317,14 @@ impl Battle {
         crate::ActionKey,
         Option<std::sync::Arc<crate::ActionDefinition>>,
     ) {
-        let Some((variant, uses)) = self
-            .prepared
-            .technique(actor, action)
-            .and_then(|base| self.elemental_variant(actor, base))
-        else {
+        let Some(&command) = self.prepared.technique(actor, action) else {
             return (action, None);
         };
-        // A lucky alternate takes precedence over the weapon element.
-        // Select its existing inline track here so the luck roll happens once.
-        if let crate::ActionExecution::Attack(attack) = &self.prepared.actions[action].execution
-            && let Some(entry) = &attack.entry
-            && entry.roll_lucky(
-                uses,
-                self.actors[actor.index()].equipment.luck,
-                &mut self.random,
-            )
-        {
-            return (action, Some(std::sync::Arc::clone(&entry.alternate)));
-        }
-        (variant.action, None)
+        let mut random = self.random;
+        let (selected, alternate) = self.resolve_elemental(actor, command, &mut random);
+        let alternate = alternate.cloned();
+        self.random = random;
+        (selected.action, alternate)
     }
 
     pub fn prepared_techniques(&self, actor: ActorId) -> &[PreparedTechnique] {
@@ -629,6 +651,14 @@ mod elemental_tests {
                 caps.target = target;
                 assert!(prepared.finish().is_err());
             }
+            let mut prepared = pair()?;
+            prepared.resources.actor_setup[0].techniques[0]
+                .capabilities
+                .spell = true;
+            prepared.resources.actions.entries[0] = Arc::new(crate::tests::cast(1, 7));
+            let error = prepared.finish().err().expect("attack replacing a spell");
+            assert!(format!("{error:#}").contains("two martial artes or two spells"));
+
             // Even a cast missing its spell and summon flags cannot replace an attack.
             let mut prepared = pair()?;
             prepared.resources.actions.entries[1] = Arc::new(crate::tests::cast(1, 0));

@@ -160,18 +160,6 @@ impl PreparedTechnique {
         }
         range
     }
-
-    fn combo_descriptor(self, selected: Self) -> Self {
-        if self.capabilities.spell {
-            selected
-        } else {
-            // Martial combos check the command's family but compare the selected attack for repeats.
-            Self {
-                action: selected.action,
-                ..self
-            }
-        }
-    }
 }
 
 impl Battle {
@@ -207,10 +195,7 @@ impl Battle {
         let Some(row) = self.prepared.technique(actor, action) else {
             return true;
         };
-        self.technique_family_available(
-            actor,
-            row.combo_descriptor(self.selection_technique(actor, *row)),
-        )
+        self.technique_family_available(actor, self.combo_descriptor(actor, *row, self.random))
     }
 
     pub(crate) fn technique_family_available(
@@ -285,10 +270,19 @@ impl Battle {
         actor: ActorId,
         action: crate::ActionKey,
     ) -> bool {
+        self.chain_descriptor_available_at(actor, action, self.random)
+    }
+
+    pub(crate) fn chain_descriptor_available_at(
+        &self,
+        actor: ActorId,
+        action: crate::ActionKey,
+        random: crate::Random,
+    ) -> bool {
         let Some(next) = self.prepared.technique(actor, action) else {
             return true;
         };
-        let next = next.combo_descriptor(self.selection_technique(actor, *next));
+        let next = self.combo_descriptor(actor, *next, random);
         if !self.aerial_arte_available(actor, next.capabilities)
             || !self.technique_family_available(actor, next)
         {
@@ -359,7 +353,10 @@ impl Battle {
         if let Some(command) = self.prepared.technique(actor, action) {
             let effective = self.selection_technique(actor, *command);
             if (!jump_before_attack && !self.aerial_arte_available(actor, command.capabilities))
-                || !self.technique_family_available(actor, command.combo_descriptor(effective))
+                || !self.technique_family_available(
+                    actor,
+                    self.combo_descriptor(actor, *command, self.random),
+                )
                 || self.prepared.special_guard(actor).is_some_and(|row| {
                     row == action && !self.special_guard_admission_allowed(actor, action)
                 })
