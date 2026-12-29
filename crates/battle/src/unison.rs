@@ -1059,6 +1059,7 @@ impl State {
             || battle.is_paused()
             || battle.action_scene_blocks(actor)
             || !owner.available()
+            || owner.time_stop != 0
             || owner.airborne()
             || !matches!(
                 owner.control,

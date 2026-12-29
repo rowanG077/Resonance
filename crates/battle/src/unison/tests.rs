@@ -1222,6 +1222,17 @@ fn opening_combo_handoff_releases_on_miss_and_excludes_finished_or_immune_target
 }
 
 #[test]
+fn a_stopped_initiator_keeps_the_gauge_until_thaw() -> Result<()> {
+    let mut battle = fixture(false);
+    battle.actors[0].time_stop = 2;
+    assert!(battle.step(activate(ActorId(0)))?.unison.is_none());
+    assert_eq!(battle.unison_gauge(), crate::MAX_UNISON_GAUGE);
+    battle.step(Default::default())?;
+    opening(&mut battle);
+    Ok(())
+}
+
+#[test]
 fn a_party_scene_blocks_a_teammates_unison_opener() {
     let mut battle = fixture(false);
     let scene = battle.allocate_action_id().unwrap();
