@@ -283,12 +283,12 @@ impl Selection<'_, '_> {
         need: Support,
         prefer_group: bool,
     ) -> Option<ActionRequest> {
-        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck, Restore};
+        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck, Restore, ReviveByDistance};
 
         let heals = |benefit: &crate::SpellBenefit| {
             matches!(
                 benefit,
-                Hp(_) | HpWithoutLuck(_) | HpByDistance { .. } | Restore(_)
+                Hp(_) | HpWithoutLuck(_) | HpByDistance { .. } | Restore(_) | ReviveByDistance(_)
             )
         };
         let actors = &self.battle.actors;
