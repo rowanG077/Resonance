@@ -386,7 +386,7 @@ impl Battle {
                 recipient.available()
                     || self.prepared.casting(row.action).is_some_and(|cast| {
                         cast.release
-                            .targeted_recovery(allied)
+                            .targeted_recovery(owner, recipient)
                             .any(|pulse| pulse.accepts(recipient))
                     })
             }

@@ -65,7 +65,7 @@ impl AttackEvent {
         }
     }
 
-    fn has_pending_contact(&self, sequence: &crate::action::Sequence) -> bool {
+    fn has_pending_contact(&self, battle: &Battle, sequence: &crate::action::Sequence) -> bool {
         match self {
             Self::Contact { .. } | Self::ContinueContact { .. } | Self::Throw(_) => true,
             Self::Projectile(definition) | Self::ProjectileAt { definition, .. } => {
@@ -80,6 +80,12 @@ impl AttackEvent {
                     .cyclone_target
                     .is_some_and(|(target, _)| target == sequence.target)
                     && definition.contact.is_some()
+            }
+            // Test eligibility only. The bonus roll stays on the release tick.
+            Self::StealBonus { odds, projectile } => {
+                projectile.contact.is_some()
+                    && odds.base_percent != 0
+                    && battle.action_uses(sequence) >= odds.minimum_uses
             }
             // Variant selection stays on the release tick.
             Self::HammerProjectile(hammer) => {
@@ -978,7 +984,7 @@ impl Battle {
             };
             attack.events[next..]
                 .iter()
-                .any(|(_, event)| event.has_pending_contact(sequence))
+                .any(|(_, event)| event.has_pending_contact(self, sequence))
                 || sequence
                     .melee
                     .as_ref()
@@ -2419,6 +2425,15 @@ mod tests {
         };
         for (pending, definition) in [(true, shot), (false, Arc::default())] {
             for launch in [
+                AttackEvent::StealBonus {
+                    projectile: Arc::clone(&definition),
+                    odds: StealBonusOdds {
+                        minimum_uses: 0,
+                        base_percent: 100,
+                        luck_divisor: NonZeroU16::MIN,
+                        max_count: std::num::NonZeroU8::MIN,
+                    },
+                },
                 AttackEvent::ContactBurst {
                     definition: Arc::clone(&definition),
                     appearance: None,

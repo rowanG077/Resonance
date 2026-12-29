@@ -6,8 +6,7 @@ use crate::action_selection::BufferedAction;
 use crate::conditions::{Buff, Cure};
 use crate::control::NormalState::{self, Attack};
 use crate::{
-    ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random, SpellOrigin,
-    TechniqueTarget,
+    ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random, TechniqueTarget,
 };
 use anyhow::Result;
 
@@ -318,8 +317,16 @@ impl Selection<'_, '_> {
                 continue;
             };
             let request = self.request(row.action, selected);
+            let center = cast
+                .release
+                .recovery_center(&actors[self.owner.index()], &actors[selected.index()]);
             let useful = cast.release.recovery.iter().any(|pulse| {
-                let reaches = |id| self.reaches_ally(request, cast.release.origin, pulse, id);
+                let reaches = |id: ActorId| {
+                    let actor = &actors[id.index()];
+                    pulse.allied()
+                        && pulse.accepts(actor)
+                        && pulse.covers(self.owner, selected, center, id, actor)
+                };
                 match need {
                     Support::Revival => reaches(target),
                     Support::Healing => reaches(target) && pulse.benefits.iter().any(heals),
@@ -338,30 +345,6 @@ impl Selection<'_, '_> {
         let group = prefer_group && choices.iter().any(|(scope, _)| scope.group());
         choices.retain(|(scope, _)| if group { scope.group() } else { scope.single() });
         sample(&choices, self.random).map(|(_, request)| request)
-    }
-
-    // Predict coverage now. Release checks the actual positions again on each pulse.
-    fn reaches_ally(
-        &self,
-        request: ActionRequest,
-        origin: SpellOrigin,
-        pulse: &crate::SpellRecovery,
-        id: ActorId,
-    ) -> bool {
-        let actors = &self.battle.actors;
-        let center = match origin {
-            SpellOrigin::SceneFixed { position } | SpellOrigin::FixedAtRelease { position } => {
-                position
-            }
-            SpellOrigin::SceneCasterRoot | SpellOrigin::CasterRoot => {
-                actors[request.actor.index()].position
-            }
-            _ => actors[request.target.index()].position,
-        };
-        let actor = &actors[id.index()];
-        pulse.allied()
-            && pulse.accepts(actor)
-            && pulse.covers(request.actor, request.target, center, id, actor)
     }
 
     fn battle_form(&self) -> bool {

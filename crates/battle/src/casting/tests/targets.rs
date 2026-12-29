@@ -230,7 +230,9 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
 
 #[test]
 fn only_recovery_aimed_at_the_selected_actor_can_enable_a_fallen_target() -> Result<()> {
-    use crate::RecoveryTargets::{Caster, LivingAllies, OpponentTarget, SceneTarget};
+    use crate::RecoveryTargets::{
+        Area, Caster, LivingAllies, OpponentArea, OpponentTarget, SceneTarget,
+    };
     use crate::TechniqueTarget::{Ally, Enemy};
     let caster = ActorId(3);
     for (aim, pulse, eligible) in [
@@ -239,15 +241,34 @@ fn only_recovery_aimed_at_the_selected_actor_can_enable_a_fallen_target() -> Res
         (Enemy, OpponentTarget, true),
         (Ally, Caster, false),
         (Ally, SceneTarget, true),
+        (
+            Ally,
+            Area {
+                radius: 10.,
+                inclusive: true,
+            },
+            false,
+        ),
+        (
+            Enemy,
+            OpponentArea {
+                radius: 10.,
+                inclusive: true,
+            },
+            false,
+        ),
     ] {
         let mut prepared = support_cast()?;
         prepared.resources.actor_setup[caster.index()].techniques[0]
             .capabilities
             .target = aim;
         let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+        spell.origin = crate::SpellOrigin::SceneCasterRoot;
         spell.recovery[0] = recovery(5, pulse, RecoveryBenefit::Revive { fallen_hp: 30 });
         let mut battle = prepared.finish()?;
         let target = if aim == Enemy { ActorId(1) } else { ActorId(0) };
+        battle.actors[caster.index()].position = [0.; 3];
+        battle.actors[target.index()].position = [100., 0., 0.];
         assert!(battle.technique_target_eligible(caster, CAST, target));
         battle.actors[target.index()].hp = 0;
         battle.enter_death(target, &mut Vec::new());

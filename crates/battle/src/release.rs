@@ -623,15 +623,34 @@ impl PreparedSpell {
             || matches!(self.policy, SpellPolicy::TransferRecovery { .. })
     }
 
-    /// Only a pulse tied to the selected actor can change the scene's fallback target.
-    pub(crate) fn targeted_recovery(&self, allied: bool) -> impl Iterator<Item = &SpellRecovery> {
+    // Predict coverage using current positions. Each pulse rechecks at impact.
+    pub(crate) fn recovery_center(&self, caster: &crate::Actor, target: &crate::Actor) -> [f32; 3] {
+        match self.origin {
+            SpellOrigin::SceneFixed { position } | SpellOrigin::FixedAtRelease { position } => {
+                position
+            }
+            SpellOrigin::SceneCasterRoot | SpellOrigin::CasterRoot => caster.position,
+            _ => target.position,
+        }
+    }
+
+    /// Only recovery covering the chosen actor can keep an unavailable target.
+    pub(crate) fn targeted_recovery<'a>(
+        &'a self,
+        caster: &crate::Actor,
+        target: &'a crate::Actor,
+    ) -> impl Iterator<Item = &'a SpellRecovery> {
+        let allied = caster.side == target.side;
+        let center = self.recovery_center(caster, target);
         self.recovery
             .iter()
             .filter(move |pulse| match pulse.targets {
-                RecoveryTargets::Target
-                | RecoveryTargets::SceneTarget
-                | RecoveryTargets::Area { .. } => allied,
-                RecoveryTargets::OpponentTarget | RecoveryTargets::OpponentArea { .. } => !allied,
+                RecoveryTargets::Target | RecoveryTargets::SceneTarget => allied,
+                RecoveryTargets::OpponentTarget => !allied,
+                RecoveryTargets::Area { radius, inclusive }
+                | RecoveryTargets::OpponentArea { radius, inclusive } => {
+                    allied == pulse.allied() && in_recovery_area(target, center, radius, inclusive)
+                }
                 _ => false,
             })
     }
@@ -1186,7 +1205,7 @@ impl Volley {
             let target = &battle.actors[self.target.index()];
             let mut recovery = self
                 .definition
-                .targeted_recovery(target.side == battle.actors[self.actor.index()].side);
+                .targeted_recovery(&battle.actors[self.actor.index()], target);
             let first = recovery.next();
             // Charge checks eligibility on arrival. A later cure can also keep
             // the selected actor, but the first pulse still chooses a fallback.
