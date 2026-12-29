@@ -211,7 +211,24 @@ These two events play a call on entry and an effect six updates later.
 Replace either key with one from your mod. The same references work on
 alternate tracks, in `voice_choice` and `weighted_voice`, and for the
 success and failure lines of a steal. The cue must point to an effect.
-Impact sounds inside a hit rule still use effect cue numbers.
+To play a sound only on impact, give the hit an effect cue number.
+For example, define an [effect sound](audio.md) at
+`audio/sounds/my-mod/impact` and add a cue in `bindings/sounds.patch.sym`.
+Cue numbers are shared across mods, so check that the number is free.
+
+```text
+script assets;
+use assets::SoundBindings;
+
+pub fn patch(original: SoundBindings) -> SoundBindings {
+    let mut cues = original;
+    cues[65000] = "audio/sounds/my-mod/impact";
+    return cues;
+}
+```
+
+On a copy of Item Thief, set `contact.hit.sound` to `65000` in
+`track.steal.success_events`. A miss won't play the impact sound.
 
 For custom artwork on a copied technique, set the arte's `skill` to a
 scene in your mod. Its `effects` file supplies a private numbered bank.
