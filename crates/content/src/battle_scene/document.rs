@@ -119,8 +119,7 @@ fn prepare(
         .as_ref()
         .map(|path| effects::read(path, diagnostics, &mut read))
         .transpose()?;
-    let scene =
-        definition.try_map(|weapon| models::read_weapon(weapon, diagnostics, &mut read))?;
+    let scene = definition.try_map(|weapon| models::read_weapon(weapon, diagnostics, &mut read))?;
     scene.validate().with_context(|| path.to_owned())?;
     if let Some(cutin) = &scene.cutin {
         cutin.sampler.validate()?;

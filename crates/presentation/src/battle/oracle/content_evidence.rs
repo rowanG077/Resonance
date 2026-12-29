@@ -151,8 +151,7 @@ impl Evidence {
                 .strip_suffix("/scene.jsonc")
                 .context("scene evidence must name its scene.jsonc entry")?,
         )?;
-        let (scene, bank) =
-            battle_scene::document::read(&key, &Diagnostics::new(true), self)?;
+        let (scene, bank) = battle_scene::document::read(&key, &Diagnostics::new(true), self)?;
         Ok((
             scene,
             bank.context("native scene evidence requires its declared effects bank")?,

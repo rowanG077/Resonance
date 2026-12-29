@@ -53,6 +53,10 @@ Check which version of an arte you edited. Several imported moves share
 a display name. Automatic elemental substitutions charge the base arte's
 TP cost. Selecting a learned elemental variant directly charges its own.
 
+Spells use the variant's range and combo family. The command still determines
+whether the arte can start in the air. A spell released during an aerial
+attack uses the learned spell directly.
+
 ## Give the player access
 
 Open `mods/ghost-wolf/characters/lloyd/learning.patch.sym`.
@@ -163,8 +167,17 @@ profile.
 ## Copy a technique from the game
 
 Use `battle/artes/demon-fang-lloyd` as a starting point for a new sword
-attack. Copy its `arte.jsonc` and `action.jsonc` into a new directory in
-your mod, for example `battle/artes/echo-fang`. In the copied arte set
+attack. [Export the two definitions](resources.md#export-an-edited-definition)
+from the imported collection.
+
+```sh
+./resonance mod init workshop/echo
+./resonance --no-default-mods assets export battle/artes/demon-fang-lloyd/arte.jsonc --to workshop/echo
+./resonance --no-default-mods assets export battle/artes/demon-fang-lloyd/action.jsonc --to workshop/echo
+```
+
+In `workshop/echo/battle/artes/`, rename the exported directory from
+`demon-fang-lloyd` to `echo-fang`. In the copied `arte.jsonc` set
 `action` to `battle/artes/echo-fang`. Add the new arte key to the
 character's learning table as shown above. The original and the copy
 can now have different timings. Try increasing `execution.track.recovery`
@@ -189,7 +202,7 @@ These two events play a call on entry and an effect six updates later.
 
 ```json
 [
-  [0, {"voice": "audio/sounds/speech/english/btlstr/line-0070"}],
+  [0, {"voice": "audio/sounds/speech/btlstr/line-0070"}],
   [6, {"sound": {"cue": "audio/sounds/effects/btl/effect-006", "priority": 1}}]
 ]
 ```
@@ -225,6 +238,14 @@ set `rearm_on_blend` to `true` so a contact still open at the end of a
 pose blend can hit the target again. Omit it on a `technique` track or
 `martial` action to keep one hit per target across blends. The same rule
 applies to regular fighters and Narikiri Doll wearers.
+
+To put a target to sleep, add `"condition": {"condition": "sleep",
+"chance": 75, "value": 0}` to a hit rule. Set `"stun_chance": 0` to
+remove the default stun chance. Sleep interrupts actions for up to 180
+updates before duration modifiers. Stun immunity and physical ailment
+protection block sleep. Stun resistance shortens it. A physical cure or
+the next damaging hit wakes the target before that hit rolls its own
+condition. On a multi-hit arte, put sleep on the last hit for a single roll.
 
 The active profile supplies the sound, voice and effect when its
 `special_guard.arte` matches the guard, including a local action.
@@ -268,7 +289,7 @@ requires Over Limit, the player must trigger it manually.
   `menu.elemental_base`. To enable automatic substitution, set that key
   to the original arte and set `rules.element` to the triggering element.
   `menu.elemental_uses` sets the base use threshold, counting the current
-  attack. With elemental learning enabled, the variant becomes permanent
+  use. With elemental learning enabled, the variant becomes permanent
   after 50 uses of the variant itself. Each fighter can have one variant
   per base and element. Two fighters can use different variants for the
   same pair.
@@ -295,10 +316,16 @@ needs at least one take. Repeating a take increases its chance of
 selection. The loader reports the affected track and event index
 when a command is incompatible with its action kind.
 
-Link two martial artes with the same target, offensive and revival flags,
-aerial availability and `regal_family`. Their regular combo families can
-differ. Neither may require low HP or Over Limit. A variant cannot serve
-as the base of another substitution.
+Link two martial artes or two spells. Match their target, offensive and
+revival flags, aerial availability and `regal_family`. Their regular combo
+families can differ. Neither can be a summon or require low HP or Over
+Limit. A variant cannot serve as the base of another substitution.
+
+An ordinary cast uses the variant's chant, name and release. A single-ally
+spell can become an area spell centered on that ally. The variant's
+`ai_target_scope` guides companion choices. The element is checked when
+casting starts. Both use counts advance together on release or storage.
+Interrupting the chant advances neither count.
 
 For a chain or dive, the wait for landing starts one update after the
 last contact or dive start, whichever comes later. Sounds, cut-ins,
@@ -354,8 +381,10 @@ Otherwise it inherits both from the base arte. A physical variant runs
 at least until the end of its attack. Unison excludes summons, special
 guards, unavailable actions and artes that require low HP or Over Limit.
 A [battle form](equipment.md) can only assign moves in its `unison_artes`
-list. A listed base arte can still change element automatically. It keeps
-the base arte's recipe identity during that attack.
+list. A listed base arte can still change element automatically. Unison
+uses the base arte's recipe and counts the use toward the base alone.
+When both spells have Unison placements, a longer placement for the
+variant extends the attack to that duration.
 
 Preserve recipe order and repeated ingredients. For example, Cross Thrust
 accepts two copies of Sonic Thrust. Emptying a combination's `recipes`
@@ -389,7 +418,7 @@ and `combination_recovery` adds time after the combination.
 
 ## Share benefits across spell types
 
-A local spell's timed `benefits`, a scene's `recovery.benefits`, and an
+A local spell's timed `benefits`, a scene's `recovery[0].benefits`, and an
 ordinary support spell's `benefit` use the same operations. For example,
 append `{"kind":"haste","percent":20,"updates":180}` to Fairy Circle's
 benefits or give a local spell `{"kind":"tp","amount":10}` at its
@@ -521,31 +550,59 @@ For a portrait, `cutin.duration` controls how long the image appears.
 Set `cutin.hold_ticks` separately to pause combat, or omit it to keep
 the action moving.
 
-Other scene clocks have different starting points. For a healing spell,
-`recovery.ticks` counts initialization as 0. Each listed tick opens a
-window lasting `recovery.duration` updates. A `scene_target` stays bound
-to the ally selected at initialization while an `area` checks current positions each update.
-When mixing an attack and an area heal, give them the same anchor.
-For example, pair the pattern's `scene_caster_root` with `caster_root`
-on the recovery. A conflicting origin fails preparation.
-The game applies `recovery.benefits` in order to each recipient with
-one flash and one effect. Fairy Circle starts with these operations.
+The scene's `recovery` array holds one schedule per group of benefits.
+Each schedule counts initialization as tick 0. Each entry in `ticks`
+opens a window lasting `duration` updates. Pulses run in start order,
+with ties resolved in array order. Each pulse applies its `benefits`
+in order to each recipient with one flash and one effect.
+
+All schedules must share a scene origin and the same `aid_response`
+setting. A `scene_target` stays bound to the ally chosen at initialization.
+An `area` checks allies' positions each update and an `opponent_area`
+checks opponents. An area with `recipient_center` measures from the
+target's feet. Match the area to the attack pattern's origin, for example
+`caster_root` with `scene_caster_root`.
+
+This example uses Fairy Circle's first two benefits and then freezes
+opponents for 60 updates. Time Stop uses the same `stop` benefit on
+schedule tick 283 for 300 updates.
 
 ```json
-[
-  { "kind": "hp", "percent": 75, "lucky": true },
-  { "kind": "cleanse" }
-]
+{
+  "recovery": [
+    {
+      "ticks": [30], "duration": 1, "origin": "center",
+      "targets": { "kind": "living_allies" },
+      "benefits": [{ "kind": "hp", "percent": 75 }, { "kind": "cleanse" }]
+    },
+    {
+      "ticks": [45], "duration": 1, "origin": "center",
+      "targets": { "kind": "living_opponents" },
+      "benefits": [{ "kind": "stop", "duration": 60 }]
+    }
+  ]
+}
 ```
 
 Weak caps the heal. Move `cleanse` first to lift the cap before healing.
 Add or remove individual `stat` entries to choose the boosts. Holy Song's
 `physical_boost` applies its `percent` to attack and defense after ordinary
 stat changes for `duration` updates. `cure` and `barrier` can be used
-independently. Set `defeat_caster` on the recovery to pay the caster's
-life before applying benefits, as in Sacrifice. Its `revive_by_distance`
-can also be used without this cost. A pulse containing `resurrect` seeks
-a fallen ally. With `scene_target`, a positive resurrection percentage
+independently. Sacrifice sets `defeat_caster` on its schedule. The caster
+loses all HP once, before the earliest pulse of any schedule with that
+flag. You can use `revive_by_distance` without this cost.
+
+`invulnerable` prevents enemy hit contacts for its `duration` in battle
+updates. Recipients can still act, and periodic damage continues.
+Use `stat` with `condition` set to `short_chant` or `long_chant` to change
+the duration of new chants by `percent`. These conditions cancel each
+other. They leave movement, attacks, chants already in progress, and
+fixed-duration casts alone.
+
+Use `restore` with a `percent` from 1 to 100 to heal living recipients
+and revive fallen ones in the same pulse. A pulse containing
+`resurrect` seeks a fallen ally. With `scene_target`,
+a positive resurrection percentage
 keeps applying the whole pulse to that ally each update after revival.
 For example, a 30% resurrection over two updates can restore 60% of max HP.
 Use a duration of one for a single application. Companions check the

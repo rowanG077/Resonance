@@ -140,8 +140,8 @@ and put them in `board.levels` as an array of four arrays. Use 16 distinct
 skills. Start with `"compounds": {}` inside the board. To add a compound,
 map its skill key to an object whose `required` list uses skills on the board.
 
-For [elemental substitutions](artes.md), include both martial artes in
-the form. An automatic substitution uses the base arte's TP cost.
+For [elemental substitutions](artes.md), include both martial artes or
+both spells in the form. An automatic substitution uses the base arte's TP cost.
 Selecting a learned variant directly uses the variant's own TP cost.
 On the variant, set `menu.elemental_base` to the base key and
 `rules.element` to the triggering element. Set

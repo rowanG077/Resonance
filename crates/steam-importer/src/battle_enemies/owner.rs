@@ -161,8 +161,8 @@ fn artwork(
     })
 }
 
-/// A focused update installs individual files from staging. Retire only this
-/// owner's generated actions that disappeared or became references to spells.
+/// A focused update merges staged documents into the enemy's collection.
+/// Retire only generated actions that vanished or became references to spells.
 fn retired_actions(inputs: &Path, stage: &Path, id: u16, retired: &mut Vec<String>) -> Result<()> {
     let path = monsters::enemy_key(id)?.entry_path();
     let Some(previous) = authoring::optional_json::<Entry>(inputs, &path)? else {

@@ -23,7 +23,7 @@ pub(crate) fn destination(path: &str) -> Option<String> {
         | ["overlays", "fields", field, ..] => format!("fields/{field}"),
         ["meshes", "monsters", enemy, ..] if bank.is_some() => format!("battle/enemies/{enemy}"),
         ["models", "previews", "monsters", enemy, ..]
-        | ["battle", "enemies" | "native-enemy-actions", enemy, ..]
+        | ["battle", "enemies", enemy, ..]
         | ["battle", "artes", "enemies", enemy, ..] => format!("battle/enemies/{enemy}"),
         ["battle", "profiles" | "party", actor, _, ..] => format!("battle/party/{actor}"),
         ["battle", "effects", _, _, ..] if bank.is_some() => parts[..3].join("/"),

@@ -3,7 +3,7 @@
 The importer groups files to reduce the cost of opening them, especially on
 Windows. Mods still replace one definition, clip, sprite or recording at a
 time. For examples, see the [modding guide](../apps/website/modding/src/resources.md).
-Format 158 requires a [fresh Steam import](installation.md#import-from-steam).
+Format 160 requires a [fresh Steam import](installation.md#import-from-steam).
 
 ## What identifies an asset?
 

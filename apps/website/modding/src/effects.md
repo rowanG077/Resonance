@@ -226,7 +226,19 @@ To move an existing particle, use `set_motion` with `previous_spawn: 1`.
 That selects the last birth in playback order. Sounds and notices don't
 count. Set individual `angles` in degrees, add `angles_add` once or set
 `angular_velocity` for a continuing spin. A missing lifetime leaves the
-particle without a time limit.
+particle without a time limit. Use `local_jerk` to replace the change in
+acceleration per tick. The three components use the emitter's heading
+at birth. For example, `[0, -0.05, 0.05]` adds downward and forward
+acceleration on each update. Set the vector to zero to stop changing
+acceleration.
+
+To draw a trail along a projectile's flight, put a particle in its
+`birth` effect. Set `follow_origin` to true, choose `{"kind":"ribbon"}`
+for the visual geometry and use `{"MotionTrail":{"width":2.5}}` for
+`state.geometry`. Set `state.geometry_count` to the number of segments
+to retain. Five segments connect the last six world positions, including
+the current head. Use a positive width and segment count and leave
+`owner_bone` unset. A stationary projectile ages the tail in place.
 
 ## Reuse imported artwork
 

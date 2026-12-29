@@ -218,9 +218,11 @@ fn stored_pattern_binds_only_selected_hit_sounds_before_launch() -> Result<()> {
         }]
     });
     let key = document::Key::new("battle/scenes/test")?;
-    let (choreography, _) = document::read(&key, files.diagnostics(), |_| {
-        Ok(serde_json::to_vec(&scene)?.into())
-    })?;
+    let (choreography, _) = document::read(
+        &key,
+        files.diagnostics(),
+        resonance_content::media::plain(|_| Ok(serde_json::to_vec(&scene)?.into())),
+    )?;
     let selected = battle::encounter::EncounterScene {
         bank: fixture_effect(&files)?,
         choreography: Arc::new(choreography),

@@ -182,13 +182,14 @@ impl MotionBindings {
                     )
                     .max();
                 let slot = next_motion_slot(last, null_motions)?;
-                let decoded = decode(&motion.file)
-                    .with_context(|| format!("action {owner} motion {name} file {}", motion.file))?;
+                let decoded = decode(&motion.file).with_context(|| {
+                    format!("action {owner} motion {name} file {}", motion.file)
+                })?;
                 let mut prepared = decoded.bind_shared(&bones, &motion.joints)?;
                 if let Some(reference) = &motion.reference {
                     let reference_motion = decode(&reference.file)
-                    .with_context(|| format!("decode reference motion {}", reference.file))?
-                    .bind(&bones, &Default::default())?;
+                        .with_context(|| format!("decode reference motion {}", reference.file))?
+                        .bind(&bones, &Default::default())?;
                     prepared = Arc::new(
                         prepared
                             .resolve_reference(&model.skeleton, &reference_motion, reference.frame)

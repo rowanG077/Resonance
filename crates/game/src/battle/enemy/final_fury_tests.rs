@@ -5,7 +5,9 @@ use super::*;
 fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Result<()> {
     use crate::battle::encounter::{Assets, PrepareOptions};
     use crate::battle::results::item_tests::native_handle;
-    use resonance_content::{diagnostics::Diagnostics, library::Library, session::SessionData};
+    use resonance_content::{
+        diagnostics::Diagnostics, library::Library, preparation::JSON_LIMIT, session::SessionData,
+    };
     use resonance_events::{
         battle::{DefeatPolicy, Encounter, Setup},
         party::Party,
@@ -15,9 +17,9 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     );
     // Regal borrows Indignation Judgment while Convict still uses the original skill.
     let layer = tempfile::tempdir()?;
-    let read = |path: &str| -> Result<serde_json::Value> {
-        Ok(serde_json::from_slice(&std::fs::read(root.join(path))?)?)
-    };
+    resonance_content::library::init_mod(layer.path())?;
+    let mut base = Library::open_paths(&root, &[])?.snapshot();
+    let mut read = |path: &str| base.json::<serde_json::Value>(path, JSON_LIMIT);
     let write = |path: &str, value: serde_json::Value| -> Result<()> {
         let path = layer.path().join(path);
         std::fs::create_dir_all(path.parent().unwrap())?;
@@ -77,6 +79,7 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     cutin["tick"] = 0.into();
     cutin["deferred_notice"] = serde_json::json!([0, 120]);
     write(path, scene)?;
+    drop(base);
     let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
     let diagnostics = Diagnostics::new(true);
     let files =

@@ -205,6 +205,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn focused_update_retires_only_changed_enemy_action_translations() -> Result<()> {
+        use crate::{Language, translations};
+        use resonance_content::{library::Library, localization};
+        use resonance_importer::{authoring, cook_library, descriptor, output, update_library};
+
+        let source = tempfile::tempdir()?;
+        let library = tempfile::tempdir()?;
+        let root = library.path();
+        let changed = action_key("test", 0)?;
+        let removed = action_key("test", 1)?;
+        let other = action_key("other", 0)?;
+        let track = |text: &str| -> Result<EnemyExecution> {
+            let notice = serde_json::json!({"notice":{"text":text,"duration":5}});
+            Ok(serde_json::from_value(serde_json::json!({"attack":{
+                "duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
+                "events":[[0,{"skill_presentation":{"event":notice}}]]
+            }}))?)
+        };
+        let publish = |stage: &Path, keys: &[&action::Key], text: &str| -> Result<()> {
+            for key in keys {
+                let track = Box::new(track(text)?);
+                output::action(stage, key, action::Execution::Enemy { track })?;
+            }
+            Ok(())
+        };
+        cook_library(source.path(), root, |stage| {
+            descriptor::cook(stage)?;
+            let keys = [&changed, &removed, &other];
+            publish(stage, &keys, "Incoming")?;
+            translations::stage(Language::French, stage, |localized| {
+                publish(localized, &keys, "Attention")
+            })
+        })?;
+        assert!(root.join("battle/enemies/test.collection.jsonc").is_file());
+        let french = |key: &action::Key| localization::path(Language::French, &key.entry_path());
+        update_library(source.path(), root, |inputs, stage| {
+            assert!(authoring::optional_document(inputs, &french(&changed))?.is_some());
+            publish(stage, &[&changed], "Stop")?;
+            let mut retired = vec![removed.entry_path()];
+            translations::retire(inputs, stage, &mut retired)?;
+            Ok(retired)
+        })?;
+        assert!(authoring::optional_document(root, &removed.entry_path())?.is_none());
+        for key in [&changed, &removed] {
+            assert!(authoring::optional_document(root, &french(key))?.is_none());
+        }
+        let localized = Library::open_with_languages(root, &[], "french", "english")?;
+        for (key, expected) in [(&changed, "Stop"), (&other, "Attention")] {
+            let action = localized.snapshot().capture_resource(key)?;
+            assert_eq!(
+                action.enemy().context("missing attack")?.events(),
+                track(expected)?.events()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn physical_effect_aliases_require_the_original_empty_program() -> Result<()> {
         let mut bytes = vec![0; 0x1f8 + 64];
         bytes[0x1cc..0x1d0].copy_from_slice(&0x1f8u32.to_le_bytes());
