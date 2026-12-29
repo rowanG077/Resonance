@@ -18,11 +18,7 @@ fn prepare_martial(
     learned: &[u16],
     overlimit: bool,
 ) -> Result<(Battle, resonance_battle::ActorId)> {
-    let mut party = resonance_events::party::Party::new(&fixture.session, Default::default())?;
-    let owner =
-        native_key::<resonance_content::characters::Entry>(&fixture.files, u32::from(character))?;
-    party.formation = vec![owner.clone()];
-    party.field_leader = Some(owner.clone());
+    let mut party = fixture.party(&[character])?;
     party.settings.battle_controls = [0; 4];
     party.settings.preferences.battle_rank = 2;
     for member in &mut party.members {
@@ -31,14 +27,11 @@ fn prepare_martial(
         member.disabled_techniques.clear();
         member.arte_bindings.clear();
     }
-    let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+    let index = party
+        .member_index(&party.formation[0])
+        .map_err(anyhow::Error::msg)?;
     let member = &mut party.members[index];
-    let learned = learned
-        .iter()
-        .map(|&id| {
-            native_key::<resonance_content::arte::document::Entry>(&fixture.files, u32::from(id))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let learned = native_artes(&fixture.files, learned)?;
     member.techniques.extend(learned.iter().cloned());
     member.base_stats[0] = 4096;
     member.hp = 4096;
@@ -49,6 +42,21 @@ fn prepare_martial(
     battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::new(true));
     enter_battle(&mut battle)?;
     Ok((battle, owner))
+}
+
+fn start(
+    battle: &mut Battle,
+    owner: ActorId,
+    action: ActionKey,
+) -> Result<resonance_battle::ActionId> {
+    let target = battle.target(owner).context("missing target")?;
+    let frame = battle.step(request(owner, action, target))?;
+    frame
+        .actions
+        .into_iter()
+        .find(|(_, actor, _)| *actor == owner)
+        .map(|(handle, _, _)| handle)
+        .with_context(|| format!("{action:?} did not start for {owner:?}"))
 }
 
 #[test]

@@ -15,7 +15,7 @@ fn preparation_binds_gameplay_and_distinct_effect_banks() -> Result<()> {
     hit.reaction.recoil.delay = 2;
     hit.reaction.stagger = 5;
     hit.reaction.hits_down = true;
-    let local = fixture_effect(&files, vec![])?;
+    let local = fixture_effect(&files)?;
     let common = EffectResource {
         resource: resonance_battle::ResourceId(9),
         ..local.clone()
@@ -51,30 +51,21 @@ fn preparation_rejects_unsupported_gameplay() -> Result<()> {
     let files = files();
     let table = resonance_content::battle_rules::projectiles(&files)?;
     let hit = fixture_hit();
-    let bank = fixture_effect(&files, vec![])?;
-    for edit in [
-        |row: &mut resonance_content::battle_projectile::Projectile| {
-            row.bindings.unsupported_reason = Some("unsupported projectile".into());
-        },
-        |row: &mut resonance_content::battle_projectile::Projectile| {
-            row.motion.velocity_jitter[0] = f32::NAN
-        },
-    ] {
-        let mut row = table.records[0].clone();
-        edit(&mut row);
-        assert!(
-            ActionResources::default()
-                .projectile(&files, &row, hit, 7, &[(1, &bank)])
-                .is_err()
-        );
-    }
+    let bank = fixture_effect(&files)?;
+    let invalid = |row, hit| {
+        ActionResources::default()
+            .projectile(&files, row, hit, 7, &[(1, &bank)])
+            .is_err()
+    };
+    let mut unsupported = table.records[0].clone();
+    unsupported.bindings.unsupported_reason = Some("unsupported projectile".into());
+    assert!(invalid(&unsupported, hit));
+    let mut jitter = table.records[0].clone();
+    jitter.motion.velocity_jitter[0] = f32::NAN;
+    assert!(invalid(&jitter, hit));
     let mut hit = hit;
     hit.reaction.recoil.impulse[0] = f32::NAN;
-    assert!(
-        ActionResources::default()
-            .projectile(&files, &table.records[0], hit, 7, &[(1, &bank)])
-            .is_err()
-    );
+    assert!(invalid(&table.records[0], hit));
     Ok(())
 }
 
@@ -87,7 +78,7 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
     table.records[0].bindings.ground_effect.member = 11;
     table.records[0].contact.clashes = true;
     let recoil = battle::recoil::Parameters::load(&files)?;
-    let techniques = fixture_effect(&files, Vec::new())?;
+    let techniques = fixture_effect(&files)?;
     let common = EffectResource {
         resource: ResourceId(9),
         ..techniques.clone()
@@ -231,7 +222,7 @@ fn stored_pattern_binds_only_selected_hit_sounds_before_launch() -> Result<()> {
         Ok(serde_json::to_vec(&scene)?.into())
     })?;
     let selected = battle::encounter::EncounterScene {
-        bank: fixture_effect(&files, Vec::new())?,
+        bank: fixture_effect(&files)?,
         choreography: Arc::new(choreography),
     };
     let mut resolved = Vec::new();

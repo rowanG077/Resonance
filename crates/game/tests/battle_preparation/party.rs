@@ -1,6 +1,6 @@
 use super::*;
-use battle::{model::ModelSetup, party::Setup};
-use resonance_battle::{Affinity, Control, Element, Playback, PreparedBattle};
+use battle::party::Setup;
+use resonance_battle::{Affinity, Control, Element, PreparedBattle};
 use resonance_content::{menu_data::MenuData, session::SessionData};
 use resonance_events::party::Party;
 
@@ -12,21 +12,20 @@ fn snapshot() -> Result<(Files, MenuData, Party)> {
     Ok((files, (*menus).clone(), party))
 }
 
+fn activate_party(members: Vec<battle::encounter::PreparedPartyMember>) -> Result<Battle> {
+    let actors = members
+        .into_iter()
+        .map(|member| (member.actor, Default::default()))
+        .collect();
+    PreparedBattle::new(actors, Default::default(), 1)?.finish()
+}
+
 fn setups(count: usize) -> Vec<Setup> {
     (0..count)
         .map(|slot| Setup {
             position: [-300. + slot as f32 * 50., 0., 0.],
             heading: 90.,
-            model: Some(ModelSetup {
-                resource: resonance_battle::ResourceId(slot as u32 + 1),
-                initial: Playback {
-                    clip: 0,
-                    frame: 0.,
-                    rate: 0.5,
-                    repeat: true,
-                },
-                suppress_root_translation: [true; 3],
-            }),
+            ..party_setup(slot as u32 + 1)
         })
         .collect()
 }
@@ -93,18 +92,14 @@ fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() ->
     field.members[0].equipment[5] = None;
     field.members[0].ex_skills = Default::default();
     for (drift, initial, one_item, expected) in [(64, -100, 28, 100), (-64, 100, -28, -100)] {
-        menus
-            .items
-            .get_mut(&item(445)?)
-            .unwrap()
-            .properties
-            .technique_drift = drift;
-        menus
-            .items
-            .get_mut(&item(446)?)
-            .unwrap()
-            .properties
-            .technique_drift = drift;
+        for id in [445, 446] {
+            menus
+                .items
+                .get_mut(&item(id)?)
+                .unwrap()
+                .properties
+                .technique_drift = drift;
+        }
         menus.validate()?;
         field.members[0].technique_balance = initial;
         field.members[0].equipment[4] = None;
@@ -126,22 +121,13 @@ fn cold_activation_applies_signed_technique_drift_once_to_active_candidates() ->
             .activated_technique_balance(&menus)
             .is_err()
     );
-    assert!(
-        field
-            .begin_battle(
-                &[(native_key(&files, 1)?, 0), (native_key(&files, 2)?, 101)],
-                library
-            )
-            .is_err()
-    );
-    assert!(
-        field
-            .begin_battle(
-                &[(native_key(&files, 1)?, 0), (native_key(&files, 1)?, 0)],
-                library
-            )
-            .is_err()
-    );
+    for (second, balance) in [(2, 101), (1, 0)] {
+        let active = [
+            (native_key(&files, 1)?, 0),
+            (native_key(&files, second)?, balance),
+        ];
+        assert!(field.begin_battle(&active, library).is_err());
+    }
     assert_eq!(serde_json::to_value(&field)?, before);
     Ok(())
 }
@@ -216,15 +202,7 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
     }
     assert_eq!((prepared[0].actor.hp, prepared[0].actor.tp), (123, 9));
     // The prepared body and weapon attachments activate together.
-    PreparedBattle::new(
-        prepared
-            .iter()
-            .map(|p| (p.actor.clone(), Default::default()))
-            .collect(),
-        Default::default(),
-        1,
-    )?
-    .finish()?;
+    activate_party(prepared)?;
     session.formation = native_members(&files, &[3, 1, 2])?;
     for (preference, expected) in [(0, [10, 0, 5]), (3, [25, 0, 5])] {
         session.members[2].strategy[2] = preference;
@@ -298,15 +276,7 @@ fn cold_party_projects_starting_stats_models_and_controller_slots() -> Result<()
             session.validate(&data).map_err(anyhow::Error::msg)?;
         }
         let members = prepare_party_fixture(&files, &menus, &session, setups(2))?;
-        let live = PreparedBattle::new(
-            members
-                .iter()
-                .map(|row| (row.actor.clone(), Default::default()))
-                .collect(),
-            Default::default(),
-            1,
-        )?
-        .finish()?;
+        let live = activate_party(members)?;
         assert_eq!(live.actors()[1].available(), revived);
         assert_eq!(
             live.actors()[1].availability,
@@ -345,15 +315,7 @@ fn ex71_uses_equipped_lloyd_recipe_and_live_admission_not_learned_history_or_res
         assert!(
             prepared[0].actor.equipment.quick_escape && prepared[0].actor.equipment.taunt_enabled
         );
-        let live = PreparedBattle::new(
-            prepared
-                .iter()
-                .map(|row| (row.actor.clone(), Default::default()))
-                .collect(),
-            Default::default(),
-            1,
-        )?
-        .finish()?;
+        let live = activate_party(prepared)?;
         assert_eq!(live.actors()[0].availability, availability);
         assert_eq!(
             live.actors()[0].available(),
@@ -515,15 +477,7 @@ fn cold_party_validation_rejects_invalid_members_and_placements() -> Result<()> 
     let (files, menus, session) = snapshot()?;
     let activate = |session: &Party, placements| {
         let actors = prepare_party_fixture(&files, &menus, session, placements)?;
-        PreparedBattle::new(
-            actors
-                .iter()
-                .map(|p| (p.actor.clone(), Default::default()))
-                .collect(),
-            Default::default(),
-            1,
-        )?
-        .finish()
+        activate_party(actors)
     };
     activate(&session, setups(4))?;
     type InvalidCase = (&'static str, fn(&mut Party, &mut [Setup]));

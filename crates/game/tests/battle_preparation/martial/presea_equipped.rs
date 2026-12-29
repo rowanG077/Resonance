@@ -8,18 +8,17 @@ fn crimson_devastation_prepares_the_current_axe_and_inventory_variants() -> Resu
         native_key(&fixture.files, 242)?,
         native_key(&fixture.files, 243)?,
     ];
-    let presea = native_key::<resonance_content::characters::Entry>(&fixture.files, 7)?;
     for equipped in &axes {
-        let mut party = resonance_events::party::Party::new(&fixture.session, Default::default())?;
-        party.formation = vec![presea.clone()];
-        party.field_leader = Some(presea.clone());
+        let mut party = fixture.party(&[7])?;
         party.settings.battle_controls = [0; 4];
         for axe in &axes {
             party
                 .change_item(&fixture.session, axe, 1)
                 .map_err(anyhow::Error::msg)?;
         }
-        let index = party.member_index(&presea).map_err(anyhow::Error::msg)?;
+        let index = party
+            .member_index(&party.formation[0])
+            .map_err(anyhow::Error::msg)?;
         let member = &mut party.members[index];
         member.equipment[0] = Some(equipped.clone());
         member.techniques = [

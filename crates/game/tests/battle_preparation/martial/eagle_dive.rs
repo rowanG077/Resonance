@@ -19,17 +19,7 @@ fn eagle_dive_waits_for_landing_then_recovers() -> Result<()> {
         .unwrap()
         .action;
     let tp = battle.actors()[owner.index()].tp;
-    let first = battle.step(BattleInput::from(resonance_battle::ActionRequest {
-        actor: owner,
-        action,
-        target: battle.target(owner).context("missing target")?,
-    }))?;
-    let handle = first
-        .actions
-        .iter()
-        .find(|(_, actor, _)| *actor == owner)
-        .context("Eagle Dive did not start")?
-        .0;
+    let handle = start(&mut battle, owner, action)?;
     let mut landed = false;
     for _ in 0..180 {
         let frame = battle.step(BattleInput::default())?;

@@ -6,24 +6,11 @@ fn learned_mirage_moves_and_completes() -> Result<()> {
     let (mut battle, owner, files) = encounter(8, &[], false)?;
     let action = battle.record_technique_acquisition(owner, technique_id(&files, 201)?)?;
     let before = battle.actors()[owner.index()].clone();
-    let first = battle.step(BattleInput::from(resonance_battle::ActionRequest {
-        actor: owner,
-        action,
-        target: battle.target(owner).context("missing target")?,
-    }))?;
-    let handle = first
-        .actions
-        .iter()
-        .find(|(_, actor, _)| *actor == owner)
-        .context("Mirage did not start")?
-        .0;
+    let handle = start(&mut battle, owner, action)?;
     let mut completed = false;
     for _ in 0..120 {
         let frame = battle.step(BattleInput::default())?;
-        completed |= frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, Cue::Completed { action } if *action == handle));
+        completed |= frame.cues.contains(&Cue::Completed { action: handle });
         if completed {
             break;
         }

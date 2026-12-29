@@ -7,36 +7,12 @@ fn equipped_artwork_binds_without_attaching_inventory_models() -> Result<()> {
     use std::collections::BTreeSet;
 
     let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
-    let mut party = resonance_events::party::Party::new(&fixture.session, Default::default())?;
-    party.formation = [1, 2, 3]
-        .map(|id| native_key::<resonance_content::characters::Entry>(&fixture.files, id))
-        .into_iter()
-        .collect::<Result<_>>()?;
-    party.field_leader = Some(party.formation[0].clone());
-    party.settings.battle_controls = [1, 1, 1, 0];
-    for member in &mut party.members {
-        member.techniques.clear();
-        member.disabled_techniques.clear();
-        member.arte_bindings.clear();
-        member.ex_skills = Default::default();
-        member.compound_ex_skills.clear();
-        member.recent_compound_ex_skills.clear();
-    }
+    let mut party = fixture.party_without_skills(&[1, 2, 3], [1, 1, 1, 0])?;
     for (slot, item) in [(0, 155), (1, 171), (2, 175)] {
         let index = party
             .member_index(&party.formation[slot])
             .map_err(anyhow::Error::msg)?;
-        party.members[index].equipment = [
-            Some(native_key::<resonance_content::items::Entry>(
-                &fixture.files,
-                item,
-            )?),
-            None,
-            None,
-            None,
-            None,
-            None,
-        ];
+        party.members[index].equipment = native_slots(&fixture.files, [item, 0, 0, 0, 0, 0])?;
     }
     party
         .change_item(

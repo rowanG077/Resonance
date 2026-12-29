@@ -1,6 +1,6 @@
 use super::*;
 use crate::prepare_party_fixture;
-use resonance_battle::{Activity, ControlInput, Cue, NormalAttack, Playback};
+use resonance_battle::{Activity, ControlInput, Cue, NormalAttack};
 
 #[test]
 fn companion_tactics_follow_a_custom_owner_profile() -> Result<()> {
@@ -58,27 +58,9 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
         member.compound_ex_skills.clear();
         member.hp = 1;
         member.tp = 0;
-        let prepared_owner = prepare_party_fixture(
-            &files,
-            &menu,
-            &party,
-            vec![battle::party::Setup {
-                position: [0.; 3],
-                heading: 0.,
-                model: Some(battle::model::ModelSetup {
-                    resource: resonance_battle::ResourceId(1),
-                    initial: Playback {
-                        clip: 0,
-                        frame: 0.,
-                        rate: 0.5,
-                        repeat: true,
-                    },
-                    suppress_root_translation: [true; 3],
-                }),
-            }],
-        )
-        .with_context(|| format!("prepare {name} normal timing owner"))?
-        .remove(0);
+        let prepared_owner = prepare_party_fixture(&files, &menu, &party, vec![party_setup(1)])
+            .with_context(|| format!("prepare {name} normal timing owner"))?
+            .remove(0);
         let (mut owner, model) = (prepared_owner.actor, prepared_owner.model.unwrap());
         owner.hp = owner.equipment.max_hp;
         owner.movement.direction = [0., 0., 1.];
@@ -185,19 +167,9 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
             };
             let mut first_card_pose = None;
             let mut card_changes = Vec::new();
+            let mut input = request(ids[0], ActionKey(selection), ids[1]);
             for update in 0..180 {
-                let mut frame = active.step(BattleInput {
-                    actions: if update == 0 {
-                        vec![ActionRequest {
-                            actor: ids[0],
-                            target: ids[1],
-                            action: resonance_battle::ActionKey(selection),
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    ..Default::default()
-                })?;
+                let mut frame = active.step(std::mem::take(&mut input))?;
                 let clock = frame.clock;
                 active.advance_models(&mut frame, clock, true)?;
                 for cue in &frame.cues {

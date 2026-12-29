@@ -17,12 +17,16 @@ const SPELL_COMPLETION_BUDGET: u32 = 1000;
 #[test]
 #[ignore = "requires current Steam encounters and stored scenes at RESONANCE_TEST_ASSETS"]
 fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
-    use resonance_content::{action, arte::document::Entry, monster::Monster};
+    use resonance_content::{
+        action, arte::document::Entry, battle_scene::document, monster::Monster,
+        resources::NativeBindings,
+    };
 
     // Mithos's Tetraspell and Abyssion's Indignation Judgment.
     for (formation, enemy, row, arte, scene) in [(79, 239, 22, 97, 298), (86, 234, 20, 96, 297)] {
         let fixture = prepare(formation, false)?;
-        let monster = fixture.library.native_key::<Monster>(enemy)?;
+        let library = &fixture.library;
+        let monster = library.native_key::<Monster>(enemy)?;
         let prepared = &fixture.prepared;
         let owner = prepared
             .results
@@ -56,33 +60,37 @@ fn steam_enemy_casts_prepare_their_named_scenes() -> Result<()> {
             .get(row)
             .and_then(|choice| prepared.feedback.casting.get(&choice.action))
             .with_context(|| format!("{monster} row {row} has no prepared cast"))?;
-        let (owner, entry) = fixture
-            .library
+        let (owner, entry) = library
             .catalogue::<Entry>()?
-            .entry(usize::from(cast.catalogue.0))?;
-        let action = fixture
-            .library
+            .entry(cast.catalogue.index())?;
+        assert_eq!(
+            *owner,
+            library.native_key::<Entry>(arte)?,
+            "{monster} row {row}"
+        );
+        let action = library
             .catalogue::<action::Definition>()?
             .get(&entry.action)?;
         let action::Execution::Cast { release } = &action.execution else {
             anyhow::bail!("{monster} row {row} has no cast");
         };
-        assert_eq!(
-            *owner,
-            fixture.library.native_key::<Entry>(arte)?,
-            "{monster} row {row}"
-        );
         let action::Release::Scene { scene: key } = release.as_ref() else {
             anyhow::bail!("missing scene")
         };
-        let bindings = fixture
-            .library
-            .document::<resonance_content::resources::NativeBindings<
-                resonance_content::battle_scene::document::Definition,
-            >>(resonance_content::battle_scene::document::TECHNIQUES)?;
+        let bindings =
+            library.document::<NativeBindings<document::Definition>>(document::TECHNIQUES)?;
         assert_eq!(key, bindings.target(scene)?);
+        let expected = library
+            .catalogue::<document::Definition>()?
+            .get(key)?
+            .effects
+            .as_deref()
+            .context("native scene has no effects")?;
         ensure!(
-            fixture.has_scene_artwork(scene)?,
+            prepared
+                .effects
+                .iter()
+                .any(|effect| effect.source.document.as_deref() == Some(expected)),
             "{monster} lacks scene {scene} artwork"
         );
     }
@@ -94,28 +102,6 @@ struct Fixture {
     party: Vec<ActorId>,
     library: resonance_content::library::Library,
     phantom_cast: Option<(ActorId, resonance_battle::ActionKey)>,
-}
-
-impl Fixture {
-    fn has_scene_artwork(&self, scene: u32) -> Result<bool> {
-        use resonance_content::{battle_scene::document, resources::NativeBindings};
-        let key = self
-            .library
-            .document::<NativeBindings<document::Definition>>(document::TECHNIQUES)?
-            .target(scene)?;
-        let expected = self
-            .library
-            .catalogue::<document::Definition>()?
-            .get(key)?
-            .effects
-            .as_deref()
-            .context("native scene has no effects")?;
-        Ok(self
-            .prepared
-            .effects
-            .iter()
-            .any(|effect| effect.source.document.as_deref() == Some(expected)))
-    }
 }
 
 fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
@@ -159,8 +145,7 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
             use resonance_content::battle_enemy::document;
             let key = super::native_key::<document::Entry>(&assets.files, 50)?;
             let entry = assets.files.catalogue::<document::Entry>()?.get(&key)?;
-            let fire_ball =
-                super::native_key::<resonance_content::arte::document::Entry>(&assets.files, 66)?;
+            let fire_ball = super::native_arte(&assets.files, 66)?;
             let cast = entry
                 .rules
                 .actions

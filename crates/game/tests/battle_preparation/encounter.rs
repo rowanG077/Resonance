@@ -18,11 +18,8 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
         .join(resonance_content::battle_projectile::PATH);
     std::fs::create_dir_all(path.parent().context("projectile fixture parent")?)?;
     std::fs::copy(root.join(resonance_content::battle_projectile::PATH), &path)?;
-    let mods = [resonance_content::library::Mod {
-        name: "projectile generation".into(),
-        root: modification.path().into(),
-    }];
-    let library = resonance_content::library::Library::open(&root, &mods)?;
+    let open = || super::common::mod_library("projectile generation", modification.path());
+    let library = open()?;
     library.document::<Lineups>(LINEUPS)?.validate()?;
     let retained = resonance_content::preparation::capture(
         &library,
@@ -37,10 +34,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
     menus.validate_gameplay()?;
     data.rules = Some(Arc::new(menus.clone()));
     let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-    party.formation = [1, 2, 3]
-        .map(|id| native_key::<resonance_content::characters::Entry>(&retained, id))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+    party.formation = super::native_members(&retained, &[1, 2, 3])?;
     party.field_leader = party.formation.first().cloned();
     for (index, level) in [(0, 3), (1, 1), (2, 2)] {
         party
@@ -61,17 +55,12 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
         .statistics
         .clear();
     assert!(
-        resonance_game::battle::encounter::Assets::capture(
-            &mut retained
-                .library()
-                .context("named library is required")?
-                .snapshot(),
+        super::capture_fixture(
+            &retained,
             &invalid,
             &data,
             &party,
             opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
-            retained.diagnostics().clone(),
-            &(|| false)
         )
         .is_err(),
         "selected enemy data must still validate"
@@ -109,14 +98,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
                 "encounter captured unrelated menu page {path}"
             );
         }
-        let audio = resonance_content::battle_audio::document::Catalogue::capture(
-            &mut assets
-                .files
-                .library()
-                .context("named library required")?
-                .snapshot(),
-            &|| false,
-        )?;
+        let audio = super::audio_catalogue(&assets.files)?;
         let sound = |request| -> Result<_> {
             match request {
                 Sound::Cue(index) => {
@@ -264,7 +246,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
         );
     }
     // A fresh capture still rejects a broken required document.
-    let error = resonance_content::library::Library::open(&root, &mods)
+    let error = open()
         .err()
         .context("fresh preparation admitted broken projectile rules")?;
     assert!(format!("{error:#}").contains(resonance_content::battle_projectile::PATH));
