@@ -368,7 +368,7 @@ impl crate::PreparedBattle {
             for &(tick, cue) in &entrance.cues {
                 if let EntranceCue::AnimationRate(rate) = cue {
                     ensure!(
-                        crate::model::valid_animation_rate(rate),
+                        resonance_content::battle_action::valid_animation_rate(rate),
                         "invalid entrance animation rate {rate} at update {tick}"
                     );
                 }

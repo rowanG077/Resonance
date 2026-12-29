@@ -8,6 +8,7 @@ pub use effect::{
     PreparedEffectModel,
 };
 use resonance_content::animation::pose;
+use resonance_content::battle_action::valid_animation_rate;
 mod secondary;
 mod weapon;
 use crate::{Actor, ActorId, MeleeAnchor, ResourceId};
@@ -971,10 +972,6 @@ struct Clock {
     blend: u8,
     blend_age: u8,
     advance_during_blend: bool,
-}
-
-pub(crate) fn valid_animation_rate(rate: f32) -> bool {
-    rate == 0. || (0.005..=4.).contains(&rate.abs())
 }
 
 impl Clock {

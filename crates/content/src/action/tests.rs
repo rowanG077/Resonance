@@ -91,6 +91,8 @@ fn rejected_events_identify_the_action_and_index_at_load() {
         ("normal", projectile.clone(), "projectile"),
         ("opener", projectile, "projectile"),
         ("opener", throw, "throw"),
+        ("technique", json!({"animation_rate":5.0}), "animation_rate"),
+        ("opener", json!({"animation_rate":0.001}), "animation_rate"),
         (
             "technique",
             json!({"voice_choice":{"options":[]}}),

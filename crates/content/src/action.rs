@@ -1,6 +1,6 @@
 //! Editable actions. Model-slot tracks and local-motion timelines share one namespace.
 use crate::{
-    battle_action::{ActionPose, EnemyEvent, EnemyExecution},
+    battle_action::{ActionPose, EnemyEvent, EnemyExecution, valid_animation_rate},
     battle_martial::{LandingKind, PoseStep},
     battle_rules::ProfileKey,
     resources::{Key as ResourceKey, Resource},
@@ -269,7 +269,7 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
                     "enemy authored_callback supports only voice, emit_projectile and movement commands"
                 )
             }
-            _ => self.validate_voice(),
+            _ => self.validate_parameters(),
         }
     }
 
@@ -277,12 +277,15 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
         match self {
             Self::Projectile { .. } => bail!("Unison tracks do not support projectile"),
             Self::Throw { .. } => bail!("Unison tracks do not support throw"),
-            _ => self.validate_voice(),
+            _ => self.validate_parameters(),
         }
     }
 
-    fn validate_voice(&self) -> Result<()> {
+    fn validate_parameters(&self) -> Result<()> {
         match self {
+            Self::AnimationRate(rate) | Self::Pose(ActionPose { rate, .. }) => {
+                ensure!(valid_animation_rate(*rate), "invalid animation_rate {rate}")
+            }
             Self::WeightedVoice(choice) => choice.validate()?,
             Self::VoiceChoice { options, .. } => {
                 ensure!(
@@ -556,6 +559,9 @@ impl Resource for Definition {
                 for (index, (_, event)) in track.events().iter().enumerate() {
                     match event {
                         EnemyEvent::AuthoredCallback { event, .. } => model_event(event),
+                        EnemyEvent::AnimationRate(rate) if !valid_animation_rate(*rate) => {
+                            Err(anyhow::anyhow!("invalid animation_rate {rate}"))
+                        }
                         EnemyEvent::SkillPresentation {
                             event: crate::battle_martial::Presentation::EquipSkillWeapon,
                             ..
@@ -677,7 +683,7 @@ impl Definition {
                 && pose
                     .end
                     .is_none_or(|end| end.is_finite() && end >= pose.start)
-                && pose.rate.is_finite()
+                && valid_animation_rate(pose.rate)
                 && pose.rate > 0.,
             "invalid action pose"
         );

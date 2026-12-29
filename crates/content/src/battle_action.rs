@@ -2,6 +2,11 @@
 use crate::menu_data::Element;
 use serde::{Deserialize, Serialize};
 
+/// Zero holds a pose. These limits let the playback clock advance in either direction.
+pub fn valid_animation_rate(rate: f32) -> bool {
+    rate == 0. || (0.005..=4.).contains(&rate.abs())
+}
+
 /// A carried weapon binding within one actor's model.
 #[derive(
     Debug,

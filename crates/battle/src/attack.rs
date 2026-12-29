@@ -824,6 +824,10 @@ impl PreparedAttack {
                     radius.is_finite() && *radius > 0. && (1..=100).contains(percent),
                     "invalid nearby ally recovery"
                 ),
+                AttackEvent::AnimationRate(rate) => ensure!(
+                    resonance_content::battle_action::valid_animation_rate(*rate),
+                    "invalid attack animation rate {rate}"
+                ),
                 AttackEvent::WeightedVoice { choice, .. } => choice.validate()?,
                 AttackEvent::VoiceChoice { options, .. } => {
                     ensure!(!options.is_empty(), "attack voice has no options")
@@ -838,7 +842,6 @@ impl PreparedAttack {
                 | AttackEvent::Pose(_)
                 | AttackEvent::PartialPose { .. }
                 | AttackEvent::PoseKeepingParts(_)
-                | AttackEvent::AnimationRate(_)
                 | AttackEvent::WeaponVisibility(_)
                 | AttackEvent::ActionWeaponVisibility(_)
                 | AttackEvent::PrimaryWeapons(_)
