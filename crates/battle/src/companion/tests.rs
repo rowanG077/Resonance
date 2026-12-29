@@ -498,6 +498,33 @@ fn autonomous_heal_reconsiders_a_changed_spell_but_player_orders_still_cast() ->
 }
 
 #[test]
+fn companion_skips_restore_at_a_weak_allys_hp_cap() -> Result<()> {
+    for hp in [49, 50] {
+        let mut prepared = prepared_with_spell(spell_capabilities(true))?;
+        for limits in &mut prepared.resources.actor_setup[2]
+            .companion
+            .as_mut()
+            .unwrap()
+            .limits
+        {
+            limits.healing_threshold_percent = 65;
+        }
+        prepared.actors[1].hp = 100;
+        prepared.actors[2].hp = 100;
+        prepared.actors[0].hp = hp;
+        prepared.actors[0].conditions =
+            crate::conditions::Conditions::new(crate::conditions::Layers {
+                base: crate::conditions::Condition::Weak.into(),
+                ..Default::default()
+            });
+        support_spell(&mut prepared).recovery[0].benefits =
+            vec![RecoveryBenefit::Restore { percent: 30 }.into()];
+        assert_eq!(support_opening(prepared)?, (hp < 50).then_some(ActorId(0)));
+    }
+    Ok(())
+}
+
+#[test]
 fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
     use crate::SpellOrigin::{SceneCasterRoot, SceneFixed};
     let fixed = SceneFixed { position: [0.; 3] };

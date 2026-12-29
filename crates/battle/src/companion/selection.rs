@@ -242,15 +242,17 @@ impl Selection<'_, '_> {
 
     fn healing(&mut self, threshold: u8) -> Option<ActionRequest> {
         let actors = &self.battle.actors;
-        let owner = &actors[self.owner.index()];
         let mut wounded: Vec<_> = self
             .allies()
-            .filter(|(_, actor)| actor.available() && actor.hp_percent() <= i16::from(threshold))
+            .filter(|(_, actor)| {
+                actor.available()
+                    && actor.hp < actor.hp_recovery_cap()
+                    && actor.hp_percent() <= i16::from(threshold)
+            })
             .map(|(id, _)| id)
             .collect();
-        // Prefer a martial self-heal while it can still restore HP.
+        // Prefer a martial self-heal.
         if wounded.contains(&self.owner)
-            && owner.hp < owner.hp_recovery_cap()
             && let Some(row) = self.techniques().copied().find(|row| {
                 row.capabilities.target == TechniqueTarget::SelfTarget
                     && !row.capabilities.revives
