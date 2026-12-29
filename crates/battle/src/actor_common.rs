@@ -55,14 +55,13 @@ impl Battle {
         {
             let actor = crate::ActorId(index as u8);
             let choice = usize::from(self.random.next_u16()) % periodic.choices.len();
-            self.release_volley(
-                periodic.choices[choice].clone(),
-                actor,
-                actor,
-                crate::SpellSlot::Secondary,
-                None,
-                cues,
-            )?;
+            let spell = periodic.choices[choice].clone();
+            let has_projectiles = !spell.projectiles.is_empty();
+            let released =
+                self.release_volley(spell, actor, actor, crate::SpellSlot::Secondary, None, cues)?;
+            if released.is_some() && has_projectiles {
+                self.actors[index].casting_state.power_percent = 100;
+            }
         }
         Ok(())
     }

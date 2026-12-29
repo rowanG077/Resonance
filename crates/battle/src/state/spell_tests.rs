@@ -989,6 +989,44 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
 }
 
 #[test]
+fn periodic_spells_reset_power_only_when_releasing_projectiles() {
+    for (with_projectile, initial, expected) in
+        [(true, 0, 100), (true, 150, 100), (false, 150, 150)]
+    {
+        let mut spell = crate::PreparedSpell::new(crate::SpellOrigin::Caster, 3);
+        spell.recovery.push(recovery(
+            0,
+            crate::RecoveryTargets::Target,
+            crate::tests::heal(30),
+        ));
+        if with_projectile {
+            let mut shot = crate::tests::contact_projectile(false, false);
+            shot.contact.as_mut().unwrap().hit.kind = crate::DamageKind::Magic;
+            spell
+                .projectiles
+                .push(crate::SpellProjectile::new(0, Arc::new(shot)));
+        }
+        let mut prepared =
+            crate::tests::prepare_actors(vec![actor(Side::Party), actor(Side::Enemy)], 1);
+        prepared.resources.actor_setup[1].periodic_spell = Some(crate::PeriodicSpell {
+            interval_ticks: 1,
+            choices: vec![Arc::new(spell)],
+        });
+        let mut battle = prepared.finish().unwrap();
+        battle.step(BattleInput::default()).unwrap();
+        battle.actors[1].casting_state.power_percent = initial;
+        battle.step(BattleInput::default()).unwrap();
+        assert!(battle.spell_active(ActorId(1), SpellSlot::Secondary));
+        assert_eq!(battle.actors[1].casting_state.power_percent, expected);
+
+        // The next roll finds the secondary slot occupied.
+        battle.actors[1].casting_state.power_percent = 145;
+        battle.step(BattleInput::default()).unwrap();
+        assert_eq!(battle.actors[1].casting_state.power_percent, 145);
+    }
+}
+
+#[test]
 fn independent_slots_survive_caster_actions_and_reject_replacement() {
     let mut battle = battle();
     let mut cues = vec![];
