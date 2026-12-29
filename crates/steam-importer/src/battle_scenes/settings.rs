@@ -400,6 +400,13 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         RecoveryBenefit::DefenseDown { duration: None, .. }
     ));
     let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
+    spell_style(image, 279, &mut scene)?; // Fairy Circle
+    assert!(scene.recovery[0].benefits.contains(&RecoveryBenefit::Stat {
+        condition: resonance_content::battle_conditions::Condition::MagicAttackUp,
+        percent: 20,
+        duration: Some(1800),
+    }));
+    scene.recovery.clear();
     spell_style(image, TimeStop.raw(), &mut scene)?;
     let [stop] = scene.recovery.as_slice() else {
         anyhow::bail!("expected a single Time Stop pulse")

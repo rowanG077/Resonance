@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use resonance_content::{
     action::Release,
     battle_action::ActionHit,
-    battle_conditions::{Condition, Duration},
+    battle_conditions::{Condition, Duration, MAGIC_ATTACK_UP_PERCENT},
     battle_projectile::{
         self, DamageKind, HitShape, ProjectileTurn, RecoilDirection, ResidentSpell,
         ResidentStartup, ResidentVolume, SupportBenefit, SupportSpell, Table,
@@ -305,7 +305,11 @@ pub(crate) fn stat(image: &pe::Image, at: u32) -> Result<RecoveryBenefit> {
     let duration = stat_duration(image, image.byte(at - 16)?, image.byte(at - 12)?, default)?;
     Ok(RecoveryBenefit::Stat {
         condition,
-        percent: image.byte(at - 10)?,
+        percent: if condition == Condition::MagicAttackUp {
+            MAGIC_ATTACK_UP_PERCENT
+        } else {
+            image.byte(at - 10)?
+        },
         duration,
     })
 }

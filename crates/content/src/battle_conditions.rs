@@ -2,6 +2,9 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
+/// Steam scales magic damage by 12/10 regardless of the stat callback argument.
+pub const MAGIC_ATTACK_UP_PERCENT: u8 = 20;
+
 /// Durations supplied by an arte for casters without and with Prolong.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,

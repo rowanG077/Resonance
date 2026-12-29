@@ -437,7 +437,9 @@ append `{"kind":"haste","percent":20,"updates":180}` to Fairy Circle's
 benefits or give a local spell `{"kind":"tp","amount":10}` at its
 release tick. An `hp` benefit defaults to `lucky: true`. Use `cleanse`
 for ailments and temporary item boosts, or `cure_all` to remove blessings
-as well. The support spell format also handles inspection, enchantments
+as well. A `stat` benefit with `condition: "magic_attack_up"` uses
+`percent` as a bonus to magic damage. Imported spells use 20 to match
+Steam's multiplier. The support spell format also handles inspection, enchantments
 and transferring TP to another character. An enchantment needs a
 `rules.element` on each arte that uses the action. A `restore` benefit
 takes a percentage from 1 through 100.

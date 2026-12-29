@@ -453,7 +453,12 @@ fn calculate_amount(
                 base = percentage(base, 110);
             }
             if attacking.contains(Condition::MagicAttackUp) {
-                base = base * 12 / 10;
+                let bonus = match owner.conditions.magnitude(Condition::MagicAttackUp) {
+                    // Intrinsic and equipment flags have no timed magnitude.
+                    0 => i64::from(resonance_content::battle_conditions::MAGIC_ATTACK_UP_PERCENT),
+                    percent => i64::from(percent),
+                };
+                base = percentage(base, 100 + bonus);
             }
             if attacking.contains(Condition::MagicAttackDown) {
                 base = base * 10 / 12;

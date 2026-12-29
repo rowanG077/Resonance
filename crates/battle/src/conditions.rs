@@ -3,6 +3,7 @@
 use crate::{Actor, Element};
 
 use Condition::*;
+use resonance_content::battle_conditions::MAGIC_ATTACK_UP_PERCENT;
 pub use resonance_content::battle_conditions::{Condition, ConditionSet};
 
 pub const POISON: ConditionSet = ConditionSet::of(&[PoisonMild, PoisonSevere]);
@@ -296,10 +297,10 @@ impl Conditions {
         ActiveEffect {
             condition,
             remaining: remaining.map(|ticks| self.duration(ticks)),
-            magnitude: if condition == HolySong {
-                DEFAULT_STAT_PERCENT
-            } else {
-                stat_sign(condition).unwrap_or(0) * DEFAULT_STAT_PERCENT
+            magnitude: match condition {
+                HolySong => DEFAULT_STAT_PERCENT,
+                MagicAttackUp => i16::from(MAGIC_ATTACK_UP_PERCENT),
+                _ => stat_sign(condition).unwrap_or(0) * DEFAULT_STAT_PERCENT,
             },
         }
     }
