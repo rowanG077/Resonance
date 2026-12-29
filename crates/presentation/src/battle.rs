@@ -60,10 +60,11 @@ impl ScreenProjection {
 
     pub fn point_and_scale(&self, anchor: [f32; 3]) -> Option<([f32; 2], f32)> {
         let view = self.view_from_world.transform_point3(anchor.into());
-        if view.z >= 0. {
+        let depth = -view.z;
+        if !(super::battle_view::NEAR..=super::battle_view::FAR).contains(&depth) {
             return None;
         }
-        let scale = self.focal_length / -view.z;
+        let scale = self.focal_length / depth;
         let point = [320. + view.x * scale, 240. - view.y * scale];
         point
             .into_iter()

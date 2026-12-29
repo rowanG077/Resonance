@@ -246,6 +246,22 @@ mod tests {
     use resonance_battle::{Activity, ActorId, BattleResult};
 
     #[test]
+    fn markers_clip_at_the_same_depths_as_the_battle_scene() {
+        use crate::battle_view::{FAR, NEAR};
+        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let camera = frame.camera.as_mut().unwrap();
+        camera.eye = [0.; 3];
+        camera.focus = [0., 0., -1.];
+        frame.camera_fov_degrees = Some(40.);
+        let projection = ScreenProjection::new(&frame).unwrap();
+        let marker = |depth: f32| projection.billboard([0., 0., -depth], MARKER_SIZE, 0.);
+        assert!(marker(10.).is_none());
+        assert!(marker(NEAR).is_some());
+        assert!(marker(FAR).is_some());
+        assert!(marker(FAR + 1.).is_none());
+    }
+
+    #[test]
     fn markers_follow_target_selection_and_dismiss_with_results() -> Result<()> {
         let mut frame = fixtures::frame(fixtures::actor(Default::default()));
         frame.camera = Some(resonance_battle::CameraPose {

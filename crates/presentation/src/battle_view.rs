@@ -2376,14 +2376,17 @@ fn scene_camera() -> Camera3d {
     }
 }
 
+pub(super) const NEAR: f32 = 50.;
+pub(super) const FAR: f32 = 21_288.;
+
 pub(super) fn battle_projection() -> Projection {
     // Configure the vertical field of view, clipping planes, and display aspect.
     Projection::custom(BattleProjection(crate::camera::TitleProjection(
         PerspectiveProjection {
             fov: resonance_battle::VERTICAL_FOV_DEGREES.to_radians(),
             aspect_ratio: 4. / 3.,
-            near: 50.,
-            far: 21288.,
+            near: NEAR,
+            far: FAR,
             ..default()
         },
     )))
