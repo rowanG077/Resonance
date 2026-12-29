@@ -153,6 +153,27 @@ impl crate::Actor {
     }
 }
 
+impl PreparedTechnique {
+    pub(crate) fn adjusted_range(&self, owner: &crate::Actor, mut range: [f32; 2]) -> [f32; 2] {
+        if self.capabilities.uses_weapon_reach {
+            range[1] = owner.weapon_reach(range[1]);
+        }
+        range
+    }
+
+    fn combo_descriptor(self, selected: Self) -> Self {
+        if self.capabilities.spell {
+            selected
+        } else {
+            // Martial combos check the command's family but compare the selected attack for repeats.
+            Self {
+                action: selected.action,
+                ..self
+            }
+        }
+    }
+}
+
 impl Battle {
     /// Normal Guard protects the newly admitted normal attack.
     pub(crate) fn apply_normal_guard(&mut self, actor: ActorId, duration: u16) {
@@ -186,20 +207,10 @@ impl Battle {
         let Some(row) = self.prepared.technique(actor, action) else {
             return true;
         };
-        self.technique_family_available(actor, self.combo_descriptor(actor, *row))
-    }
-
-    fn combo_descriptor(&self, actor: ActorId, command: PreparedTechnique) -> PreparedTechnique {
-        let selected = self.selection_technique(actor, command);
-        if command.capabilities.spell {
-            selected
-        } else {
-            // Martial combos check the command's family but compare the selected attack for repeats.
-            PreparedTechnique {
-                action: selected.action,
-                ..command
-            }
-        }
+        self.technique_family_available(
+            actor,
+            row.combo_descriptor(self.selection_technique(actor, *row)),
+        )
     }
 
     pub(crate) fn technique_family_available(
@@ -277,7 +288,7 @@ impl Battle {
         let Some(next) = self.prepared.technique(actor, action) else {
             return true;
         };
-        let next = self.combo_descriptor(actor, *next);
+        let next = next.combo_descriptor(self.selection_technique(actor, *next));
         if !self.aerial_arte_available(actor, next.capabilities)
             || !self.technique_family_available(actor, next)
         {
@@ -344,48 +355,43 @@ impl Battle {
             .actions
             .get(action)
             .ok_or(Rejection::Unavailable)?;
-        let mut technique = self
-            .prepared
-            .technique(actor, action)
-            .map(|row| row.capabilities);
         let normal = definition.normal;
-        if let Some(capabilities) = technique {
-            if (!jump_before_attack && !self.aerial_arte_available(actor, capabilities))
-                || !self.action_family_available(actor, action)
+        if let Some(command) = self.prepared.technique(actor, action) {
+            let effective = self.selection_technique(actor, *command);
+            if (!jump_before_attack && !self.aerial_arte_available(actor, command.capabilities))
+                || !self.technique_family_available(actor, command.combo_descriptor(effective))
                 || self.prepared.special_guard(actor).is_some_and(|row| {
                     row == action && !self.special_guard_admission_allowed(actor, action)
                 })
             {
                 return Err(Rejection::Unavailable);
             }
-        } else if (normal == Some(crate::NormalAttack::Rising)
-            && owner.conditions.effective().contains(Condition::Heavy))
-            || (!owner.overlimit.is_active() && self.prepared.is_spirit_summon(action))
-        {
-            return Err(Rejection::Unavailable);
-        }
-        if technique.is_some() {
             let selected = self.technique_readiness(actor, action)?;
-            if selected != action {
+            range = if selected == action {
+                effective.adjusted_range(owner, range)
+            } else {
                 // Keep the learned command for combo and queue checks. Approach
                 // using the same finisher that supplied the TP quote.
                 let finisher = self
                     .prepared
                     .technique(actor, selected)
                     .ok_or(Rejection::Unavailable)?;
-                range = finisher.player_range;
-                technique = Some(finisher.capabilities);
-            }
-        } else if u32::from(owner.tp) < self.action_quote(actor, action) {
-            return Err(Rejection::InsufficientTp);
-        }
-        let range = if normal.is_some()
-            || technique.is_some_and(|capabilities| capabilities.uses_weapon_reach)
-        {
-            [range[0], owner.weapon_reach(range[1])]
+                finisher.adjusted_range(owner, finisher.player_range)
+            };
         } else {
-            range
-        };
+            if (normal == Some(crate::NormalAttack::Rising)
+                && owner.conditions.effective().contains(Condition::Heavy))
+                || (!owner.overlimit.is_active() && self.prepared.is_spirit_summon(action))
+            {
+                return Err(Rejection::Unavailable);
+            }
+            if u32::from(owner.tp) < self.action_quote(actor, action) {
+                return Err(Rejection::InsufficientTp);
+            }
+            if normal.is_some() {
+                range[1] = owner.weapon_reach(range[1]);
+            }
+        }
         Ok(ActionCandidate { action, range })
     }
 }

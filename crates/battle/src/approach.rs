@@ -502,9 +502,10 @@ impl Battle {
                     self.cancel_approach(index);
                     return Ok(false);
                 };
-                effective.ai_range
+                effective.adjusted_range(&self.actors[index], effective.ai_range)
             } else {
-                self.selection_technique(actor, *row).player_range
+                let effective = self.selection_technique(actor, *row);
+                effective.adjusted_range(&self.actors[index], effective.player_range)
             };
             if range != [approach.parameters.minimum, approach.parameters.maximum] {
                 [approach.parameters.minimum, approach.parameters.maximum] = range;

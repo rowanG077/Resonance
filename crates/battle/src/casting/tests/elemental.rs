@@ -204,6 +204,34 @@ fn elemental_cure_can_target_a_petrified_ally_before_it_is_learned() -> Result<(
 }
 
 #[test]
+fn queued_spell_keeps_the_selected_spells_dagger_reach_during_approach() -> Result<()> {
+    // At 100 units the caster is in ordinary reach (120) but outside dagger reach (80).
+    for (uses, base_weapon, variant_weapon, moving) in [
+        (198, true, false, true),
+        (199, true, false, false),
+        (199, false, true, true),
+    ] {
+        let mut prepared = pair(Control::Auto, uses, false)?;
+        prepared.actors[0].equipment.dagger_reach = true;
+        prepared.actors[1].position = [0., 0., 100.];
+        let spells = &mut prepared.resources.actor_setup[0].techniques;
+        for (row, weapon) in spells.iter_mut().zip([base_weapon, variant_weapon]) {
+            row.player_range = [0., 120.];
+            row.capabilities.uses_weapon_reach = weapon;
+        }
+        let mut battle = prepared.finish()?;
+        assert!(battle.queue_technique_target(CASTER, CAST, ActorId(1))?);
+        assert!(battle.request_queued_technique(CASTER, &mut vec![])?);
+        assert_eq!(battle.approach_moving(0), moving);
+        battle.step(Default::default())?;
+        assert_eq!(battle.approach_moving(0), moving);
+        battle.step(Default::default())?;
+        assert_eq!(battle.casting_remaining(CASTER).is_some(), !moving);
+    }
+    Ok(())
+}
+
+#[test]
 fn queued_spell_rechecks_reach_when_the_enchantment_expires() -> Result<()> {
     for form in [false, true] {
         let mut prepared = pair(Control::Auto, 199, false)?;
@@ -215,8 +243,10 @@ fn queued_spell_rechecks_reach_when_the_enchantment_expires() -> Result<()> {
         let mut battle = prepared.finish()?;
         assert!(battle.queue_technique_target(CASTER, CAST, ActorId(1))?);
         assert!(battle.request_queued_technique(CASTER, &mut vec![])?);
+        assert!(battle.approach_within_range(0));
         battle.actors[0].equipment.base_element = None;
         battle.step(Default::default())?;
+        assert!(battle.approach_moving(0));
         assert_eq!(battle.casting_remaining(CASTER), None);
         assert_eq!(battle.pending_technique(CASTER), Some(CAST));
     }
