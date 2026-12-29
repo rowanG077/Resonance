@@ -568,8 +568,13 @@ pub(crate) fn resolve_with_condition(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContactMode {
     Ordinary,
+    /// The scene's own hits_down contact after it delayed the victim's get-up.
+    DeferredGetUp,
     Captured,
-    Unison { held: bool, bonus: bool },
+    Unison {
+        held: bool,
+        bonus: bool,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -661,7 +666,7 @@ pub(crate) fn resolve_contact(
     let overlimit = target.overlimit.is_active();
     let (protection, shift) = target.reaction.protection.hit(
         target.side,
-        target.reaction.stagger.window,
+        target.reaction.stagger.window != 0 || mode == ContactMode::DeferredGetUp,
         rule.reaction.hits_down,
     );
     let special_guard = target.guard.active && target.guard.kind == GuardKind::Special;

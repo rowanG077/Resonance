@@ -273,6 +273,9 @@ pub struct EnemyRequirements<I = u16> {
     #[serde(default)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub once_per_battle: bool,
+    /// Requires active Over Limit and spends it when the finisher starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlimit_finisher: bool,
     #[serde(default)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub target_guarding: bool,
@@ -318,6 +321,7 @@ impl<I> Default for EnemyRequirements<I> {
             max_enemies: None,
             priority: false,
             once_per_battle: false,
+            overlimit_finisher: false,
             target_guarding: false,
             followup_only: false,
             followup_requires_hit: false,

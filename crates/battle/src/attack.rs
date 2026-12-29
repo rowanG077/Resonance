@@ -67,7 +67,8 @@ impl AttackEvent {
 
     fn has_pending_contact(&self, battle: &Battle, sequence: &crate::action::Sequence) -> bool {
         match self {
-            Self::Contact { .. } | Self::ContinueContact { .. } | Self::Throw(_) => true,
+            // ContinueContact shares the active window's struck list.
+            Self::Contact { .. } | Self::Throw(_) => true,
             Self::Projectile(definition) | Self::ProjectileAt { definition, .. } => {
                 definition.contact.is_some()
             }
@@ -939,33 +940,41 @@ impl Battle {
             .unwrap_or(0)
     }
 
-    /// Only a live combo on the finisher's own target spans the cinematic pauses.
-    /// Follow the attack clock, projectiles and thrown weapons, so interruption or
-    /// the last contact releases the victim without waiting for the outro.
-    pub(crate) fn mystic_combo_pending(&self, victim: crate::ActorId) -> bool {
+    /// Keep a combo through gaps between authored hits, never through the outro.
+    /// A final swing may already be submitted when the victim takes its turn.
+    pub(crate) fn pending_mystic_combo(
+        &self,
+        victim: crate::ActorId,
+        contacts: &crate::contact::Contacts,
+    ) -> Option<ActionId> {
         use crate::action::Execution;
 
         let reaction = &self.actors[victim.index()].reaction;
         if reaction.combo_hits == 0 {
-            return false;
+            return None;
         }
-        self.sequences().any(|(id, sequence)| {
-            if sequence.target != victim
-                || sequence.unison
-                || reaction.contributor_hits[sequence.actor.index()] == 0
-            {
-                return false;
-            }
-            let Some(technique) = self.prepared.technique(sequence.actor, sequence.action) else {
-                return false;
-            };
-            let caps = technique.capabilities;
-            if !caps.requires_overlimit || caps.family != Some(crate::ArteFamily::Finisher) {
-                return false;
+        self.sequences().find_map(|(&id, sequence)| {
+            if sequence.target != victim || sequence.unison {
+                return None;
             }
             let ActionExecution::Attack(attack) = &sequence.definition.execution else {
-                return false;
+                return None;
             };
+            if !self
+                .action_scenes
+                .iter()
+                .any(|scene| scene.action == id && scene.hit_target)
+            {
+                // A party finisher can carry its owner's combo through startup,
+                // even before its first scene hit or without a reservation.
+                let row = self.prepared.technique(sequence.actor, sequence.action)?;
+                if !row.capabilities.requires_overlimit
+                    || !row.is_martial_finisher()
+                    || reaction.contributor_hits[sequence.actor.index()] == 0
+                {
+                    return None;
+                }
+            }
             let next = match sequence.execution {
                 Execution::Attack(AttackRun::Starting | AttackRun::WaitingToStart) => 0,
                 Execution::Attack(AttackRun::Active { next_event, delay }) => {
@@ -975,7 +984,7 @@ impl Battle {
                         && blend.end < window.end_at
                         && (delay == 0 || blend.end < u32::from(attack.end_at))
                     {
-                        return true;
+                        return Some(id);
                     }
                     next_event
                 }
@@ -983,23 +992,25 @@ impl Battle {
                 Execution::Attack(AttackRun::Settling { .. }) | Execution::Recovering { .. } => {
                     attack.events.len()
                 }
-                _ => return false,
+                _ => return None,
             };
-            attack.events[next..]
+            (attack.events[next..]
                 .iter()
                 .any(|(_, event)| event.has_pending_contact(self, sequence))
                 || sequence
                     .melee
                     .as_ref()
                     .is_some_and(|window| !window.struck.contains(&victim))
+                || contacts.pending_melee(id, victim)
                 || self
                     .projectiles
                     .values()
-                    .any(|shot| shot.action == *id && shot.has_pending_hit(victim))
+                    .any(|shot| shot.action == id && shot.has_pending_hit(victim))
                 || self
                     .weapon_flights
                     .values()
-                    .any(|flight| flight.action == *id && !flight.caught && flight.can_hit(victim))
+                    .any(|flight| flight.action == id && !flight.caught && flight.can_hit(victim)))
+            .then_some(id)
         })
     }
 }
@@ -2488,7 +2499,12 @@ mod tests {
                 battle.actors[1].body.collider = Some(crate::Collider::sphere(1.));
                 let first = battle.step(movement_request())?;
                 assert_eq!(battle.actors[1].reaction.combo_hits, 1);
-                assert_eq!(battle.mystic_combo_pending(ActorId(1)), pending);
+                assert_eq!(
+                    battle
+                        .pending_mystic_combo(ActorId(1), &Default::default())
+                        .is_some(),
+                    pending
+                );
                 // Leave the other target intact to catch a launch using the wrong one.
                 let sequence = battle.sequence_mut(&first.actions[0].0).unwrap();
                 match launch {
@@ -2496,7 +2512,11 @@ mod tests {
                     AttackEvent::CycloneContact { .. } => sequence.cyclone_target = None,
                     _ => continue,
                 }
-                assert!(!battle.mystic_combo_pending(ActorId(1)));
+                assert!(
+                    battle
+                        .pending_mystic_combo(ActorId(1), &Default::default())
+                        .is_none()
+                );
             }
         }
         Ok(())

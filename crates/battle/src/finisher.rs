@@ -14,6 +14,11 @@ pub struct MartialFinisher {
 
 #[derive(Debug, Clone)]
 pub enum MartialTrigger {
+    Replace(Vec<TechniqueId>),
+    FollowUp {
+        after: Vec<TechniqueId>,
+        hold_attack: bool,
+    },
     Overlimit {
         input: TechniqueId,
         uses: u16,
@@ -30,11 +35,15 @@ impl MartialFinisher {
     pub(crate) fn validate(&self, setup: &ActorSetup, actors: usize) -> Result<()> {
         let has = |id| setup.techniques.iter().any(|row| row.catalogue == id);
         ensure!(
-            setup.techniques.iter().any(|row| row.action == self.output
-                && !row.capabilities.spell
-                && row.capabilities.family == Some(crate::ArteFamily::Finisher))
+            setup
+                .techniques
+                .iter()
+                .any(|row| row.action == self.output && row.is_martial_finisher())
                 && self.learn_on_victory.is_none_or(has)
                 && match &self.trigger {
+                    MartialTrigger::Replace(inputs)
+                    | MartialTrigger::FollowUp { after: inputs, .. } =>
+                        !inputs.is_empty() && inputs.iter().copied().all(has),
                     MartialTrigger::Overlimit { input, uses, .. } => has(*input) && *uses > 0,
                     MartialTrigger::Buttons {
                         unless_equipped, ..
@@ -61,28 +70,61 @@ impl Battle {
     // An opposing stored scene locks party techniques. The button command
     // additionally checks for the party's own stored spell scene below.
     pub(crate) fn martial_finisher_blocked(&self) -> bool {
-        self.update < self.finisher_ready_at
-            || self.unison.active()
-            || self.scene_owners().next().is_some()
+        self.unison.active()
+            || self.stored_cast_blocked()
             || self.spell_scene_active(crate::Side::Enemy)
     }
 
-    /// Selection precedes the first use of the command. Each output has its
-    /// own battle-local availability, separate from the automatic-use toggle.
+    /// The output has no learned command or separate Auto toggle.
+    pub(crate) fn linked_finisher_ready(
+        &self,
+        actor: ActorId,
+        output: ActionKey,
+        airborne: bool,
+    ) -> bool {
+        let owner = &self.actors[actor.index()];
+        owner.conditions.arte_queue_allowed()
+            && u32::from(owner.tp) >= self.action_quote(actor, output)
+            && self.prepared.technique(actor, output).is_some_and(|row| {
+                self.prepared.meets_activation_requirements(owner, *row)
+                    && (row.capabilities.regal_family.is_none()
+                        || self.chain_family_available(actor, *row))
+                    && self.arte_posture_allows(actor, row.capabilities, !airborne, airborne)
+            })
+    }
+
     pub(crate) fn attack_finisher(&self, actor: ActorId, command: ActionKey) -> Option<ActionKey> {
+        self.attack_finisher_at(actor, command, self.actors[actor.index()].position[1])
+    }
+
+    /// Check the same triggers on selection and on a buffered link. The latter
+    /// uses the player's height when the command was sampled, before movement.
+    pub(crate) fn attack_finisher_at(
+        &self,
+        actor: ActorId,
+        command: ActionKey,
+        height: f32,
+    ) -> Option<ActionKey> {
         let index = actor.index();
         let owner = &self.actors[index];
         let rules = &self.prepared.actor_setup[index].martial_finishers;
-        if rules.is_empty()
-            || !owner.overlimit.is_active()
-            || !matches!(owner.control, Control::Manual | Control::SemiAuto)
-            || self.martial_finisher_blocked()
-        {
+        if rules.is_empty() || !owner.overlimit.is_active() || self.martial_finisher_blocked() {
             return None;
         }
         let catalogue = self.technique_catalogue_for_action(actor, command)?;
         let combo = self.runtime[index].combo;
+        let airborne = height > crate::movement::GROUND_TOLERANCE;
+        let dive = !airborne && self.pending_aerial_jump(actor, Some(command));
         for rule in rules {
+            if let MartialTrigger::Replace(inputs) = &rule.trigger
+                && inputs.contains(&catalogue)
+                && self.linked_finisher_ready(actor, rule.output, dive || airborne)
+                // A queued dive checks its exact height on descent.
+                && (dive || owner.control == Control::Auto
+                    || self.player_arte_height_allows(actor, rule.output, height))
+            {
+                return Some(rule.output);
+            }
             let MartialTrigger::Overlimit {
                 input,
                 uses,
@@ -91,7 +133,10 @@ impl Battle {
             else {
                 continue;
             };
-            if input != catalogue || self.technique_uses(actor, input).unwrap_or(0) < uses {
+            if !matches!(owner.control, Control::Manual | Control::SemiAuto)
+                || input != catalogue
+                || self.technique_uses(actor, input).unwrap_or(0) < uses
+            {
                 continue;
             }
             let charged = owner.control_ex_state.charge;

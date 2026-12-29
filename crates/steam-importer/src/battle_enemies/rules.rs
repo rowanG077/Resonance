@@ -151,6 +151,7 @@ fn requirements(row: &Choice, flags: u32, code: Callback<'_>) -> Result<EnemyReq
         max_enemies: (flags & 0x4000 != 0).then_some(count),
         priority: flags & 0x80000 != 0,
         once_per_battle: flags & 0x10 != 0,
+        overlimit_finisher: false,
         target_guarding: flags & 0x10000 != 0 && target == 5,
         followup_only: flags & 0x200000 != 0,
         followup_requires_hit: flags & 0x400000 != 0,

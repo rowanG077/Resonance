@@ -102,6 +102,23 @@ and other [equipment effects](https://github.com/rowanG077/Resonance/blob/main/c
 If two effects make a Status caption redundant, a description's
 `suppresses` list can hide that caption. Both effects still apply.
 
+## Enemy Over Limit finishers
+
+To require and spend active Over Limit on startup, set
+`requirements.overlimit_finisher` on the enemy's attack row. For ordinary
+opening choices, `priority` makes the AI consider the row before weighted
+choices, and `once_per_battle` limits it to one use per battle.
+The enemy profile's `initial_overlimit` and
+`overlimit_gain` use a 1,000-point gauge.
+
+## Martial Mystic Arte scenes
+
+For a martial Mystic Arte, use the same timeline for the challenger and
+the playable form. At tick zero, use `transition_protection` for the
+attacker and `action_scene` to reserve the scene. The scene keeps a live
+combo on the target together between hits. Its `party_protection` applies
+only when a party member performs the attack.
+
 ## Narikiri Dolls and battle forms
 
 A Narikiri Doll adds a separate slot to the field **Equip** menu. The
@@ -118,6 +135,7 @@ using full resource keys.
 | `normal_combo_limit` | A positive number of normal attacks. This overrides the profile’s baseline. |
 | `cutins` | Optional portraits by arte key. Each form keeps its own portrait and timing even when two forms share an attack. |
 | `artes`, `guard`, `shortcuts` | List each arte once. Include the guard and each starting shortcut as base artes. Provide four shortcut slots with `null` for empty slots. |
+| `overlimit_links` | Optional hidden finishers. Each link names a `finisher` and one list of source artes, either `after` or `replace`. |
 | `ex_skills` | Set a display `name`, a `board` and four `initial` skill keys, one from each gem level in ascending order. |
 | `unison_artes` | List eligible [Unison](artes.md#put-ghost-wolf-in-unison) choices in menu order. The first is the default and must be a base arte. Use `unison` for this form's events by scene and `battle/unison.patch.sym` for new combinations. |
 
@@ -151,6 +169,25 @@ use. The maximum is 999. The base link also controls permanent learning when ena
 The field Tech menu uses the active form's learned spells. A healing
 spell with `menu.field_use` works even if the wearer never learned it.
 Physical Arte Boost affects only martial costs.
+
+For a hidden Mystic Arte, include the output and all source keys in
+`artes`. Give the output the `finisher` family and set `offensive` and
+`requires_overlimit` to true. Use an enemy-targeted martial action.
+The output stays hidden from the Artes list and cannot be a shortcut,
+guard or Unison choice. Set `minimum_level` on the link to gate it by
+wearer level.
+
+- Use `after` for a follow-up when a listed arte connects. Each source
+  needs a martial action with a chain window set by `chain_at`. Set
+  `hold_attack` to true to require the player to hold Attack. Include
+  eligible elemental variants by their own keys.
+- Use `replace` for a substitution when the wearer selects a listed
+  enemy-targeted command. The guard cannot trigger a replacement.
+  If the requirements fail, the ordinary command still works.
+
+Both kinds consume active Over Limit. The finisher charges its fixed
+`tp_cost`. A follow-up costs extra TP on top of the original arte's
+cost. A replacement charges only the finisher's cost.
 
 To start a new game with one doll, adapt the
 [party patch](characters.md#give-a-new-party-spending-money) in

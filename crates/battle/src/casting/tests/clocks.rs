@@ -3,6 +3,59 @@ use crate::CastingTraits;
 use crate::conditions::{Condition, ConditionSet};
 
 #[test]
+fn enemy_cutin_pauses_and_resumes_an_auto_chant_and_released_spell() -> Result<()> {
+    use crate::AttackEvent;
+    let mut prepared = prepared_cast(Control::Auto, 10, CASTER_TP);
+    let enemy = ActorId(1);
+    let mut attack = crate::tests::action(20);
+    crate::tests::attack_mut(&mut attack).events = vec![
+        (
+            0,
+            AttackEvent::ActionScene {
+                party_protection: 20,
+            },
+        ),
+        (
+            0,
+            AttackEvent::Cutin {
+                scene: crate::ArteScene::Skill(153),
+                image: 1,
+                duration: 44,
+                hold_ticks: 3,
+            },
+        ),
+    ];
+    let action = prepared.resources.actions.insert(attack);
+    crate::tests::assign_action(&mut prepared, enemy.index(), action);
+    let mut battle = prepared.finish()?;
+    let caster = ActorId(0);
+    battle.dispatch_spell(caster, CAST, crate::SpellSlot::Secondary, None, &mut vec![])?;
+    start_cast(&mut battle);
+    let entered = battle.step(
+        ActionRequest {
+            actor: enemy,
+            action,
+            target: caster,
+        }
+        .into(),
+    )?;
+    let remaining = cast_remaining(&battle);
+    battle.actors[0].haste = crate::ActionRate::new(100, 10);
+    for _ in 0..3 {
+        let frame = battle.step(BattleInput::default())?;
+        assert_eq!(frame.clock, crate::BattleClock::TimedHold);
+        assert_eq!(cast_remaining(&battle), remaining);
+        assert_eq!(frame.actions, entered.actions);
+        assert_eq!(battle.actors[0].haste.remaining(), 10);
+    }
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.scene_owners().next(), Some(enemy));
+    assert_eq!(cast_remaining(&battle), remaining - 2);
+    assert_eq!(battle.volleys.values().next().unwrap().age, 2);
+    Ok(())
+}
+
+#[test]
 fn haste_release_visits_new_spells_without_repeating_the_world_update() -> Result<()> {
     let mut prepared = prepared_cast(Control::Manual, 1, CASTER_TP);
     casting_definition(&mut prepared).release_pose = CastReleasePose::Authored(None);

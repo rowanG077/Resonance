@@ -91,6 +91,13 @@ impl Candidate {
             }
             for technique in battle.prepared_techniques(*actor) {
                 let key = key(technique.catalogue)?;
+                // A linked output has no toggle here. Keep the saved choice for other forms.
+                if member
+                    .battle_form()
+                    .is_some_and(|form| form.hidden.contains(&key))
+                {
+                    continue;
+                }
                 if member.active_arte(&key) && !battle.technique_enabled(*actor, technique.action) {
                     member.disabled_techniques.insert(key);
                 } else {

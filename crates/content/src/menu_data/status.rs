@@ -159,7 +159,7 @@ pub struct BattleForm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_portrait: Option<crate::font::UiTexture>,
     pub artes: Vec<crate::arte::document::Key>,
-    /// Hidden commands are triggered by the profile, never assigned to shortcuts.
+    /// Hidden commands are triggered by profile rules or Over Limit links, never assigned to shortcuts.
     #[serde(skip)]
     pub hidden: BTreeSet<crate::arte::document::Key>,
     /// Elemental variants and victory rewards travel with the doll once learned.
@@ -213,13 +213,29 @@ impl BattleForm {
                 self.learnable.extend(rule.learn_on_victory.clone());
             }
         }
+        for link in &self.overlimit_links {
+            ensure!(
+                !self.hidden.contains(&link.finisher),
+                "Over Limit link duplicates profile finisher {}",
+                link.finisher
+            );
+        }
+        self.hidden.extend(
+            self.overlimit_links
+                .iter()
+                .map(|link| link.finisher.clone()),
+        );
         ensure!(
             self.hidden.is_disjoint(&self.learnable),
             "a hidden finisher cannot be a victory reward"
         );
         let entries = artes.catalogue.entries();
         for id in &self.artes {
-            if entries.get(id)?.menu.elemental_base.is_some() {
+            if let Some(base) = &entries.get(id)?.menu.elemental_base {
+                ensure!(
+                    !self.hidden.contains(base),
+                    "hidden finisher {base} cannot trigger an elemental substitution"
+                );
                 ensure!(
                     !self.hidden.contains(id) && self.learnable.insert(id.clone()),
                     "elemental arte {id} cannot be a finisher or victory reward"
@@ -241,21 +257,32 @@ impl BattleForm {
             );
         }
         for link in &self.overlimit_links {
-            ensure!(
-                !self.hidden.contains(&link.finisher),
-                "Over Limit link requires a learnable arte, but {} is a hidden profile finisher",
-                link.finisher
-            );
-            let target = &entries.get(&link.finisher)?.rules.capabilities;
+            let output = &entries.get(&link.finisher)?.rules.capabilities;
             ensure!(
                 known.contains(&link.finisher)
-                    && target.requires_overlimit
-                    && target.offensive
-                    && !link.after.is_empty()
-                    && link.after.iter().all(|id| known.contains(id)),
+                    && output.requires_overlimit
+                    && output.offensive
+                    && output.target == crate::arte::TechniqueTarget::Enemy
+                    && !output.spell
+                    && output.family == Some(crate::arte::ArteFamily::Finisher)
+                    && (link.after.is_empty() != link.replace.is_empty())
+                    && (!link.hold_attack || link.replace.is_empty())
+                    && link
+                        .after
+                        .iter()
+                        .chain(&link.replace)
+                        .all(|id| known.contains(id) && !self.hidden.contains(id)),
                 "invalid Over Limit link to {}",
                 link.finisher
             );
+            // A replacement inherits the selected command's recipient.
+            for id in &link.replace {
+                ensure!(
+                    id != &self.guard
+                        && entries.get(id)?.rules.capabilities.target == output.target,
+                    "Over Limit replacement needs an enemy-targeted command other than guard: {id}"
+                );
+            }
         }
         Ok(())
     }
@@ -281,13 +308,19 @@ pub struct FormTrack {
     pub release_bone: Option<String>,
 }
 
-/// In priority order, test the eligible finishers at an arte's chain window.
+/// A hidden finisher follows contact or replaces a command at activation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OverlimitLink {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<crate::arte::document::Key>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replace: Vec<crate::arte::document::Key>,
     pub finisher: crate::arte::document::Key,
+    #[serde(default)]
     pub hold_attack: bool,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub minimum_level: u8,
 }
 
 #[derive(

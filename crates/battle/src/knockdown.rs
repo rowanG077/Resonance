@@ -48,6 +48,8 @@ pub struct Stagger {
     /// Counts down independently after the first grounded down visit.
     pub window: u8,
     pub(crate) initialized: bool,
+    /// Only the action delaying get-up can hit down beyond the ordinary window.
+    pub(crate) get_up_held_by: Option<crate::ActionId>,
 }
 
 impl Default for Stagger {
@@ -58,6 +60,7 @@ impl Default for Stagger {
             duration: 0,
             window: 0,
             initialized: false,
+            get_up_held_by: None,
         }
     }
 }
@@ -100,12 +103,12 @@ impl Protection {
     }
 
     /// Return reaction protection and the power-of-two damage reduction.
-    pub(crate) fn hit(self, side: Side, window: u8, hits_down: bool) -> (HitProtection, u8) {
+    pub(crate) fn hit(self, side: Side, window_open: bool, hits_down: bool) -> (HitProtection, u8) {
         match self.mode {
             ProtectionMode::None => (HitProtection::None, 0),
             ProtectionMode::Armor => (HitProtection::Armored, 0),
-            ProtectionMode::Down if window != 0 && hits_down => (HitProtection::None, 0),
-            ProtectionMode::Down if window != 0 => (HitProtection::Reduced, 3),
+            ProtectionMode::Down if window_open && hits_down => (HitProtection::None, 0),
+            ProtectionMode::Down if window_open => (HitProtection::Reduced, 3),
             ProtectionMode::Down if side == Side::Enemy => (HitProtection::Reduced, 2),
             ProtectionMode::Recovery | ProtectionMode::Escape if side == Side::Enemy => {
                 (HitProtection::Reduced, 3)
@@ -168,6 +171,7 @@ impl Battle {
         let actor = &mut self.actors[id.index()];
 
         actor.reaction.protection.mode = ProtectionMode::Down;
+        actor.reaction.stagger.get_up_held_by = None;
         let remaining = u32::from(actor.reaction.stagger.duration);
         self.set_task(
             id.index(),
@@ -189,6 +193,7 @@ impl Battle {
         id: ActorId,
         recovery: Recovery,
         outgoing_finished: bool,
+        contacts: &crate::contact::Contacts,
         cues: &mut Vec<crate::Cue>,
     ) -> Result<bool> {
         let index = id.index();
@@ -250,8 +255,14 @@ impl Battle {
                 }
                 self.initialize_knockdown_window(index, cues);
                 self.apply_knockdown_impact(id, cues);
+                // Stagger can bypass Hurt. Keep its ordinary countdown but
+                // defer breakfall and get-up while the same combo continues.
+                let hold = self.pending_mystic_combo(id, contacts);
                 if remaining == 0 {
-                    self.enter_get_up(id);
+                    self.actors[index].reaction.stagger.get_up_held_by = hold;
+                    if hold.is_none() {
+                        self.enter_get_up(id);
+                    }
                 } else if outgoing_finished {
                     self.set_task(
                         index,
@@ -260,7 +271,9 @@ impl Battle {
                         }),
                     );
                 }
-                self.begin_contact_recovery(id, false, cues);
+                if hold.is_none() {
+                    self.begin_contact_recovery(id, false, cues);
+                }
             }
             Recovery::Down { .. } => {}
         }

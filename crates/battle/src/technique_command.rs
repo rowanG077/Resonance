@@ -40,6 +40,12 @@ pub struct PreparedTechnique {
     pub element: Option<crate::Element>,
 }
 
+impl PreparedTechnique {
+    pub(crate) fn is_martial_finisher(&self) -> bool {
+        !self.capabilities.spell && self.capabilities.family == Some(ArteFamily::Finisher)
+    }
+}
+
 impl crate::ActorSetup {
     pub(crate) fn technique_by_id(&self, id: TechniqueId) -> Option<&PreparedTechnique> {
         self.techniques.iter().find(|row| row.catalogue == id)
@@ -230,9 +236,11 @@ impl Battle {
         action: crate::ActionKey,
     ) -> Option<PreparedTechnique> {
         let row = self.prepared.technique(actor, action)?;
-        self.technique_is_current(actor, row.catalogue)
-            .unwrap_or(true)
-            .then_some(*row)
+        (!self.is_form_finisher(actor, action)
+            && self
+                .technique_is_current(actor, row.catalogue)
+                .unwrap_or(true))
+        .then_some(*row)
     }
 
     /// Project the next use without spending TP, incrementing counts or rolling luck.
@@ -284,8 +292,18 @@ impl Battle {
         actor: ActorId,
         command: PreparedTechnique,
         mut random: crate::Random,
+        selection: Option<crate::ActionKey>,
     ) -> PreparedTechnique {
-        self.resolve_elemental(actor, command, &mut random).0
+        // A finisher takes precedence over an elemental or lucky substitution.
+        // Its source command must still be legal in the combo.
+        if selection
+            .or_else(|| self.attack_finisher(actor, command.action))
+            .is_some_and(|chosen| chosen != command.action)
+        {
+            command
+        } else {
+            self.resolve_elemental(actor, command, &mut random).0
+        }
     }
 
     fn resolve_elemental(
@@ -518,7 +536,7 @@ impl Battle {
         // A queued dive jumps on arrival and checks its attack height on descent.
         let jump_before_attack = binding.capabilities.target == TechniqueTarget::Enemy
             && self.pending_aerial_jump(actor, Some(action));
-        let Ok(candidate) = self.approach_candidate(actor, action, range, jump_before_attack)
+        let Ok(candidate) = self.approach_candidate(actor, action, range, jump_before_attack, None)
         else {
             return Ok(false);
         };
@@ -573,7 +591,10 @@ impl Battle {
         let Some(action) = self.pending_technique(actor) else {
             return Ok(None);
         };
-        if !self.technique_ready(actor, action) || self.prepared.casting(action).is_some() {
+        if !self
+            .technique_readiness(actor, action)
+            .is_ok_and(|selected| self.prepared.casting(selected).is_none())
+        {
             return Ok(Some(false));
         }
         Ok(Some(self.queue_companion_chain(actor, action)?))

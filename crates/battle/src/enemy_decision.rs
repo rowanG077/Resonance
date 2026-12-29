@@ -91,6 +91,30 @@ impl EnemyDecisionDefinition {
         row.target_allies || row.target_policy.unwrap_or(self.strategy) == TargetPolicy::SelfTarget
     }
 
+    // Direct requests can name an action other than the AI's current selection.
+    // Prefer a matching selection when several rows share one action.
+    fn row_for_action(
+        &self,
+        selected: Option<EnemyChoiceId>,
+        action: crate::ActionKey,
+    ) -> Option<EnemyChoiceId> {
+        if let Some(index) = selected.filter(|index| self.choices[index.0].action == action) {
+            return Some(index);
+        }
+        let mut rows = self
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.action == action);
+        let (index, first) = rows.next()?;
+        // Equivalent rows retain the native first-match behavior. Different
+        // costs require an explicit choice, even for direct requests.
+        rows.all(|(_, row)| {
+            row.requirements.overlimit_finisher == first.requirements.overlimit_finisher
+        })
+        .then_some(EnemyChoiceId(index))
+    }
+
     fn approach_parameters(
         &self,
         row: &EnemyChoice,
@@ -233,6 +257,20 @@ impl Battle {
         })
     }
 
+    fn enemy_finisher_available(&self, actor: ActorId, row: &EnemyChoice) -> bool {
+        !row.requirements.overlimit_finisher
+            || self.actors[actor.index()].overlimit.is_active() && !self.stored_cast_blocked()
+    }
+
+    pub(crate) fn enemy_action_available(&self, actor: ActorId, action: crate::ActionKey) -> bool {
+        let Some(definition) = &self.prepared.actor_setup[actor.index()].enemy_decision else {
+            return true;
+        };
+        definition
+            .row_for_action(self.runtime[actor.index()].enemy_choice, action)
+            .is_some_and(|id| self.enemy_finisher_available(actor, &definition.choices[id.0]))
+    }
+
     pub fn enemy_choices(&self, actor: ActorId) -> Option<&[EnemyChoice]> {
         self.prepared
             .actor_setup
@@ -334,13 +372,16 @@ impl Battle {
             return false;
         }
         let difficulty = definition.difficulty as u8;
-        // Steam checks the rear list's ordinal against the history of executed
-        // choices, even when that slot points at a different action row.
+        // Steam rear attacks check the slot ordinal. Authored Over Limit
+        // finishers must check the same row that spent the gauge.
         let history = match mode {
-            ChoiceMode::BackRow(slot) => EnemyChoiceId(slot),
+            ChoiceMode::BackRow(slot) if !row.requirements.overlimit_finisher => {
+                EnemyChoiceId(slot)
+            }
             _ => index,
         };
         self.enemy_behavior_allows_choice(owner, index)
+            && self.enemy_finisher_available(owner, row)
             && !(row.requirements.once_per_battle
                 && self.runtime[owner.index()]
                     .used_enemy_choices
@@ -576,27 +617,20 @@ impl Battle {
             .find_map(|(index, end, priority)| (draw < end || priority).then_some(index)))
     }
 
-    pub(crate) fn record_enemy_action(&mut self, actor: ActorId, action: crate::ActionKey) {
+    /// Record the admitted row and return its Over Limit cost.
+    pub(crate) fn record_enemy_action(&mut self, actor: ActorId, action: crate::ActionKey) -> bool {
         let Some(definition) = &self.prepared.actor_setup[actor.index()].enemy_decision else {
-            return;
+            return false;
         };
         let runtime = &mut self.runtime[actor.index()];
-        let selected = runtime
-            .enemy_choice
-            .filter(|&index| definition.choices[index.0].action == action)
-            .or_else(|| {
-                definition
-                    .choices
-                    .iter()
-                    .position(|row| row.action == action)
-                    .map(EnemyChoiceId)
-            });
+        let selected = definition.row_for_action(runtime.enemy_choice, action);
         runtime.enemy_choice = selected;
         runtime.last_executed_enemy_row = selected;
         runtime.enemy_effective_hit = false;
-        if let Some(index) = selected {
+        selected.is_some_and(|index| {
             runtime.used_enemy_choices.insert(index);
-        }
+            definition.choices[index.0].requirements.overlimit_finisher
+        })
     }
 
     #[cfg(feature = "test-support")]
@@ -1651,6 +1685,119 @@ mod tests {
             assert_eq!(actor.hp, actor.equipment.max_hp);
             assert!(!battle.ledger.reward_eligible(owner));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn enemy_finisher_rechecks_overlimit_and_waits_for_an_opening_spell() -> Result<()> {
+        let enemy = ActorId(1);
+        let action = crate::ActionKey(1);
+        let request = crate::ActionRequest {
+            actor: enemy,
+            action,
+            target: ActorId(0),
+        };
+        let mut finisher = choice(action, 1);
+        finisher.requirements.priority = true;
+        finisher.requirements.overlimit_finisher = true;
+        let mut battle = battle(vec![choice(crate::ActionKey(0), 1), finisher])?;
+        assert_eq!(battle.choose_enemy_action(enemy)?, Some(EnemyChoiceId(0)));
+        battle.actors[1].overlimit = crate::OverLimit::active(100)?;
+        assert_eq!(battle.choose_enemy_action(enemy)?, Some(EnemyChoiceId(1)));
+        battle.end_overlimit(enemy)?;
+        assert_eq!(
+            battle.action_rejection(request)?,
+            Some(crate::Rejection::Unavailable)
+        );
+        battle.actors[1].overlimit = crate::OverLimit::active(100)?;
+
+        let mut spell = crate::PreparedSpell::new(crate::SpellOrigin::Caster, 8);
+        spell.transition_ticks = 3;
+        spell.reservation = Some(resonance_content::battle_scene::SpellReservation {
+            party_protection: 2,
+            release_at: 1,
+        });
+        battle.release_volley(
+            std::sync::Arc::new(spell),
+            ActorId(0),
+            enemy,
+            crate::SpellSlot::Primary,
+            None,
+            &mut vec![],
+        )?;
+        // Actors resume one visit before the opening volley claims the scene.
+        crate::tests::step_idle(&mut battle, 4)?;
+        assert!(battle.command_admission_allowed());
+        assert_eq!(battle.scene_owners().next(), None);
+        assert_eq!(battle.choose_enemy_action(enemy)?, Some(EnemyChoiceId(0)));
+        let frame = battle.step(request.into())?;
+        assert!(frame.cues.contains(&crate::Cue::Rejected {
+            actor: enemy,
+            reason: crate::Rejection::Unavailable,
+        }));
+        assert!(battle.actors[1].overlimit.is_active());
+        assert_eq!(battle.scene_owners().next(), Some(ActorId(0)));
+        crate::tests::step_idle(&mut battle, 2)?;
+        assert_eq!(battle.choose_enemy_action(enemy)?, Some(EnemyChoiceId(1)));
+        battle.runtime[1].enemy_choice = Some(EnemyChoiceId(0));
+        battle.step(request.into())?;
+        assert_eq!(
+            battle.runtime[1].last_executed_enemy_row,
+            Some(EnemyChoiceId(1))
+        );
+        assert!(!battle.actors[1].overlimit.is_active());
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_direct_action_requires_an_explicit_enemy_choice() -> Result<()> {
+        let request = crate::ActionRequest {
+            actor: ActorId(1),
+            action: crate::ActionKey(0),
+            target: ActorId(0),
+        };
+        let mut finisher = choice(request.action, 1);
+        finisher.requirements.overlimit_finisher = true;
+        let mut initial = battle(vec![choice(request.action, 1), finisher])?;
+        initial.actors[1].overlimit = crate::OverLimit::active(100)?;
+        initial.runtime[1].enemy_choice = None;
+        assert_eq!(
+            initial.action_rejection(request)?,
+            Some(crate::Rejection::Unavailable)
+        );
+        for row in 0..2 {
+            let mut selected = initial.clone();
+            selected.runtime[1].enemy_choice = Some(EnemyChoiceId(row));
+            selected.step(request.into())?;
+            assert_eq!(
+                selected.runtime[1].last_executed_enemy_row,
+                Some(EnemyChoiceId(row))
+            );
+            assert_eq!(selected.actors[1].overlimit.is_active(), row == 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rear_finisher_remembers_the_executed_row_after_overlimit_refills() -> Result<()> {
+        let enemy = ActorId(3);
+        let mut finisher = choice(crate::ActionKey(1), 1);
+        finisher.requirements.once_per_battle = true;
+        finisher.requirements.overlimit_finisher = true;
+        let mut setup = prepared(vec![choice(crate::ActionKey(0), 1), finisher], 3)?;
+        setup.resources.actor_setup[3]
+            .enemy_decision
+            .as_mut()
+            .unwrap()
+            .back_row = vec![(EnemyChoiceId(1), 100)];
+        let mut battle = setup.finish()?;
+        battle.record_enemy_action(enemy, crate::ActionKey(0));
+        battle.actors[3].overlimit = crate::OverLimit::active(100)?;
+        assert_eq!(battle.choose_enemy_action(enemy)?, Some(EnemyChoiceId(1)));
+        assert!(battle.record_enemy_action(enemy, crate::ActionKey(1)));
+        battle.end_overlimit(enemy)?;
+        battle.actors[3].overlimit = crate::OverLimit::active(100)?;
+        assert_eq!(battle.choose_enemy_action(enemy)?, None);
         Ok(())
     }
 

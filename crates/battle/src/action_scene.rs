@@ -5,6 +5,8 @@ use crate::{ActionId, ActorId, Battle, Side};
 pub(crate) struct Reservation {
     pub action: ActionId,
     pub owner: ActorId,
+    /// The scene itself has added a hit to its target's combo.
+    pub hit_target: bool,
 }
 
 impl Battle {
@@ -37,7 +39,11 @@ impl Battle {
     }
 
     pub(crate) fn begin_action_scene(&mut self, action: ActionId, owner: ActorId, protection: u16) {
-        self.action_scenes.push(Reservation { action, owner });
+        self.action_scenes.push(Reservation {
+            action,
+            owner,
+            hit_target: false,
+        });
         self.enter_scene(owner, protection);
     }
 
@@ -80,11 +86,13 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::step_idle;
     use crate::{
         ActionKey, ActionRequest, ActorSetup, AttackEntry, AttackEvent, BattleInput, Cue,
         EntryCondition, PreparedBattle, ProtectionMode, Rejection, Sound,
     };
     use anyhow::Result;
+    use std::sync::Arc;
 
     fn request(actor: u8, action: usize, target: u8) -> ActionRequest {
         ActionRequest {
@@ -129,6 +137,9 @@ mod tests {
         prepared.resources.actor_setup[0].techniques[0]
             .capabilities
             .aerial = true;
+        prepared.resources.actor_setup[0].techniques[2]
+            .capabilities
+            .family = Some(crate::ArteFamily::Finisher);
         prepared.finish()
     }
 
@@ -184,7 +195,6 @@ mod tests {
 
     #[test]
     fn action_visibility_restores_the_carried_weapon_after_interruption() -> Result<()> {
-        use std::sync::Arc;
         let mut action = crate::tests::action(20);
         crate::tests::attack_mut(&mut action).events = vec![(
             0,
@@ -269,6 +279,231 @@ mod tests {
             reason: Rejection::Petrified,
         }));
         assert_eq!(battle.action_scenes[0].owner, ActorId(1));
+        Ok(())
+    }
+
+    #[test]
+    fn enemy_scene_blocks_direct_martial_finishers_but_allows_ordinary_attacks() -> Result<()> {
+        let mut battle = fixture(None)?;
+        let finisher = request(0, 2, 2);
+        battle.step(request(2, 2, 0).into())?;
+        assert_eq!(battle.action_rejection(finisher)?, Some(Rejection::Busy));
+        assert_eq!(battle.action_rejection(request(0, 1, 2))?, None);
+        step_idle(&mut battle, 32)?;
+        assert_eq!(battle.action_rejection(finisher)?, None);
+        Ok(())
+    }
+
+    fn melee(reaction: crate::ReactionRule) -> AttackEvent {
+        AttackEvent::Contact {
+            definition: Arc::new(crate::MeleeDefinition {
+                hit: crate::HitRule {
+                    power: crate::Power::Fixed(1),
+                    reaction,
+                    ..crate::tests::hit()
+                },
+                volume: crate::MeleeVolume::Fixed {
+                    offset: [0.; 3],
+                    radius: 5.,
+                    half_height: 5.,
+                },
+                trail: None,
+            }),
+            duration: 1,
+        }
+    }
+
+    fn enemy_scene(
+        enemy: u8,
+        first: crate::ReactionRule,
+        at: u16,
+        follow: AttackEvent,
+    ) -> Result<Battle> {
+        let mut prepared = crate::mobility::tests::prepared();
+        prepared.resources.actor_setup[0].contact_recovery = true;
+        let victim = &mut prepared.actors[0];
+        victim.control = crate::Control::Manual;
+        victim.body.collider = Some(crate::Collider::sphere(1.));
+        victim.tp = 0;
+        victim.equipment.reaction_ex.damage_tp = true;
+        prepared.actors[1].position = prepared.actors[0].position;
+        prepared.actors.swap(1, usize::from(enemy));
+        prepared.resources.actor_setup.swap(1, usize::from(enemy));
+        let mut scene = crate::tests::action(at + 20);
+        crate::tests::attack_mut(&mut scene).events = vec![
+            (
+                0,
+                AttackEvent::ActionScene {
+                    party_protection: 30,
+                },
+            ),
+            (0, melee(first)),
+            (at, follow),
+        ];
+        let action = prepared.resources.actions.insert(scene);
+        crate::tests::assign_action(&mut prepared, usize::from(enemy), action);
+        let mut battle = prepared.finish()?;
+        battle.step(request(enemy, action.0, 1 - enemy).into())?;
+        Ok(battle)
+    }
+
+    #[test]
+    fn scene_keeps_one_combo_until_the_last_hit_in_either_actor_order() -> Result<()> {
+        for enemy in [0, 1] {
+            let victim = usize::from(1 - enemy);
+            let mut battle = enemy_scene(enemy, Default::default(), 10, melee(Default::default()))?;
+            step_idle(&mut battle, 10)?;
+            assert_eq!(battle.actors[victim].reaction.combo_hits, 2);
+            assert_eq!(battle.actors[victim].tp, 0);
+            step_idle(&mut battle, 10)?;
+            assert_eq!(battle.actors[victim].reaction.combo_hits, 0);
+            // Damage TP pays out once, while the scene is still playing.
+            assert_eq!(battle.actors[victim].tp, 1);
+            assert_eq!(battle.scene_owners().next(), Some(ActorId(enemy)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn party_finisher_preserves_its_owners_combo_until_the_first_scene_hit() -> Result<()> {
+        for (opener, hits) in [(0, 2), (1, 1)] {
+            let mut battle = fixture(None)?;
+            battle.actors[2].body.collider = Some(crate::Collider::sphere(1.));
+            battle.prepared.actor_setup[0].techniques[2]
+                .capabilities
+                .requires_overlimit = true;
+            let actions = &mut battle.prepared.actions.entries;
+            crate::tests::attack_mut(Arc::make_mut(&mut actions[1])).events = vec![(
+                0,
+                melee(crate::ReactionRule {
+                    hitstun: 10,
+                    ..Default::default()
+                }),
+            )];
+            crate::tests::attack_mut(Arc::make_mut(&mut actions[2]))
+                .events
+                .push((18, melee(Default::default())));
+
+            battle.step(request(opener, 1, 2).into())?;
+            step_idle(&mut battle, 5)?;
+            assert_eq!(battle.actors[2].reaction.combo_hits, 1);
+            battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+            battle.step(request(0, 2, 2).into())?;
+            step_idle(&mut battle, 18)?;
+            assert_eq!(battle.actors[2].reaction.combo_hits, hits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn enemy_scene_requires_its_own_hit_to_delay_recovery() -> Result<()> {
+        let suppressed = crate::ReactionRule {
+            suppress: true,
+            ..Default::default()
+        };
+        let mut battle = enemy_scene(1, suppressed, 20, melee(Default::default()))?;
+        battle.emit(
+            Arc::new(crate::tests::contact_projectile(false, false)),
+            ActionId(u64::MAX),
+            ActorId(1),
+            ActorId(0),
+            battle.actors[0].position,
+        )?;
+        step_idle(&mut battle, 2)?;
+        assert_eq!(battle.actors[0].reaction.combo_hits, 1);
+        step_idle(&mut battle, 10)?;
+        assert_eq!(battle.actors[0].reaction.combo_hits, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stagger_holds_get_up_for_the_scene_projectile_until_interruption_or_contact() -> Result<()> {
+        let mut stagger = crate::ReactionRule {
+            stagger: u8::MAX,
+            ..Default::default()
+        };
+        stagger.recoil.knock_down = true;
+        let mut shot = crate::tests::contact_projectile(false, false);
+        let hit = &mut shot.contact.as_mut().unwrap().hit;
+        hit.power = crate::Power::Fixed(1);
+        hit.reaction.hits_down = true;
+        let shot = Arc::new(shot);
+        let mut battle = enemy_scene(1, stagger, 90, AttackEvent::Projectile(shot.clone()))?;
+        let victim = ActorId(0);
+        let mut input = crate::ControlInput::neutral(victim);
+        input.guard.pressed = true;
+        input.guard.held = true;
+        let frame = battle.step(input.into())?;
+        assert!(!frame.cues.contains(&Cue::Breakfall { actor: victim }));
+        let mut interrupted = battle.clone();
+        interrupted.interrupt_actor(ActorId(1), &mut vec![]);
+        step_idle(&mut interrupted, 12)?;
+        assert_eq!(interrupted.actors[0].reaction.combo_hits, 0);
+
+        step_idle(&mut battle, 85)?;
+        assert_eq!(battle.activity(victim), crate::Activity::KnockedDown);
+        assert_eq!(battle.actors[0].reaction.stagger.window, 0);
+        // An older shot by the same actor still sees normal down protection.
+        battle.emit(
+            shot,
+            ActionId(u64::MAX),
+            ActorId(1),
+            victim,
+            battle.actors[0].position,
+        )?;
+        step_idle(&mut battle, 4)?;
+        assert_eq!(battle.actors[0].reaction.combo_hits, 1);
+        battle.step(BattleInput::default())?;
+        assert_eq!(battle.actors[0].reaction.combo_hits, 2);
+        step_idle(&mut battle, 10)?;
+        assert_eq!(battle.actors[0].reaction.combo_hits, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stun_expiry_waits_for_the_last_scene_hit() -> Result<()> {
+        let stun = crate::ReactionRule {
+            stun_chance: 100,
+            ..Default::default()
+        };
+        let mut battle = enemy_scene(1, stun, 190, melee(Default::default()))?;
+        step_idle(&mut battle, 189)?;
+        assert_eq!(battle.activity(ActorId(0)), crate::Activity::Stunned);
+        battle.step(BattleInput::default())?;
+        assert_eq!(battle.actors[0].reaction.combo_hits, 2);
+        step_idle(&mut battle, 10)?;
+        assert_eq!(battle.actors[0].reaction.combo_hits, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn lethal_enemy_scene_finishes_before_defeat_even_if_retreat_comes_due() -> Result<()> {
+        let mut initial = fixture(None)?;
+        initial.step(request(2, 0, 0).into())?;
+        for victim in [ActorId(0), ActorId(1)] {
+            initial.actors[victim.index()].hp = 0;
+            initial.enter_death(victim, &mut vec![]);
+        }
+        let lethal_tick = initial.ledger.elapsed_ticks;
+        for after_ticks in [lethal_tick, lethal_tick + 4] {
+            let mut battle = initial.clone();
+            let enemy = battle.prepared.actor_setup[2]
+                .enemy_decision
+                .as_mut()
+                .unwrap();
+            enemy.behavior = Some(crate::EnemyBehavior::Retreat {
+                hp_percent: 0,
+                after_ticks,
+            });
+            for _ in 0..12 {
+                if battle.scene_owners().next().is_none() {
+                    break;
+                }
+                assert_eq!(battle.recognize_result(), None);
+                battle.step(BattleInput::default())?;
+            }
+            assert_eq!(battle.recognize_result(), Some(crate::BattleResult::Defeat));
+        }
         Ok(())
     }
 

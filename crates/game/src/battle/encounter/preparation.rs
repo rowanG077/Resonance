@@ -5,9 +5,8 @@ use crate::battle::model::MotionRole;
 use crate::battle::party::Character;
 use crate::battle::{self, EffectResource, command, entry, model};
 use anyhow::{Context, Result, ensure};
-use resonance_battle::TechniqueId;
-use resonance_battle::WeaponSlot;
 use resonance_battle::{Difficulty, ResourceId, Sound, WeaponDefinition};
+use resonance_battle::{MartialFinisher, MartialTrigger, TechniqueId, WeaponSlot};
 use resonance_content::{
     battle_effect::declaration::Declaration, battle_model, battle_profile, menu_data::MenuData,
     model_preview::PreviewPart,
@@ -244,9 +243,7 @@ impl Assets {
         techniques: &BTreeMap<u16, battle::ActionKey>,
         setup: &mut resonance_battle::ActorSetup,
     ) -> Result<()> {
-        use resonance_battle::{
-            ActorId, CastReplacement, CastReplacementTrigger, MartialFinisher, MartialTrigger,
-        };
+        use resonance_battle::{ActorId, CastReplacement, CastReplacementTrigger};
         use resonance_content::battle_rules::FinisherTrigger;
 
         let binding = |key| -> Result<_> {
@@ -573,14 +570,26 @@ impl ActorRow<'_> {
             if let Some(form) = member.battle_form() {
                 ensure!(setup.special_guard.is_some(), "missing form guard");
                 for link in &form.overlimit_links {
-                    setup.overlimit_links.push(resonance_battle::OverlimitLink {
-                        after: link
-                            .after
-                            .iter()
-                            .map(|key| inputs.arte_handle(key).map(TechniqueId))
-                            .collect::<Result<_>>()?,
-                        finisher: TechniqueId(inputs.arte_handle(&link.finisher)?),
-                        hold_attack: link.hold_attack,
+                    if member.level < link.minimum_level {
+                        continue;
+                    }
+                    let handle = |key| inputs.arte_handle(key).map(TechniqueId);
+                    let trigger = if link.after.is_empty() {
+                        MartialTrigger::Replace(
+                            link.replace.iter().map(handle).collect::<Result<_>>()?,
+                        )
+                    } else {
+                        MartialTrigger::FollowUp {
+                            after: link.after.iter().map(handle).collect::<Result<_>>()?,
+                            hold_attack: link.hold_attack,
+                        }
+                    };
+                    setup.martial_finishers.push(MartialFinisher {
+                        trigger,
+                        output: *techniques
+                            .get(&inputs.arte_handle(&link.finisher)?)
+                            .context("missing form finisher")?,
+                        learn_on_victory: None,
                     });
                 }
             }

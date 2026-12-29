@@ -100,13 +100,6 @@ impl ActionDefinition {
 }
 
 #[derive(Debug, Clone)]
-pub struct OverlimitLink {
-    pub after: Vec<crate::TechniqueId>,
-    pub finisher: crate::TechniqueId,
-    pub hold_attack: bool,
-}
-
-#[derive(Debug, Clone)]
 pub struct PeriodicSpell {
     pub interval_ticks: u32,
     pub choices: Vec<Arc<crate::PreparedSpell>>,
@@ -141,7 +134,6 @@ pub struct ActorSetup {
     pub contact_recovery: bool,
     pub size: resonance_content::battle_profile::Size,
     pub special_guard: Option<ActionKey>,
-    pub overlimit_links: Vec<OverlimitLink>,
     pub spell_charge: Option<crate::SpellChargeDefinition>,
     pub periodic_spell: Option<PeriodicSpell>,
     pub cast_replacements: Vec<crate::CastReplacement>,

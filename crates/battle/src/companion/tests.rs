@@ -1018,6 +1018,99 @@ fn prepared_combo_arte(weapon_reach: bool) -> Result<PreparedBattle> {
     Ok(prepared)
 }
 
+fn form_replacement() -> Result<PreparedBattle> {
+    let owner = ActorId(2);
+    let mut prepared = prepared_combo_arte(false)?;
+    let finisher = prepared.resources.actions.insert(crate::tests::action(6));
+    let setup = &mut prepared.resources.actor_setup[owner.index()];
+    setup.battle_form = true;
+    let policy = setup.companion.as_mut().unwrap();
+    policy.defaults = [1, 1, 6];
+    let input = setup.techniques[0];
+    let mut output = technique(finisher, 11, input.capabilities);
+    output.capabilities.family = Some(crate::ArteFamily::Finisher);
+    output.capabilities.requires_overlimit = true;
+    output.element = Some(crate::Element::Fire);
+    output.ai_range = [300., 400.];
+    output.player_range = [0., 400.];
+    setup.techniques.push(output);
+    setup.martial_finishers.push(crate::MartialFinisher {
+        trigger: crate::MartialTrigger::Replace(vec![input.catalogue]),
+        output: finisher,
+        learn_on_victory: None,
+    });
+    Ok(prepared)
+}
+
+#[test]
+fn queued_dive_keeps_the_approach_choice_when_over_limit_expires() -> Result<()> {
+    let owner = ActorId(2);
+    let mut prepared = form_replacement()?;
+    let rows = &mut prepared.resources.actor_setup[owner.index()].techniques;
+    for row in rows.iter_mut() {
+        row.capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
+    }
+    let (command, finisher) = (rows[0].action, rows[1].action);
+    let mut battle = prepared.finish()?;
+    battle.actors[owner.index()].overlimit = crate::OverLimit::active(100)?;
+    assert!(battle.queue_technique_target(owner, command, ActorId(3))?);
+    battle.advance_companion_ai(owner, &mut vec![])?;
+    battle.update_approach(owner, &mut vec![])?;
+    assert_eq!(battle.activity(owner), crate::Activity::Jumping);
+    battle.end_overlimit(owner)?;
+    for _ in 0..60 {
+        battle.step(crate::BattleInput::default())?;
+        if let Some((_, sequence)) = battle.runtime[owner.index()].task().action() {
+            assert_eq!(sequence.action, finisher);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("queued dive did not start")
+}
+
+#[test]
+fn companion_scores_the_finisher_but_accepts_orders_for_the_original_command() -> Result<()> {
+    let owner = ActorId(2);
+    let target = ActorId(3);
+    let prepared = form_replacement()?;
+    let rows = &prepared.resources.actor_setup[owner.index()].techniques;
+    let (input, finisher) = (rows[0], rows[1].action);
+    let mut battle = prepared.finish()?;
+    battle.actors[owner.index()].overlimit = crate::OverLimit::active(100)?;
+    battle.actors[target.index()].resistance_known = true;
+    let fire = crate::Element::Fire as usize + 1;
+    let candidate = |battle: &Battle| {
+        let mut random = battle.random;
+        selector(battle, owner, &mut random, None)
+            .offensive_candidates(target)
+            .next()
+            .map(|row| row.action)
+    };
+    battle.actors[target.index()].equipment.affinities[fire] = crate::Affinity::Absorb;
+    assert_eq!(candidate(&battle), None);
+    battle.actors[target.index()].equipment.affinities[fire] = crate::Affinity::Normal;
+    assert_eq!(candidate(&battle), Some(input.action));
+    let mut automatic = battle.clone();
+    automatic.advance_companion_ai(owner, &mut vec![])?;
+    assert!(automatic.approach_normal(owner).is_none());
+    assert!(automatic.approach_moving(owner.index()));
+
+    battle.set_technique_enabled(owner, input.action, false)?;
+    assert_eq!(candidate(&battle), None);
+    assert!(battle.queue_technique_target(owner, input.action, target)?);
+    battle.advance_companion_ai(owner, &mut vec![])?;
+    assert!(battle.approach_within_range(owner.index()));
+    for _ in 0..10 {
+        battle.update_approach(owner, &mut vec![])?;
+        if battle.runtime[owner.index()].task().action().is_some() {
+            break;
+        }
+    }
+    let (_, sequence) = battle.runtime[owner.index()].task().action().unwrap();
+    assert_eq!((sequence.action, sequence.target), (finisher, target));
+    Ok(())
+}
+
 #[test]
 fn melee_openers_and_normal_hp_preference_follow_the_profile() -> Result<()> {
     let owner = ActorId(2);

@@ -99,6 +99,29 @@ impl Resources<'_> {
             self.catalogue.learned_by(character)?,
             bindings,
         )?;
+        if let Some((_, form)) = form {
+            for link in &form.overlimit_links {
+                let output = self.arte_handle(&link.finisher)?;
+                anyhow::ensure!(
+                    techniques.get(&output).is_some_and(|&action| matches!(
+                        bindings[action].execution,
+                        battle::ActionExecution::Attack(_)
+                    )),
+                    "battle form finisher {} must be a martial action",
+                    link.finisher
+                );
+                for key in &link.after {
+                    let id = self.arte_handle(key)?;
+                    anyhow::ensure!(
+                        techniques.get(&id).is_some_and(|&action| matches!(
+                            &bindings[action].execution,
+                            battle::ActionExecution::Attack(attack) if attack.chain_at.is_some()
+                        )),
+                        "battle form follow-up source {key} must be a martial action with chain_at"
+                    );
+                }
+            }
+        }
         Ok(PartyActions {
             normals: normals
                 .try_into()

@@ -118,13 +118,18 @@ impl Battle {
             .clone();
         // Only a falling Regal family command attempts this queue. It does not roll for support
         // or candidates.
+        let mut selection = None;
         if owner.movement.vertical <= 0.
-            && let Some(action) = self.pending_technique(actor)
-            && self.prepared.technique(actor, action).is_some_and(|row| {
-                row.capabilities.regal_family == Some(crate::RegalArteFamily::Aerial)
-            })
+            && let Some(pending) = self.queued_technique(actor)
+            && self.pending_aerial_jump(actor, Some(pending.action))
         {
-            if let Some(candidate) = self.project_local_technique(actor, action, cues) {
+            if let Some(candidate) = self.project_technique_selection(
+                actor,
+                pending.action,
+                pending.dive_selection,
+                cues,
+            ) {
+                selection = pending.dive_selection;
                 self.actors[index].input = crate::action_selection::InputIntent {
                     action: Some(candidate),
                     ..Default::default()
@@ -163,6 +168,7 @@ impl Battle {
                     action,
                 },
                 parameters,
+                selection,
             )?;
             let owner = &mut self.actors[index];
             // Snap heading only. The remaining update still turns toward its retained facing
@@ -195,7 +201,7 @@ impl Battle {
         true
     }
 
-    pub(crate) fn begin_queued_jump(&mut self, actor: ActorId) -> bool {
+    pub(crate) fn begin_queued_jump(&mut self, actor: ActorId, selected: crate::ActionKey) -> bool {
         let index = actor.index();
         let blocked = self.actors[index]
             .conditions
@@ -207,6 +213,11 @@ impl Battle {
         if blocked {
             control.queued_technique = None;
             return false;
+        }
+        if self.prepared.actor_setup[index].battle_form
+            && let Some(pending) = &mut control.queued_technique
+        {
+            pending.dive_selection = Some(selected);
         }
         self.set_task(index, ActorTask::Mobility(Mobility::jump()));
         self.actors[index].movement.locomotion = crate::control::Locomotion::Action;
