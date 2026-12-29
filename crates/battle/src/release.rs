@@ -1225,10 +1225,10 @@ impl Volley {
                 self.definition
                     .targeted_recovery(&battle.actors, self.actor, self.target);
             let first = recovery.next();
-            // Charge checks eligibility on arrival. A later cure can also keep
-            // the selected actor, but the first pulse still chooses a fallback.
+            // Charge checks on arrival. Keep the chosen actor if any pulse accepts
+            // them. Otherwise the first pulse chooses a fallback.
             let fallback = if matches!(self.definition.policy, SpellPolicy::TransferRecovery { .. })
-                || (!target.available() && recovery.any(|pulse| pulse.accepts_scene_target(target)))
+                || recovery.any(|pulse| pulse.accepts_scene_target(target))
             {
                 self.target
             } else {
