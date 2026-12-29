@@ -169,6 +169,7 @@ fn stat_conditions_change_damage_in_the_expected_direction_without_changing_base
         (DamageKind::Slash, Condition::AccuracyUp, 10, true, true),
         (DamageKind::Slash, Condition::EvasionDown, -10, false, true),
         (DamageKind::Magic, Condition::MagicAttackUp, 10, true, true),
+        (DamageKind::Magic, Condition::MagicAttackUp, 20, true, true),
         (DamageKind::Magic, Condition::MagicAttackUp, 80, true, true),
         (DamageKind::Magic, MagicAttackDown, -10, true, false),
         (DamageKind::Magic, MagicDefenseUp, 10, false, false),

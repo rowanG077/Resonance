@@ -3,6 +3,7 @@ use anyhow::{Result, ensure};
 use resonance_battle::conditions::{
     Condition::*, ConditionSet, Conditions, GearRegeneration, Layers, PHYSICAL_AILMENTS, POISON,
 };
+use resonance_content::battle_conditions::MAGIC_ATTACK_UP_PERCENT;
 use resonance_content::battle_profile::ProfileBody;
 use resonance_content::menu_data::{EquipmentAilment, EquipmentProperties, MenuData, TpDiscount};
 use resonance_events::party::{Ailments, Member, Poison, StatBuff};
@@ -155,8 +156,13 @@ pub(super) fn prepare_reload(
             StatBuff::AccuracyDown => AccuracyDown,
             StatBuff::MagicAttackDown => MagicAttackDown,
         };
-        let _ =
-            conditions.apply_stat_condition(condition, BUFF_STRENGTH, BUFF_TICKS, strength_boost);
+        // A meal grants Steam's fixed magic multiplier even with Strength Boost.
+        let (strength, boost) = if condition == MagicAttackUp {
+            (i16::from(MAGIC_ATTACK_UP_PERCENT), false)
+        } else {
+            (BUFF_STRENGTH, strength_boost)
+        };
+        conditions.apply_stat_condition(condition, strength, BUFF_TICKS, boost);
     }
     gear.refresh(&conditions)
 }
@@ -256,7 +262,7 @@ mod tests {
         let requests = [
             (StatBuff::AttackUp, AttackUp, 10),
             (StatBuff::DefenseUp, DefenseUp, 10),
-            (StatBuff::MagicAttackUp, MagicAttackUp, 10),
+            (StatBuff::MagicAttackUp, MagicAttackUp, 20),
             (StatBuff::AccuracyUp, AccuracyUp, 10),
             (StatBuff::AttackDown, AttackDown, -10),
             (StatBuff::DefenseDown, DefenseDown, -10),
@@ -439,12 +445,12 @@ mod tests {
             Ailments::default(),
             &[StatBuff::MagicAttackUp].into(),
             &GearEffects::default(),
-            false,
+            true,
         )
         .unwrap();
         assert_eq!(cold.base(), MagicAttackUp.into());
         assert_eq!(cold.magnitude(DefenseDown), 0);
-        assert_eq!(cold.magnitude(MagicAttackUp), 10);
+        assert_eq!(cold.magnitude(MagicAttackUp), 20);
         assert!(cold.effective().contains(CastingSpeed));
         assert_eq!(cold.immunity(), Paralysis.into());
         assert!(cold.arte_queue_allowed());
