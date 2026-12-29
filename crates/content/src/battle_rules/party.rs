@@ -148,6 +148,9 @@ pub struct Normal {
     pub action: crate::action::Key,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub continuation: crate::battle_normal::document::Choices,
+    /// Read follow-up inputs as aerial directions even before this attack lifts off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub buffer_aerial_input: bool,
     pub reach: [u16; 2],
     /// A second combo decision on the same attack timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]

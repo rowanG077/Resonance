@@ -73,7 +73,7 @@ impl Fixture {
             .borrow_mut()
             .document::<MenuArt>("ui/menu.jsonc")?
             .clone();
-        art.prepare_resources(&read, &library)?;
+        art.prepare_resources(&read, &library, &diagnostics)?;
         let dialogue: DialogueArt = serde_json::from_slice(&read("ui/dialogue.jsonc")?)?;
         dialogue.prepare_images(&read)?;
         let font = serde_json::from_slice(&read(&dialogue.font)?)?;

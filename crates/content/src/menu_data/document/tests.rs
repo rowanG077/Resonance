@@ -113,6 +113,7 @@ fn current_menu_references_follow_supplied_catalogue_sizes() -> Result<()> {
     art.prepare_resources(
         |path| view.read(path, crate::preparation::ASSET_LIMIT),
         &namespace,
+        files.diagnostics(),
     )?;
     let recipes = files.catalogue::<crate::cooking::Recipe>()?.len();
     let characters = files.catalogue::<crate::characters::Entry>()?.len();

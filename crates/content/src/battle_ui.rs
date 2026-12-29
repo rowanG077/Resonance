@@ -227,7 +227,7 @@ pub struct MeterColors {
     pub shadow: [u8; 4],
 }
 
-fn validate_portrait(image: &UiTexture) -> Result<()> {
+pub(crate) fn validate_portrait(image: &UiTexture) -> Result<()> {
     image.validate()?;
     ensure!(
         [image.width, image.height] == [64, 256],

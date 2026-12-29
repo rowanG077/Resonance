@@ -111,7 +111,7 @@ impl Language {
         let mut menu = library
             .document::<resonance_content::menu::MenuArt>("ui/menu.jsonc")?
             .clone();
-        menu.prepare_resources(|path| files.read(path), library)?;
+        menu.prepare_resources(|path| files.read(path), library, files.diagnostics())?;
         menu.validate_structure()?;
         let game_over = resonance_game::game_over::Assets::from_prepared(files.clone())?;
         let (spec, font) = dialogue_art(library, &|path| files.read(path))?;

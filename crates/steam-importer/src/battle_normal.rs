@@ -312,6 +312,7 @@ fn decode(
     Ok(Normal {
         action,
         continuation,
+        buffer_aerial_input: false,
         chain_retry_at,
         reach: [half(config, 20)?, half(config, 22)?],
     })

@@ -129,6 +129,7 @@ pub(super) fn snapshot_with(
                                 battle_rules::Normal {
                                     action: Key::new("battle/artes/test").unwrap(),
                                     continuation: Default::default(),
+                                    buffer_aerial_input: false,
                                     reach: [0; 2],
                                     chain_retry_at: None,
                                 },

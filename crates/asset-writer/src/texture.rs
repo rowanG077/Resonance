@@ -263,6 +263,16 @@ pub fn extract_page(bytes: &[u8], region: [u32; 4]) -> Result<Vec<u8>> {
 
 /// Recover RGBA pixels from lossless images or GPU blocks, including all mips.
 pub fn ktx2(bytes: &[u8]) -> Result<Vec<Pixels>> {
+    decode_ktx2(bytes, false)
+}
+
+/// Check every mip before selecting optional UI art. RGBA8 uploads ignore
+/// custom metadata. BC7 may need the strict converter for a software fallback.
+pub fn validate_ui_ktx2(bytes: &[u8]) -> Result<()> {
+    decode_ktx2(bytes, true).map(drop)
+}
+
+fn decode_ktx2(bytes: &[u8], allow_rgba8_metadata: bool) -> Result<Vec<Pixels>> {
     use ktx2::Format;
     let reader = ktx2::Reader::new(bytes)?;
     let header = reader.header();
@@ -293,7 +303,7 @@ pub fn ktx2(bytes: &[u8]) -> Result<Vec<Pixels>> {
                 "KTXwriter" | "KTXwriterScParams" => true,
                 "KTXorientation" => value == b"rd" || value == b"rd\0",
                 "KTXswizzle" => value == b"rgba" || value == b"rgba\0",
-                _ => false,
+                _ => allow_rgba8_metadata && !bc7,
             },
             "unsupported converter texture metadata {key}"
         );

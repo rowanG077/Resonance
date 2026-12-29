@@ -1421,6 +1421,7 @@ fn automatic_normal_requests_use_the_authored_fallback_after_sampling() -> Resul
     control.normals[NormalAttack::Neutral as usize].continuation = crate::NormalContinuation {
         directions: 1 << NormalAttack::Thrust as u8,
         fallback: Some(NormalAttack::Low),
+        buffer_aerial_input: false,
     };
     let mut battle = prepared.finish()?;
     let owner = ActorId(2);

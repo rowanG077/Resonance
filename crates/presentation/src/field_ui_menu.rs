@@ -94,6 +94,7 @@ pub(super) enum DrawRole {
     Text,
     MenuGlyph,
     Content,
+    PortraitBadge,
     Script(u16),
     Cursor,
 }
@@ -107,6 +108,7 @@ impl DrawRole {
             // Text also contains solid panels. Keep the second atlas above them.
             Self::MenuGlyph => 18.5,
             Self::Content => 19.,
+            Self::PortraitBadge => 19.5,
             Self::Script(step) => 20. + f32::from(step) / 8192.,
             Self::Cursor => 31.,
         }
@@ -528,16 +530,26 @@ impl MenuArtwork {
         menu: &MenuArt,
         localized: impl Fn(&str) -> bool,
     ) -> Vec<usize> {
+        let used_for_badge = |art: &MenuArt, index| {
+            art.sprites
+                .doll_portraits
+                .values()
+                .any(|&(_, id)| id == index)
+        };
         menu.textures
             .iter()
             .filter_map(|(&index, texture)| {
                 let old = self.spec.textures.get(&index);
                 let material = self.materials.get(&MaterialKey::Texture(index));
-                // The language switch already refreshes path-bound images. An
-                // image decoded on a previous switch has no AssetServer path.
+                // The language switch refreshes loaded path-bound images. A badge
+                // that previously fell back may have a path but no loaded image.
                 (old.is_none_or(|old| old.path != texture.path)
-                    || material
-                        .is_none_or(|m| m.image.path().is_none() && localized(&texture.path)))
+                    || material.is_none_or(|m| {
+                        localized(&texture.path)
+                            && (m.image.path().is_none()
+                                || used_for_badge(menu, index)
+                                    && !used_for_badge(&self.spec, index))
+                    }))
                 .then_some(index)
             })
             .collect()
@@ -717,6 +729,9 @@ impl MenuArtwork {
         for texture in [SCROLL_DOWN, SCROLL_UP] {
             roles.insert((DrawRole::Scroll, MaterialKey::Texture(texture)));
         }
+        for &(_, texture) in self.spec.sprites.doll_portraits.values() {
+            roles.insert((DrawRole::PortraitBadge, MaterialKey::Texture(texture)));
+        }
         for window in self.spec.windows.values() {
             for &texture in &window.patterns {
                 roles.insert((DrawRole::Background, MaterialKey::Texture(texture)));
@@ -893,7 +908,7 @@ impl MenuArtwork {
             return Ok(common.fresh(experience));
         }
         let mut spec = MenuArt::selected(read("ui/menu.jsonc")?, library, diagnostics)?;
-        spec.prepare_resources(&read, library)?;
+        spec.prepare_resources(&read, library, diagnostics)?;
         spec.validate_structure()?;
         let mut samplers = BTreeMap::new();
         let mut sampler = |repeat| {
@@ -2190,6 +2205,20 @@ impl<'a> Drawing<'a> {
     fn sprite_color(&mut self, rect: [u32; 4], [x, y]: [f32; 2], color: [f32; 4]) {
         self.sprite_rect(rect, [x, y, x + rect[2] as f32, y + rect[3] as f32], color);
     }
+    fn doll_portrait(&mut self, key: &resonance_content::items::Key, rect: [f32; 4]) -> bool {
+        // A save preview can refer to a mod that is no longer installed.
+        let Some(&(sprite, texture)) = self.spec.sprites.doll_portraits.get(key) else {
+            return false;
+        };
+        self.quad_role(
+            DrawRole::PortraitBadge,
+            MaterialKey::Texture(texture),
+            rect,
+            glyph_uv(sprite),
+            [1.; 4],
+        );
+        true
+    }
     fn portrait(
         &mut self,
         status: &resonance_events::party::Member,
@@ -2219,6 +2248,11 @@ impl<'a> Drawing<'a> {
             };
             self.sprite_color(self.spec.sprite(group, role.index())?, [x, y], tint);
         }
+        // Keep the wearer visible, even with separate portrait textures.
+        let badged = status
+            .narikiri_doll
+            .as_ref()
+            .is_some_and(|key| self.doll_portrait(key, [x + 40., y, x + 64., y + 24.]));
         if knockout || petrified {
             return Ok(());
         }
@@ -2229,25 +2263,30 @@ impl<'a> Drawing<'a> {
                 [x, y],
                 [1., 1., 1., blink_opacity(self.tick, 40, 15)],
             );
-        } else if status.ailments.paralysis {
+            return Ok(());
+        }
+        let (frame, offset) = if status.ailments.paralysis {
             let frame = if self.tick % 40 < 20 { 8 } else { 10 };
             self.sprite(self.spec.sprite(Sprite::ConditionIcons, frame)?, [x, y]);
-            self.sprite(
-                self.spec.sprite(Sprite::ConditionIcons, frame + 1)?,
-                [x + 40., y],
-            );
+            (frame + 1, 40.)
         } else if poisoned {
             let frame_ticks = if status.ailments.poison.has_severe() {
                 4
             } else {
                 8
             };
-            let frame = (self.tick / frame_ticks % 4) as usize;
-            self.sprite(
-                self.spec.sprite(Sprite::ConditionIcons, frame)?,
-                [x + 48., y],
-            );
-        }
+            ((self.tick / frame_ticks % 4) as usize, 48.)
+        } else {
+            return Ok(());
+        };
+        let icon = self.spec.sprite(Sprite::ConditionIcons, frame)?;
+        // The badge and equipment marker occupy the two right corners.
+        let at = if badged {
+            [x, y + 64. - icon[3] as f32]
+        } else {
+            [x + offset, y]
+        };
+        self.sprite(icon, at);
         Ok(())
     }
     fn text_width(&self, text: &str, width: f32) -> Result<f32> {

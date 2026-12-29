@@ -1031,3 +1031,31 @@ fn item_statistics_panel_switches_equipment_and_preserves_non_equipment_descript
     assert!(panel(&fixture, &consumable, false)? == panel(&fixture, &consumable, true)?);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires locally cooked menus; checks portrait overlay geometry"]
+fn doll_badge_leaves_ailments_visible() -> Result<()> {
+    let mut fixture = Fixture::load()?;
+    let mut member = fixture.party.members[0].clone();
+    let doll = resonance_content::items::Key::new("items/test-doll")?;
+    let sprite = ([0, 0, 64, 64], MenuArt::ATLAS_TEXTURE);
+    fixture
+        .art
+        .sprites
+        .doll_portraits
+        .insert(doll.clone(), sprite);
+    member.narikiri_doll = Some(doll);
+    member.ailments.poison = resonance_events::party::Poison::Mild;
+    for paralysis in [false, true] {
+        member.ailments.paralysis = paralysis;
+        let mut drawing = fixture.drawing(0);
+        drawing.portrait(&member, [0., 0.])?;
+        let badge = &drawing.batches[&(1, DrawRole::PortraitBadge, ATLAS)].positions;
+        let content = &drawing.batches[&(1, DrawRole::Content, ATLAS)].positions;
+        let ailment = content.as_chunks::<4>().0.last().unwrap();
+        // The right corners are reserved for the badge and equipment marker.
+        assert!(ailment[2][0] <= badge[0][0]);
+        assert!(ailment[0][1] < badge[2][1]);
+    }
+    Ok(())
+}

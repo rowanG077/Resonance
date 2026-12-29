@@ -401,6 +401,7 @@ pub(crate) fn normal_continuation(kind: NormalAttack) -> NormalContinuation {
     NormalContinuation {
         directions,
         fallback,
+        buffer_aerial_input: false,
     }
 }
 

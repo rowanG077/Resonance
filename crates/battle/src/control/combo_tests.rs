@@ -6,20 +6,20 @@ mod aerial_spell;
 
 #[test]
 fn normal_combo_uses_the_actors_authored_direction_and_fallback() -> Result<()> {
-    for (directions, fallback, expected) in [
-        (
-            1 << NormalAttack::Thrust as u8,
-            Some(NormalAttack::Low),
-            Some(NormalAttack::Thrust),
-        ),
-        (0, Some(NormalAttack::Low), Some(NormalAttack::Low)),
-        (0, None, None),
+    use NormalAttack::{AerialThrust, Low, Thrust};
+    let both = (1 << Thrust as u8) | (1 << AerialThrust as u8);
+    for (directions, fallback, buffer_aerial_input, expected) in [
+        (both, Some(Low), false, Some(Thrust)),
+        (both, Some(Low), true, Some(AerialThrust)),
+        (0, Some(Low), false, Some(Low)),
+        (0, None, false, None),
     ] {
         let mut prepared = prepared(Control::Manual);
         let control = Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap());
         control.normals[NormalAttack::Neutral as usize].continuation = NormalContinuation {
             directions,
             fallback,
+            buffer_aerial_input,
         };
         let mut battle = prepared.finish()?;
         normal(&mut battle)?;

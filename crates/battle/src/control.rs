@@ -119,6 +119,7 @@ impl NormalControl {
             continuation: NormalContinuation {
                 directions: rule.continuation.mask(),
                 fallback: rule.continuation.fallback,
+                buffer_aerial_input: rule.buffer_aerial_input,
             },
             reach: f32::from(rule.reach[0]),
             minimum_reach: f32::from(rule.reach[1]),
@@ -130,6 +131,7 @@ impl NormalControl {
 pub struct NormalContinuation {
     pub directions: u8,
     pub fallback: Option<NormalAttack>,
+    pub buffer_aerial_input: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +202,7 @@ impl NormalState {
                     | (1 << Thrust as u8)
                     | (1 << Low as u8),
                 fallback: None,
+                buffer_aerial_input: false,
             },
             Self::Landing => Default::default(),
         }
@@ -1044,10 +1047,13 @@ impl Battle {
             {
                 return;
             }
-            let direction = NormalAttack::from_input(input.stick, owner.airborne());
             let definition = self.prepared.actor_setup[index].control.as_ref().unwrap();
             let continuation =
                 normal.continuations(definition, owner.equipment.combo_traits.jump_combo);
+            let direction = NormalAttack::from_input(
+                input.stick,
+                owner.airborne() || continuation.buffer_aerial_input,
+            );
             let next = (continuation.directions & (1 << direction as u8) != 0)
                 .then_some(direction)
                 .or(continuation.fallback);

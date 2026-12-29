@@ -46,6 +46,13 @@ impl Canvas<'_, '_> {
             Operation::Portrait([source, i, j, x, y]) => {
                 let member = match paint_art::portrait(source, i, j)? {
                     paint_art::Portrait::Party(slot) => self.formation_member(slot)?,
+                    paint_art::Portrait::Doll(slot) => {
+                        let [x, y] = at(x, y)?;
+                        if let Some(key) = &self.formation_member(slot)?.narikiri_doll {
+                            self.draw.doll_portrait(key, [x, y, x + 64., y + 64.]);
+                        }
+                        return Ok(0);
+                    }
                     paint_art::Portrait::Saved(slot, actor) => {
                         let resonance_game::menu::Slot::Saved { party, .. } =
                             self.save_slot(slot)?

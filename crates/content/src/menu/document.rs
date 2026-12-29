@@ -1,6 +1,7 @@
 //! Drawing roles and direct images; numbered GPU bindings are prepared in memory.
 use super::*;
 use crate::diagnostics::Diagnostics;
+use std::collections::BTreeSet;
 
 #[cfg(test)]
 mod tests;
@@ -132,6 +133,9 @@ struct Source {
 }
 
 impl MenuArt {
+    // Keep catalogue bindings distinct from the menu's fixed slots, including absent sheets.
+    const FIRST_CATALOGUE_TEXTURE: usize = casino::FIRST_TEXTURE + casino::SHEETS.len();
+
     pub fn decode(bytes: &[u8], diagnostics: &Diagnostics) -> Result<Self> {
         let raw: Source = serde_json::from_slice(bytes)?;
         let patterns: Vec<serde_json::Value> =
@@ -288,8 +292,9 @@ impl MenuArt {
     /// optional images stay unavailable only to the pages which draw them.
     pub fn prepare_resources<B: AsRef<[u8]>>(
         &mut self,
-        mut read: impl FnMut(&str) -> Result<B>,
+        read: impl FnMut(&str) -> Result<B>,
         library: &crate::library::Library,
+        diagnostics: &Diagnostics,
     ) -> Result<()> {
         let images = self.sprites.prepare_catalogues(library)?;
         let screens = library.catalogue::<crate::menu_screen::Screen>()?;
@@ -307,7 +312,54 @@ impl MenuArt {
             screens.values().flat_map(|screen| screen.images.values()),
             font,
         );
-        self.prepare_images(&mut read);
+        let items = library.catalogue::<crate::items::Entry>()?;
+        let mut forms = Vec::new();
+        let mut badges = BTreeSet::new();
+        for (index, (key, item)) in items.iter().enumerate() {
+            let Some(form) = &item.properties.battle_form else {
+                continue;
+            };
+            let slot = usize::from(crate::menu_data::ui_handle(index)?);
+            let scope = format!("doll portrait {key}");
+            let portrait = if let Some(image) = &form.portrait
+                && diagnostics
+                    .attempt(&scope, crate::battle_ui::validate_portrait(image))?
+                    .is_some()
+            {
+                Some(self.bind_image(image.path.clone(), [image.width, image.height]))
+            } else {
+                None
+            };
+            // Keep the original bindings for other pages and language switches.
+            let icon = self.sprite_with_texture(Sprite::ItemImages, slot);
+            badges.extend(portrait);
+            if let Ok(Some((_, texture))) = &icon {
+                badges.insert(*texture);
+            }
+            // The first row of the battle HUD sheet is the neutral expression.
+            let neutral = portrait.map(|texture| ([0, 0, 64, 64], texture));
+            forms.push((key, scope, [Ok(neutral), icon]));
+        }
+        self.validate_images(read, &mut badges);
+        self.sprites.doll_portraits.clear();
+        for (key, scope, candidates) in forms {
+            for candidate in candidates {
+                let Some((rect, texture)) = diagnostics.attempt(&scope, candidate)?.flatten()
+                else {
+                    continue;
+                };
+                if badges.contains(&texture) {
+                    self.sprites
+                        .doll_portraits
+                        .insert(key.clone(), (rect, texture));
+                    break;
+                }
+                diagnostics.report(
+                    &scope,
+                    anyhow::anyhow!("invalid image {}", self.textures[&texture].path),
+                )?;
+            }
+        }
         if self
             .font
             .as_ref()
@@ -318,8 +370,8 @@ impl MenuArt {
         Ok(())
     }
     /// Independent image verification requires no gameplay catalogue.
-    pub fn prepare_images<B: AsRef<[u8]>>(&mut self, mut read: impl FnMut(&str) -> Result<B>) {
-        self.validate_images(&mut read);
+    pub fn prepare_images<B: AsRef<[u8]>>(&mut self, read: impl FnMut(&str) -> Result<B>) {
+        self.validate_images(read, &mut BTreeSet::new());
     }
     fn bind_catalogue_images<'a>(
         &mut self,
@@ -338,54 +390,74 @@ impl MenuArt {
                     .or_insert(index);
             }
         }
-        let mut next = self.textures.keys().next_back().copied().unwrap_or(0) + 1;
-        let mut bind = |path: String, size: [u32; 2]| {
-            *slots
-                .entry(path.clone())
-                .or_default()
-                .entry(size)
-                .or_insert_with(|| {
-                    let index = next;
-                    next += 1;
-                    self.textures.insert(
-                        index,
-                        MenuTexture {
-                            path,
-                            width: size[0],
-                            height: size[1],
-                            repeat: false,
-                            opaque: false,
-                        },
-                    );
-                    index
-                })
-        };
         // Keep the stock bindings stable even when screens add new art.
         for (slot, image) in images {
-            let index = bind(image.path, [image.width, image.height]);
+            let index = self.bind_image(image.path, [image.width, image.height]);
             self.sprites.texture_slots.insert(slot, index);
         }
         for image in screen_images {
-            bind(image.image.clone(), image.size);
+            self.bind_image(image.image.clone(), image.size);
         }
         self.font = font.map(|font| {
-            let slot = bind(font.texture.clone(), [font.width, font.height]);
+            let slot = self.bind_image(font.texture.clone(), [font.width, font.height]);
             (slot, std::sync::Arc::new(font.clone()))
         });
     }
-    fn validate_images<B: AsRef<[u8]>>(&mut self, read: &mut impl FnMut(&str) -> Result<B>) {
-        for texture in self.textures.values_mut() {
-            let result = (|| {
+
+    fn bind_image(&mut self, path: String, size: [u32; 2]) -> usize {
+        *self
+            .sprites
+            .image_slots
+            .entry(path.clone())
+            .or_default()
+            .entry(size)
+            .or_insert_with(|| {
+                let index = (self.textures.keys().next_back().copied().unwrap_or(0) + 1)
+                    .max(Self::FIRST_CATALOGUE_TEXTURE);
+                self.textures.insert(
+                    index,
+                    MenuTexture {
+                        path,
+                        width: size[0],
+                        height: size[1],
+                        repeat: false,
+                        opaque: false,
+                    },
+                );
+                index
+            })
+    }
+
+    fn validate_images<B: AsRef<[u8]>>(
+        &mut self,
+        mut read: impl FnMut(&str) -> Result<B>,
+        badge_textures: &mut BTreeSet<usize>,
+    ) {
+        for (index, texture) in &mut self.textures {
+            let result = (|| -> Result<()> {
                 crate::validate_asset_path(&texture.path)?;
                 anyhow::ensure!(
                     texture.width > 0 && texture.height > 0,
                     "empty menu image coordinates"
                 );
-                resonance_asset_writer::texture::dimensions(read(&texture.path)?.as_ref())
+                let bytes = read(&texture.path)?;
+                resonance_asset_writer::texture::dimensions(bytes.as_ref())?;
+                // A failed badge must leave the shared sheet available to its original
+                // page and to language switches. The menu atlas already backs the face.
+                if badge_textures.contains(index)
+                    && (!texture.path.ends_with(".ktx2")
+                        || *index != Self::ATLAS_TEXTURE
+                            && resonance_asset_writer::texture::validate_ui_ktx2(bytes.as_ref())
+                                .is_err())
+                {
+                    badge_textures.remove(index);
+                }
+                Ok(())
             })();
             // Selection validates the image. An unused broken portrait must not
             // prevent another page from opening, even in strict diagnostic mode.
             if result.is_err() {
+                badge_textures.remove(index);
                 texture.width = 0;
                 texture.height = 0;
             }

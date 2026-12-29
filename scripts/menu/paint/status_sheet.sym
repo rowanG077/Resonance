@@ -181,8 +181,11 @@ pub fn sheet(picker: bool, backdrop: i32) -> party::Title {
     paint::offset(0.0, f32(top));
     if changed {
         thumbnail(previous, outgoing);
+        // Keep the incoming face above the outgoing doll badge.
+        paint::plane(2);
     }
     thumbnail(member, incoming);
+    paint::plane(1);
     paint::offset(0.0, 0.0);
     paint::opacity(255 - fade);
     typography::heading(view::label(captions::StatusTitle), 16, 16 + top, 32);

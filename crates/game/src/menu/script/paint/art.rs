@@ -399,12 +399,14 @@ pub(super) const PORTRAIT: Type = variants!(
     Party(Type::I32) = 0,
     Saved(Type::I32, Type::I32) = 1,
     Member(Type::I32) = 2,
+    Doll(Type::I32) = 3,
 );
 
 pub enum Portrait {
     Party(usize),
     Saved(i32, usize),
     Member(usize),
+    Doll(usize),
 }
 
 pub fn portrait(tag: i32, i: i32, j: i32) -> Result<Portrait> {
@@ -412,6 +414,7 @@ pub fn portrait(tag: i32, i: i32, j: i32) -> Result<Portrait> {
         0 => Portrait::Party(i.try_into()?),
         1 => Portrait::Saved(i, j.try_into()?),
         2 => Portrait::Member(i.try_into()?),
+        3 => Portrait::Doll(i.try_into()?),
         _ => bail!("invalid portrait source"),
     })
 }

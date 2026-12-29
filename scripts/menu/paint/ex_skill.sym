@@ -86,7 +86,7 @@ fn owner(b: Board, member: party::Member, doll: i32, form_name: Text) {
     let mut name = member.name;
     if doll > 0 && text::is_present(form_name) {
         name = form_name;
-        iteminfo::image(doll, b.left + 200, 16);
+        paint::portrait(Portrait::Doll(member.position), f32(b.left + 200), 16.0);
     } else {
         paint::portrait(Portrait::Party(member.position), f32(b.left + 208), 16.0);
     }
