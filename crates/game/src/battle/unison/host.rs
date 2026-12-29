@@ -108,6 +108,7 @@ pub(crate) fn prepare_host(
                 duration: placement.duration,
                 distance: f32::from(placement.distance),
                 altitude: placement.altitude as f32,
+                draw_resolved_start: placement.draw_resolved_start,
             });
         }
         let windup_voice = resources.voices.select(
