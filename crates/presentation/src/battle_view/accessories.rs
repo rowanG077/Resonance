@@ -1,7 +1,7 @@
 //! Persistent attachments sample declared placement, motion and rendering layers.
 use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::{Mat4, Vec3};
-use resonance_battle::BattleFrame;
+use resonance_battle::{BattleFrame, ModelFrame};
 use resonance_content::animation::{Matrix, multiply, pose};
 use resonance_content::random::Random;
 use resonance_events::Animation;
@@ -108,10 +108,7 @@ pub(super) struct Frame {
 }
 
 /// Resolve placement from the pose being drawn, including interpolated owners.
-pub(super) fn placement(
-    source: &ModelAccessory,
-    body: Option<&resonance_battle::ModelFrame>,
-) -> Result<Mat4> {
+pub(super) fn placement(source: &ModelAccessory, body: Option<&ModelFrame>) -> Result<Mat4> {
     let local = Mat4::from_cols_array_2d(&source.transform.matrix());
     let Some(attachment) = source.attachment else {
         return Ok(local);
@@ -182,6 +179,18 @@ impl State {
         self.sample(frame)
     }
 
+    /// Idle previews have a menu clock and a sampled body, but no battle.
+    pub fn sample_idle(&mut self, body: &ModelFrame, tick: u32) -> Result<Vec<Frame>> {
+        if tick < self.age {
+            self.age = 0;
+            self.sparkles = Sparkles::default();
+        }
+        // A reserve member can be off screen for most of a menu session.
+        let previous_age = self.age.max(tick.saturating_sub(SPARKLE_LIFETIME));
+        self.age = tick;
+        self.layers(Some(body), previous_age)
+    }
+
     pub fn sample(&mut self, frame: &BattleFrame) -> Result<Vec<Frame>> {
         let owner = self.source.owner;
         let body = frame.models.iter().find(|model| model.actor == owner);
@@ -195,9 +204,14 @@ impl State {
                 .age
                 .saturating_add(frame.update.saturating_sub(previous) as u32);
         }
-        self.sparkles_visible = self.source.visible
-            && body.is_some_and(|body| body.visible)
-            && super::actor_visible(frame, owner);
+        self.layers(
+            body.filter(|_| super::actor_visible(frame, owner)),
+            previous_age,
+        )
+    }
+
+    fn layers(&mut self, body: Option<&ModelFrame>, previous_age: u32) -> Result<Vec<Frame>> {
+        self.sparkles_visible = self.source.visible && body.is_some_and(|body| body.visible);
         if !self.sparkles_visible {
             return Ok(vec![]);
         }
@@ -284,8 +298,8 @@ impl State {
             })
             .collect::<Result<Vec<_>>>()?;
         if self.source.sparkle_texture().is_some() {
-            for tick in previous_age + 1..=self.age {
-                self.sparkles.step(tick, layers.last());
+            for tick in previous_age..self.age {
+                self.sparkles.step(tick + 1, layers.last());
             }
         }
         Ok(layers)
@@ -549,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_wings_rewind_motion_and_sparkles_with_the_action() -> Result<()> {
+    fn menu_wings_follow_idle_and_arte_clocks() -> Result<()> {
         let (mut frame, mut source) = fixture()?;
         source.motion = Some(motion());
         source.style = AccessoryStyle::Colette {
@@ -560,10 +574,15 @@ mod tests {
             },
         };
         let mut state = State::new(source);
+        let mut idle = state.clone();
         frame.update = 12;
         let poses = state.sample_menu(&frame)?;
         assert_eq!(poses.len(), 3);
         let position = state.sparkles()[0].position;
+        let body = &frame.models[0];
+        assert_eq!(idle.sample_idle(body, 12)?[0].bones, poses[0].bones);
+        assert_eq!(idle.sparkles()[0].position, position);
+        assert_ne!(idle.sample_idle(body, 24)?[0].bones, poses[0].bones);
         assert_eq!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
         assert_eq!(state.sparkles()[0].position, position);
         frame.update = 1;
