@@ -392,12 +392,9 @@ impl Battle {
         let Some(cast) = self.prepared.casting(row.action) else {
             return revival;
         };
-        let center = cast.release.recovery_center(owner, recipient);
-        cast.release.recovery.iter().any(|pulse| {
-            pulse.allied() == allied
-                && pulse.accepts(recipient)
-                && pulse.covers(actor, target, center, target, recipient)
-        })
+        cast.release
+            .targeted_recovery(&self.actors, actor, target)
+            .any(|pulse| pulse.accepts(recipient))
     }
 
     pub(crate) fn queued_technique(

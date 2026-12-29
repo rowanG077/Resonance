@@ -182,6 +182,38 @@ fn hidden_cast_replacement_can_target_an_ally_without_becoming_a_command() -> Re
 }
 
 #[test]
+fn group_restore_keeps_the_selected_ally_for_the_next_pulse() -> Result<()> {
+    let (caster, fallen) = (ActorId(3), ActorId(2));
+    let mut prepared = support_cast()?;
+    let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
+    spell.transition_ticks = 1;
+    spell.origin = crate::SpellOrigin::SceneFixed { position: [0.; 3] };
+    spell.recovery = vec![
+        recovery(
+            3,
+            RecoveryTargets::LivingAllies,
+            RecoveryBenefit::Restore { percent: 25 },
+        ),
+        recovery(
+            5,
+            RecoveryTargets::SceneTarget,
+            RecoveryBenefit::Haste {
+                percent: 20,
+                updates: 180,
+            },
+        ),
+    ];
+    let mut battle = prepared.finish()?;
+    assert!(battle.technique_target_eligible(caster, CAST, fallen));
+    battle.step(action_input(caster, CAST, fallen))?;
+    crate::tests::step_idle(&mut battle, 12)?;
+    assert_eq!(battle.actor(fallen)?.hp, 25);
+    assert!(battle.actor(fallen)?.haste.remaining() > 0);
+    assert_eq!(battle.actor(ActorId(0))?.haste.remaining(), 0);
+    Ok(())
+}
+
+#[test]
 fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()> {
     let selected = ActorId(0);
     let fallen = ActorId(2);

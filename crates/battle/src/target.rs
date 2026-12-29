@@ -232,10 +232,7 @@ impl crate::Battle {
                 sequence.target == target
                     && self.prepared.casting(sequence.action).is_some_and(|cast| {
                         cast.release
-                            .targeted_recovery(
-                                &self.actors[actor.index()],
-                                &self.actors[target.index()],
-                            )
+                            .targeted_recovery(&self.actors, actor, target)
                             .any(|pulse| pulse.accepts(&self.actors[target.index()]))
                     })
             })

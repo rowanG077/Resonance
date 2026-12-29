@@ -277,7 +277,6 @@ impl SpellRecovery {
             RecoveryTargets::Area { radius, inclusive }
             | RecoveryTargets::OpponentArea { radius, inclusive } => {
                 in_recovery_area(actor, origin, radius, inclusive)
-                    && self.accepts_scene_target(actor)
             }
         }
     }
@@ -295,20 +294,27 @@ impl SpellRecovery {
             return Recovery(Benefit::Resurrect { percent }).accepts(actor);
         }
         self.benefits.iter().any(|benefit| benefit.accepts(actor))
+            && self.area_cure().is_none_or(|cure| {
+                !actor.conditions.cure_targets(cure).is_empty()
+                    || cure == crate::conditions::Cure::All && actor.haste.remaining() > 0
+            })
+    }
+
+    fn area_cure(&self) -> Option<crate::conditions::Cure> {
+        match (self.targets, self.benefits.as_slice()) {
+            (RecoveryTargets::Area { .. }, [benefit]) => benefit.cure(),
+            _ => None,
+        }
     }
 
     fn accepts_scene_target(&self, actor: &crate::Actor) -> bool {
-        match (self.targets, self.benefits.as_slice()) {
-            // A cure seeks an afflicted ally. Healing areas remain centered
-            // on the selected position even when that ally has fallen.
-            (RecoveryTargets::Area { .. }, [benefit]) => benefit.cure().is_none_or(|cure| {
-                self.accepts(actor)
-                    && (!actor.conditions.cure_targets(cure).is_empty()
-                        || cure == crate::conditions::Cure::All && actor.haste.remaining() > 0)
-            }),
-            (RecoveryTargets::Area { .. } | RecoveryTargets::OpponentArea { .. }, _) => true,
-            _ => self.accepts(actor),
-        }
+        // A cure seeks an afflicted ally. Healing areas remain centered
+        // on the selected position even when that ally has fallen.
+        let area = matches!(
+            self.targets,
+            RecoveryTargets::Area { .. } | RecoveryTargets::OpponentArea { .. }
+        );
+        (area && self.area_cure().is_none()) || self.accepts(actor)
     }
 }
 
@@ -649,25 +655,19 @@ impl PreparedSpell {
         }
     }
 
-    /// Only recovery covering the chosen actor can keep an unavailable target.
     pub(crate) fn targeted_recovery<'a>(
         &'a self,
-        caster: &crate::Actor,
-        target: &'a crate::Actor,
+        actors: &'a [crate::Actor],
+        caster: ActorId,
+        target: ActorId,
     ) -> impl Iterator<Item = &'a SpellRecovery> {
-        let allied = caster.side == target.side;
-        let center = self.recovery_center(caster, target);
-        self.recovery
-            .iter()
-            .filter(move |pulse| match pulse.targets {
-                RecoveryTargets::Target | RecoveryTargets::SceneTarget => allied,
-                RecoveryTargets::OpponentTarget => !allied,
-                RecoveryTargets::Area { radius, inclusive }
-                | RecoveryTargets::OpponentArea { radius, inclusive } => {
-                    allied == pulse.allied() && in_recovery_area(target, center, radius, inclusive)
-                }
-                _ => false,
-            })
+        let owner = &actors[caster.index()];
+        let recipient = &actors[target.index()];
+        let allied = owner.side == recipient.side;
+        let center = self.recovery_center(owner, recipient);
+        self.recovery.iter().filter(move |pulse| {
+            pulse.allied() == allied && pulse.covers(caster, target, center, target, recipient)
+        })
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -1221,9 +1221,9 @@ impl Volley {
             origin
         } else {
             let target = &battle.actors[self.target.index()];
-            let mut recovery = self
-                .definition
-                .targeted_recovery(&battle.actors[self.actor.index()], target);
+            let mut recovery =
+                self.definition
+                    .targeted_recovery(&battle.actors, self.actor, self.target);
             let first = recovery.next();
             // Charge checks eligibility on arrival. A later cure can also keep
             // the selected actor, but the first pulse still chooses a fallback.
