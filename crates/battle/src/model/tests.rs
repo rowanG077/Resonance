@@ -1673,7 +1673,6 @@ fn selected_clip_holds_its_start_frame_through_blending() -> Result<()> {
 }
 
 fn with_linked_body(mut body: ModelDefinition) -> Result<Arc<ModelDefinition>> {
-    body.reactions.blend_from_current_pose = true;
     body.weapons.push(Arc::new(WeaponDefinition::body(
         None,
         vec![WeaponLayerDefinition {
@@ -1696,14 +1695,25 @@ fn with_linked_body(mut body: ModelDefinition) -> Result<Arc<ModelDefinition>> {
 }
 
 #[test]
-fn only_linked_layers_follow_the_body_rate() -> Result<()> {
-    for linked in [false, true] {
-        let mut definition = body_with_component_and_carried_loop()?;
-        definition.reactions.blend_from_current_pose = linked;
-        let mut model = Model::new(Arc::new(definition), ActorId(0), &actor())?;
-        model.set_rate(0.)?;
-        let layer = model.weapons[0].body_poses().next().unwrap();
-        assert_eq!(layer.clock.rate, if linked { 0. } else { 0.5 });
+fn only_body_layers_follow_rate_changes_with_either_blend_policy() -> Result<()> {
+    let actor = actor();
+    for (mut definition, independent_rate) in [
+        (Arc::new(body_with_component_and_carried_loop()?), 0.5),
+        (body_with_mapped_weapons()?, 0.),
+    ] {
+        for from_current in [false, true] {
+            Arc::make_mut(&mut definition)
+                .reactions
+                .blend_from_current_pose = from_current;
+            let mut model = Model::new(Arc::clone(&definition), ActorId(0), &actor)?;
+            let before = model.weapon_frames();
+            model.set_rate(1.)?;
+            model.step(&actor, true)?;
+            let after = model.weapon_frames();
+            assert_eq!(after[0].frame, before[0].frame + 1.);
+            assert_eq!(after[0].frame, model.shown.frame);
+            assert_eq!(after[1].frame, before[1].frame + independent_rate);
+        }
     }
     Ok(())
 }
@@ -1741,52 +1751,53 @@ fn linked_body_keeps_the_last_authored_chain_target_across_an_omitted_clip() -> 
 #[test]
 fn linked_body_follows_late_replacements_and_extra_action_visits() -> Result<()> {
     use UpdatePhase::*;
-    let mut battle = crate::tests::prepared(vec![actor()], 1).finish()?;
-    let mut models = models(
-        battle.actors(),
-        [Some(with_linked_body((*definition()).clone())?)],
-    )?;
-    let mut frame = battle.publish(Vec::new());
-    let play = |frame| ModelRequest::Play {
-        actor: ActorId(0),
-        motion: MotionBinding {
-            model: ResourceId(7),
-            clip: 1,
-        },
-        pose: Pose {
-            frame,
-            rate: 0.,
-            ..Default::default()
-        },
-    };
-    // Each ordinary visit advances texture time once. A request between the
-    // two contact passes must use the geometry visit's outgoing sample.
-    let initial_tick = models.models[0].as_ref().unwrap().shown.texture_tick;
-    for (start, finish, early, late, expected, ticks) in [
-        (PoseOnly, FinishPose, Some(8.), None, 2., 1),
-        (PoseOnly, FinishPose, None, Some(1.), 3.6, 2),
-        (ActionPose, ActionFinish, None, None, 3.48, 2),
-        (PoseOnly, FinishPose, None, None, 3.36, 3),
-    ] {
-        if start == PoseOnly {
-            frame.update += 1;
+    for (from_current, action_pose, next_pose) in [(false, 2.2, 2.4), (true, 3.48, 3.36)] {
+        let mut battle = crate::tests::prepared(vec![actor()], 1).finish()?;
+        let mut body = (*definition()).clone();
+        body.reactions.blend_from_current_pose = from_current;
+        let mut models = models(battle.actors(), [Some(with_linked_body(body)?)])?;
+        let mut frame = battle.publish(Vec::new());
+        let play = |frame| ModelRequest::Play {
+            actor: ActorId(0),
+            motion: MotionBinding {
+                model: ResourceId(7),
+                clip: 1,
+            },
+            pose: Pose {
+                frame,
+                rate: 0.,
+                ..Default::default()
+            },
+        };
+        // Each ordinary visit advances texture time once. A request between the
+        // two contact passes must use the geometry visit's outgoing sample.
+        let initial_tick = models.models[0].as_ref().unwrap().shown.texture_tick;
+        for (start, finish, early, late, expected, ticks) in [
+            (PoseOnly, FinishPose, Some(8.), None, 2., 1),
+            (PoseOnly, FinishPose, None, Some(1.), 3.6, 2),
+            (ActionPose, ActionFinish, None, None, action_pose, 2),
+            (PoseOnly, FinishPose, None, None, next_pose, 3),
+        ] {
+            if start == PoseOnly {
+                frame.update += 1;
+            }
+            for (phase, request) in [(start, early), (finish, late)] {
+                frame.model_requests.extend(request.map(play));
+                models.advance_for_contacts(
+                    &mut frame,
+                    crate::BattleClock::Running,
+                    false,
+                    phase,
+                    &[],
+                )?;
+            }
+            let model = models.models[0].as_ref().unwrap();
+            let layer = &model.weapon_frames()[0];
+            crate::tests::assert_close(model.shown.bones[1][3][0], expected, 0.00001);
+            assert_eq!(layer.bones[1], model.shown.bones[1]);
+            let texture = layer.texture.unwrap().scroll_position.unwrap()[0];
+            assert_eq!(texture, initial_tick as i64 + ticks);
         }
-        for (phase, request) in [(start, early), (finish, late)] {
-            frame.model_requests.extend(request.map(play));
-            models.advance_for_contacts(
-                &mut frame,
-                crate::BattleClock::Running,
-                false,
-                phase,
-                &[],
-            )?;
-        }
-        let model = models.models[0].as_ref().unwrap();
-        let layer = &model.weapon_frames()[0];
-        crate::tests::assert_close(model.shown.bones[1][3][0], expected, 0.00001);
-        assert_eq!(layer.bones[1], model.shown.bones[1]);
-        let texture = layer.texture.unwrap().scroll_position.unwrap()[0];
-        assert_eq!(texture, initial_tick as i64 + ticks);
     }
     Ok(())
 }
@@ -1821,9 +1832,9 @@ fn unison_restore_keeps_a_linked_body_on_the_outgoing_pose() -> Result<()> {
         model: ResourceId(7),
         clip: 1,
     };
-    for (linked, expected) in [(false, 2.2), (true, 3.48)] {
+    for (from_current, expected) in [(false, 2.2), (true, 3.48)] {
         let mut body = body_with_mapped_weapons()?;
-        Arc::make_mut(&mut body).reactions.blend_from_current_pose = linked;
+        Arc::make_mut(&mut body).reactions.blend_from_current_pose = from_current;
         let mut models = models(std::slice::from_ref(&actor), [Some(body)])?;
         let ordinary = models.models[0].as_ref().unwrap().weapon_frames();
         models.begin_unison_weapons();
@@ -1837,15 +1848,13 @@ fn unison_restore_keeps_a_linked_body_on_the_outgoing_pose() -> Result<()> {
         models.end_unison_weapons();
 
         // Interrupt the hit blend. The first step toward 3 starts from the
-        // current pose (3.6) on linked bodies or the old baseline (2).
+        // current pose (3.6) when requested or the old baseline (2).
         let model = models.models[0].as_mut().unwrap();
         assert_eq!(model.weapons.len(), 2);
         for (layer, saved) in model.weapon_frames().iter().zip(&ordinary) {
             assert!(layer.visible);
             assert_eq!(layer.texture, saved.texture);
-            if linked {
-                assert_eq!(layer.bones[1], model.shown.bones[1]);
-            }
+            assert_eq!(layer.bones[1], model.shown.bones[1]);
         }
         model.play(binding, 1., 0., false, 4)?;
         model.step(&actor, false)?;
@@ -1855,6 +1864,35 @@ fn unison_restore_keeps_a_linked_body_on_the_outgoing_pose() -> Result<()> {
             assert!(layer.visible);
             assert_eq!(layer.bones[1], model.shown.bones[1]);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn unison_restore_discards_the_pose_of_a_temporary_weapon_in_the_same_slot() -> Result<()> {
+    let actor = actor();
+    let binding = MotionBinding {
+        model: ResourceId(7),
+        clip: 1,
+    };
+    for from_current in [false, true] {
+        let mut body = body_with_mapped_weapons()?;
+        Arc::make_mut(&mut body).reactions.blend_from_current_pose = from_current;
+        let mut temporary = (*body.weapons[1]).clone();
+        temporary.layers[0].resource = ResourceId(10);
+        let mut models = models(std::slice::from_ref(&actor), [Some(body)])?;
+        let ordinary = models.models[0].as_ref().unwrap().weapon_frames();
+        models.begin_unison_weapons();
+        models.override_weapons(ActorId(0), &[Arc::new(temporary)])?;
+        let model = models.models[0].as_mut().unwrap();
+        model.play(binding, 8., 0., false, 1)?;
+        model.step(&actor, true)?;
+        assert_eq!(model.weapon_frames()[0].frame, 8.);
+        models.end_unison_weapons();
+        let model = models.models[0].as_ref().unwrap();
+        let restored = model.weapon_frames();
+        assert_eq!(restored[0].frame, model.shown.frame);
+        assert_eq!(restored[1], ordinary[1]);
     }
     Ok(())
 }
@@ -2700,11 +2738,17 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
         sampled.sample(&actor, held, false, &|_, _, local| local)?.0,
         shown
     );
-    // Rate changes resume the same blend. A replacement at the same frame
-    // starts from the visible pose instead.
+    // A seek resumes the same blend. Only a restart with current-pose
+    // blending starts from the visible pose.
     let mut body = with_linked_body((*definition()).clone())?;
     Arc::make_mut(&mut body).sole_points = Some(Arc::from([(1, [0., 0., -8.])]));
-    for (restart, expected) in [(false, 6.), (true, 7.)] {
+    for (from_current, restart, expected) in [
+        (false, false, 6.),
+        (false, true, 6.),
+        (true, false, 6.),
+        (true, true, 7.),
+    ] {
+        Arc::make_mut(&mut body).reactions.blend_from_current_pose = from_current;
         let mut scene = ModelSampler::new(body.clone(), ActorId(0), &actor)?;
         scene.sample(&actor, sample, true, &|_, _, local| local)?;
         let next = ModelSample {

@@ -412,9 +412,8 @@ impl Weapon {
     pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
         self.layers
             .iter_mut()
-            .zip(&self.definition.layers)
-            .filter(|(_, definition)| matches!(definition.playback, WeaponPlayback::Body { .. }))
-            .filter_map(|(layer, _)| layer.animation.as_mut().map(|(_, pose)| pose))
+            .filter_map(|layer| layer.animation.as_mut().map(|(_, pose)| pose))
+            .filter(|pose| pose.linked_body)
     }
 
     /// Restore saved visibility and texture time without rewinding mapped animation.
@@ -438,13 +437,6 @@ impl Weapon {
         }
     }
 
-    pub(super) fn with_body_link(mut self, enabled: bool) -> Self {
-        for pose in self.body_poses() {
-            pose.linked_body = enabled;
-        }
-        self
-    }
-
     pub(super) fn advance_outgoing_owner_pose(&mut self) -> Result<()> {
         if self.enabled {
             for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
@@ -461,8 +453,8 @@ impl Weapon {
 
     pub(super) fn sample_body_pose(&mut self, advance: bool) -> Result<()> {
         for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-            if matches!(definition.playback, WeaponPlayback::Body { .. })
-                && let Some((clip, animation)) = &mut layer.animation
+            if let Some((clip, animation)) = &mut layer.animation
+                && animation.linked_body
             {
                 PoseStep::Clock(advance).apply(
                     animation,
@@ -497,15 +489,16 @@ impl Weapon {
                 WeaponPlayback::Rigid => None,
                 WeaponPlayback::Local(initial)
                 | WeaponPlayback::Owner { initial, .. }
-                | WeaponPlayback::Body { initial, .. } => Some((
-                    initial.clip,
-                    AnimatedPose::new(
+                | WeaponPlayback::Body { initial, .. } => {
+                    let mut pose = AnimatedPose::new(
                         &layer.skeleton,
                         &layer.motions[&initial.clip],
                         initial,
                         &layer.secondary_motion,
-                    )?,
-                )),
+                    )?;
+                    pose.linked_body = matches!(layer.playback, WeaponPlayback::Body { .. });
+                    Some((initial.clip, pose))
+                }
             };
             let bones = match &animation {
                 Some((_, pose)) => pose.pose(&layer.skeleton, [false; 3])?.0,

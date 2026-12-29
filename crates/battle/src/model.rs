@@ -1698,8 +1698,7 @@ impl Model {
             .weapons
             .iter()
             .map(|definition| {
-                let mut component = weapon::Weapon::new(Arc::clone(definition), &model.shown)?
-                    .with_body_link(model.definition.reactions.blend_from_current_pose);
+                let mut component = weapon::Weapon::new(Arc::clone(definition), &model.shown)?;
                 if definition.is_body() {
                     component.step(
                         &model.shown,
@@ -2130,28 +2129,25 @@ impl Model {
                 let previous = previous
                     .iter()
                     .find(|weapon| weapon.slot() == definition.slot);
-                let weapon = weapon::Weapon::rebind(
+                weapon::Weapon::rebind(
                     Arc::clone(definition),
                     &self.shown,
                     previous,
                     body,
                     duration,
-                )?;
-                Ok(weapon.with_body_link(self.definition.reactions.blend_from_current_pose))
+                )
             })
             .collect()
     }
 
     fn restore_weapons(&mut self, mut weapons: Vec<weapon::Weapon>) {
-        if self.definition.reactions.blend_from_current_pose {
-            for saved in &mut weapons {
-                if let Some(live) = self
-                    .weapons
-                    .iter_mut()
-                    .find(|weapon| Arc::ptr_eq(&weapon.definition, &saved.definition))
-                {
-                    saved.retain_mapped_poses(live);
-                }
+        for saved in &mut weapons {
+            if let Some(live) = self
+                .weapons
+                .iter_mut()
+                .find(|weapon| Arc::ptr_eq(&weapon.definition, &saved.definition))
+            {
+                saved.retain_mapped_poses(live);
             }
         }
         self.install_weapons(weapons);
@@ -2250,12 +2246,8 @@ impl Model {
 
     pub fn set_rate(&mut self, rate: f32) -> Result<()> {
         ensure!(valid_animation_rate(rate), "invalid battle animation rate");
-        if self.definition.reactions.blend_from_current_pose {
-            for clock in self.body_clocks() {
-                clock.rate = rate;
-            }
-        } else {
-            self.animation.clock.rate = rate;
+        for clock in self.body_clocks() {
+            clock.rate = rate;
         }
         Ok(())
     }
@@ -2487,10 +2479,8 @@ impl Model {
         self.sample_pose(advance)?;
         // A late request may replace the pose before presentation. Haste
         // also grants extra pose visits without ticking equipment or effects.
-        if self.definition.reactions.blend_from_current_pose {
-            for weapon in self.weapons.iter_mut().filter(|weapon| weapon.enabled) {
-                weapon.sample_body_pose(advance)?;
-            }
+        for weapon in self.weapons.iter_mut().filter(|weapon| weapon.enabled) {
+            weapon.sample_body_pose(advance)?;
         }
         self.present_body(actor, None, [0.; 3], self.local_targets(false))
     }
