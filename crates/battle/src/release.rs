@@ -948,6 +948,8 @@ pub(crate) struct Volley {
     pub target: ActorId,
     /// Ally selected at dispatch, retained independently of the spell's primary aim.
     pub(crate) recovery_target: ActorId,
+    /// Positive resurrection pulses can keep healing the fallen scene target after revival.
+    scene_target_was_fallen: bool,
     /// Aim captured during the caster's visit, before later actors move.
     pub projectile_target: [f32; 3],
     pub slot: SpellSlot,
@@ -999,6 +1001,7 @@ impl Volley {
             definition,
             actor,
             target,
+            scene_target_was_fallen: false,
             recovery_target: if battle.actors[target.index()].side
                 == battle.actors[actor.index()].side
             {
@@ -1721,6 +1724,8 @@ impl Volley {
             });
             battle.enter_death(self.actor, cues);
         }
+        self.scene_target_was_fallen |=
+            battle.actors[self.target.index()].availability == crate::ActorAvailability::Dead;
         for recovery in self.definition.recovery.iter().filter(|pulse| {
             (u32::from(pulse.at)..u32::from(pulse.at) + u32::from(pulse.duration))
                 .contains(&self.age)
@@ -1749,6 +1754,7 @@ impl Volley {
                     let selected = recovery.covers(self.actor, recipient, origin, id, actor);
                     // A scene can restore more HP after its chosen ally stands up.
                     let revived = recovery.targets == RecoveryTargets::SceneTarget
+                        && self.scene_target_was_fallen
                         && resurrection.is_some_and(|percent| percent > 0)
                         && actor.available();
                     (selected && (revived || recovery.accepts(actor))).then_some(id)
@@ -2084,6 +2090,22 @@ mod advanced_tests {
         }];
         definition.validate()?;
         let mut cues = Vec::new();
+        // Without any fallen ally the same pulse must neither heal nor buff.
+        let mut living = battle.clone();
+        let mut missed = volley.clone();
+        missed.target = ally;
+        crate::tests::revive(&mut living, ally, 20, &mut cues)?;
+        for _ in 0..5 {
+            missed.step(&mut living, ActionId(1), &mut cues)?;
+        }
+        assert_eq!(living.actors[ally.index()].hp, 20);
+        assert!(
+            !living.actors[ally.index()]
+                .conditions
+                .effective()
+                .contains(crate::conditions::Condition::AttackUp)
+        );
+
         for _ in 0..3 {
             volley.step(&mut battle, ActionId(1), &mut cues)?;
         }
