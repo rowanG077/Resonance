@@ -152,8 +152,8 @@ arte to release. To have an enemy chant a spell, give the row an arte
 reference such as `"execution": {"spell": "battle/artes/fire-ball-genis"}`.
 The enemy follows the arte's current action, including mod overrides.
 A named spell row requires `rules.capabilities.spell` on the arte and
-a `cast` or `spell` action. Direct action keys accept `enemy`, `martial`
-or `spell`. Use a named spell row for a profile-based `cast` so the
+a `cast` action. Direct action keys accept `enemy`, `martial` or a `cast` with
+a `timeline` release. Use a named spell row for other releases so the
 engine can resolve its targeting, voice cues and release scene.
 Only party members can use a scene with `spell_recipe.kind` set to
 `summon`. Enemy spell rows, `periodic_spell.choices` and `release_spell`
@@ -167,15 +167,15 @@ and cast on an ally in the same move.
 An enemy's own nonzero TP cost takes precedence for payment. Set the
 row's `target_allies` and `target_policy` to match the spell. For example,
 when replacing an attack with a heal, aim it at the enemy's allies.
-For a direct `spell` action, the row supplies the aim for the whole
+For a direct timeline cast, the row supplies the aim for the whole
 release, including all timed benefits. A self-targeting policy selects
 the caster. Otherwise `target_allies` selects allies when true and
 opponents when false. Named spells use the linked arte's target.
 
 Sword Dancer's `rules.periodic_spell` targets the caster through the
 secondary spell slot. Give it a positive `interval_ticks` and at least
-one arte in `choices`. Use a `cast` with a `support` release or a local
-`spell` with timed benefits. Aim benefits at `ally` or `self_target`.
+one arte in `choices`. Use a `cast` with a `support` release or a
+`timeline` release with timed benefits. Aim benefits at `ally` or `self_target`.
 Stored scenes such as Nurse cannot run in this slot.
 
 You can also give the row an authored [martial or spell action](artes.md).

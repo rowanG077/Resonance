@@ -1,7 +1,9 @@
 //! Bind authored normal attacks to the actor's model and encounter resources.
-use super::{ActionDefinition, voice::Sound};
+use super::voice::Sound;
 use anyhow::{Context, Result};
-use resonance_battle::{AttackEvent, NormalAttack, VoicePriority, WeaponSlot, WeaponTrailDuration};
+use resonance_battle::{
+    AttackEvent, PreparedAttack, VoicePriority, WeaponSlot, WeaponTrailDuration,
+};
 use resonance_content::{
     battle_action::MeleeContact,
     battle_normal::{Attack, Event, WeaponFlight},
@@ -25,10 +27,9 @@ impl super::encounter::resources::Resources<'_> {
         &mut self,
         source: &super::model::ModelSource,
         track: &Attack,
-        role: NormalAttack,
         model: Option<&resonance_battle::ModelDefinition>,
         null_motions: &BTreeSet<u16>,
-    ) -> Result<ActionDefinition> {
+    ) -> Result<PreparedAttack> {
         prepare(
             &Resources {
                 voices_enabled: self.voices.available_voices(source)?.is_some(),
@@ -39,7 +40,6 @@ impl super::encounter::resources::Resources<'_> {
                 tints: self.tints,
             },
             track,
-            role,
             &mut self.prepared,
             &mut self.sound,
         )
@@ -49,10 +49,9 @@ impl super::encounter::resources::Resources<'_> {
 pub fn prepare(
     actor: &Resources<'_>,
     attack: &Attack,
-    normal: NormalAttack,
     resources: &mut super::ActionResources,
     sound: &mut impl FnMut(Sound) -> Result<Option<resonance_battle::Sound>>,
-) -> Result<ActionDefinition> {
+) -> Result<PreparedAttack> {
     let mut events = Vec::new();
     let bind_pose = |pose| {
         let Some(model) = actor.model else {
@@ -133,17 +132,13 @@ pub fn prepare(
         events.push((*at, event));
     }
     events.sort_by_key(|(at, _)| *at);
-    Ok(ActionDefinition {
-        normal: Some(normal),
-        execution: super::ActionExecution::Attack(resonance_battle::PreparedAttack {
-            events,
-            chain_at: attack.chain_at,
-            combo_input_until: attack.combo_input_until,
-            recovery_pose: attack.recovery_pose.map(bind_pose).transpose()?.flatten(),
-            recovery: attack.recovery,
-            ..resonance_battle::PreparedAttack::new(attack.duration)
-        }),
-        tp_cost: 0,
+    Ok(PreparedAttack {
+        events,
+        chain_at: attack.chain_at,
+        combo_input_until: attack.combo_input_until,
+        recovery_pose: attack.recovery_pose.map(bind_pose).transpose()?.flatten(),
+        recovery: attack.recovery,
+        ..PreparedAttack::new(attack.duration)
     })
 }
 
@@ -360,7 +355,7 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::{ActionExecution, ActionResources, EffectResource, recoil};
+    use crate::battle::{ActionResources, EffectResource, recoil};
 
     #[test]
     fn voice_choices_keep_repeated_takes_and_the_delayed_line() -> Result<()> {
@@ -441,19 +436,10 @@ mod tests {
             }),
         };
         let mut resources = ActionResources::default();
-        let action = prepare(
-            &actor,
-            &track,
-            NormalAttack::Neutral,
-            &mut resources,
-            &mut |cue| {
-                assert_eq!(cue, Sound::Cue(9));
-                Ok(Some(Sound::Named(3)))
-            },
-        )?;
-        let ActionExecution::Attack(attack) = action.execution else {
-            panic!()
-        };
+        let attack = prepare(&actor, &track, &mut resources, &mut |cue| {
+            assert_eq!(cue, Sound::Cue(9));
+            Ok(Some(Sound::Named(3)))
+        })?;
         assert!(attack.recovery_pose.is_none());
         let [
             (

@@ -724,6 +724,7 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                         }
                         2
                     }
+                    Release::Timeline(_) => anyhow::bail!("unexpected timeline for {key}"),
                 };
                 counts[index] += 1;
                 assert_eq!(focused.contains(&id), index != 0, "{key}");

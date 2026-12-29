@@ -4,33 +4,28 @@ use serde_json::json;
 
 #[test]
 fn finisher_bindings_include_training_and_victory_rewards() -> Result<()> {
-    let cast: Finisher = serde_json::from_value(json!({
+    let cast = json!({
         "output":"battle/artes/miracle",
         "trigger":{"kind":"chance_cast","input":"battle/artes/song","one_in":16,
             "required_uses":{"battle/artes/judgment":50}}
-    }))?;
-    let attack: Finisher = serde_json::from_value(json!({
+    });
+    let attack = json!({
         "output":"battle/artes/attack",
         "trigger":{"kind":"buttons","hp_below_percent":20},
         "learn_on_victory":"battle/artes/judgment"
-    }))?;
-    let names = |rule: &Finisher| {
-        rule.required_artes()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        names(&cast),
-        [
-            "battle/artes/miracle",
-            "battle/artes/song",
-            "battle/artes/judgment"
-        ]
-    );
-    assert_eq!(
-        names(&attack),
-        ["battle/artes/attack", "battle/artes/judgment"]
-    );
+    });
+    let judgment = "battle/artes/judgment";
+    for (document, expected) in [
+        (
+            cast,
+            &["battle/artes/miracle", "battle/artes/song", judgment][..],
+        ),
+        (attack, &["battle/artes/attack", judgment]),
+    ] {
+        let rule: Finisher = serde_json::from_value(document)?;
+        let names: Vec<_> = rule.required_artes().map(|key| key.as_str()).collect();
+        assert_eq!(names, expected);
+    }
     Ok(())
 }
 

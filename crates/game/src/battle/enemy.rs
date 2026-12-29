@@ -3,7 +3,7 @@
 use super::{ActionDefinition, model::ModelSource};
 use anyhow::{Context, Result};
 use resonance_battle::Difficulty;
-use resonance_content::{battle_enemy, monster::MonsterStats};
+use resonance_content::{action::Release, battle_enemy, monster::MonsterStats};
 use symphonia_constants::BattleCue;
 use symphonia_constants::MonsterId;
 
@@ -226,10 +226,14 @@ impl super::encounter::resources::Resources<'_> {
                     }
                     self.enemy_track(input, index, track, weapon_groups, bindings)?
                 }
-                Execution::Cast { .. } | Execution::Spell(_) => {
-                    self.enemy_cast(input, arte, key, &selected.execution, cost, bindings)?
+                Execution::Cast { release } => {
+                    self.enemy_cast(input, arte, key, release, cost, bindings)?
                 }
-                _ => bindings.insert(self.authored(&owner, key, selected, model, cost)?),
+                Execution::Martial(track) => bindings.insert(ActionDefinition::attack(
+                    self.local_attack(&owner, key, track, model)?,
+                    cost,
+                )),
+                _ => anyhow::bail!("unsupported enemy action {key}"),
             };
             // Selection checks the enemy row and the shared arte independently.
             // The action's TP cost still determines payment at execution.
@@ -263,34 +267,26 @@ impl super::encounter::resources::Resources<'_> {
             .actions
             .get(action)
             .context("uncaptured enemy spell action")?;
-        match &selected.execution {
-            resonance_content::action::Execution::Cast { release } => {
-                let mut spell = self.cast_spell(
-                    &ModelSource::Enemy(enemy),
-                    self.arte_handle(key)?,
-                    release,
-                    motion,
-                )?;
-                // Embedded releases have no independent casting action for the HUD
-                // to name. Bind the localized title on the same timed reveal.
-                if spell.cutin.is_some()
-                    && let Some(cutin) = &mut std::sync::Arc::make_mut(&mut spell).cutin
-                    && let Some((tick, duration)) = cutin.deferred_notice.take()
-                {
-                    cutin.reveal =
-                        Some((tick, self.menus.technique_text(key)?.name.clone(), duration));
-                }
-                Ok(spell)
-            }
-            resonance_content::action::Execution::Spell(spell) => {
-                let aim = self.catalogue.definition(key)?.capabilities.target;
-                self.with_authored(&ModelSource::Enemy(enemy), action, None, |context| {
-                    context.release(spell, aim)
-                })
-            }
-            _ => anyhow::bail!("referenced enemy action is not a spell"),
+        let resonance_content::action::Execution::Cast { release } = &selected.execution else {
+            anyhow::bail!("referenced enemy action is not a spell")
+        };
+        let mut spell = self.cast_spell(
+            &ModelSource::Enemy(enemy),
+            self.arte_handle(key)?,
+            release,
+            motion,
+        )?;
+        // Embedded releases have no independent casting action for the HUD
+        // to name. Bind the localized title on the same timed reveal.
+        if spell.cutin.is_some()
+            && let Some(cutin) = &mut std::sync::Arc::make_mut(&mut spell).cutin
+            && let Some((tick, duration)) = cutin.deferred_notice.take()
+        {
+            cutin.reveal = Some((tick, self.menus.technique_text(key)?.name.clone(), duration));
         }
+        Ok(spell)
     }
+
     fn enemy_cast(
         &mut self,
         EnemyAction {
@@ -301,17 +297,17 @@ impl super::encounter::resources::Resources<'_> {
         }: EnemyAction<'_>,
         arte: Option<&resonance_content::arte::document::Key>,
         key: &resonance_content::action::Key,
-        execution: &resonance_content::action::Execution,
+        release: &Release,
         tp_cost: u16,
         bindings: &mut resonance_battle::ActionDefinitions,
     ) -> Result<resonance_battle::ActionKey> {
         use std::sync::Arc;
         let owner = ModelSource::Enemy(enemy);
         let mut cast = if let Some(arte) = arte {
-            self.casting(&owner, arte, key, execution, model, &source.null_motions)?
+            self.casting(&owner, arte, release, model, &source.null_motions)?
         } else {
             use resonance_content::{arte::TechniqueTarget, battle_action::TargetPolicy};
-            let resonance_content::action::Execution::Spell(spell) = execution else {
+            let Release::Timeline(spell) = release else {
                 anyhow::bail!("enemy cast {key} requires a spell arte")
             };
             let aim = if metadata.target_policy.or(source.target_strategy)
@@ -323,13 +319,14 @@ impl super::encounter::resources::Resources<'_> {
             } else {
                 TechniqueTarget::Enemy
             };
-            self.with_authored(&owner, key, model, |context| context.casting(spell, aim))?
+            let prepared = Arc::new(self.timeline_release(spell, aim)?);
+            self.timeline_cast(&owner, key, model, spell, aim, prepared)?
         };
         cast.armor = metadata.cast_armor;
         if let Some(ticks) = metadata.cast_ticks {
             cast.duration_override = Some(u32::from(ticks));
         }
-        let profile_cast = matches!(execution, resonance_content::action::Execution::Cast { .. });
+        let profile_cast = !matches!(release, Release::Timeline(_));
         let voice = metadata
             .voices
             .release
@@ -886,11 +883,7 @@ impl super::encounter::resources::Resources<'_> {
         {
             prepared.chain_at = None;
         }
-        let key = bindings.insert(ActionDefinition {
-            normal: None,
-            tp_cost: u16::from(metadata.tp),
-            execution: super::ActionExecution::Attack(prepared),
-        });
+        let key = bindings.insert(ActionDefinition::attack(prepared, u16::from(metadata.tp)));
         if let EnemyExecution::Physical { physical, .. } = execution {
             let catalogue = self.arte_handle(&physical.arte)?;
             self.feedback

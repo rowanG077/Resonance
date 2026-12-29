@@ -35,12 +35,15 @@ impl crate::resources::Resource for Entry {
             let path = format!(r#"$["rules"]["actions"]["rows"][{index}]["execution"]"#);
             match &row.execution {
                 Some(rules::Execution::Action(key)) => {
-                    let valid = matches!(
-                        actions.get(key)?.execution,
-                        Execution::Enemy { .. } | Execution::Martial(_) | Execution::Spell(_)
-                    );
+                    let valid = match &actions.get(key)?.execution {
+                        Execution::Enemy { .. } | Execution::Martial(_) => true,
+                        Execution::Cast { release } => {
+                            matches!(**release, action::Release::Timeline(_))
+                        }
+                        _ => false,
+                    };
                     property(path, valid.then_some(()).with_context(|| format!(
-                        "direct enemy action {key} must be enemy, martial or spell. Use a spell arte for cast actions"
+                        "direct enemy action {key} must be enemy, martial or a timeline cast. Use a spell arte for profile-based cast actions"
                     )))?;
                 }
                 Some(rules::Execution::Spell { spell }) => {

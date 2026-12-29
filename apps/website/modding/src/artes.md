@@ -412,7 +412,7 @@ spell leaves its enemy selection unchanged.
 Raine learns Haste on a qualifying level-up from level 12. Find its
 14 TP cost and ally targeting in `mods/haste/battle/artes/haste/arte.jsonc`.
 Its `action.jsonc` defines a 240-update cast, 120-update recovery and
-134-update release. Inside `execution.benefits` look for this pair.
+134-update release. In `execution.release.benefits`, find the following pair.
 
 ```json
 [12, { "kind": "haste", "percent": 20, "updates": 1800 }]
@@ -439,16 +439,17 @@ the actor's voice channel is free.
 
 ## Retime Angel Feathers
 
-Follow `action` from the arte to the spell's `action.jsonc`. A `cast`
-uses the caster's gestures and chant. Set `rules.capabilities.spell` to
+Follow `action` from the arte to the spell's `action.jsonc`. Set `rules.capabilities.spell` to
 true for a cast and false for a physical action. To share the release between two
 artes, set both `action` keys to the same value. Each arte keeps its own
 targeting rules and TP cost. Set `rules.capabilities.target` for the
 primary aim. Healing the caster during an enemy attack leaves the aim
-on the enemy. A local `spell` supplies its own `cast_ticks`,
-`recovery_ticks` and `fixed_timing`. A `cast` uses the character profile
-and arte timing settings. Its release has three forms.
+on the enemy. Choose one of four values for `execution.release.kind`.
+The caster's profile and the arte set the timing and gestures unless
+you supply a timeline.
 
+- `timeline` lets you specify `cast_ticks`, `recovery_ticks`, `fixed_timing`
+  and optional gestures alongside the release events. See [Haste](#compare-haste).
 - `support` describes a benefit and when to apply it. Edit
   `execution.release.spell` on `battle/artes/first-aid-raine` to change
   Raine's battle heal. Kratos and Zelos share a separate First Aid

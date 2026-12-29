@@ -472,6 +472,54 @@ fn delayed_forward_motion_uses_retained_heading_and_stops_acceleration() -> Resu
 }
 
 #[test]
+fn delayed_local_jerk_changes_only_its_particle_after_velocity_updates() -> Result<()> {
+    let mut particle = crate::tests::particle_definition(0);
+    particle.data.lifetime = Some(8);
+    particle.data.follow_origin = false;
+    particle.data.jerk = [0., 0., 1.];
+    let mut events = births([0, 0]);
+    for (at, jerk) in [(1, [0., -1., 2.]), (4, [0.; 3])] {
+        events.push(ScheduledEvent {
+            at,
+            operation: EffectOperation::SetMotion {
+                spawn: 0,
+                motion: Box::new(MotionChange {
+                    local_jerk: Some(jerk),
+                    ..Default::default()
+                }),
+            },
+        });
+    }
+    let bank = bank([(1, definition(events, Arc::new(particle)))])?;
+    let mut effects = Effects::new(vec![bank], None, 7, Diagnostics::new(true))?;
+    let mut frame = frame();
+    frame.cues.push(Cue::Effect(EffectRequest {
+        heading: 90.,
+        ..request()
+    }));
+    for (offset, velocity, acceleration) in [
+        (0., 0., 0.),
+        (0., 0., 1.),
+        (0., 1., 2.),
+        (1., 3., 3.),
+        (4., 6., 3.),
+    ] {
+        effects.advance(&frame, false)?;
+        frame.cues.clear();
+        let state = &effects.frames()[0].state;
+        assert_eq!(state.offset[..2], [2. * offset, -offset]);
+        assert_eq!(state.velocity[..2], [2. * velocity, -velocity]);
+        assert_eq!(state.acceleration[..2], [2. * acceleration, -acceleration]);
+        assert!((state.acceleration[2] - 1.).abs() < 0.0001);
+    }
+    // The second birth still integrates the shared template's world-space jerk.
+    let sibling = &effects.frames()[1].state;
+    assert_eq!(sibling.acceleration, [0., 0., 5.]);
+    assert_eq!(sibling.offset, [0., 0., 10.]);
+    Ok(())
+}
+
+#[test]
 fn retained_angle_steps_do_not_change_angular_velocity_or_intermediate_frames() -> Result<()> {
     let mut events = births([0]);
     let EffectOperation::Spawn { birth, .. } = &mut events[0].operation else {

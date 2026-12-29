@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) fn track<'a>(
+    files: &'a Files,
+    normal: &resonance_content::battle_rules::Normal,
+) -> Result<&'a resonance_content::battle_normal::Attack> {
+    use resonance_content::action::{Definition, Execution};
+    let action = files.catalogue::<Definition>()?.get(&normal.action)?;
+    let Execution::Normal { track } = &action.execution else {
+        bail!("{} has no normal attack track", normal.action);
+    };
+    Ok(track)
+}
+
 pub(super) fn resources(
     files: &Files,
     member: &resonance_events::party::Member,
@@ -44,14 +56,7 @@ pub(super) fn resources(
         .into_iter()
         .map(|role| {
             let normal = &profile.normal_attacks[&role];
-            let definition = files
-                .catalogue::<resonance_content::action::Definition>()?
-                .get(&normal.action)?;
-            let resonance_content::action::Execution::Normal { track } = &definition.execution
-            else {
-                bail!("normal fixture requires a directional action track");
-            };
-            let mut action = battle::normal::prepare(
+            let attack = battle::normal::prepare(
                 &battle::normal::Resources {
                     voices_enabled: profile.profile.voices.is_some(),
                     recoil: &recoil,
@@ -60,15 +65,13 @@ pub(super) fn resources(
                     common: &common,
                     tints: Some(&tints),
                 },
-                track,
-                role,
+                track(files, normal)?,
                 &mut resources,
                 &mut |request| Ok(Some(request)),
             )?;
-            if let battle::ActionExecution::Attack(attack) = &mut action.execution {
-                attack.chain_retry_at = normal.chain_retry_at;
-            }
-            Ok(action)
+            Ok(resonance_battle::ActionDefinition::normal(
+                attack, role, normal,
+            ))
         })
         .collect::<Result<_>>()?;
     let controls = resonance_battle::NormalAttack::ALL.map(|role| {

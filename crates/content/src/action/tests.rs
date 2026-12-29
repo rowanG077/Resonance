@@ -1,58 +1,83 @@
 use crate::library::tests::Fixture;
 use anyhow::Result;
-use serde_json::json;
+use serde_json::{Value, json};
 
+const TEST: &str = "battle/artes/test";
+const CHANT: &str = "battle/artes/chant";
 const ACTION: &str = "battle/artes/test/action.jsonc";
 const ARTE: &str = "battle/artes/test/arte.jsonc";
 const ENEMY: &str = "battle/enemies/test/enemy.jsonc";
+const SCENE: &str = "battle/scenes/test/scene.jsonc";
+const PERIODIC_CHOICE: &str = r#"["periodic_spell"]["choices"][0]"#;
+
+impl Fixture {
+    fn action(&self, layer: &str, key: &str, execution: Value) {
+        self.publish(
+            layer,
+            &format!("{key}/action.jsonc"),
+            json!({"execution":execution}),
+        );
+    }
+
+    fn arte(&self, layer: &str, action: &str, capabilities: Value) {
+        self.publish(
+            layer,
+            ARTE,
+            json!({"action":action,"rules":{"capabilities":capabilities}}),
+        );
+    }
+
+    fn sound(&self, layer: &str, name: &str, sound: Value) {
+        self.publish(layer, &format!("audio/sounds/{name}/sound.jsonc"), sound);
+    }
+
+    #[track_caller]
+    fn rejects(&self, layers: &[&str], expected: &[&str]) {
+        let Err(error) = self.open(layers) else {
+            panic!("layers {layers:?} loaded despite expected error {expected:?}");
+        };
+        let error = format!("{error:#}");
+        for part in expected {
+            assert!(
+                error.contains(*part),
+                "layers {layers:?} missing {part:?} in {error}"
+            );
+        }
+    }
+}
+
+fn track(kind: &str, events: Value) -> Value {
+    json!({"kind":kind,"track":{"duration":10,"recovery":2,"events":events}})
+}
 
 #[test]
 fn timeline_feedback_must_start_by_the_last_update() -> Result<()> {
     let fixture = Fixture::new();
-    for at in [10, 11] {
-        fixture.publish(
-            "base",
-            ACTION,
-            json!({"execution":{"kind":"normal","track":{
-                "duration":10,"recovery":3,"events":[[at,{"sound":{"cue":7,"priority":1}}]]
-            }}}),
-        );
-        if at == 10 {
-            fixture.open(&[])?;
-        } else {
-            let error = format!("{:#}", fixture.open(&[]).unwrap_err());
-            assert!(
-                error.contains(
-                    "execution.track.events[0] starts at tick 11 after the final tick 10"
-                ),
-                "{error}"
-            );
-        }
-    }
+    let feedback = |at| track("normal", json!([[at,{"sound":{"cue":7,"priority":1}}]]));
+    fixture.action("base", TEST, feedback(10));
+    fixture.open(&[])?;
+    fixture.action("base", TEST, feedback(11));
+    fixture.rejects(
+        &[],
+        &["execution.track.events[0] starts at tick 11 after the final tick 10"],
+    );
     Ok(())
 }
 
 #[test]
 fn local_pose_sequence_checks_explicit_starts() -> Result<()> {
-    use crate::resources::Resource;
-    for at in [10, 11] {
-        let action: super::Definition = serde_json::from_value(json!({
+    let fixture = Fixture::new();
+    let martial = |at| {
+        json!({
             "motions":{"strike":{"file":"battle/artes/test/strike.glb"}},
             "execution":{"kind":"martial","duration":10,"recovery":3,"events":[],
                 "pose_sequence":[{"start":{"at":at},"pose":{"clip":"strike"}}]}
-        }))?;
-        if at == 10 {
-            action.validate()?;
-        } else {
-            assert!(
-                action
-                    .validate()
-                    .unwrap_err()
-                    .to_string()
-                    .contains("pose_sequence[0]")
-            );
-        }
-    }
+        })
+    };
+    fixture.publish("base", ACTION, martial(10));
+    fixture.open(&[])?;
+    fixture.publish("base", ACTION, martial(11));
+    fixture.rejects(&[], &["pose_sequence[0]"]);
     Ok(())
 }
 
@@ -72,24 +97,31 @@ fn rejected_events_identify_the_action_and_index_at_load() {
             "voice_choice",
         ),
     ] {
-        fixture.publish(
-            "base",
-            ACTION,
-            json!({"execution":{"kind":kind,"track":{
-                "duration":10,"recovery":2,"events":[[0,{"forward":1.0}],[1,event]]
-            }}}),
-        );
-        let error = format!("{:#}", fixture.open(&[]).unwrap_err());
-        assert!(
-            error.contains(ACTION)
-                && error.contains("execution.track.events[1]")
-                && error.contains(reason),
-            "{error}"
-        );
+        let events = json!([[0,{"forward":1.0}],[1,event]]);
+        fixture.action("base", TEST, track(kind, events));
+        fixture.rejects(&[], &[ACTION, "execution.track.events[1]", reason]);
     }
 }
 
-fn recovery_scene() -> serde_json::Value {
+#[test]
+fn alternate_tracks_cannot_start_another_branch() {
+    let fixture = Fixture::new();
+    let dive = json!({"duration":12,"recovery":3,"events":[],
+        "landing":{"pose":{"clip":"landing"},"settle":3,
+            "kind":{"dive":{"sound":7,"airborne":5}}}});
+    fixture.action(
+        "base",
+        TEST,
+        json!({"kind":"technique","track":dive,"alternates":{"5":dive}}),
+    );
+    fixture.rejects(&[], &[ACTION, "execution.alternates[5]", "landing"]);
+}
+
+fn scene_cast() -> Value {
+    json!({"kind":"cast","release":{"kind":"scene","scene":"battle/scenes/test"}})
+}
+
+fn recovery_scene() -> Value {
     json!({
         "duration":100,"effects":"battle/scenes/test/effects.jsonc","stage_color":[64,64,64],
         "camera":{"minimum_distance":10,"minimum_elevation":0},
@@ -101,61 +133,68 @@ fn recovery_scene() -> serde_json::Value {
 #[test]
 fn scene_releases_require_spell_choreography_in_the_final_layer() -> Result<()> {
     let fixture = Fixture::new();
-    fixture.publish(
-        "base",
-        ACTION,
-        json!({"execution":{"kind":"cast","release":{"kind":"scene","scene":"battle/scenes/test"}}}),
-    );
-    let path = "battle/scenes/test/scene.jsonc";
-    let scene = recovery_scene();
-    fixture.publish("base", path, scene.clone());
+    fixture.action("base", TEST, scene_cast());
+    fixture.publish("base", SCENE, recovery_scene());
     fixture.open(&[])?;
     for (field, invalid) in [
         ("benefits", json!([])),
         ("ticks", json!([])),
         ("duration", json!(0)),
     ] {
-        let mut edited = scene.clone();
-        edited["recovery"][0][field] = invalid;
-        fixture.publish("mod", path, edited);
-        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-        assert!(error.contains("recovery"), "{error}");
+        let mut scene = recovery_scene();
+        scene["recovery"][0][field] = invalid;
+        fixture.publish("mod", SCENE, scene);
+        fixture.rejects(&["mod"], &["recovery"]);
     }
     for field in ["recovery", "effects", "camera", "stage_color"] {
-        let mut edited = scene.clone();
-        edited.as_object_mut().unwrap().remove(field);
-        fixture.publish("mod", path, edited);
-        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-        assert!(
-            error.contains(ACTION)
-                && error.contains(r#"$["execution"]["release"]["scene"]"#)
-                && error.contains("battle/scenes/test")
-                && error.contains(&field.replace('_', " ")),
-            "{error}"
+        let mut scene = recovery_scene();
+        scene.as_object_mut().unwrap().remove(field);
+        fixture.publish("mod", SCENE, scene);
+        fixture.rejects(
+            &["mod"],
+            &[
+                ACTION,
+                r#"$["execution"]["release"]["scene"]"#,
+                "battle/scenes/test",
+                &field.replace('_', " "),
+            ],
         );
     }
     Ok(())
+}
+
+fn periodic(mut enemy: Value) -> Value {
+    enemy["rules"]["periodic_spell"] =
+        json!({"from_variant":0,"interval_ticks":30,"choices":[TEST]});
+    enemy
+}
+
+fn enemy_attack(events: Value) -> Value {
+    json!({"duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},"events":events})
+}
+
+fn enemy_event(event: Value) -> Value {
+    let attack = enemy_attack(json!([[0,{"sound":8}],[1,event]]));
+    json!({"kind":"enemy","track":{"attack":attack}})
+}
+
+fn release_spell() -> Value {
+    json!({"release_spell":{"technique":TEST,"slot":"primary"}})
+}
+
+fn effect() -> Value {
+    json!({"kind":"effect","file":"cue.flac"})
 }
 
 #[test]
 fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<()> {
     let fixture = Fixture::new();
     let mut enemy = fixture.enemy("test")?;
-    let arte = json!({"action":"battle/artes/chant","rules":{"capabilities":{
-        "spell":true,"summon":true,"offensive":true
-    }}});
-    fixture.publish("base", ARTE, arte.clone());
-    fixture.publish(
-        "base",
-        "battle/artes/chant/action.jsonc",
-        json!({"execution":{"kind":"cast","release":{"kind":"scene","scene":"battle/scenes/test"}}}),
-    );
-    fixture.publish(
-        "base",
-        "audio/sounds/entry/sound.jsonc",
-        json!({"kind":"effect","file":"entry.flac"}),
-    );
-    let path = "battle/scenes/test/scene.jsonc";
+    let capabilities = |summon| json!({"spell":true,"summon":summon,"offensive":true});
+    fixture.arte("base", CHANT, capabilities(true));
+    fixture.arte("ordinary", CHANT, capabilities(false));
+    fixture.action("base", CHANT, scene_cast());
+    fixture.sound("base", "entry", effect());
     let scene = crate::battle_scene::tests::summon_scene();
     let mut pattern = scene.clone();
     pattern["spell_recipe"] = json!({
@@ -163,160 +202,101 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
         "heading_offset":0,"startup_member":1,"startup_deferred":true,
         "contacts":[]
     });
-    fixture.publish("base", path, pattern);
-    fixture.publish("spirit", path, scene.clone());
+    fixture.publish("base", SCENE, pattern);
+    fixture.publish("spirit", SCENE, scene.clone());
     fixture.open(&["spirit"])?;
-    let mut broken = scene.clone();
-    broken["spell_recipe"]["contacts"][0]["tick"] = u16::MAX.into();
-    fixture.publish("late", path, broken);
-    let error = format!("{:#}", fixture.open(&["late"]).unwrap_err());
-    assert!(
-        error.contains(path) && error.contains("summon contact exceeds lifetime"),
-        "{error}"
-    );
-    let mut ordinary = arte;
-    ordinary["rules"]["capabilities"]["summon"] = false.into();
-    fixture.publish("ordinary", ARTE, ordinary);
     fixture.open(&["ordinary"])?;
-    let error = format!("{:#}", fixture.open(&["ordinary", "spirit"]).unwrap_err());
-    assert!(
-        error.contains(ARTE) && error.contains("rules.capabilities.summon"),
-        "{error}"
+    fixture.rejects(
+        &["ordinary", "spirit"],
+        &[ARTE, "rules.capabilities.summon"],
     );
 
-    let mut row = enemy.clone();
-    row["rules"]["actions"]["rows"][0]["execution"] = json!({"spell":"battle/artes/test"});
-    fixture.publish("row", ENEMY, row);
-    enemy["rules"]["periodic_spell"] = json!({
-        "from_variant":0,"interval_ticks":30,"choices":["battle/artes/test"]
-    });
-    fixture.publish("periodic", ENEMY, enemy);
-    fixture.publish(
-        "event",
-        ACTION,
-        json!({"execution":{"kind":"enemy","track":{"attack":{
-            "duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
-            "events":[[1,{"release_spell":{"technique":"battle/artes/test","slot":"primary"}}]]
-        }}}}),
-    );
-    // A summon flag on a fixed pattern (as on Summon Heart) is harmless
-    // for rows and events. Periodic releases cannot open any scene.
+    // Summon Heart has the summon flag but uses a fixed pattern. Periodic
+    // releases cannot open even that scene.
+    fixture.publish("periodic", ENEMY, periodic(enemy.clone()));
+    enemy["rules"]["actions"]["rows"][0]["execution"] = json!({"spell":TEST});
+    fixture.publish("row", ENEMY, enemy);
+    fixture.action("event", TEST, enemy_event(release_spell()));
     fixture.open(&["row"])?;
     fixture.open(&["event"])?;
-    let error = format!("{:#}", fixture.open(&["periodic"]).unwrap_err());
-    assert!(error.contains("resident support spell"), "{error}");
+    fixture.rejects(&["periodic"], &[PERIODIC_CHOICE, "resident support spell"]);
     for (layer, property) in [
         ("row", r#"["execution"]["spell"]"#),
-        ("periodic", r#"["periodic_spell"]["choices"][0]"#),
+        ("periodic", PERIODIC_CHOICE),
         ("event", r#"["release_spell"]["technique"]"#),
     ] {
-        let error = format!("{:#}", fixture.open(&[layer, "spirit"]).unwrap_err());
-        assert!(
-            error.contains(property) && error.contains("party-only spirit summon"),
-            "{error}"
-        );
+        fixture.rejects(&[layer, "spirit"], &[property, "party-only spirit summon"]);
     }
+
+    let mut late = scene.clone();
+    late["spell_recipe"]["contacts"][0]["tick"] = u16::MAX.into();
+    fixture.publish("late", SCENE, late);
+    fixture.rejects(&["late"], &[SCENE, "summon contact exceeds lifetime"]);
     for (field, value) in [
-        (
-            "recovery",
-            json!([{"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
-            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}]),
-        ),
+        ("recovery", recovery_scene()["recovery"].clone()),
         ("effect_paths", json!([{"member":1,"positions":[[0,0,0]]}])),
-        ("caster_protection", json!({"armor": 60})),
+        ("caster_protection", json!({"armor":60})),
         (
             "spell_reservation",
-            json!({"party_protection": 10, "release_at": 20}),
+            json!({"party_protection":10,"release_at":20}),
         ),
     ] {
         let mut edited = scene.clone();
         edited[field] = value;
-        fixture.publish("mod", path, edited);
-        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-        assert!(
-            error.contains(&format!(r#"$["{field}"]"#)) && error.contains("summon scenes"),
-            "{error}"
-        );
+        fixture.publish("mod", SCENE, edited);
+        fixture.rejects(&["mod"], &[&format!(r#"$["{field}"]"#), "summon scenes"]);
     }
     Ok(())
 }
 
-#[test]
-fn alternate_tracks_cannot_start_another_branch() {
-    let fixture = Fixture::new();
-    let dive = json!({"duration":12,"recovery":3,"events":[],
-        "landing":{"pose":{"clip":"landing"},"settle":3,
-            "kind":{"dive":{"sound":7,"airborne":5}}}});
-    fixture.publish(
-        "base",
-        ACTION,
-        json!({"execution":{"kind":"technique","track":dive,"alternates":{"5":dive}}}),
-    );
-    let error = format!("{:#}", fixture.open(&[]).unwrap_err());
-    assert!(
-        error.contains(ACTION)
-            && error.contains("execution.alternates[5]")
-            && error.contains("landing"),
-        "{error}"
-    );
+fn timeline(ticks: &[u16]) -> Value {
+    let benefits: Vec<_> = ticks
+        .iter()
+        .map(|tick| json!([tick,{"kind":"hp","percent":5}]))
+        .collect();
+    json!({"kind":"cast","release":{"kind":"timeline","cast_ticks":1,"recovery_ticks":2,
+        "duration":5,"origin":{"kind":"caster"},"benefits":benefits}})
 }
 
-fn local_spell() -> serde_json::Value {
-    json!({"kind":"spell","cast_ticks":1,"recovery_ticks":2,"duration":5,
-        "origin":{"kind":"caster"},"benefits":[[1,{"kind":"hp","percent":5}]]})
+fn sound_only_timeline(sound: &str) -> Value {
+    let mut cast = timeline(&[]);
+    cast["release"]["sounds"] = json!([[0, sound]]);
+    cast
+}
+
+fn support(benefit: Value) -> Value {
+    json!({"kind":"cast","release":{"kind":"support","spell":{
+        "duration":10,"at":0,"effect":{"bank":"techniques","member":1},"benefit":benefit
+    }}})
 }
 
 #[test]
 fn periodic_spells_require_resident_support_in_the_final_layer() -> Result<()> {
     let fixture = Fixture::new();
-    let mut enemy = fixture.enemy("test")?;
-    enemy["rules"]["periodic_spell"] = json!({
-        "from_variant":0,"interval_ticks":30,"choices":["battle/artes/test"]
-    });
+    let enemy = periodic(fixture.enemy("test")?);
     fixture.publish("base", ENEMY, enemy.clone());
-    let action = "battle/artes/chant/action.jsonc";
-    let mut arte = json!({"action":"battle/artes/chant","rules":{"capabilities":{
-        "spell":true,"target":"ally"
-    }}});
-    fixture.publish("base", ARTE, arte.clone());
-    fixture.publish("base", action, json!({"execution":local_spell()}));
+    fixture.arte("base", CHANT, json!({"spell":true,"target":"ally"}));
+    fixture.arte("hostile", CHANT, json!({"spell":true,"target":"enemy"}));
+    fixture.action("base", CHANT, timeline(&[1]));
+    fixture.action("support", CHANT, support(json!({"kind":"hp","percent":5})));
+    let charge = json!({"kind":"charge","amount":2,"apex":5,"speed":1});
+    fixture.action("charge", CHANT, support(charge));
     fixture.open(&[])?;
-    let mut cast = json!({"execution":{"kind":"cast","release":{"kind":"support","spell":{
-        "duration":10,"at":0,"effect":{"bank":"techniques","member":1},
-        "benefit":{"kind":"hp","percent":5}
-    }}}});
-    fixture.publish("support", action, cast.clone());
     fixture.open(&["support"])?;
-    arte["rules"]["capabilities"]["target"] = "enemy".into();
-    fixture.publish("hostile", ARTE, arte);
-    cast["execution"]["release"]["spell"]["benefit"] =
-        json!({"kind":"charge","amount":2,"apex":5,"speed":1});
-    fixture.publish("charge", action, cast);
     fixture.open(&["hostile", "charge"])?;
 
-    fixture.publish("scene", "battle/scenes/test/scene.jsonc", recovery_scene());
-    fixture.publish(
-        "scene",
-        action,
-        json!({"execution":{"kind":"cast","release":{"kind":"scene","scene":"battle/scenes/test"}}}),
-    );
-    fixture.publish(
+    fixture.publish("scene", SCENE, recovery_scene());
+    fixture.action("scene", CHANT, scene_cast());
+    fixture.action(
         "resident",
-        action,
-        json!({"execution":{"kind":"cast","release":{"kind":"resident","spell":{
+        CHANT,
+        json!({"kind":"cast","release":{"kind":"resident","spell":{
             "duration":5,"origin":{"kind":"caster"},"contacts":[],"hits":[],
             "startup":{"tick":1,"member":1,"deferred":false}
-        }}}}),
+        }}}),
     );
-    let mut sound = local_spell();
-    sound["benefits"] = json!([]);
-    sound["sounds"] = json!([[0, "audio/sounds/entry"]]);
-    fixture.publish("sound", action, json!({"execution":sound}));
-    fixture.publish(
-        "sound",
-        "audio/sounds/entry/sound.jsonc",
-        json!({"kind":"effect","file":"entry.flac"}),
-    );
+    fixture.action("sound", CHANT, sound_only_timeline("audio/sounds/entry"));
+    fixture.sound("sound", "entry", effect());
     for layers in [
         &["hostile"][..],
         &["hostile", "support"],
@@ -324,23 +304,16 @@ fn periodic_spells_require_resident_support_in_the_final_layer() -> Result<()> {
         &["resident"],
         &["sound"],
     ] {
-        let error = format!("{:#}", fixture.open(layers).unwrap_err());
-        assert!(
-            error.contains(ENEMY)
-                && error.contains(r#"["periodic_spell"]["choices"][0]"#)
-                && error.contains("resident support spell"),
-            "{layers:?}: {error}"
-        );
+        fixture.rejects(layers, &[ENEMY, PERIODIC_CHOICE, "resident support spell"]);
     }
 
     for (field, invalid) in [("interval_ticks", json!(0)), ("choices", json!([]))] {
         let mut edited = enemy.clone();
         edited["rules"]["periodic_spell"][field] = invalid;
         fixture.publish("mod", ENEMY, edited);
-        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-        assert!(
-            error.contains(ENEMY) && error.contains(&format!(r#"["periodic_spell"]["{field}"]"#)),
-            "{error}"
+        fixture.rejects(
+            &["mod"],
+            &[ENEMY, &format!(r#"["periodic_spell"]["{field}"]"#)],
         );
     }
     Ok(())
@@ -349,24 +322,15 @@ fn periodic_spells_require_resident_support_in_the_final_layer() -> Result<()> {
 #[test]
 fn local_spells_validate_release_order_before_battle() -> Result<()> {
     let fixture = Fixture::new();
-    let mut spell = local_spell();
+    fixture.action("base", TEST, timeline(&[0, 0, 4]));
+    fixture.open(&[])?;
     for (ticks, reason) in [
-        (vec![2, 1], "execution.benefits[1] precedes"),
-        (vec![5], "execution.benefits[0] exceeds"),
-        (vec![], "at release"),
-        (vec![0, 0, 4], ""),
+        (&[2, 1][..], "execution.release.benefits[1] precedes"),
+        (&[5], "execution.release.benefits[0] exceeds"),
+        (&[], "at release"),
     ] {
-        spell["benefits"] = ticks
-            .into_iter()
-            .map(|tick| json!([tick,{"kind":"hp","percent":5}]))
-            .collect();
-        fixture.publish("base", ACTION, json!({"execution":spell}));
-        if reason.is_empty() {
-            fixture.open(&[])?;
-        } else {
-            let error = format!("{:#}", fixture.open(&[]).unwrap_err());
-            assert!(error.contains(reason), "{error}");
-        }
+        fixture.action("base", TEST, timeline(ticks));
+        fixture.rejects(&[], &[reason]);
     }
     Ok(())
 }
@@ -375,112 +339,59 @@ fn local_spells_validate_release_order_before_battle() -> Result<()> {
 fn ordinary_artes_must_agree_with_their_final_action_kind() {
     let fixture = Fixture::new();
     for (spell, execution) in [
-        (
-            true,
-            json!({"kind":"technique", "track":{"duration":20,"recovery":1,"events":[]}}),
-        ),
-        (false, local_spell()),
+        (true, track("technique", json!([]))),
+        (false, timeline(&[1])),
     ] {
-        fixture.publish(
-            "base",
-            ARTE,
-            json!({"action":"battle/artes/test","rules":{"capabilities":{"spell":spell}}}),
-        );
-        fixture.publish("mod", ACTION, json!({"execution":execution}));
-        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-        assert!(
-            error.contains(ARTE) && error.contains("rules.capabilities.spell"),
-            "{error}"
-        );
+        fixture.arte("base", TEST, json!({"spell":spell}));
+        fixture.action("mod", TEST, execution);
+        fixture.rejects(&["mod"], &[ARTE, "rules.capabilities.spell"]);
     }
 }
 
 #[test]
 fn consumers_check_the_final_action_kind() -> Result<()> {
     let fixture = Fixture::new();
-    let arte = json!({"action":"battle/artes/test","rules":{"capabilities":{"spell":true}}});
-    fixture.publish("base", ARTE, arte);
-    fixture.publish("base", ACTION, json!({"execution":{"kind":"unavailable"}}));
+    fixture.arte("base", TEST, json!({"spell":true}));
+    fixture.action("base", TEST, json!({"kind":"unavailable"}));
     fixture.open(&[])?;
-    fixture.publish(
-        "mod",
-        ACTION,
-        json!({"execution":{"kind":"normal","track":{
-            "duration":10,"recovery":2,"events":[]
-        }}}),
-    );
-    let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-    assert!(
-        error.contains(ARTE) && error.contains(r#"$["action"]"#),
-        "{error}"
-    );
+    fixture.action("mod", TEST, track("normal", json!([])));
+    fixture.rejects(&["mod"], &[ARTE, r#"$["action"]"#]);
 
     let mut enemy = fixture.enemy("test")?;
-    let spell = json!({"execution":local_spell()});
-    fixture.publish("mod", ACTION, spell);
+    fixture.action("mod", TEST, timeline(&[1]));
     fixture.open(&["mod"])?;
-    let cast = json!({"execution":{"kind":"cast","release":{"kind":"support","spell":{
-        "duration":10,"at":2,"effect":{"bank":"techniques","member":1},"benefit":{"kind":"hp","percent":5}
-    }}}});
-    fixture.publish("mod", ACTION, cast);
-    let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-    assert!(
-        error.contains(ENEMY)
-            && error.contains(r#"["rows"][0]["execution"]"#)
-            && error.contains("direct enemy action"),
-        "{error}"
+    fixture.action("mod", TEST, support(json!({"kind":"hp","percent":5})));
+    fixture.rejects(
+        &["mod"],
+        &[ENEMY, r#"["rows"][0]["execution"]"#, "direct enemy action"],
     );
     for row in enemy["rules"]["actions"]["rows"].as_array_mut().unwrap() {
-        row["execution"] = json!({"spell":"battle/artes/test"});
+        row["execution"] = json!({"spell":TEST});
     }
     fixture.publish("base", ENEMY, enemy);
     fixture.open(&["mod"])?;
     // A valid martial arte still cannot serve as an enemy spell.
-    fixture.publish(
-        "base",
-        ARTE,
-        json!({"action":"battle/artes/test","rules":{}}),
-    );
-    let error = format!("{:#}", fixture.open(&[]).unwrap_err());
-    assert!(
-        error.contains(ENEMY)
-            && error.contains(r#"["execution"]["spell"]"#)
-            && error.contains("cast or spell"),
-        "{error}"
-    );
+    fixture.arte("base", TEST, json!({}));
+    fixture.rejects(&[], &[ENEMY, r#"["execution"]["spell"]"#, "cast action"]);
     Ok(())
 }
 
 #[test]
 fn enemy_releases_check_the_arte_even_without_a_casting_row() -> Result<()> {
     let fixture = Fixture::new();
-    let mut enemy = fixture.enemy("test")?;
-    fixture.publish(
-        "base",
-        ARTE,
-        json!({"action":"battle/artes/test","rules":{}}),
-    );
-    enemy["rules"]["periodic_spell"] = json!({
-        "from_variant":0,"interval_ticks":30,"choices":["battle/artes/test"]
-    });
-    fixture.publish("periodic", ENEMY, enemy);
-    let error = format!("{:#}", fixture.open(&["periodic"]).unwrap_err());
-    assert!(
-        error.contains(r#"["periodic_spell"]["choices"][0]"#) && error.contains("cast or spell"),
-        "{error}"
-    );
+    let enemy = fixture.enemy("test")?;
+    fixture.arte("base", TEST, json!({}));
+    fixture.publish("periodic", ENEMY, periodic(enemy));
+    fixture.rejects(&["periodic"], &[PERIODIC_CHOICE, "cast action"]);
 
     for (event, expected) in [
+        (release_spell(), "cast action"),
         (
-            json!({"release_spell":{"technique":"battle/artes/test","slot":"primary"}}),
-            "cast or spell",
-        ),
-        (
-            json!({"authored_callback":{"skill":"battle/artes/test","event":{"effect":2}}}),
+            json!({"authored_callback":{"skill":TEST,"event":{"effect":2}}}),
             "authored_callback",
         ),
         (
-            json!({"skill_presentation":{"skill":"battle/artes/test","event":"equip_skill_weapon"}}),
+            json!({"skill_presentation":{"skill":TEST,"event":"equip_skill_weapon"}}),
             "equip_skill_weapon",
         ),
         (
@@ -492,21 +403,8 @@ fn enemy_releases_check_the_arte_even_without_a_casting_row() -> Result<()> {
             "explicit skill",
         ),
     ] {
-        fixture.publish(
-            "base",
-            "battle/artes/trigger/action.jsonc",
-            json!({
-                "execution":{"kind":"enemy","track":{"attack":{
-                    "duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
-                    "events":[[0,{"sound":8}],[1,event]]
-                }}}
-            }),
-        );
-        let error = format!("{:#}", fixture.open(&[]).unwrap_err());
-        assert!(
-            error.contains(r#"["attack"]["events"][1]"#) && error.contains(expected),
-            "{error}"
-        );
+        fixture.action("base", "battle/artes/trigger", enemy_event(event));
+        fixture.rejects(&[], &[r#"["attack"]["events"][1]"#, expected]);
     }
     Ok(())
 }
@@ -520,46 +418,40 @@ fn enemy_events_only_require_the_skill_artwork_they_use() -> Result<()> {
         "birth_effect":{"bank":1,"member":5},"ground_effect":{"bank":0,"member":1},
         "trail_effect":{"bank":2,"member":0},"trail_interval":2
     });
-    let publish = |definition: &serde_json::Value| {
-        fixture.publish("base", ACTION, json!({"execution":{"kind":"enemy","track":{"attack":{
-            "duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
-            "events":[
-                [0,{"skill_presentation":{"event":{"notice":{"text":"Incoming","duration":5}}}}],
-                [0,{"skill_presentation":{"event":{"stage_tint":{"color":[60,50,40],"duration":4}}}}],
-                [0,{"skill_presentation":{"event":{"camera":{"bounds":{"minimum_distance":10,"minimum_elevation":1},"duration":5}}}}],
-                [0,{"skill_presentation":{"event":{"weapon_visibility":{"slot":0,"visible":false}}}}],
-                [1,{"authored_callback":{"event":{"emit_projectile":{
-                    "definition":definition,"hit":{"kind":"magic","power":"normal"}
-                }}}}]
-            ]
-        }}}}));
+    let projectile = |definition: &Value| {
+        let attack = enemy_attack(json!([
+            [0,{"skill_presentation":{"event":{"notice":{"text":"Incoming","duration":5}}}}],
+            [0,{"skill_presentation":{"event":{"stage_tint":{"color":[60,50,40],"duration":4}}}}],
+            [0,{"skill_presentation":{"event":{"camera":{"bounds":{"minimum_distance":10,"minimum_elevation":1},"duration":5}}}}],
+            [0,{"skill_presentation":{"event":{"weapon_visibility":{"slot":0,"visible":false}}}}],
+            [1,{"authored_callback":{"event":{"emit_projectile":{
+                "definition":definition,"hit":{"kind":"magic","power":"normal"}
+            }}}}]
+        ]));
+        json!({"kind":"enemy","track":{"attack":attack}})
     };
-    publish(&shot);
+    fixture.action("base", TEST, projectile(&shot));
     fixture.open(&[])?;
     for field in ["birth_effect", "trail_effect", "ground_effect"] {
         let mut edited = shot.clone();
         edited[field] = json!({"bank":2,"member":1});
-        publish(&edited);
-        let error = format!("{:#}", fixture.open(&[]).unwrap_err());
-        assert!(
-            error.contains(r#"["attack"]["events"][4]"#) && error.contains("explicit skill"),
-            "{field}: {error}"
-        );
+        fixture.action(field, TEST, projectile(&edited));
+        fixture.rejects(&[field], &[r#"["attack"]["events"][4]"#, "explicit skill"]);
     }
     Ok(())
 }
 
 #[test]
 fn enemy_skill_overrides_are_local_to_their_event() -> Result<()> {
+    let attack = enemy_attack(json!([
+        [0,{"authored_callback":{"skill":"battle/artes/other","event":{"forward":1.0}}}],
+        [0,{"skill_presentation":{"skill":"battle/artes/other","event":{"cutin":{"duration":2}}}}],
+        [1,{"skill_presentation":{"event":{"skill_effect":{"member":2}}}}],
+        [2,{"skill_presentation":{"event":{"notice":{"text":"Incoming","duration":5}}}}]
+    ]));
     let track: super::EnemyExecution = serde_json::from_value(json!({"physical":{
         "callbacks":{"arte":"battle/artes/main","skill_effects":true,"effect":1},
-        "attack":{"duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
-            "events":[
-                [0,{"authored_callback":{"skill":"battle/artes/other","event":{"forward":1.0}}}],
-                [0,{"skill_presentation":{"skill":"battle/artes/other","event":{"cutin":{"duration":2}}}}],
-                [1,{"skill_presentation":{"event":{"skill_effect":{"member":2}}}}],
-                [2,{"skill_presentation":{"event":{"notice":{"text":"Incoming","duration":5}}}}]
-            ]}
+        "attack":attack
     }}))?;
     let events = track.events();
     assert_eq!(track.effect_skill().unwrap().as_str(), "battle/artes/main");
@@ -585,23 +477,15 @@ fn technique_audio_is_captured_and_cues_require_effects_on_alternates_and_steal(
     let voice =
         json!({"kind":"voice","source":{"silence":{"frames":16,"sample_rate":22050,"channels":1}}});
     for (name, _) in cues {
-        fixture.publish(
-            "base",
-            &format!("audio/sounds/{name}/sound.jsonc"),
-            json!({"kind":"effect","file":"cue.flac"}),
-        );
+        fixture.sound("base", name, effect());
     }
     for name in voices.into_iter().chain(["unused"]) {
-        fixture.publish(
-            "base",
-            &format!("audio/sounds/{name}/sound.jsonc"),
-            voice.clone(),
-        );
+        fixture.sound("base", name, voice.clone());
     }
-    fixture.publish(
+    fixture.action(
         "base",
-        ACTION,
-        json!({"execution":{
+        TEST,
+        json!({
             "kind":"technique",
             "track":{"duration":10,"recovery":2,"events":[
                 [0,{"sound":{"cue":"audio/sounds/start","priority":1}}],
@@ -615,10 +499,10 @@ fn technique_audio_is_captured_and_cues_require_effects_on_alternates_and_steal(
                 [0,{"sound":{"cue":"audio/sounds/lucky","priority":1}}],
                 [1,{"weighted_voice":{"sounds":[null,"audio/sounds/chance"],"first_chance":25}}]
             ]}}
-        }}),
+        }),
     );
     let mut snapshot = fixture.open(&[])?.snapshot();
-    let key = super::Key::new("battle/artes/test")?;
+    let key = super::Key::new(TEST)?;
     let captured = super::capture(&mut snapshot, &key, &|| false)?;
     assert_eq!(captured.sounds.len(), cues.len() + voices.len());
     for name in cues.into_iter().map(|(name, _)| name).chain(voices) {
@@ -628,17 +512,12 @@ fn technique_audio_is_captured_and_cues_require_effects_on_alternates_and_steal(
     }
 
     for (name, path) in cues {
-        fixture.publish(
-            name,
-            &format!("audio/sounds/{name}/sound.jsonc"),
-            voice.clone(),
-        );
-        let error = format!("{:#}", fixture.open(&[name]).unwrap_err());
+        fixture.sound(name, name, voice.clone());
         let cue = format!(r#"$["execution"]{path}[0][1]["sound"]["cue"]"#);
-        assert!(
-            error.contains(ACTION) && error.contains(&cue) && error.contains("Effect"),
-            "{error}"
-        );
+        fixture.rejects(&[name], &[ACTION, &cue, "Effect"]);
     }
+    fixture.action("timeline", TEST, sound_only_timeline("audio/sounds/call"));
+    let cue = r#"$["execution"]["release"]["sounds"][0][1]"#;
+    fixture.rejects(&["timeline"], &[ACTION, cue, "Effect"]);
     Ok(())
 }

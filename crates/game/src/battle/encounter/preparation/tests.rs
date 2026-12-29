@@ -792,31 +792,43 @@ impl GhostWolfFixture {
                 .resolve(key)?,
         )?))
     }
+    fn technique_track(
+        &mut self,
+        name: &str,
+    ) -> Result<&mut resonance_content::action::TechniqueTrack> {
+        use resonance_content::action::{Execution, Key};
+        let key = Key::new(format!("battle/artes/{name}"))?;
+        let action = self
+            .inputs
+            .actions
+            .get_mut(&key)
+            .context("missing action")?;
+        let Execution::Technique { track, .. } = &mut action.execution else {
+            anyhow::bail!("missing technique track for {name}");
+        };
+        Ok(track)
+    }
+
+    fn options(&self, random_seed: u64) -> Result<PrepareOptions> {
+        let library = self
+            .inputs
+            .files
+            .library()
+            .context("battle namespace missing")?;
+        Ok(PrepareOptions {
+            random_seed,
+            field: Some(library.native_key::<resonance_content::field::document::Definition>(332)?),
+            story: 2500,
+            ..Default::default()
+        })
+    }
+
     fn battle(&self, random_seed: u64) -> Result<resonance_battle::Battle> {
         let mut battle = self
             .inputs
-            .prepare(
-                &self.menus,
-                PrepareOptions {
-                    hunting_symbol: None,
-                    event_flags: Default::default(),
-                    random_seed,
-                    field: Some(
-                        self.inputs
-                            .files
-                            .library()
-                            .context("battle namespace missing")?
-                            .native_key::<resonance_content::field::document::Definition>(332)?,
-                    ),
-                    world_music: 0,
-                    story: 2500,
-                    colette_state: 0,
-                    victory_story_flags: [false; 2],
-                    devils_arms_unlocked: false,
-                    overlimit_boost: false,
-                },
-                |sound| Ok(Some(sound)),
-            )?
+            .prepare(&self.menus, self.options(random_seed)?, |sound| {
+                Ok(Some(sound))
+            })?
             .core;
         battle.suppress_automatic_decisions();
         for _ in 0..600 {
@@ -895,37 +907,20 @@ fn unison_tracks_require_a_scene_bank_only_for_local_effects() -> Result<()> {
 #[cfg(feature = "test-support")]
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn stationary_technique_contacts_bind_edited_sounds_and_effects() -> Result<()> {
-    use resonance_content::action::{Execution, Key};
     let mut fixture = GhostWolfFixture::load(&[1], false)?;
     let edits = [
-        (
-            "fierce-demon-fang-lloyd",
-            65000,
-            TechniqueEffect::FireBall.raw(),
-        ),
-        (
-            "hurricane-thrust-lloyd",
-            65001,
-            TechniqueEffect::Healing.raw(),
-        ),
+        ("fierce-demon-fang-lloyd", 65000, TechniqueEffect::FireBall),
+        ("hurricane-thrust-lloyd", 65001, TechniqueEffect::Healing),
     ];
     for (name, cue, effect) in edits {
-        let key = Key::new(format!("battle/artes/{name}"))?;
-        let action = fixture
-            .inputs
-            .actions
-            .get_mut(&key)
-            .context("missing action")?;
-        let Execution::Technique { track, .. } = &mut action.execution else {
-            anyhow::bail!("missing technique track for {name}");
-        };
+        let track = fixture.technique_track(name)?;
         let hit = if let Some(pulse) = track.shockwaves.first_mut() {
             &mut pulse.hit
         } else {
             &mut track.contact_burst.as_mut().context("missing burst")?.hit
         };
         hit.sound = Some(cue);
-        hit.effect = Some(effect);
+        hit.effect = Some(effect.raw());
     }
 
     let mut resolved = BTreeSet::new();
@@ -955,7 +950,10 @@ fn stationary_technique_contacts_bind_edited_sounds_and_effects() -> Result<()> 
             resolved.contains(&Sound::Cue(cue)),
             "missing sound for {name}"
         );
-        assert!(bank.member(effect).is_some(), "missing effect for {name}");
+        assert!(
+            bank.member(effect.raw()).is_some(),
+            "missing effect for {name}"
+        );
     }
     Ok(())
 }
@@ -965,33 +963,17 @@ fn stationary_technique_contacts_bind_edited_sounds_and_effects() -> Result<()> 
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Result<()> {
     use resonance_content::{action, battle_audio, battle_normal::Event};
-    let fixture = GhostWolfFixture::load(&[1], false)?;
+    let mut fixture = GhostWolfFixture::load(&[1], false)?;
     let library = fixture
         .inputs
         .files
         .library()
         .context("named library required")?;
-    let field = library.native_key::<resonance_content::field::document::Definition>(332)?;
     let audio = battle_audio::document::Catalogue::capture(&mut library.snapshot(), &|| false)?;
-    let options = || PrepareOptions {
-        hunting_symbol: None,
-        event_flags: Default::default(),
-        random_seed: 1234,
-        field: Some(field.clone()),
-        world_music: 0,
-        story: 2500,
-        colette_state: 0,
-        victory_story_flags: [false; 2],
-        devils_arms_unlocked: false,
-        overlimit_boost: false,
-    };
+    let options = fixture.options(1234)?;
     // Reuse Demon Fang's physical flight/contact settings in an ordinary named projectile.
-    let action::Execution::Technique { track, .. } =
-        &fixture.inputs.actions[&action::Key::new("battle/artes/demon-fang-lloyd")?].execution
-    else {
-        anyhow::bail!("Demon Fang track missing")
-    };
-    let member = track
+    let member = fixture
+        .technique_track("demon-fang-lloyd")?
         .events
         .iter()
         .find_map(|(_, event)| match event {
@@ -1020,7 +1002,7 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
         .context("Ghost Wolf contact missing")?;
     let (_, _, baseline) = fixture
         .inputs
-        .prepare_named(&fixture.menus, options(), &audio)?;
+        .prepare_named(&fixture.menus, options, &audio)?;
     let cues = audio
         .sounds
         .iter()
@@ -1078,9 +1060,10 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
         serde_json::to_vec(&projectile)?,
     )?;
     let changed = GhostWolfFixture::load_with(&[1], false, &[layer.path().to_owned()])?;
+    let options = changed.options(1234)?;
     let (_, _, selected) = changed
         .inputs
-        .prepare_named(&changed.menus, options(), &audio)?;
+        .prepare_named(&changed.menus, options, &audio)?;
     for cue in cues {
         assert!(
             selected.sounds.contains(&cue),

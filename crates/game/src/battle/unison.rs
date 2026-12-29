@@ -1,13 +1,14 @@
 //! Prepare combined techniques as ordinary actor actions with recipe-owned placement.
 use crate::battle::encounter::resources::Resources;
-use crate::battle::{ActionDefinition, ActionDefinitions, ActionExecution, EffectResource};
+use crate::battle::{ActionDefinition, ActionDefinitions, EffectResource};
 use anyhow::{Context, Result};
 use resonance_battle::{
     ActorId, AttackEvent, ModelDefinition, Sound, UnisonCombination, WeaponDefinition,
 };
-use resonance_content::battle_scene::Scene;
+use resonance_content::action::{Definition, Key as ActionName};
+use resonance_content::battle_scene::{Scene, document::Key as SceneKey};
 use resonance_content::battle_unison::{Combination, RoleSource};
-use resonance_content::{arte, battle_scene, battle_unison, characters, sound};
+use resonance_content::{arte, battle_unison, characters, sound};
 use resonance_events::party::Member;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -21,7 +22,7 @@ pub(crate) use host::{HostMember, prepare_host};
 
 /// A form reuses the scene's placement, hit windows and effects. The
 /// performance is supplied by the form because the original rig is absent.
-pub(crate) type FormTracks = BTreeMap<battle_scene::document::Key, FormTrack>;
+pub(crate) type FormTracks = BTreeMap<SceneKey, FormTrack>;
 
 pub(crate) struct FormTrack {
     pub role: u8,
@@ -32,41 +33,19 @@ pub(crate) struct FormTrack {
 
 type Role = battle_unison::Role<sound::Key>;
 
-/// A form needs its own performance even when either role can supply its phase.
-fn phase(
-    role: &Role,
-    index: usize,
-    owner: &characters::Key,
-    scene: &battle_scene::document::Key,
-    form: Option<&FormTracks>,
-) -> Option<u8> {
-    let RoleSource::Phases(phases) = &role.source else {
-        return None;
-    };
-    if let Some(form) = form {
-        let track = form.get(scene)?;
-        role.form_phase
-            .or_else(|| (usize::from(track.role) == index).then_some(track.phase))
-    } else {
-        phases.get(owner).copied()
-    }
-}
+type Repertoire = BTreeMap<u16, (arte::document::Key, battle_unison::Placement)>;
 
 /// Keep formation slots stable when nonparticipants or missing models are skipped.
+#[derive(Default)]
 pub(crate) struct Plan {
-    pub(crate) scenes: BTreeSet<battle_scene::document::Key>,
-    members: BTreeMap<usize, BTreeMap<u16, Ingredient>>,
+    pub(crate) scenes: BTreeSet<SceneKey>,
+    members: BTreeMap<usize, Repertoire>,
     combinations: Vec<Vec<Pair>>,
 }
 
-struct Ingredient {
-    key: arte::document::Key,
-    placement: battle_unison::Placement,
-}
-
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum Source {
-    Action(resonance_content::action::Key),
+    Action(ActionName),
     Phase(u8),
 }
 
@@ -85,9 +64,9 @@ type Pair = [Performer; 2];
 fn ingredients(
     catalogue: &battle_unison::Catalogue,
     artes: &arte::Catalogue,
-    actions: &resonance_content::resources::Catalogue<resonance_content::action::Definition>,
+    actions: &resonance_content::resources::Catalogue<Definition>,
     owner: &Member,
-) -> Result<BTreeMap<u16, Ingredient>> {
+) -> Result<Repertoire> {
     let mut keys = BTreeMap::new();
     let guard = owner.special_guard();
     let repertoire = match owner.battle_form() {
@@ -100,16 +79,33 @@ fn ingredients(
             && let Some((ingredient, placement)) =
                 catalogue.eligible_ingredient(key, entry, &actions.get(&entry.action)?.execution)
         {
-            keys.insert(
-                u16::try_from(artes.entries().resolve(key)?)?,
-                Ingredient {
-                    key: ingredient.clone(),
-                    placement: placement.clone(),
-                },
-            );
+            let handle = u16::try_from(artes.entries().resolve(key)?)?;
+            keys.insert(handle, (ingredient.clone(), placement.clone()));
         }
     }
     Ok(keys)
+}
+
+fn source(
+    role: &Role,
+    index: usize,
+    owner: &characters::Key,
+    scene: &SceneKey,
+    form: Option<&FormTracks>,
+) -> Option<Source> {
+    match &role.source {
+        RoleSource::Action(key) => Some(Source::Action(key.clone())),
+        RoleSource::Phases(phases) => {
+            let Some(form) = form else {
+                return phases.get(owner).copied().map(Source::Phase);
+            };
+            // A form needs a performance even when either role can supply its phase.
+            let track = form.get(scene)?;
+            role.form_phase
+                .or_else(|| (usize::from(track.role) == index).then_some(track.phase))
+                .map(Source::Phase)
+        }
+    }
 }
 
 fn pairs<'a>(
@@ -120,14 +116,8 @@ fn pairs<'a>(
     let mut candidates = [Vec::new(), Vec::new()];
     for (slot, owner, form) in owners {
         for (index, role) in combination.execution.roles.iter().enumerate() {
-            let source = match &role.source {
-                RoleSource::Action(key) => Source::Action(key.clone()),
-                RoleSource::Phases(_) => {
-                    let Some(variant) = phase(role, index, owner, &combination.scene, form) else {
-                        continue;
-                    };
-                    Source::Phase(variant)
-                }
+            let Some(source) = source(role, index, owner, &combination.scene, form) else {
+                continue;
             };
             candidates[index].push(Performer {
                 slot,
@@ -164,45 +154,42 @@ pub(crate) fn select<'a>(
         Item = (
             &'a Member,
             Option<&'a FormTracks>,
-            &'a mut BTreeSet<resonance_content::action::Key>,
+            &'a mut BTreeSet<ActionName>,
         ),
     >,
 ) -> Result<Plan> {
-    let definitions = library.catalogue::<resonance_content::action::Definition>()?;
-    let mut members = BTreeMap::new();
-    let mut party = Vec::new();
-    let mut local_actions = Vec::new();
-    for (slot, (member, form, actions)) in owners.enumerate() {
+    let definitions = library.catalogue::<Definition>()?;
+    let mut owners: Vec<_> = owners.collect();
+    let mut plan = Plan::default();
+    for (slot, (member, _, actions)) in owners.iter_mut().enumerate() {
         if let Some(settings) = unison.members.get(&member.character) {
             actions.insert(settings.opener.clone());
-            members.insert(slot, ingredients(unison, artes, definitions, member)?);
-            party.push((slot, &member.character, form));
+            let keys = ingredients(unison, artes, definitions, member)?;
+            plan.members.insert(slot, keys);
         }
-        local_actions.push(actions);
     }
-    let mut scenes = BTreeSet::new();
-    let mut combinations = Vec::new();
-    for combination in &unison.combinations {
-        let performers = pairs(combination, party.iter().copied(), |slot, key| {
-            members[&slot]
+    for row in &unison.combinations {
+        let party = plan.slots().map(|slot| {
+            let (member, form, _) = &owners[slot];
+            (slot, &member.character, *form)
+        });
+        let performers = pairs(row, party, |slot, key| {
+            plan.members[&slot]
                 .values()
-                .any(|ingredient| &ingredient.key == key)
+                .any(|(candidate, _)| candidate == key)
         });
         if !performers.is_empty() {
-            scenes.insert(combination.scene.clone());
-            for performer in performers.iter().flatten() {
-                if let Source::Action(key) = &performer.source {
-                    local_actions[performer.slot].insert(key.clone());
+            plan.scenes.insert(row.scene.clone());
+            for actor in performers.iter().flatten() {
+                if let Source::Action(key) = &actor.source {
+                    let (_, _, actions) = &mut owners[actor.slot];
+                    actions.insert(key.clone());
                 }
             }
         }
-        combinations.push(performers);
+        plan.combinations.push(performers);
     }
-    Ok(Plan {
-        members,
-        scenes,
-        combinations,
-    })
+    Ok(plan)
 }
 
 impl Plan {
@@ -215,7 +202,7 @@ impl Plan {
         &self,
         combinations: &'a [Combination],
         has_model: impl Fn(usize) -> bool,
-    ) -> BTreeMap<&'a battle_scene::document::Key, BTreeSet<(usize, bool)>> {
+    ) -> BTreeMap<&'a SceneKey, BTreeSet<(usize, bool)>> {
         let mut requests = BTreeMap::new();
         for (row, pairs) in combinations.iter().zip(&self.combinations) {
             let ready = pairs
@@ -237,10 +224,11 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn mixed_roles_need_a_distinct_pair_for_one_recipe() -> Result<()> {
-        let row: Combination = serde_json::from_value(serde_json::json!({
+        let row: Combination = serde_json::from_value(json!({
             "name":"Duet", "scene":"battle/scenes/duet", "duration":60,
             "recipes":[["battle/artes/first","battle/artes/second"],
                        ["battle/artes/third","battle/artes/fourth"]],
@@ -267,17 +255,15 @@ mod tests {
             panic!("expected exactly one eligible pair")
         };
         assert_eq!([first.slot, second.slot], [0, 1]);
-        assert!(matches!(second.source, Source::Phase(2)));
-        let Source::Action(action) = &first.source else {
-            panic!("expected a local action")
-        };
-        assert_eq!(action.as_str(), "battle/artes/strike");
+        assert_eq!(second.source, Source::Phase(2));
+        let action = ActionName::new("battle/artes/strike")?;
+        assert_eq!(first.source, Source::Action(action));
         Ok(())
     }
 
     #[test]
     fn shared_scene_requests_weapons_only_for_matched_performers() -> Result<()> {
-        let row: Combination = serde_json::from_value(serde_json::json!({
+        let row: Combination = serde_json::from_value(json!({
             "name":"Pow Blade", "scene":"battle/scenes/pow-blade", "duration":60,
             "recipes":[["battle/artes/blade","battle/artes/hammer"]],
             "execution":{"roles":[
@@ -305,20 +291,18 @@ mod tests {
         let partner = characters::Key::new("characters/partner")?;
         let mage = characters::Key::new("characters/mage")?;
         let owners = [(0, &swordsman, None), (2, &partner, None), (3, &mage, None)];
+        let owns = |slot, key: &arte::document::Key| {
+            matches!(
+                (slot, key.as_str()),
+                (0, "battle/artes/blade") | (2, "battle/artes/hammer")
+            )
+        };
         let plan = Plan {
-            members: BTreeMap::new(),
-            scenes: BTreeSet::from([rows[0].scene.clone()]),
             combinations: rows
                 .iter()
-                .map(|row| {
-                    pairs(row, owners.into_iter(), |slot, key| {
-                        matches!(
-                            (slot, key.as_str()),
-                            (0, "battle/artes/blade") | (2, "battle/artes/hammer")
-                        )
-                    })
-                })
+                .map(|row| pairs(row, owners.into_iter(), owns))
                 .collect(),
+            ..Default::default()
         };
         assert_eq!(
             plan.weapon_requests(&rows, |_| true),
@@ -334,7 +318,7 @@ mod tests {
         let mut role: Role = serde_json::from_str(
             r#"{"source":{"phases":{"characters/new-owner":3}},"visible":true}"#,
         )?;
-        let scene = battle_scene::document::Key::new("battle/scenes/cross")?;
+        let scene = SceneKey::new("battle/scenes/cross")?;
         let track = FormTrack {
             role: 1,
             phase: 5,
@@ -342,13 +326,13 @@ mod tests {
             release_bone: None,
         };
         let form = FormTracks::from([(scene.clone(), track)]);
-        let variant = |role: &Role, index, form| phase(role, index, &owner, &scene, form);
-        assert_eq!(variant(&role, 0, None), Some(3));
+        let variant = |role: &Role, index, form| source(role, index, &owner, &scene, form);
+        assert_eq!(variant(&role, 0, None), Some(Source::Phase(3)));
         assert_eq!(variant(&role, 0, Some(&form)), None);
-        assert_eq!(variant(&role, 1, Some(&form)), Some(5));
+        assert_eq!(variant(&role, 1, Some(&form)), Some(Source::Phase(5)));
         role.form_phase = Some(2);
-        assert_eq!(variant(&role, 0, Some(&form)), Some(2));
-        assert_eq!(variant(&role, 0, None), Some(3));
+        assert_eq!(variant(&role, 0, Some(&form)), Some(Source::Phase(2)));
+        assert_eq!(variant(&role, 0, None), Some(Source::Phase(3)));
         assert_eq!(variant(&role, 0, Some(&FormTracks::new())), None);
         Ok(())
     }

@@ -1,9 +1,10 @@
 //! Team recipes use ordinary character, arte, action and scene identities.
 use crate::{
-    action, arte,
+    action::{self, Execution as Action},
+    arte::{self, document::Key},
     battle_unison::{Execution, Host, RoleSource},
     characters,
-    resources::NativeBindings,
+    resources::{NativeBindings, property},
     sound,
 };
 use anyhow::{Context, Result, ensure};
@@ -19,7 +20,7 @@ pub struct Unison {
     pub host: Host,
     pub members: BTreeMap<characters::Key, Member>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub placements: BTreeMap<arte::document::Key, Placement>,
+    pub placements: BTreeMap<Key, Placement>,
     pub combinations: Vec<Combination>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -36,7 +37,7 @@ pub struct Member {
 pub struct Placement {
     /// Only aliases need to name a different recipe ingredient.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub matches: Option<arte::document::Key>,
+    pub matches: Option<Key>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub altitude: u32,
     pub distance: u16,
@@ -47,7 +48,7 @@ pub struct Placement {
 pub struct Combination {
     pub name: String,
     pub scene: crate::battle_scene::document::Key,
-    pub recipes: Vec<[arte::document::Key; 2]>,
+    pub recipes: Vec<[Key; 2]>,
     pub duration: u16,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub camera_pitch: f32,
@@ -57,13 +58,11 @@ impl Unison {
     /// An elemental variant inherits its base placement and ingredient only when it has no placement.
     pub fn eligible_ingredient(
         &self,
-        key: &arte::document::Key,
+        key: &Key,
         entry: &arte::document::Entry,
-        execution: &action::Execution,
-    ) -> Option<(&arte::document::Key, &Placement)> {
-        if matches!(execution, action::Execution::Unavailable)
-            || !entry.rules.capabilities.unison_eligible()
-        {
+        execution: &Action,
+    ) -> Option<(&Key, &Placement)> {
+        if matches!(execution, Action::Unavailable) || !entry.rules.capabilities.unison_eligible() {
             return None;
         }
         self.ingredient(key)
@@ -71,10 +70,7 @@ impl Unison {
     }
 
     /// Resolve the recipe identity while keeping this arte's own placement.
-    pub fn ingredient(
-        &self,
-        base: &arte::document::Key,
-    ) -> Option<(&arte::document::Key, &Placement)> {
+    pub fn ingredient(&self, base: &Key) -> Option<(&Key, &Placement)> {
         let (key, placement) = self.placements.get_key_value(base)?;
         Some((placement.matches.as_ref().unwrap_or(key), placement))
     }
@@ -111,16 +107,13 @@ impl Unison {
         _path: &str,
         library: &crate::library::Library,
     ) -> Result<()> {
+        let actions = library.catalogue::<action::Definition>()?;
         for (owner, member) in &self.members {
-            let action = library
-                .catalogue::<action::Definition>()?
-                .get(&member.opener)?;
+            let action = actions.get(&member.opener)?;
             ensure!(
                 matches!(
                     action.execution,
-                    action::Execution::Martial(_)
-                        | action::Execution::Normal { .. }
-                        | action::Execution::Opener { .. }
+                    Action::Martial(_) | Action::Normal { .. } | Action::Opener { .. }
                 ),
                 "Unison member {owner} requires an opener, normal or martial action"
             );
@@ -134,10 +127,10 @@ impl Unison {
                     format!(r#"$["combinations"][{index}]["execution"]["roles"][{role_index}]"#);
                 let phases = match &role.source {
                     RoleSource::Action(key) => {
-                        let action = library.catalogue::<action::Definition>()?.get(key)?;
-                        crate::resources::property(
+                        let action = actions.get(key)?;
+                        property(
                             format!(r#"{path}["source"]["action"]"#),
-                            matches!(action.execution, action::Execution::Martial(_))
+                            matches!(action.execution, Action::Martial(_))
                                 .then_some(())
                                 .with_context(|| format!("Unison recipe {} requires a martial action for role {role_index}", row.name)),
                         )?;
@@ -146,7 +139,7 @@ impl Unison {
                     RoleSource::Phases(phases) => phases,
                 };
                 let check = |field: &str, phase| {
-                    crate::resources::property(
+                    property(
                         format!("{path}{field}"),
                         scene
                             .unison_phase(phase)

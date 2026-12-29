@@ -56,7 +56,6 @@ pub struct MotionReference {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Execution {
-    /// The caster supplies the pose, chant, and voice.
     Cast {
         release: Box<Release>,
     },
@@ -88,7 +87,6 @@ pub enum Execution {
         track: Box<crate::battle_action::EnemyExecution>,
     },
     Martial(Martial),
-    Spell(Spell),
 }
 
 /// Model slot that displays the equipped weapon in an effect bank.
@@ -104,6 +102,8 @@ pub enum WeaponModel {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Release {
+    /// An independent timeline supplies its own cast timing, poses and named resources.
+    Timeline(Spell),
     Scene {
         scene: crate::battle_scene::document::Key,
     },
@@ -296,6 +296,54 @@ fn enemy_events_path(track: &EnemyExecution) -> &'static str {
     }
 }
 
+impl Spell {
+    fn validate(&self, action: &Definition) -> Result<()> {
+        fn check(field: &str, last: u16, ticks: impl Iterator<Item = u16>) -> Result<()> {
+            let mut previous = 0;
+            for (i, tick) in ticks.enumerate() {
+                ensure!(
+                    tick >= previous,
+                    "execution.release.{field}[{i}] precedes the previous event"
+                );
+                ensure!(
+                    tick <= last,
+                    "execution.release.{field}[{i}] exceeds tick {last}"
+                );
+                previous = tick;
+            }
+            Ok(())
+        }
+        ensure!(
+            self.duration > 0 && self.cast_ticks <= i16::MAX as u16,
+            "invalid spell timeline"
+        );
+        ensure!(
+            !self.projectiles.is_empty()
+                || !self.effects.is_empty()
+                || !self.benefits.is_empty()
+                || !self.sounds.is_empty(),
+            "execution.release requires a projectile, effect, benefit or sound at release"
+        );
+        let last = self.duration - 1;
+        check("chant", self.cast_ticks, self.chant.iter().map(|row| row.0))?;
+        check(
+            "projectiles",
+            last,
+            self.projectiles.iter().map(|shot| shot.at),
+        )?;
+        check("effects", last, self.effects.iter().map(|row| row.0))?;
+        check("benefits", last, self.benefits.iter().map(|row| row.0))?;
+        check("sounds", last, self.sounds.iter().map(|row| row.0))?;
+        for (_, value) in &self.chant {
+            action.validate_pose(value)?;
+        }
+        if let Some(value) = &self.release_pose {
+            action.validate_pose(value)?;
+        }
+        Ok(())
+    }
+}
+
 impl Resource for Definition {
     const FAMILY: &'static str = "action";
     const ROOT: &'static str = "battle/artes";
@@ -318,33 +366,17 @@ impl Resource for Definition {
                     crate::battle_motion::slot(name)?;
                 }
             }
-            Execution::Martial(_) | Execution::Spell(_) => {}
+            Execution::Martial(_) => {}
+            Execution::Cast { ref release } if matches!(**release, Release::Timeline(_)) => {}
             _ => ensure!(
                 self.motions.is_empty(),
                 "this action cannot use local motions"
             ),
         }
-        let pose = |pose: &ActionPose<String>| -> Result<()> {
-            ensure!(
-                self.motions.contains_key(&pose.clip),
-                "undeclared action motion {}",
-                pose.clip
-            );
-            ensure!(
-                pose.start.is_finite()
-                    && pose.start >= 0.
-                    && pose
-                        .end
-                        .is_none_or(|end| end.is_finite() && end >= pose.start)
-                    && pose.rate.is_finite()
-                    && pose.rate > 0.,
-                "invalid action pose"
-            );
-            Ok(())
-        };
         let model_event = |event: &crate::battle_normal::Event| event.validate_for(&self.execution);
         match &self.execution {
             Execution::Cast { release } => match release.as_ref() {
+                Release::Timeline(spell) => spell.validate(self)?,
                 Release::Scene { .. } => {}
                 Release::Resident { spell } => spell.validate()?,
                 Release::Support { spell } => {
@@ -476,7 +508,7 @@ impl Resource for Definition {
                     &action.events,
                     |event| {
                         if let Event::Pose(value) = event {
-                            pose(value)?;
+                            self.validate_pose(value)?;
                         }
                         event.validate_for(&self.execution)
                     },
@@ -489,52 +521,7 @@ impl Resource for Definition {
                             action.duration
                         );
                     }
-                    pose(&step.pose)?;
-                }
-            }
-            Execution::Spell(spell) => {
-                fn check(field: &str, last: u16, ticks: impl Iterator<Item = u16>) -> Result<()> {
-                    let mut previous = 0;
-                    for (i, tick) in ticks.enumerate() {
-                        ensure!(
-                            tick >= previous,
-                            "execution.{field}[{i}] precedes the previous event"
-                        );
-                        ensure!(tick <= last, "execution.{field}[{i}] exceeds tick {last}");
-                        previous = tick;
-                    }
-                    Ok(())
-                }
-                ensure!(
-                    spell.duration > 0 && spell.cast_ticks <= i16::MAX as u16,
-                    "invalid spell timeline"
-                );
-                ensure!(
-                    !spell.projectiles.is_empty()
-                        || !spell.effects.is_empty()
-                        || !spell.benefits.is_empty()
-                        || !spell.sounds.is_empty(),
-                    "execution requires a projectile, effect, benefit or sound at release"
-                );
-                let last = spell.duration - 1;
-                check(
-                    "chant",
-                    spell.cast_ticks,
-                    spell.chant.iter().map(|row| row.0),
-                )?;
-                check(
-                    "projectiles",
-                    last,
-                    spell.projectiles.iter().map(|shot| shot.at),
-                )?;
-                check("effects", last, spell.effects.iter().map(|row| row.0))?;
-                check("benefits", last, spell.benefits.iter().map(|row| row.0))?;
-                check("sounds", last, spell.sounds.iter().map(|row| row.0))?;
-                for (_, value) in &spell.chant {
-                    pose(value)?;
-                }
-                if let Some(value) = &spell.release_pose {
-                    pose(value)?;
+                    self.validate_pose(&step.pose)?;
                 }
             }
         }
@@ -567,13 +554,7 @@ impl Resource for Definition {
                 }
             }
         }
-        for (path, key) in self.effect_sounds() {
-            crate::resources::property(
-                path,
-                sound::require_role(library, key, sound::Role::Effect),
-            )?;
-        }
-        Ok(())
+        self.validate_sounds(library)
     }
 }
 impl Projectile {
@@ -599,29 +580,45 @@ impl Resource for Projectile {
     const ROOT: &'static str = "battle/projectiles";
     const ENTRY: &'static str = "projectile.jsonc";
     fn validate_links(&self, _: &ProjectileKey, library: &crate::library::Library) -> Result<()> {
-        for (path, key) in self
+        let feedback = self
             .bindings
-            .hit
-            .sound
-            .iter()
-            .map(|key| ("$[\"hit\"][\"sound\"]", key))
-            .chain(
-                self.bindings
-                    .feedback
-                    .iter()
-                    .flat_map(|f| &f.sound)
-                    .map(|key| ("$[\"feedback\"][\"sound\"]", key)),
-            )
-        {
-            crate::resources::property(
-                path,
-                sound::require_role(library, key, sound::Role::Effect),
-            )?;
+            .feedback
+            .as_ref()
+            .and_then(|f| f.sound.as_ref());
+        for (field, key) in [
+            ("hit", self.bindings.hit.sound.as_ref()),
+            ("feedback", feedback),
+        ] {
+            if let Some(key) = key {
+                crate::resources::property(
+                    format!(r#"$["{field}"]["sound"]"#),
+                    sound::require_role(library, key, sound::Role::Effect),
+                )?;
+            }
         }
         Ok(())
     }
 }
 impl Definition {
+    fn validate_pose(&self, pose: &ActionPose<String>) -> Result<()> {
+        ensure!(
+            self.motions.contains_key(&pose.clip),
+            "undeclared action motion {}",
+            pose.clip
+        );
+        ensure!(
+            pose.start.is_finite()
+                && pose.start >= 0.
+                && pose
+                    .end
+                    .is_none_or(|end| end.is_finite() && end >= pose.start)
+                && pose.rate.is_finite()
+                && pose.rate > 0.,
+            "invalid action pose"
+        );
+        Ok(())
+    }
+
     pub fn enemy(&self) -> Option<&crate::battle_action::EnemyExecution> {
         match &self.execution {
             Execution::Enemy { track } => Some(track),
@@ -629,8 +626,10 @@ impl Definition {
         }
     }
 
-    fn effect_sounds(&self) -> Vec<(String, &sound::Key)> {
-        let mut result = Vec::new();
+    fn validate_sounds(&self, library: &crate::library::Library) -> Result<()> {
+        let effect = |path, key: &sound::Key| {
+            crate::resources::property(path, sound::require_role(library, key, sound::Role::Effect))
+        };
         if let Execution::Technique {
             track,
             variants,
@@ -654,54 +653,54 @@ impl Definition {
                 for (field, timeline) in events.chain(success) {
                     for (index, (_, event)) in timeline.iter().enumerate() {
                         if let TechniqueEvent::Sound { cue, .. } = event {
-                            result.push((
-                                format!(r#"{path}{field}[{index}][1]["sound"]["cue"]"#),
-                                cue,
-                            ));
+                            effect(format!(r#"{path}{field}[{index}][1]["sound"]["cue"]"#), cue)?;
                         }
                     }
                 }
             }
         } else if let Execution::Martial(action) = &self.execution {
             for (index, (_, event)) in action.events.iter().enumerate() {
-                if let Event::Sound { cue: key, .. } = event {
-                    result.push((
-                        format!("$[\"execution\"][\"events\"][{index}][1][\"sound\"][\"cue\"]"),
-                        key,
-                    ));
-                }
-                if let Event::Projectile {
-                    feedback: Some(feedback),
-                    ..
-                } = event
-                    && let Some(key) = &feedback.sound
-                {
-                    result.push((
-                            format!(
-                                "$[\"execution\"][\"events\"][{index}][1][\"projectile\"][\"feedback\"][\"sound\"]"
-                            ),
+                let check = |field: &str, key: Option<&sound::Key>| {
+                    if let Some(key) = key {
+                        effect(
+                            format!(r#"$["execution"]["events"][{index}][1]{field}"#),
                             key,
-                        ));
-                }
-                let (hit, tag) = match event {
-                    Event::Contact(contact) => (Some(&contact.hit), "contact"),
-                    Event::Projectile { hit, .. } => (hit.as_ref(), "projectile"),
-                    Event::Throw { hit, .. } => (Some(hit), "throw"),
-                    _ => (None, ""),
+                        )?;
+                    }
+                    Ok::<_, anyhow::Error>(())
                 };
-                if let Some(key) = hit.and_then(|hit| hit.sound.as_ref()) {
-                    result.push((
-                        format!("$[\"execution\"][\"events\"][{index}][1][\"{tag}\"][\"hit\"][\"sound\"]"),
-                        key,
-                    ));
+                match event {
+                    Event::Sound { cue, .. } => check(r#"["sound"]["cue"]"#, Some(cue))?,
+                    Event::Contact(contact) => {
+                        check(r#"["contact"]["hit"]["sound"]"#, contact.hit.sound.as_ref())?
+                    }
+                    Event::Throw { hit, .. } => {
+                        check(r#"["throw"]["hit"]["sound"]"#, hit.sound.as_ref())?
+                    }
+                    Event::Projectile { feedback, hit, .. } => {
+                        check(
+                            r#"["projectile"]["feedback"]["sound"]"#,
+                            feedback.as_ref().and_then(|f| f.sound.as_ref()),
+                        )?;
+                        check(
+                            r#"["projectile"]["hit"]["sound"]"#,
+                            hit.as_ref().and_then(|h| h.sound.as_ref()),
+                        )?;
+                    }
+                    _ => {}
                 }
             }
-        } else if let Execution::Spell(spell) = &self.execution {
+        } else if let Execution::Cast { release } = &self.execution
+            && let Release::Timeline(spell) = release.as_ref()
+        {
             for (index, (_, key)) in spell.sounds.iter().enumerate() {
-                result.push((format!("$[\"execution\"][\"sounds\"][{index}][1]"), key));
+                effect(
+                    format!(r#"$["execution"]["release"]["sounds"][{index}][1]"#),
+                    key,
+                )?;
             }
         }
-        result
+        Ok(())
     }
 }
 

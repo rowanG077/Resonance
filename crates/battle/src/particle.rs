@@ -32,6 +32,14 @@ pub struct ParticleDefinition {
     pub data: ParticleTemplate,
 }
 impl ParticleDefinition {
+    pub(crate) fn integrates_jerk(&self) -> bool {
+        !self.data.origin_motion
+            && !matches!(
+                self.data.state.geometry,
+                ParticleGeometry::BillboardTrail { .. }
+            )
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         self.data.validate()?;
         ensure!(
@@ -113,6 +121,7 @@ pub(crate) struct Particle {
     pub model: Option<crate::PreparedEffectModel>,
     pub model_secondary: Vec<resonance_content::secondary_motion::Simulation>,
     model_parent: Option<(ParticleId, u8)>,
+    pub(crate) jerk: [f32; 3],
     pub(crate) orbit_velocity: [f32; 3],
     pub(crate) element_tint: bool,
     /// Completed motion updates; zero also means the particle is not yet visible.
@@ -145,6 +154,12 @@ impl Particle {
                 state.velocity = rotate(state.velocity, self.frame.heading);
                 state.acceleration = rotate(state.acceleration, self.frame.heading);
             }
+            if let ParticleGeometry::MotionTrail { points, .. } = &mut state.geometry
+                && let Some(launch) = points.first_mut()
+            {
+                // Include the final birth offset before the first velocity step.
+                add(launch, state.offset);
+            }
             if !self.definition.data.gradient {
                 state.colors[1] = state.colors[0];
             }
@@ -157,10 +172,8 @@ impl Particle {
             add(&mut state.offset, state.velocity);
         }
         add(&mut state.velocity, state.acceleration);
-        if !self.definition.data.origin_motion
-            && !matches!(state.geometry, ParticleGeometry::BillboardTrail { .. })
-        {
-            add(&mut state.acceleration, self.definition.data.jerk);
+        if self.definition.integrates_jerk() {
+            add(&mut state.acceleration, self.jerk);
         }
         let mut child_member = None;
         self.frame.origin_attachment = followed_origin
@@ -236,6 +249,13 @@ impl Particle {
                 *radius += *radius_velocity;
             }
             ParticleGeometry::Ribbon { .. } => {}
+            ParticleGeometry::MotionTrail { points, .. } => {
+                // Birth modifiers can override the number of segments.
+                let last = points.first().copied().unwrap_or(self.frame.origin);
+                points.resize(usize::from(state.geometry_count) + 1, last);
+                points.rotate_right(1);
+                points[0] = std::array::from_fn(|i| self.frame.origin[i] + state.offset[i]);
+            }
             ParticleGeometry::Size {
                 value,
                 velocity,
@@ -444,6 +464,7 @@ pub(crate) fn apply_scale(state: &mut ParticleState, scale: f32) -> Result<()> {
             *width *= scale;
             *jitter *= scale;
         }
+        ParticleGeometry::MotionTrail { width, .. } => *width *= scale,
         ParticleGeometry::Size {
             value,
             velocity,
@@ -486,6 +507,10 @@ impl Effects {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("battle particle handle exhausted"))?;
         let mut state = definition.data.state.clone();
+        if let ParticleGeometry::MotionTrail { points, .. } = &mut state.geometry {
+            // The first follow sample can already be a step past the launch point.
+            points.push(origin);
+        }
         if definition.model.is_some() && definition.data.owner_bone.is_none() {
             state.angles[1] += heading;
         }
@@ -523,6 +548,7 @@ impl Effects {
         self.particles.insert(
             id,
             Particle {
+                jerk: definition.data.jerk,
                 orbit_velocity: definition.data.orbit_velocity,
                 element_tint: definition.data.element_tint,
                 model,

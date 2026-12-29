@@ -356,16 +356,13 @@ fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
                 recoil: &recoil,
             },
             &track,
-            resonance_battle::NormalAttack::Neutral,
             &mut battle::ActionResources::default(),
             &mut |_| Ok(None),
         )
     };
     assert!(prepare([46].into()).is_err());
     assert!(prepare([47].into()).is_err());
-    let battle::ActionExecution::Attack(attack) = prepare([46, 47].into())?.execution else {
-        panic!()
-    };
+    let attack = prepare([46, 47].into())?;
     assert!(attack.events.is_empty());
     assert!(attack.recovery_pose.is_none());
     Ok(())

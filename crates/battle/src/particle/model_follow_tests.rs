@@ -205,6 +205,61 @@ fn first_model_particle(effects: &Effects) -> &Particle {
         .unwrap()
 }
 
+#[test]
+fn motion_trail_samples_launch_and_followed_positions_only_on_live_ticks() -> Result<()> {
+    let mut effects = effects()?;
+    let mut frame = effect_frame();
+    let mut trail = crate::tests::particle_definition(1);
+    trail.data.follow_origin = true;
+    trail.data.state.geometry = serde_json::from_str(r#"{"MotionTrail":{"width":3}}"#)?;
+    trail.data.state.geometry_count = 0;
+    assert!(trail.validate().is_err());
+    trail.data.state.geometry_count = 2;
+    trail.data.state.offset = [0., 1., 2.];
+    trail.validate()?;
+    let launch = [2., 4., 7.];
+    let id = effects.spawn_particle(
+        ResourceId(17),
+        Arc::new(trail),
+        ActorId(0),
+        ActorId(1),
+        launch,
+        90.,
+    )?;
+    effects.particles.get_mut(&id).unwrap().follow =
+        Some(EffectFollow::Projectile(frame.projectiles[0].id));
+    let samples = |effects: &Effects| {
+        let ParticleGeometry::MotionTrail { points, .. } =
+            &effects.particles[&id].frame.state.geometry
+        else {
+            panic!("expected motion trail")
+        };
+        points.clone()
+    };
+    // At 90 degrees the local forward offset points along world X, even at launch.
+    let shifted = |[x, y, z]: [f32; 3]| [x + 2., y + 1., z];
+    let launch = shifted(launch);
+    let first = shifted(frame.projectiles[0].position);
+    effects.advance(&frame, false)?;
+    assert_eq!(samples(&effects), [first, launch, launch]);
+    frame.projectiles[0].position = [4., 0., 12.];
+    let landed = shifted(frame.projectiles[0].position);
+    effects.advance(&frame, true)?;
+    assert_eq!(samples(&effects), [first, launch, launch]);
+    for expected in [
+        [landed, first, launch],
+        [landed, landed, first],
+        [landed; 3],
+    ] {
+        effects.advance(&frame, false)?;
+        assert_eq!(samples(&effects), expected);
+    }
+    frame.projectiles.clear();
+    effects.advance(&frame, false)?;
+    assert!(effects.particles.is_empty());
+    Ok(())
+}
+
 fn model_frames(effects: &Effects) -> Vec<f32> {
     effects
         .frames()

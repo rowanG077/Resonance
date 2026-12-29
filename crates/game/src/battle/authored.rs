@@ -1,5 +1,5 @@
 //! Shared party/enemy preparation of real named actions and projectile graphs.
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use resonance_battle as engine;
 use resonance_content::{
     action::{self as source, TechniqueTrack as Attack},
@@ -289,52 +289,43 @@ fn technique_audio_keeps_effect_priority_and_silent_voice_draws() -> Result<()> 
     Ok(())
 }
 
-pub struct Context<'a> {
-    pub files: &'a Files,
-    pub owner: &'a source::Key,
-    pub model: Option<&'a engine::ModelDefinition>,
-    pub motions: &'a MotionBindings,
-    pub recoil: &'a super::recoil::Parameters,
-    pub sound: &'a mut dyn FnMut(&sound::Key, sound::Role) -> Result<engine::Sound>,
-    pub effect: &'a mut dyn FnMut(&source::EffectRef) -> Result<engine::EffectAppearance>,
-    pub voices: bool,
-}
-impl Context<'_> {
-    fn local_motion(&self, name: &str) -> Result<u16> {
-        self.motions.slot(
-            self.model.context("action pose has no owner model")?,
-            self.owner,
-            name,
+impl super::encounter::resources::Resources<'_> {
+    fn named_effect(&mut self, reference: &source::EffectRef) -> Result<engine::EffectAppearance> {
+        let key = &reference.bank;
+        self.prepared.effect_member(
+            self.authored_effects
+                .get(key)
+                .with_context(|| format!("uncaptured action effect {key}"))?,
+            reference.member(self.files.catalogue()?)?,
         )
     }
-    fn local_pose(&self, pose: &ActionPose<String>) -> Result<ActionPose> {
-        pose.clone().try_map(|name| self.local_motion(&name))
+
+    fn named_sound(&mut self, key: &sound::Key, role: sound::Role) -> Result<engine::Sound> {
+        (self.sound)(self.voices.sound(key, role)?)?.context("required action sound was suppressed")
     }
-    fn pose(&self, pose: ActionPose) -> Result<engine::AttackPose> {
-        super::model::action_pose(self.model, pose).context("action motion is not prepared")
-    }
+
     fn hit(&mut self, source: &source::Hit) -> Result<engine::HitRule> {
         let mut hit = super::hit::rules(source, self.recoil)?;
         hit.effect = source
             .effect
             .as_ref()
-            .map(|key| (self.effect)(key))
+            .map(|key| self.named_effect(key))
             .transpose()?;
         hit.sound = source
             .sound
             .as_ref()
-            .map(|key| (self.sound)(key, sound::Role::Effect))
+            .map(|key| self.named_sound(key, sound::Role::Effect))
             .transpose()?;
         Ok(hit)
     }
     fn feedback(&mut self, source: &source::Feedback) -> Result<engine::ProjectileContactFeedback> {
         Ok(engine::ProjectileContactFeedback {
-            appearance: (self.effect)(&source.effect)?,
+            appearance: self.named_effect(&source.effect)?,
             on_guard: source.on_guard,
             sound: source
                 .sound
                 .as_ref()
-                .map(|key| (self.sound)(key, sound::Role::Effect))
+                .map(|key| self.named_sound(key, sound::Role::Effect))
                 .transpose()?,
         })
     }
@@ -357,9 +348,15 @@ impl Context<'_> {
                 trail: refs
                     .trail
                     .as_ref()
-                    .map(|(key, interval)| -> Result<_> { Ok(((self.effect)(key)?, *interval)) })
+                    .map(|(key, interval)| -> Result<_> {
+                        Ok((self.named_effect(key)?, *interval))
+                    })
                     .transpose()?,
-                ground: refs.ground.as_ref().map(&mut self.effect).transpose()?,
+                ground: refs
+                    .ground
+                    .as_ref()
+                    .map(|key| self.named_effect(key))
+                    .transpose()?,
                 contact: feedback_override
                     .take()
                     .or(refs.feedback.as_ref())
@@ -374,7 +371,11 @@ impl Context<'_> {
         for (doc, hit, cooldown, mut effects) in bindings.into_iter().rev() {
             effects.rebound_projectile = rebound;
             let refs = &doc.bindings;
-            let birth = refs.birth.as_ref().map(&mut self.effect).transpose()?;
+            let birth = refs
+                .birth
+                .as_ref()
+                .map(|key| self.named_effect(key))
+                .transpose()?;
             rebound = Some(Arc::new(engine::ProjectileDefinition::from_document(
                 doc,
                 refs.offset,
@@ -388,27 +389,28 @@ impl Context<'_> {
         root.validate()?;
         Ok(root)
     }
-    pub fn prepare(
+    pub(super) fn local_attack(
         &mut self,
-        action: &source::Definition,
-        tp_cost: u16,
-    ) -> Result<engine::ActionDefinition> {
-        let source::Execution::Martial(attack) = &action.execution else {
-            bail!("expected a local-motion martial timeline")
-        };
-        Ok(engine::ActionDefinition {
-            normal: None,
-            tp_cost,
-            execution: engine::ActionExecution::Attack(self.martial(attack)?),
-        })
-    }
-    fn martial(&mut self, source: &source::Martial) -> Result<engine::PreparedAttack> {
+        actor: &super::model::ModelSource,
+        owner: &source::Key,
+        source: &source::Martial,
+        model: Option<&engine::ModelDefinition>,
+    ) -> Result<engine::PreparedAttack> {
         use super::martial::authored::append_poses;
+        let voices = self.voices.available_voices(actor)?.is_some();
+        let motions = self.authored_motions;
+        let clip = |name: String| {
+            motions.slot(
+                model.context("action pose has no owner model")?,
+                owner,
+                &name,
+            )
+        };
         let mut timeline = source
             .events
             .iter()
             .cloned()
-            .map(|(at, event)| Ok((at, event.try_map_motion(|name| self.local_motion(&name))?)))
+            .map(|(at, event)| Ok((at, event.try_map_motion(clip)?)))
             .collect::<Result<Vec<_>>>()?;
         let poses = source
             .pose_sequence
@@ -416,7 +418,7 @@ impl Context<'_> {
             .map(|step| {
                 Ok(resonance_content::battle_martial::PoseStep {
                     start: step.start,
-                    pose: self.local_pose(&step.pose)?,
+                    pose: step.pose.clone().try_map(clip)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -424,7 +426,7 @@ impl Context<'_> {
             &poses,
             &mut timeline,
             |clip| {
-                self.model?
+                model?
                     .motions
                     .get(&clip)
                     .map(|motion| motion.duration_frames)
@@ -437,9 +439,12 @@ impl Context<'_> {
         let mut events = Vec::new();
         for (at, event) in &timeline {
             let event = match event {
-                Event::Pose(pose) => engine::AttackEvent::Pose(self.pose(*pose)?),
+                Event::Pose(pose) => engine::AttackEvent::Pose(
+                    super::model::action_pose(model, *pose)
+                        .context("action motion is not prepared")?,
+                ),
                 Event::Contact(contact) => {
-                    super::normal::contact_event(contact, self.model, self.hit(&contact.hit)?)?
+                    super::normal::contact_event(contact, model, self.hit(&contact.hit)?)?
                 }
                 Event::Projectile {
                     member,
@@ -451,7 +456,7 @@ impl Context<'_> {
                     feedback.as_ref(),
                 )?),
                 Event::Effect(key) => engine::AttackEvent::ActionEffect {
-                    appearance: (self.effect)(key)?,
+                    appearance: self.named_effect(key)?,
                     origin: engine::AttackOrigin::ActorRoot,
                 },
                 Event::Throw {
@@ -466,8 +471,8 @@ impl Context<'_> {
                     self.hit(hit)?,
                 ))),
                 other => {
-                    let Some(event) = audio_or_movement(other, self.voices, |key, role| {
-                        (self.sound)(key, role).map(Some)
+                    let Some(event) = audio_or_movement(other, voices, |key, role| {
+                        self.named_sound(key, role).map(Some)
                     })?
                     else {
                         continue;
@@ -486,11 +491,11 @@ impl Context<'_> {
         })
     }
     /// An enemy attack may release the spell without performing its caster's gestures.
-    pub(super) fn release(
+    pub(super) fn timeline_release(
         &mut self,
         spell: &source::Spell,
         aim: resonance_content::arte::TechniqueTarget,
-    ) -> Result<Arc<engine::PreparedSpell>> {
+    ) -> Result<engine::PreparedSpell> {
         let projectiles = spell
             .projectiles
             .iter()
@@ -509,7 +514,7 @@ impl Context<'_> {
             .map(|(at, key)| {
                 Ok(engine::SpellEffect {
                     at: *at,
-                    appearance: (self.effect)(key)?,
+                    appearance: self.named_effect(key)?,
                     placement: engine::SpellEffectPlacement::Scene([0.; 3]),
                     deferred: false,
                     captured_heading_offset: Some(0.),
@@ -537,58 +542,57 @@ impl Context<'_> {
             }
             source::Origin::Fixed { position } => engine::SpellOrigin::FixedAtRelease { position },
         };
-        Ok(Arc::new(engine::PreparedSpell {
+        Ok(engine::PreparedSpell {
             sounds: spell
                 .sounds
                 .iter()
-                .map(|(at, key)| Ok((*at, (self.sound)(key, sound::Role::Effect)?)))
+                .map(|(at, key)| Ok((*at, self.named_sound(key, sound::Role::Effect)?)))
                 .collect::<Result<_>>()?,
             projectiles,
             effects,
             recovery,
             ..engine::PreparedSpell::new(origin, spell.duration)
-        }))
+        })
     }
-    pub(super) fn casting(
+
+    pub(super) fn timeline_cast(
         &mut self,
+        actor: &super::model::ModelSource,
+        key: &source::Key,
+        model: Option<&engine::ModelDefinition>,
         spell: &source::Spell,
         aim: resonance_content::arte::TechniqueTarget,
+        release: Arc<engine::PreparedSpell>,
     ) -> Result<engine::CastingDefinition> {
-        let release = self.release(spell, aim)?;
-        let release_pose = engine::CastReleasePose::Authored(
-            spell
-                .release_pose
-                .as_ref()
-                .map(|pose| self.pose(self.local_pose(pose)?))
-                .transpose()?,
-        );
+        let motions = self.authored_motions;
+        let pose = |pose: &ActionPose<String>| -> Result<_> {
+            let model = model.context("action pose has no owner model")?;
+            let pose = pose
+                .clone()
+                .try_map(|name| motions.slot(model, key, &name))?;
+            super::model::action_pose(Some(model), pose).context("action motion is not prepared")
+        };
+        let voices = self.voices.available_voices(actor)?.is_some();
         Ok(engine::CastingDefinition {
-            aim,
             release_voice: spell
                 .voice
                 .as_ref()
-                .filter(|_| self.voices)
-                .map(|key| (self.sound)(key, sound::Role::ActionVoice))
+                .filter(|_| voices)
+                .map(|key| self.named_sound(key, sound::Role::ActionVoice))
                 .transpose()?,
-            armor: None,
             duration_override: Some(u32::from(spell.cast_ticks)),
-            incantation_lead: None,
-            self_incantation_lead: None,
-            fallback_incantation_lead: None,
             fixed_timing: spell.fixed_timing,
-            profile_ticks: i16::try_from(spell.cast_ticks)
-                .context("casting ticks exceed supported range")?,
-            spell_ticks: 0,
+            profile_ticks: i16::try_from(spell.cast_ticks)?,
             recovery: u32::from(spell.recovery_ticks),
             chant: spell
                 .chant
                 .iter()
-                .map(|(at, pose)| Ok((*at, self.pose(self.local_pose(pose)?)?)))
+                .map(|(at, value)| Ok((*at, pose(value)?)))
                 .collect::<Result<_>>()?,
-            release_pose,
-            hide_primary_weapons: false,
-            release,
-            threat: None,
+            release_pose: engine::CastReleasePose::Authored(
+                spell.release_pose.as_ref().map(pose).transpose()?,
+            ),
+            ..engine::CastingDefinition::new(aim, release)
         })
     }
 }

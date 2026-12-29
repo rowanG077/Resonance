@@ -54,11 +54,3 @@ impl Technique<'_> {
             .ok_or_else(|| anyhow::anyhow!("missing alternate track"))
     }
 }
-
-fn attack_definition(attack: PreparedAttack, tp_cost: u16) -> ActionDefinition {
-    ActionDefinition {
-        normal: None,
-        tp_cost,
-        execution: super::ActionExecution::Attack(attack),
-    }
-}

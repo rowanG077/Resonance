@@ -15,7 +15,7 @@ pub(super) fn entry_choice(
 ) -> PreparedAttack {
     primary.entry = Some(AttackEntry {
         condition,
-        alternate: Arc::new(super::attack_definition(alternate, tp_cost)),
+        alternate: Arc::new(ActionDefinition::attack(alternate, tp_cost)),
     });
     primary
 }
@@ -48,6 +48,6 @@ impl Technique<'_> {
         } else {
             self.prepare_authored_attack(resources, model, &mut track)?
         };
-        Ok(super::attack_definition(attack, tp_cost))
+        Ok(ActionDefinition::attack(attack, tp_cost))
     }
 }

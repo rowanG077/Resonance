@@ -74,7 +74,7 @@ impl Technique<'_> {
             recipe.attempt_at,
             AttackEvent::Steal(Arc::new(StealDefinition {
                 luck_divisor: recipe.luck_divisor,
-                success: Arc::new(super::attack_definition(success, tp_cost)),
+                success: Arc::new(super::ActionDefinition::attack(success, tp_cost)),
                 success_voice,
                 failure_voice,
                 gald: recipe.gald,

@@ -487,6 +487,15 @@ fn geometry(a: &ParticleGeometry, b: &ParticleGeometry, out: &mut ParticleGeomet
             }
         }
         (
+            MotionTrail { points: a, .. },
+            MotionTrail { points: b, .. },
+            MotionTrail { points: out, .. },
+        ) => {
+            for ((p, &from), &to) in out.iter_mut().zip(a).zip(b) {
+                *p = vector(from, to, t);
+            }
+        }
+        (
             BillboardTrail {
                 size: a,
                 radius: ar,

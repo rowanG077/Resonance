@@ -101,6 +101,9 @@ pub struct MotionChange {
     pub velocity_add: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub acceleration: [Option<f32>; 3],
+    /// Replace the change in acceleration per tick, relative to the retained emitter heading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_jerk: Option<[f32; 3]>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub angles: [Option<f32>; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -3,16 +3,9 @@ use crate::{battle_normal::Event, battle_voice::Sound, characters};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use symphonia_script::{AssetSchema, TryMap};
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema, TryMap)]
 #[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
 pub struct Execution<V = Sound> {
     pub roles: [Role<V>; 2],
@@ -25,15 +18,7 @@ pub struct Execution<V = Sound> {
     pub voices: Vec<PairVoice<V>>,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema, TryMap)]
 #[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
 pub struct Role<V = Sound> {
     pub source: RoleSource,
@@ -54,7 +39,7 @@ pub struct Role<V = Sound> {
     pub events: Vec<(u16, Callback)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum RoleSource {
     /// Any owner of the matching ingredient can perform this local martial action.
@@ -79,7 +64,7 @@ impl RoleSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemporaryWeapons {
     /// Equip the scene's first part in both hands on the original rig.
@@ -90,29 +75,21 @@ pub struct TemporaryWeapons {
     pub release_sound: Sound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Feedback {
     pub duration: u16,
     pub limit: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RolePlacement {
     pub direction: [f32; 3],
     pub distance: f32,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-    symphonia_script::TryMap,
-)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema, TryMap)]
 #[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
 pub struct PairVoice<V = Sound> {
     /// Omit for a line shared by all eligible pairs.
@@ -123,7 +100,7 @@ pub struct PairVoice<V = Sound> {
     pub sound: V,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, AssetSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Origin {
     World([f32; 3]),
@@ -137,7 +114,7 @@ pub enum Origin {
     WorldOffset { offset: [f32; 3], rotated: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Callback {
     Effect {
@@ -209,6 +186,7 @@ impl<V> Execution<V> {
                 );
             }
             for (index, (tick, event)) in role.events.iter().enumerate() {
+                let fits = |duration: u16| duration > 0 && tick.checked_add(duration - 1).is_some();
                 match event {
                     Callback::Ordinary(event) => crate::resources::property(
                         format!(
@@ -224,8 +202,7 @@ impl<V> Execution<V> {
                         radius,
                         ..
                     } => ensure!(
-                        *duration > 0
-                            && tick.checked_add(duration - 1).is_some()
+                        fits(*duration)
                             && *contact_interval > 0
                             && *directions > 0
                             && velocity.iter().all(|v| v.is_finite())
@@ -241,8 +218,7 @@ impl<V> Execution<V> {
                         step,
                         ..
                     } => ensure!(
-                        *duration > 0
-                            && tick.checked_add(duration - 1).is_some()
+                        fits(*duration)
                             && !members.is_empty()
                             && *range > 0
                             && offset.iter().chain(step).all(|v| v.is_finite()),
@@ -253,8 +229,8 @@ impl<V> Execution<V> {
             }
             if let Some(placement) = role.placement {
                 ensure!(
-                    placement.direction.iter().all(|v| v.is_finite())
-                        && placement.direction.iter().any(|v| *v != 0.)
+                    placement.direction.into_iter().all(f32::is_finite)
+                        && placement.direction != [0.; 3]
                         && placement.distance.is_finite()
                         && placement.distance >= 0.,
                     "invalid authored Unison placement"

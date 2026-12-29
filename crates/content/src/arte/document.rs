@@ -60,7 +60,7 @@ impl Entry {
         let spell = self.rules.capabilities.spell;
         let valid = match action.execution {
             Execution::Technique { .. } | Execution::Martial(_) => !spell,
-            Execution::Cast { .. } | Execution::Spell(_) => spell,
+            Execution::Cast { .. } => spell,
             Execution::Unavailable => true,
             _ => false,
         };
@@ -68,7 +68,7 @@ impl Entry {
             valid,
             "rules.capabilities.spell={spell} requires a {} action, got {}",
             if spell {
-                "cast or spell"
+                "cast"
             } else {
                 "technique or martial"
             },
@@ -108,40 +108,35 @@ fn is_spirit_summon(library: &Library, execution: &Execution) -> Result<bool> {
 pub(crate) fn require_enemy_spell<'a>(
     library: &'a Library,
     key: &Key,
-) -> Result<(&'a Entry, &'a Execution)> {
+) -> Result<(&'a Entry, &'a Release)> {
     let arte = library.catalogue::<Entry>()?.get(key)?;
     let action = library
         .catalogue::<action::Definition>()?
         .get(&arte.action)?;
-    ensure!(
-        matches!(
-            action.execution,
-            Execution::Cast { .. } | Execution::Spell(_)
-        ),
-        "spell arte {key} requires a cast or spell action, got {}",
-        arte.action
-    );
+    let Execution::Cast { release } = &action.execution else {
+        anyhow::bail!(
+            "spell arte {key} requires a cast action, got {}",
+            arte.action
+        );
+    };
     ensure!(
         !is_spirit_summon(library, &action.execution)?,
         "enemy spell {key} uses a party-only spirit summon"
     );
-    Ok((arte, &action.execution))
+    Ok((arte, release))
 }
 
 pub(crate) fn require_periodic_spell(library: &Library, key: &Key) -> Result<()> {
     use crate::battle_projectile::SupportBenefit;
-    let (arte, execution) = require_enemy_spell(library, key)?;
+    let (arte, release) = require_enemy_spell(library, key)?;
     // Only enemy aim produces an opponent pulse. Charge transfers TP directly.
     let allied = arte.rules.capabilities.target != super::TechniqueTarget::Enemy;
-    let support = match execution {
-        Execution::Cast { release } => match release.as_ref() {
-            Release::Support { spell } => {
-                allied || matches!(spell.benefit, SupportBenefit::Charge { .. })
-            }
-            Release::Scene { .. } | Release::Resident { .. } => false,
-        },
-        Execution::Spell(spell) => allied && !spell.benefits.is_empty(),
-        _ => false,
+    let support = match release {
+        Release::Support { spell } => {
+            allied || matches!(spell.benefit, SupportBenefit::Charge { .. })
+        }
+        Release::Timeline(spell) => allied && !spell.benefits.is_empty(),
+        Release::Scene { .. } | Release::Resident { .. } => false,
     };
     ensure!(
         support,

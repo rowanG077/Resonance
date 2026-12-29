@@ -61,10 +61,7 @@ impl Fixture {
             use resonance_content::action::Execution;
             if matches!(
                 action.execution,
-                Execution::Technique { .. }
-                    | Execution::Cast { .. }
-                    | Execution::Martial(_)
-                    | Execution::Spell(_)
+                Execution::Technique { .. } | Execution::Cast { .. } | Execution::Martial(_)
             ) {
                 member.techniques.insert(key.clone());
             }

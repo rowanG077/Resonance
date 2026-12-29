@@ -1,12 +1,12 @@
 //! Bind the party action table to the encounter's model, sound, and effect banks.
-use super::{Sound, Technique};
+use super::Technique;
 use crate::battle::{
     authored::audio_or_movement, encounter::resources::Resources, model::ModelSource, normal,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{AttackEvent, AttackPose, Playback, PreparedAttack};
 use resonance_content::{
-    action::{TechniqueEvent, TechniqueTrack as Attack},
+    action::TechniqueTrack as Attack,
     battle_action::ActionPose,
     battle_martial::{PoseStart, PoseStep, TrackEvent, elapse_events, gameplay_tick},
     battle_normal::Event,
@@ -231,87 +231,95 @@ impl Resources<'_> {
             origin: resonance_battle::AttackOrigin::ActorRoot,
         })
     }
+}
 
-    /// Scene participants still use native cues and voice selectors.
-    pub(in crate::battle) fn martial_event(
-        &mut self,
-        event: &Event,
-        bank: Option<&crate::battle::EffectResource>,
-        local: Option<&crate::battle::EffectResource>,
-        owner: &resonance_content::characters::Key,
-    ) -> Result<Option<AttackEvent>> {
-        self.with_martial_effects(event, bank, local, |resources| {
-            if let Event::Sound { cue, priority } = event {
-                return Ok(Some(AttackEvent::Sound {
-                    sound: (resources.sound)(Sound::Cue(*cue))?,
-                    priority: *priority,
-                }));
+/// Techniques and Unison participants play the same model-slot commands.
+/// Only their audio selectors and projectile banks differ.
+pub(in crate::battle) struct ModelTrack<'a> {
+    pub model: &'a resonance_battle::ModelDefinition,
+    pub bank: Option<&'a crate::battle::EffectResource>,
+    pub local: Option<&'a crate::battle::EffectResource>,
+    pub manual_trails: bool,
+}
+
+impl ModelTrack<'_> {
+    pub(in crate::battle) fn push<S, V>(
+        &self,
+        resources: &mut Resources<'_>,
+        events: &mut Vec<(u16, AttackEvent)>,
+        at: u16,
+        command: &TrackEvent<S, V>,
+        other: impl FnOnce(&mut Resources<'_>) -> Result<Option<AttackEvent>>,
+    ) -> Result<()> {
+        let hit = |resources: &mut Resources<'_>, source| {
+            resources
+                .prepared
+                .native_hit(source, resources.recoil, resources.sound, self.bank)
+        };
+        let event = match command {
+            Event::Pose(value) => AttackEvent::Pose(self.model.action_pose(*value)?),
+            Event::Contact(contact) => {
+                if let Some(trail) = normal::contact_trail(contact, self.manual_trails)? {
+                    events.push((at, trail));
+                }
+                normal::contact_event(contact, Some(self.model), hit(resources, &contact.hit)?)?
             }
-            let voice = |line: &Sound| {
-                resources.voices.absolute(
-                    ModelSource::Party(owner.clone()),
-                    Some(*line),
-                    &mut resources.sound,
-                )
-            };
-            normal::voice_or_movement(event, Some(voice))
-        })
-    }
-
-    /// A technique can use shared effects while its projectiles use local skill artwork.
-    fn with_martial_effects<S, V>(
-        &mut self,
-        event: &TrackEvent<S, V>,
-        bank: Option<&crate::battle::EffectResource>,
-        local: Option<&crate::battle::EffectResource>,
-        other: impl FnOnce(&mut Self) -> Result<Option<AttackEvent>>,
-    ) -> Result<Option<AttackEvent>> {
-        Ok(Some(match event {
+            Event::Throw {
+                slot,
+                flight,
+                radius,
+                hit: source,
+            } => AttackEvent::Throw(std::sync::Arc::new(normal::flight(
+                *slot,
+                *flight,
+                *radius,
+                hit(resources, source)?,
+            ))),
+            Event::Projectile {
+                member,
+                hit,
+                feedback,
+            } => {
+                let row = resources.projectiles.member(u16::from(*member))?;
+                let hit = hit.as_ref().context("missing martial projectile hit")?;
+                AttackEvent::projectile(super::projectile::prepare(
+                    resources,
+                    row,
+                    hit,
+                    *feedback,
+                    resources.recoil,
+                )?)
+            }
             Event::EmitProjectile {
                 definition,
                 hit,
                 feedback,
             } => AttackEvent::projectile(super::projectile_with_local(
-                self,
+                resources,
                 definition,
                 hit,
                 *feedback,
-                self.recoil,
-                local,
+                resources.recoil,
+                self.local,
             )?),
-            Event::Effect(member) => self.martial_effect(
-                bank.context("action effect requires an effects bank")?,
+            Event::Effect(member) => resources.martial_effect(
+                self.bank
+                    .context("action effect requires an effects bank")?,
                 *member,
             )?,
-            _ => return other(self),
-        }))
+            _ => {
+                let Some(event) = other(resources)? else {
+                    return Ok(());
+                };
+                event
+            }
+        };
+        events.push((at, event));
+        Ok(())
     }
 }
 
 impl Technique<'_> {
-    fn timeline_event(
-        self,
-        resources: &mut Resources<'_>,
-        event: &TechniqueEvent,
-        bank: &crate::battle::EffectResource,
-        local: Option<&crate::battle::EffectResource>,
-    ) -> Result<Option<AttackEvent>> {
-        resources.with_martial_effects(event, Some(bank), local, |resources| {
-            // A muted technique still schedules the weighted voice draw.
-            audio_or_movement(event, true, |key, role| {
-                if role == Role::ActionVoice {
-                    resources.voices.absolute_keyed(
-                        ModelSource::Party(self.owner.clone()),
-                        Some(key),
-                        &mut resources.sound,
-                    )
-                } else {
-                    (resources.sound)(resources.voices.sound(key, role)?)
-                }
-            })
-        })
-    }
-
     pub(super) fn prepare_authored_attack(
         self,
         resources: &mut Resources<'_>,
@@ -353,7 +361,6 @@ impl Technique<'_> {
         } else {
             resources.techniques.clone()
         };
-        let recoil = resources.recoil;
         let pose = |source: ActionPose| -> Result<AttackPose> {
             crate::battle::model::action_pose(Some(model), source)
                 .context("missing martial action pose")
@@ -376,69 +383,34 @@ impl Technique<'_> {
                 events.push((0, resources.martial_effect(&effect_bank, member)?));
             }
         }
+        let track = ModelTrack {
+            model,
+            bank: Some(&effect_bank),
+            local: local.as_ref(),
+            manual_trails: attack.manual_trails,
+        };
+        let empty = resources.party_null_motions.get(self.owner).copied();
         for (at, event) in &attack.events {
-            let event = match event {
-                Event::Pose(source) => {
-                    if !model.motions.contains_key(&source.clip)
-                        && resources
-                            .party_null_motions
-                            .get(self.owner)
-                            .is_some_and(|slots| slots.contains(&source.clip))
-                    {
-                        // An authored empty slot keeps the current pose.
-                        continue;
+            if let Event::Pose(value) = event
+                && !model.motions.contains_key(&value.clip)
+                && empty.is_some_and(|slots| slots.contains(&value.clip))
+            {
+                continue;
+            }
+            track.push(resources, &mut events, *at, event, |resources| {
+                // A muted technique still schedules the weighted voice draw.
+                audio_or_movement(event, true, |key, role| {
+                    if role == Role::ActionVoice {
+                        resources.voices.absolute_keyed(
+                            ModelSource::Party(self.owner.clone()),
+                            Some(key),
+                            &mut resources.sound,
+                        )
+                    } else {
+                        (resources.sound)(resources.voices.sound(key, role)?)
                     }
-                    AttackEvent::Pose(pose(*source)?)
-                }
-                Event::Contact(contact) => {
-                    let hit = resources.prepared.native_hit(
-                        &contact.hit,
-                        recoil,
-                        resources.sound,
-                        Some(&effect_bank),
-                    )?;
-                    if let Some(trail) = normal::contact_trail(contact, attack.manual_trails)? {
-                        events.push((*at, trail));
-                    }
-                    normal::contact_event(contact, Some(model), hit)?
-                }
-                Event::Projectile {
-                    member,
-                    hit,
-                    feedback,
-                } => {
-                    let row = resources.projectiles.member(u16::from(*member))?.clone();
-                    let hit = hit.as_ref().context("missing martial projectile hit")?;
-                    AttackEvent::projectile(super::projectile::prepare(
-                        resources, &row, hit, *feedback, recoil,
-                    )?)
-                }
-                Event::Throw {
-                    slot,
-                    flight,
-                    radius,
-                    hit,
-                } => {
-                    let hit = resources.prepared.native_hit(
-                        hit,
-                        recoil,
-                        resources.sound,
-                        Some(&effect_bank),
-                    )?;
-                    AttackEvent::Throw(std::sync::Arc::new(normal::flight(
-                        *slot, *flight, *radius, hit,
-                    )))
-                }
-                other => {
-                    let Some(event) =
-                        self.timeline_event(resources, other, &effect_bank, local.as_ref())?
-                    else {
-                        continue;
-                    };
-                    event
-                }
-            };
-            events.push((*at, event));
+                })
+            })?;
         }
         let already_idle = attack
             .events
@@ -542,6 +514,7 @@ impl Technique<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{from_value, json};
 
     fn after(attempt: u16) -> Option<Continuation> {
         Some(Continuation {
@@ -553,7 +526,7 @@ mod tests {
 
     #[test]
     fn resolved_deadline_bounds_starts_but_not_contact_lifetimes() -> Result<()> {
-        let track: Attack = serde_json::from_value(serde_json::json!({
+        let mut track: Attack = from_value(json!({
             "duration":10, "recovery":2, "blend_timing":true,
             "events":[[10, {"reaction_armor":0}]],
             "launches":[{"at":9}],
@@ -561,37 +534,25 @@ mod tests {
                 "offset":[0,20,40],"lifetime":20,"size":90.0}]
         }))?;
         let resolve = |mut track: Attack| resolve_timing(&mut track, after(4), |_| None);
-        assert!(
-            resolve(track.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("events[0]")
-        );
-        let mut track = track;
+        let rejects = |track: &Attack, field: &str| {
+            let error = resolve(track.clone()).unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+        };
+        rejects(&track, "events[0]");
         track.events[0].0 = 9;
         resolve(track.clone())?;
         track.launches[0].at = 10;
-        assert!(
-            resolve(track.clone())
-                .unwrap_err()
-                .to_string()
-                .contains("launches[0]")
-        );
+        rejects(&track, "launches[0]");
         track.launches[0].at = 9;
         track.shockwaves[0].at = 10;
-        assert!(
-            resolve(track)
-                .unwrap_err()
-                .to_string()
-                .contains("shockwaves[0]")
-        );
+        rejects(&track, "shockwaves[0]");
         Ok(())
     }
 
     #[test]
     fn steal_keeps_prior_rate_changes_on_the_pose_clock_only() -> Result<()> {
         for blend_timing in [false, true] {
-            let mut primary: Attack = serde_json::from_value(serde_json::json!({
+            let mut primary: Attack = from_value(json!({
                 "duration":60, "recovery":3, "blend_timing":blend_timing,
                 "events":[[1, {"animation_rate":1.0}], [18, {"animation_rate":0.25}]],
                 "pose_sequence":[
@@ -623,7 +584,7 @@ mod tests {
 
     #[test]
     fn steal_continues_the_contact_clock_through_the_attempt() -> Result<()> {
-        let mut main: Attack = serde_json::from_value(serde_json::json!({
+        let mut main: Attack = from_value(json!({
             "duration":20,"recovery":3,"blend_timing":true,
             "events":[[2,{"contact":{"duration":1,"groups":[0],"shape":{"kind":"box"},
                 "radius":10.0,"height":10.0,"hit":{"kind":"slash","power":"normal"}}}],
@@ -642,7 +603,7 @@ mod tests {
 
     #[test]
     fn steal_presentation_uses_the_blends_reached_on_each_path() -> Result<()> {
-        let mut main: Attack = serde_json::from_value(serde_json::json!({
+        let mut main: Attack = from_value(json!({
             "duration":40, "recovery":3, "blend_timing":true, "events":[],
             "presentation":[[12,{"notice":{"text":"Follow-up","duration":8}}]],
             "pose_sequence":[
@@ -663,7 +624,7 @@ mod tests {
 
     #[test]
     fn success_events_replace_same_tick_sequence_poses() -> Result<()> {
-        let mut track: Attack = serde_json::from_value(serde_json::json!({
+        let mut track: Attack = from_value(json!({
             "duration":136, "recovery":8,
             "events":[[64, {"reaction_armor":60}], [64, {"pose":{"clip":"slot-55"}}]],
             "pose_sequence":[
@@ -685,7 +646,7 @@ mod tests {
 
     #[test]
     fn success_events_must_reach_the_attempt_after_blend_holds() -> Result<()> {
-        let mut track: Attack = serde_json::from_value(serde_json::json!({
+        let mut track: Attack = from_value(json!({
             "duration":136, "recovery":8, "blend_timing":true,
             "events":[[60, {"reaction_armor":60}]],
             "pose_sequence":[{"start":{"at":0}, "pose":{"clip":"slot-53", "blend":4}}]
@@ -715,16 +676,8 @@ mod tests {
                 repeat: false,
             };
             let mut events: Vec<(u16, Event)> = vec![(1, Event::AnimationRate(1.))];
-            let poses = vec![
-                PoseStep {
-                    start: PoseStart::At(0),
-                    pose,
-                },
-                PoseStep {
-                    start: PoseStart::AfterPrevious,
-                    pose,
-                },
-            ];
+            let poses =
+                [PoseStart::At(0), PoseStart::AfterPrevious].map(|start| PoseStep { start, pose });
             append_poses(&poses, &mut events, |_| Some(2.), false, Vec::new())?;
             assert_eq!(events.last().unwrap().0, expected);
         }
@@ -733,7 +686,7 @@ mod tests {
 
     #[test]
     fn only_clip_relative_poses_can_start_after_the_resolved_end() -> Result<()> {
-        let mut track: Attack = serde_json::from_value(serde_json::json!({
+        let mut track: Attack = from_value(json!({
             "duration":10,"recovery":2,"blend_timing":true,"events":[],
             "pose_sequence":[
                 {"start":{"at":0}, "pose":{"clip":"slot-34","blend":4}},
@@ -754,7 +707,7 @@ mod tests {
     #[test]
     fn local_technique_clip_controls_pose_completion_only() -> Result<()> {
         use resonance_content::{action, resources::Resource};
-        let action: action::Definition = serde_json::from_value(serde_json::json!({
+        let action: action::Definition = from_value(json!({
             "motions": {"slot-34": {"file":"battle/artes/kick/kick.glb"}},
             "execution": {"kind":"technique", "track": {
                 "duration":28, "chain_at":22, "recovery":3,
@@ -795,79 +748,31 @@ mod tests {
 
     #[test]
     fn consecutive_kicks_follow_clip_completion_and_blends() -> Result<()> {
-        let pose = |clip, blend, start, end, rate| ActionPose {
-            clip,
-            start,
-            end,
-            blend,
-            rate,
-            repeat: false,
-        };
-        let mut attack: Attack = Attack {
-            duration: 75,
-            chain_at: Some(65),
-            recovery: 10,
-            effect: None,
-            skill_effects: false,
-            presentation: None,
-            events: vec![(0, Event::Gravity(0.1)), (46, Event::Forward(7.))],
-            blend_timing: true,
-            pose_sequence: vec![
-                PoseStep {
-                    start: PoseStart::At(0),
-                    pose: pose(34, 4, 0., None, 0.5),
-                },
-                PoseStep {
-                    start: PoseStart::AfterPrevious,
-                    pose: pose(35, 0, 0., Some(10.), 0.5),
-                },
-                PoseStep {
-                    start: PoseStart::AfterPrevious,
-                    pose: pose(44, 4, 10., None, 0.45),
-                },
-            ],
-            finish_pose: None,
-            lucky_alternate: None,
-            hammer: None,
-            steal: None,
-            shockwaves: Vec::new(),
-            contact_burst: None,
-            shots: None,
-            chain_delay: None,
-            manual_trails: false,
-            rearm_on_blend: true,
-            landing: None,
-            seal: None,
-            launches: Vec::new(),
-            callback_hits: Default::default(),
-        };
+        let mut attack: Attack = from_value(json!({
+            "duration":75, "chain_at":65, "recovery":10, "blend_timing":true, "rearm_on_blend":true,
+            "events":[[0, {"gravity":0.1}], [46, {"forward":7.0}]],
+            "pose_sequence":[
+                {"start":{"at":0}, "pose":{"clip":"slot-34", "blend":4, "rate":0.5}},
+                {"start":"after_previous", "pose":{"clip":"slot-35", "blend":0, "end":10.0, "rate":0.5}},
+                {"start":"after_previous", "pose":{"clip":"slot-44", "blend":4, "start":10.0, "rate":0.45}}
+            ]
+        }))?;
         resolve_timing(&mut attack, None, |clip| match clip {
             34 => Some(12.),
             35 => Some(22.),
             _ => None,
         })?;
-        assert_eq!(
-            attack
-                .events
-                .iter()
-                .filter_map(|(at, event)| { matches!(event, Event::Pose(_)).then_some(*at) })
-                .collect::<Vec<_>>(),
-            [0, 29, 50]
-        );
+        assert!(matches!(
+            attack.events.as_slice(),
+            [
+                (0, Event::Pose(_)),
+                (4, Event::Gravity(0.1)),
+                (29, Event::Pose(_)),
+                (50, Event::Forward(7.)),
+                (50, Event::Pose(_)),
+            ]
+        ));
         assert_eq!(attack.duration, 81);
-        assert!(
-            attack
-                .events
-                .iter()
-                .any(|(at, event)| *at == 50 && matches!(event, Event::Forward(7.)))
-        );
-        assert!(
-            attack
-                .events
-                .iter()
-                .any(|(at, event)| *at == 4
-                    && matches!(event, Event::Gravity(value) if *value == 0.1))
-        );
         assert!(attack.pose_sequence.is_empty());
         // Re-preparation must not count the same blend holds twice.
         resolve_timing(&mut attack, None, |_| None)?;

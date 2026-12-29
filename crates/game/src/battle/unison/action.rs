@@ -141,6 +141,12 @@ pub(super) fn prepare(
         let bank = bank.context("Unison track effect requires a scene effects bank")?;
         events.push((0, resources.martial_effect(bank, member)?));
     }
+    let binding = crate::battle::martial::authored::ModelTrack {
+        model: &model,
+        bank,
+        local: bank,
+        manual_trails: track.is_some_and(|track| track.manual_trails),
+    };
     for (at, command) in commands {
         let event = match command {
             Command::Ordinary(event) => event,
@@ -149,37 +155,32 @@ pub(super) fn prepare(
                 continue;
             }
         };
-        let event = match &event {
-            Event::Pose(value) => {
-                let Some(pose) = pose(*value)? else { continue };
-                AttackEvent::Pose(pose)
-            }
-            Event::Contact(contact) => {
-                if let Some(trail) =
-                    normal::contact_trail(contact, track.is_some_and(|track| track.manual_trails))?
-                {
-                    events.push((at, trail));
-                }
-                let hit = resources.prepared.native_hit(
-                    &contact.hit,
-                    resources.recoil,
-                    resources.sound,
-                    bank,
-                )?;
-                normal::contact_event(contact, Some(&model), hit)?
+        match &event {
+            Event::Pose(value) if empty_pose(*value, actor.null_motions) => {
+                pose(*value)?;
+                continue;
             }
             Event::Throw { .. } | Event::Projectile { .. } => {
                 anyhow::bail!("unsupported combination participant emission")
             }
-            other => {
-                let Some(event) = resources.martial_event(other, bank, bank, actor.character)?
-                else {
-                    continue;
-                };
-                event
+            _ => {}
+        }
+        binding.push(resources, events, at, &event, |resources| {
+            if let Event::Sound { cue, priority } = &event {
+                return Ok(Some(AttackEvent::Sound {
+                    sound: (resources.sound)(resonance_battle::Sound::Cue(*cue))?,
+                    priority: *priority,
+                }));
             }
-        };
-        events.push((at, event));
+            let voice = |line: &resonance_battle::Sound| {
+                resources.voices.absolute(
+                    crate::battle::model::ModelSource::Party(actor.character.clone()),
+                    Some(*line),
+                    &mut resources.sound,
+                )
+            };
+            normal::voice_or_movement(&event, Some(voice))
+        })?;
     }
     let Some(source) = track else { return Ok(()) };
     if let Some(finish_pose) = source.finish_pose {

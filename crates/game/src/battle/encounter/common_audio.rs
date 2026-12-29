@@ -5,6 +5,12 @@ use resonance_content::{
     battle_voice::Sound, sound::Role,
 };
 
+fn event_sounds(
+    events: &[(u16, resonance_content::battle_normal::Event)],
+) -> impl Iterator<Item = Sound> + '_ {
+    events.iter().flat_map(|(_, event)| event.sounds())
+}
+
 impl Common {
     /// Classify common native and authored sounds once before warming either decoder.
     pub fn audio_selection(&self) -> Result<Selection> {
@@ -70,12 +76,8 @@ impl Common {
         for key in &self.actions {
             use resonance_content::action::Execution;
             match &actions.get(key)?.execution {
-                Execution::Normal { track } => {
-                    sounds.extend(track.events.iter().flat_map(|(_, event)| event.sounds()))
-                }
-                Execution::Opener { track } => {
-                    sounds.extend(track.events.iter().flat_map(|(_, event)| event.sounds()))
-                }
+                Execution::Normal { track } => sounds.extend(event_sounds(&track.events)),
+                Execution::Opener { track } => sounds.extend(event_sounds(&track.events)),
                 Execution::Technique {
                     track,
                     variants,
@@ -110,7 +112,7 @@ impl Common {
             .flat_map(|scene| scene.choreography.actions.values())
             .filter_map(|action| action.prepared().ok())
         {
-            sounds.extend(track.events.iter().flat_map(|(_, event)| event.sounds()));
+            sounds.extend(event_sounds(&track.events));
             sounds.extend(
                 track
                     .shockwaves

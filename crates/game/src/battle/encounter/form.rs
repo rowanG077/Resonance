@@ -179,11 +179,14 @@ mod tests {
     }
 
     fn track(end: u16) -> Arc<ActionDefinition> {
-        Arc::new(ActionDefinition {
-            normal: None,
-            execution: ActionExecution::Attack(attack(end)),
-            tp_cost: 0,
-        })
+        Arc::new(ActionDefinition::attack(attack(end), 0))
+    }
+
+    fn branch(action: &ActionDefinition) -> &PreparedAttack {
+        let ActionExecution::Attack(attack) = &action.execution else {
+            panic!("expected an attack branch")
+        };
+        attack
     }
 
     fn portrait(at: u16) -> FormCutin {
@@ -215,10 +218,7 @@ mod tests {
         apply_attack(&mut attack, Some(&guard), Some((SCENE, &portrait(4))))?;
         let entry = attack.entry.as_ref().unwrap();
         assert!(matches!(entry.condition, EntryCondition::Lucky { .. }));
-        let ActionExecution::Attack(alternate) = &entry.alternate.execution else {
-            unreachable!()
-        };
-        for track in [&attack, alternate] {
+        for track in [&attack, branch(&entry.alternate)] {
             assert!(matches!(
                 track.events.as_slice(),
                 [
@@ -257,13 +257,14 @@ mod tests {
                 Some(&Guard::Plain),
                 Some((SCENE, &portrait(at))),
             )?;
-            let success = attack.events.iter().find_map(|(_, event)| match event {
-                AttackEvent::Steal(recipe) => Some(&recipe.success.execution),
-                _ => None,
-            });
-            let Some(ActionExecution::Attack(success)) = success else {
-                unreachable!()
-            };
+            let success = attack
+                .events
+                .iter()
+                .find_map(|(_, event)| match event {
+                    AttackEvent::Steal(recipe) => Some(branch(&recipe.success)),
+                    _ => None,
+                })
+                .context("missing steal attempt")?;
             assert_eq!(success.events.len(), usize::from(at >= 2));
             if at >= 2 {
                 assert!(

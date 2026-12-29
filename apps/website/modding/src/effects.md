@@ -78,7 +78,7 @@ second particle key and change just its call site.
 Copy `mods/haste` to `workshop/high-clock`. Follow the three references
 starting from `battle/artes/haste/action.jsonc` in that copy.
 
-1. `execution.effects` schedules `battle/effects/haste#main` at update 12.
+1. `execution.release.effects` schedules `battle/effects/haste#main` at update 12.
 2. In `battle/effects/haste/effect.jsonc`, `programs.main` spawns named
    particles. Their `templates` define the geometry and appearance.
 3. The artwork section maps `bank-0` to `battle/effects/haste/clock.ktx2`
@@ -146,7 +146,7 @@ alongside `main` in the Haste copy's `programs` map.
 }
 ```
 
-In the spell's `execution.effects`, try `[12, "battle/effects/haste#tick"]`.
+In the spell's `execution.release.effects`, try `[12, "battle/effects/haste#tick"]`.
 Martial actions, hit feedback and projectiles accept the same syntax.
 To try the shorter flash on its own, run
 

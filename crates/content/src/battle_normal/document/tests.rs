@@ -1,9 +1,5 @@
 use super::*;
-use crate::{
-    action::{Definition, Execution},
-    battle_normal::Event,
-    resources::Resource,
-};
+use crate::{action::Definition, resources::Resource};
 use anyhow::Result;
 use serde_json::json;
 
@@ -11,45 +7,32 @@ use serde_json::json;
 fn normal_actions_preserve_independent_timelines_without_character_bindings() -> Result<()> {
     let source = json!({"execution":{"kind":"normal","track":{
         "duration":34,"chain_at":19,"combo_input_until":9,"recovery":10,
-        "events":[[0,{"pose":{"clip":"slot-30","rate":0.0,"blend":4}}],
+        "events":[[0,{"pose":{"clip":"slot-30","rate":0.0}}],
             [12,{"contact":{"duration":11,"groups":[0],"shape":{"kind":"box"},
                 "radius":30.0,"height":30.0,"hit":{
-                    "kind":"slash","power":"normal","element":"inherited",
-                    "guard_pressure":1,"hitstun":30,"cooldown":120,"stun_chance":0,
-                    "stagger":2,"armor_damage":1,"recoil":1}}}]]
+                    "kind":"slash","power":"normal","hitstun":30,"cooldown":120,
+                    "stun_chance":0,"stagger":2,"armor_damage":1}}}]]
     }}});
     let original: Definition = serde_json::from_value(source.clone())?;
     original.validate()?;
-    let encoded = serde_json::to_string(&original)?;
-    assert!(encoded.contains(r#""rate":0.0"#));
-    let mut edited: Definition = serde_json::from_str(&encoded)?;
+    let mut edited = serde_json::to_value(&original)?;
+    let track = &mut edited["execution"]["track"];
+    track["duration"] = json!(38);
+    track["events"][1][1]["contact"]["hit"]["power"] = json!({"percent":250});
+    let changed: Definition = serde_json::from_value(edited.clone())?;
+    changed.validate()?;
+    assert_eq!(serde_json::to_value(changed)?, edited);
     assert_eq!(
-        serde_json::to_value(&edited)?,
-        serde_json::to_value(&original)?
+        serde_json::to_value(original.execution)?,
+        source["execution"]
     );
-    let Execution::Normal { track } = &mut edited.execution else {
-        panic!()
-    };
-    let Event::Contact(contact) = &mut track.events[1].1 else {
-        panic!()
-    };
-    contact.hit.power = crate::battle_action::Power::Percent(250);
-    track.duration = 38;
-    edited.validate()?;
-    let Execution::Normal { track } = &original.execution else {
-        panic!()
-    };
-    let Event::Contact(contact) = &track.events[1].1 else {
-        panic!()
-    };
-    assert_eq!(contact.hit.power, crate::battle_action::Power::Normal);
-    assert_eq!(track.duration, 34);
 
     // Input policy belongs to the directional role in the battle profile.
     for field in ["continuation", "reach", "chain_retry_at"] {
         let mut malformed = source.clone();
         malformed["execution"]["track"][field] = json!(0);
-        assert!(serde_json::from_value::<Definition>(malformed).is_err());
+        let error = serde_json::from_value::<Definition>(malformed).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
     }
     Ok(())
 }
