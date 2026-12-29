@@ -12,6 +12,10 @@ use std::collections::BTreeMap;
 
 /// Only the final recovery pose moves to the settling deadline.
 fn take_recovery_pose(attack: &mut PreparedAttack) -> Result<AttackPose> {
+    // A long clip can push an after_previous pose past the end of the aerial track.
+    attack
+        .events
+        .retain(|(at, event)| *at <= attack.end_at || !matches!(event, AttackEvent::Pose(_)));
     let index = attack
         .events
         .iter()
@@ -195,6 +199,33 @@ mod tests {
             settle: Some(8),
             recovery_pose: None,
         }
+    }
+
+    #[test]
+    fn unfinished_clip_does_not_postpone_landing() -> Result<()> {
+        let pose = AttackPose {
+            motion: resonance_battle::MotionBinding {
+                model: resonance_battle::ResourceId(0),
+                clip: 1,
+            },
+            start: 0.,
+            end: None,
+            repeat: false,
+            rate: 1.,
+            blend: 0,
+        };
+        let mut attack = PreparedAttack::new(30);
+        attack.events = vec![
+            (20, AttackEvent::Pose(pose)),
+            (30, AttackEvent::Pose(pose)),
+            (100, AttackEvent::Pose(pose)),
+        ];
+        take_recovery_pose(&mut attack)?;
+        assert!(matches!(
+            attack.events.as_slice(),
+            [(20, AttackEvent::Pose(_))]
+        ));
+        Ok(())
     }
 
     #[test]
