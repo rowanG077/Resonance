@@ -1,6 +1,7 @@
 ---
 issues: []
 prs: []
+no-links: true
 ---
 
 # Fixed
