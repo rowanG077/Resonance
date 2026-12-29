@@ -372,10 +372,12 @@ impl Battle {
             return false;
         }
         let difficulty = definition.difficulty as u8;
-        // Steam checks the rear list's ordinal against the history of executed
-        // choices, even when that slot points at a different action row.
+        // Steam rear attacks check the slot ordinal. Authored Over Limit
+        // finishers must check the same row that spent the gauge.
         let history = match mode {
-            ChoiceMode::BackRow(slot) => EnemyChoiceId(slot),
+            ChoiceMode::BackRow(slot) if !row.requirements.overlimit_finisher => {
+                EnemyChoiceId(slot)
+            }
             _ => index,
         };
         self.enemy_behavior_allows_choice(owner, index)
@@ -1773,6 +1775,29 @@ mod tests {
             );
             assert_eq!(selected.actors[1].overlimit.is_active(), row == 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rear_finisher_remembers_the_executed_row_after_overlimit_refills() -> Result<()> {
+        let enemy = ActorId(3);
+        let mut finisher = choice(crate::ActionKey(1), 1);
+        finisher.requirements.once_per_battle = true;
+        finisher.requirements.overlimit_finisher = true;
+        let mut setup = prepared(vec![choice(crate::ActionKey(0), 1), finisher], 3)?;
+        setup.resources.actor_setup[3]
+            .enemy_decision
+            .as_mut()
+            .unwrap()
+            .back_row = vec![(EnemyChoiceId(1), 100)];
+        let mut battle = setup.finish()?;
+        battle.record_enemy_action(enemy, crate::ActionKey(0));
+        battle.actors[3].overlimit = crate::OverLimit::active(100)?;
+        assert_eq!(battle.choose_enemy_action(enemy)?, Some(EnemyChoiceId(1)));
+        assert!(battle.record_enemy_action(enemy, crate::ActionKey(1)));
+        battle.end_overlimit(enemy)?;
+        battle.actors[3].overlimit = crate::OverLimit::active(100)?;
+        assert_eq!(battle.choose_enemy_action(enemy)?, None);
         Ok(())
     }
 
