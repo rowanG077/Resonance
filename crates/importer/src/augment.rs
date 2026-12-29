@@ -88,7 +88,7 @@ impl Disc {
             let manifest = Manifest::new(
                 "gamecube-augmentation",
                 "GameCube Augmentation",
-                "Adds GameCube music, terrain, scenery, angel wings and battle effects to the Steam library.",
+                "Adds GameCube music and visual enhancements.",
             );
             output::json(&stage.join(MANIFEST), &manifest)?;
             output::write(
