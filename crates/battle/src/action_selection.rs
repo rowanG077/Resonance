@@ -143,22 +143,29 @@ impl Combo {
 }
 
 impl crate::Actor {
-    /// Subtract 40 from the range, with a minimum of 25.
-    pub(crate) fn weapon_reach(&self, maximum: f32) -> f32 {
-        if self.equipment.dagger_reach {
-            (maximum - 40.).max(25.)
-        } else {
-            maximum
+    pub(crate) fn weapon_range(&self, [minimum, maximum]: [f32; 2]) -> [f32; 2] {
+        if !self.equipment.dagger_reach {
+            return [minimum, maximum];
         }
+        let reach = (maximum - 40.).max(25.);
+        // Keep the preferred minimum unless it would leave no room to attack.
+        // In that case shift the original interval inward, stopping at zero.
+        let minimum = if minimum >= reach {
+            (reach - (maximum - minimum)).max(0.)
+        } else {
+            minimum
+        };
+        [minimum, reach]
     }
 }
 
 impl PreparedTechnique {
-    pub(crate) fn adjusted_range(&self, owner: &crate::Actor, mut range: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn adjusted_range(&self, owner: &crate::Actor, range: [f32; 2]) -> [f32; 2] {
         if self.capabilities.uses_weapon_reach {
-            range[1] = owner.weapon_reach(range[1]);
+            owner.weapon_range(range)
+        } else {
+            range
         }
-        range
     }
 }
 
@@ -386,7 +393,7 @@ impl Battle {
                 return Err(Rejection::InsufficientTp);
             }
             if normal.is_some() {
-                range[1] = owner.weapon_reach(range[1]);
+                range = owner.weapon_range(range);
             }
         }
         Ok(ActionCandidate { action, range })

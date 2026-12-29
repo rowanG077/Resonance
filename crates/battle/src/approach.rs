@@ -957,17 +957,18 @@ impl Battle {
             .as_ref()
             .context("approach needs controls")?
             .normals[selector as usize];
-        let maximum = self.actors[index].weapon_reach(normal.reach);
         let Some(mut approach) = self.runtime[index].task().approach() else {
             anyhow::bail!("missing approach");
         };
-        approach.action = normal.action;
-        approach.parameters.maximum = maximum;
-        approach.parameters.minimum = if self.actors[index].control == crate::Control::Auto {
+        let owner = &self.actors[index];
+        let minimum = if owner.control == crate::Control::Auto {
             normal.minimum_reach
         } else {
             0.
         };
+        approach.action = normal.action;
+        [approach.parameters.minimum, approach.parameters.maximum] =
+            owner.weapon_range([minimum, normal.reach]);
         self.set_task(index, ActorTask::Approach(approach));
         Ok(())
     }

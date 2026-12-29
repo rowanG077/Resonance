@@ -73,6 +73,8 @@ fn previews_do_not_spend_or_reserve_a_combo_and_interruption_resets_it() -> anyh
     battle.actors[0].equipment.dagger_reach = true;
     for (action, range, expected) in [
         (BASIC, [20., 120.], [20., 80.]),
+        (BASIC, [80., 120.], [40., 80.]),
+        (BASIC, [40., 50.], [15., 25.]),
         (SPELL, [20., 120.], [20., 120.]),
         (crate::ActionKey(0), [0., 30.], [0., 25.]),
     ] {
