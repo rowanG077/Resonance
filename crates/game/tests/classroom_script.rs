@@ -963,12 +963,25 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
     world.party = Some(party);
     world.tick = 101;
     world.calendar_time = Some(1_700_000_000);
+    // The script repeats this entry alongside newly unlocked lower IDs.
+    world.event_records.insert(
+        25,
+        resonance_events::EventRecord {
+            value: 1,
+            extra: 7,
+            tick: 90,
+            level: None,
+            recorded_at: None,
+        },
+    );
     let resources = ResourceLibrary {
         library: Some(common::library()),
         ..Default::default()
     };
     let mut events = EventRuntime::with_state(program, Arc::new(resources), world, memory).unwrap();
     let record = &events.world.event_records[&4];
+    assert_eq!(events.world.event_records[&25].tick, 90);
+    assert_eq!(events.world.event_records[&24].tick, 101);
     assert_eq!(
         (record.value, record.extra, record.level, record.recorded_at),
         (2, 7, Some(level), Some(1_700_000_000))

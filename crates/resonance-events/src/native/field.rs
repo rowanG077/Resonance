@@ -1919,16 +1919,26 @@ impl NativeHost<'_> {
                 } else {
                     None
                 };
+                // Scripts often refresh a group of already unlocked entries
+                // alongside a new one. Only unlocking starts a new story tick.
+                let id = a[0] as u8;
+                let now = self
+                    .world
+                    .skit
+                    .as_ref()
+                    .map_or(self.world.tick, |skit| skit.story_tick);
+                let tick = self
+                    .world
+                    .event_records
+                    .get(&id)
+                    .filter(|record| record.unlocked())
+                    .map_or(now, |record| record.tick);
                 self.world.event_records.insert(
-                    a[0] as u8,
+                    id,
                     EventRecord {
                         value: a[1] as u8,
                         extra: a[2] as u8,
-                        tick: self
-                            .world
-                            .skit
-                            .as_ref()
-                            .map_or(self.world.tick, |skit| skit.story_tick),
+                        tick,
                         level: self
                             .world
                             .party
