@@ -498,25 +498,9 @@ impl Conditions {
             ticks
         }
     }
-    pub fn apply_hit(&mut self, hit: crate::HitCondition) -> Option<ConditionLabel> {
+    #[cfg(test)]
+    pub(crate) fn apply_hit(&mut self, hit: crate::HitCondition) -> Option<ConditionLabel> {
         self.apply_ailment(hit.condition, hit.value, false)
-    }
-
-    /// Once the ailment roll succeeds, stun resistance shortens sleep.
-    pub(crate) fn apply_sleep(&mut self, resistance: u8) {
-        let mut effect = self.initial_effect(Sleep);
-        effect.remaining = effect
-            .remaining
-            .map(|ticks| ticks - ticks * u32::from(resistance) / 100);
-        self.set_effect(effect);
-    }
-
-    pub(crate) fn apply_persistent_ailment(
-        &mut self,
-        condition: Condition,
-        value: i8,
-    ) -> Option<ConditionLabel> {
-        self.apply_ailment(condition, value, true)
     }
 
     fn apply_ailment(
@@ -851,6 +835,28 @@ impl PreparedBuff {
 }
 
 impl Actor {
+    pub(crate) fn apply_rolled_ailment(
+        &mut self,
+        condition: Condition,
+        value: i8,
+        persistent: bool,
+    ) -> Option<ConditionLabel> {
+        if condition != Sleep {
+            return self.conditions.apply_ailment(condition, value, persistent);
+        }
+        // Sleep always uses the stun clock, even on otherwise persistent afflictions.
+        let resistance = self.reaction.stun.resistance;
+        if resistance >= 100 || self.conditions.rejects(Sleep) {
+            return None;
+        }
+        let mut effect = self.conditions.initial_effect(Sleep);
+        effect.remaining = effect
+            .remaining
+            .map(|ticks| ticks - ticks * u32::from(resistance) / 100);
+        self.conditions.set_effect(effect);
+        Some(ConditionLabel::Applied)
+    }
+
     pub(crate) fn resist_ailment(&self, roll: impl FnOnce() -> u16) -> Option<ConditionLabel> {
         let label = if self.equipment.damage.ailment_resistance {
             ConditionLabel::ExSkillEffect

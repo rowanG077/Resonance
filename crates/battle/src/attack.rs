@@ -2080,9 +2080,9 @@ pub(crate) fn step(
                         label = match battle.roll_direct_ailment(target, condition, 100) {
                             AilmentRoll::Miss => continue,
                             AilmentRoll::Resisted(kind) => Some(kind),
-                            AilmentRoll::Apply => battle.actors[index]
-                                .conditions
-                                .apply_persistent_ailment(condition, *value),
+                            AilmentRoll::Apply => {
+                                battle.actors[index].apply_rolled_ailment(condition, *value, true)
+                            }
                         }
                         .or(label);
                     }
@@ -2962,6 +2962,36 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(recovered, [(ActorId(1), 12, 12)]);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_sleep_respects_stun_resistance_and_expires() -> Result<()> {
+        let mut action = crate::tests::action(3);
+        crate::tests::attack_mut(&mut action).events = vec![(
+            1,
+            AttackEvent::AfflictOpponents {
+                groups: vec![vec![Condition::Sleep]],
+                value: 0,
+                dispel: false,
+            },
+        )];
+        let mut battle = admitted_attack(
+            vec![
+                crate::tests::actor(Side::Enemy),
+                crate::tests::actor(Side::Party),
+                crate::tests::actor(Side::Party),
+            ],
+            action,
+            ActorId(1),
+        )?;
+        battle.actors[1].reaction.stun.resistance = 100;
+        battle.actors[2].reaction.stun.resistance = 50;
+        crate::tests::step_idle(&mut battle, 2)?;
+        assert!(!battle.actors[1].conditions.sleeping());
+        assert!(battle.actors[2].conditions.sleeping());
+        crate::tests::step_idle(&mut battle, 90)?;
+        assert!(!battle.actors[2].conditions.sleeping());
         Ok(())
     }
 

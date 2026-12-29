@@ -843,14 +843,7 @@ fn apply_contact_condition(
     {
         return Some(label);
     }
-    if condition.condition == Condition::Sleep {
-        target
-            .conditions
-            .apply_sleep(target.reaction.stun.resistance);
-        Some(ConditionLabel::Applied)
-    } else {
-        target.conditions.apply_hit(condition)
-    }
+    target.apply_rolled_ailment(condition.condition, condition.value, false)
 }
 
 /// Deterministic stability wins before the optional physical/elemental skill roll.
