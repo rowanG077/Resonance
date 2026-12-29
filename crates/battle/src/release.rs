@@ -623,6 +623,19 @@ impl PreparedSpell {
             || matches!(self.policy, SpellPolicy::TransferRecovery { .. })
     }
 
+    pub(crate) fn caster_area(&self, targeting_self: bool) -> bool {
+        let centered = match self.origin {
+            SpellOrigin::SceneFixed { .. } | SpellOrigin::FixedAtRelease { .. } => false,
+            SpellOrigin::SceneCasterRoot | SpellOrigin::CasterRoot => true,
+            _ => targeting_self,
+        };
+        centered
+            && self
+                .recovery
+                .iter()
+                .any(|pulse| matches!(pulse.targets, RecoveryTargets::Area { .. }))
+    }
+
     // Predict coverage using current positions. Each pulse rechecks at impact.
     pub(crate) fn recovery_center(&self, caster: &crate::Actor, target: &crate::Actor) -> [f32; 3] {
         match self.origin {

@@ -193,7 +193,19 @@ impl Battle {
                 self.runtime[owner.index()].support_target =
                     if allied { request.target } else { owner };
                 let range = match self.prepared.technique(owner, request.action) {
-                    Some(row) => self.selection_technique(owner, *row).ai_range,
+                    Some(row) => {
+                        let selected = self.selection_technique(owner, *row);
+                        // Keep the ally in the spell area instead of retreating from the enemy.
+                        if allied
+                            && self.prepared.casting(selected.action).is_some_and(|cast| {
+                                cast.release.caster_area(request.target == owner)
+                            })
+                        {
+                            [0., f32::MAX]
+                        } else {
+                            selected.ai_range
+                        }
+                    }
                     None => self.selection_range(owner, request.action),
                 };
                 let definition = self.prepared.actor_setup[owner.index()]

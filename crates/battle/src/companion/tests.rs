@@ -234,8 +234,12 @@ fn automatic_offensive_cast_replaced_by_an_ally_spell_targets_the_caster() -> Re
 }
 
 #[test]
-fn revival_prefers_the_player_controlled_fallen_ally_then_the_formation_leader() -> Result<()> {
-    for (second_control, expected) in [(Control::Manual, ActorId(1)), (Control::Auto, ActorId(0))] {
+fn revival_prefers_the_player_then_the_leader_and_preserves_area_coverage() -> Result<()> {
+    for (second_control, area, expected) in [
+        (Control::Manual, false, ActorId(1)),
+        (Control::Auto, false, ActorId(0)),
+        (Control::Manual, true, ActorId(0)),
+    ] {
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
             spell: true,
             revives: true,
@@ -251,6 +255,12 @@ fn revival_prefers_the_player_controlled_fallen_ally_then_the_formation_leader()
             prepared.actors[index].equipment.max_hp = 2000;
             prepared.actors[index].hp = 0;
             prepared.actors[index].availability = crate::ActorAvailability::Dead;
+        }
+        if area {
+            // Only the leader is in range. Retreating to 500 would leave both outside.
+            set_area(&mut prepared, crate::SpellOrigin::SceneCasterRoot, true);
+            prepared.resources.actor_setup[2].techniques[0].ai_range = [500., 8000.];
+            prepared.actors[0].position = [10., 0., 0.];
         }
         prepared.actors[0].control = Control::Auto;
         prepared.actors[1].control = second_control;
