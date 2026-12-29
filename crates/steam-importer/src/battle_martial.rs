@@ -25,7 +25,8 @@ const RISING_PHOENIX_TRACK: u8 = 2;
 /// Temporary Steam selectors shared by the party and enemy converters.
 pub(crate) struct Catalogue {
     tracks: BTreeMap<Binding, Attack>,
-    pub(crate) bindings: BTreeMap<u16, BTreeMap<u8, Binding>>,
+    pub(crate) bindings: BTreeMap<u16, BTreeMap<PartyCharacterId, Binding>>,
+    pub(crate) elemental: Vec<techniques::elemental::Variant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,17 +38,21 @@ pub(crate) struct Binding {
 }
 
 impl Binding {
-    pub(crate) fn enemy(member: u16) -> Self {
+    fn new(member: u16, variant: u8) -> Self {
         Self {
             member,
+            variant,
             elemental: false,
-            variant: u8::from(matches!(
-                MartialActionId::try_from(member),
-                Ok(MartialActionId::DemonFang
-                    | MartialActionId::DoubleDemonFang
-                    | MartialActionId::FierceDemonFang)
-            )),
         }
+    }
+
+    pub(crate) fn enemy(member: u16) -> Self {
+        use MartialActionId::*;
+        let knight = matches!(
+            MartialActionId::try_from(member),
+            Ok(DemonFang | DoubleDemonFang | FierceDemonFang)
+        );
+        Self::new(member, u8::from(knight))
     }
 }
 
@@ -85,7 +90,7 @@ pub(crate) fn execution(
     for (&owner, &other) in owners {
         if other != binding {
             variants.insert(
-                resonance_importer::authoring::source_key(PartyCharacterId::try_from(owner)?)?,
+                resonance_importer::authoring::source_key(owner)?,
                 publish(other)?,
             );
         }
@@ -177,33 +182,22 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
                 &mut attack,
             )
             .with_context(|| format!("martial callbacks {id} variant {variant}"))?;
-            // These tracks suppress automatic contact ribbons. Some
-            // supply their own trails, while others use no trails at all.
-            attack.manual_trails = matches!(id, 132 | 134 | 135 | 140 | 148 | 149 | 151);
-            let binding = Binding {
-                member: id,
-                variant: variant.try_into()?,
-                elemental: false,
-            };
+            let binding = Binding::new(id, variant.try_into()?);
             if id == MartialActionId::FierceDemonFang.raw() {
-                let mut alternate = actions::grave_blade(&mut attack, variant, &tracks, &input)?;
-                sounds(&mut alternate)?;
-                prepared.insert(
-                    Binding {
-                        elemental: true,
-                        ..binding
-                    },
-                    alternate,
-                );
+                let alternate = actions::grave_blade(&mut attack, variant, &tracks, &input)?;
+                let grave = Binding {
+                    elemental: true,
+                    ..binding
+                };
+                prepared.insert(grave, bind_sounds(alternate)?);
             }
-            sounds(&mut attack)?;
-            prepared.insert(binding, attack);
+            prepared.insert(binding, bind_sounds(attack)?);
         }
     }
     let selectors = techniques::technique_rows(image)?
         .map(|(native, row)| Ok((native, pe::half(row, 0)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut bindings = BTreeMap::<u16, BTreeMap<u8, Binding>>::new();
+    let mut bindings = BTreeMap::<u16, BTreeMap<PartyCharacterId, Binding>>::new();
     for list in techniques::learning_lists(image)? {
         let (owner, rows) = list?;
         for &native in rows {
@@ -222,12 +216,8 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
                 } else {
                     owner_variant(owner, primary[&member] != id)
                 };
-            let base = Binding {
-                member,
-                variant,
-                elemental: false,
-            };
-            bindings.entry(id).or_default().insert(owner.raw(), base);
+            let base = Binding::new(member, variant);
+            bindings.entry(id).or_default().insert(owner, base);
             for alternate in variants.iter().filter(|v| v.base == id && v.allows(owner)) {
                 let binding = Binding {
                     member,
@@ -241,13 +231,14 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
                 bindings
                     .entry(alternate.id)
                     .or_default()
-                    .insert(owner.raw(), binding);
+                    .insert(owner, binding);
             }
         }
     }
     Ok(Catalogue {
         tracks: prepared,
         bindings,
+        elemental: variants,
     })
 }
 
@@ -274,6 +265,13 @@ fn owner_variant(owner: PartyCharacterId, shared: bool) -> u8 {
         }
         _ => 0,
     }
+}
+
+pub(crate) fn opening_blends(events: &[(u16, Event)]) -> impl Iterator<Item = u16> + '_ {
+    events.iter().filter_map(|(at, event)| match event {
+        Event::Pose(pose) if *at == 0 => Some(u16::from(pose.blend)),
+        _ => None,
+    })
 }
 
 fn hit_sound(hit: &mut ActionHit) -> Result<()> {
@@ -305,7 +303,7 @@ pub(crate) fn track_sounds(events: &mut [(u16, Event)]) -> Result<()> {
     Ok(())
 }
 
-fn sounds(attack: &mut Attack) -> Result<()> {
+fn bind_sounds(mut attack: Attack) -> Result<Attack> {
     track_sounds(&mut attack.events)?;
     for hit in attack.callback_hits.values_mut() {
         hit_sound(hit)?;
@@ -332,5 +330,5 @@ fn sounds(attack: &mut Attack) -> Result<()> {
             hit_sound(&mut bonus.hit)?;
         }
     }
-    Ok(())
+    Ok(attack)
 }

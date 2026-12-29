@@ -7,6 +7,8 @@ pub use resonance_content::battle_conditions::{Condition, ConditionSet};
 
 pub const POISON: ConditionSet = ConditionSet::of(&[PoisonMild, PoisonSevere]);
 pub const STAT_CONDITIONS: ConditionSet = ConditionSet::of(&[
+    ShortChant,
+    LongChant,
     AttackUp,
     DefenseUp,
     AccuracyUp,
@@ -23,11 +25,13 @@ pub const PHYSICAL_AILMENTS: ConditionSet = ConditionSet::of(&[
     PoisonMild,
     PoisonSevere,
     Paralysis,
+    Sleep,
     Petrified,
     Curse,
     PhysicalAffliction,
 ]);
 pub const MAGICAL_AILMENTS: ConditionSet = ConditionSet::of(&[
+    LongChant,
     Weak,
     ReduceItemEffect,
     Heavy,
@@ -207,6 +211,9 @@ pub enum Buff {
         duration: resonance_content::battle_conditions::Duration,
     },
     Revive,
+    Invulnerable {
+        duration: u16,
+    },
     PhysicalBoost {
         percent: u8,
         duration: u16,
@@ -254,9 +261,9 @@ pub(crate) struct PreparedBuff {
 
 fn stat_sign(condition: Condition) -> Option<i16> {
     match condition {
-        AttackUp | DefenseUp | AccuracyUp | MagicAttackUp | MagicDefenseUp => Some(1),
+        ShortChant | AttackUp | DefenseUp | AccuracyUp | MagicAttackUp | MagicDefenseUp => Some(1),
         AttackDown | DefenseDown | AccuracyDown | MagicAttackDown | MagicDefenseDown
-        | EvasionDown => Some(-1),
+        | EvasionDown | LongChant => Some(-1),
         _ => None,
     }
 }
@@ -267,6 +274,8 @@ fn opposing_stat_condition(condition: Condition) -> Option<Condition> {
         AttackDown => AttackUp,
         DefenseUp => DefenseDown,
         DefenseDown => DefenseUp,
+        ShortChant => LongChant,
+        LongChant => ShortChant,
         _ => return None,
     })
 }
@@ -274,6 +283,7 @@ fn opposing_stat_condition(condition: Condition) -> Option<Condition> {
 impl Conditions {
     fn initial_effect(&self, condition: Condition) -> ActiveEffect {
         let remaining = match condition {
+            Sleep => Some(crate::stun::duration(self)),
             Paralysis | Heavy => Some(600),
             Flare | Guard | Acuity | Quartz => Some(1200),
             PhysicalBarrier | MagicalBarrier | RecoveryDown => Some(900),
@@ -443,6 +453,14 @@ impl Conditions {
     pub(crate) fn clear_stat_changes(&mut self) {
         self.remove(STAT_CONDITIONS);
     }
+    pub(crate) fn sleeping(&self) -> bool {
+        self.effective().contains(Sleep)
+    }
+    pub(crate) fn wake(&mut self) {
+        if self.base().contains(Sleep) {
+            self.remove(Sleep.into());
+        }
+    }
     pub(crate) fn clear_base(&mut self) -> bool {
         self.persistent_poison = ConditionSet::EMPTY;
         self.remove(self.base())
@@ -464,6 +482,7 @@ impl Conditions {
     pub(crate) fn rejects(&self, condition: Condition) -> bool {
         let active = self.effective();
         self.immunity().contains(condition)
+            || (condition == Sleep && self.immunity().contains(Stun))
             || ((active.contains(PhysicalProtection) || active.contains(PhysicalBarrier))
                 && PHYSICAL_AILMENTS.contains(condition))
             || ((active.contains(MagicalProtection)
@@ -480,6 +499,15 @@ impl Conditions {
     }
     pub fn apply_hit(&mut self, hit: crate::HitCondition) -> Option<ConditionLabel> {
         self.apply_ailment(hit.condition, hit.value, false)
+    }
+
+    /// Once the ailment roll succeeds, stun resistance shortens sleep.
+    pub(crate) fn apply_sleep(&mut self, resistance: u8) {
+        let mut effect = self.initial_effect(Sleep);
+        effect.remaining = effect
+            .remaining
+            .map(|ticks| ticks - ticks * u32::from(resistance) / 100);
+        self.set_effect(effect);
     }
 
     pub(crate) fn apply_persistent_ailment(
@@ -678,6 +706,7 @@ impl Conditions {
                 (Quartz, Some(duration.for_caster(prolong)), Some(element))
             }
             Buff::Revive => (Revive, None, None),
+            Buff::Invulnerable { duration } => (Invulnerable, Some(u32::from(duration)), None),
             Buff::PhysicalBoost { duration, .. } => (HolySong, Some(u32::from(duration)), None),
         };
         PreparedBuff {

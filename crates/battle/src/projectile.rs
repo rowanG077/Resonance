@@ -332,6 +332,8 @@ pub(crate) struct Projectile {
     pub departed: bool,
     rebound: Option<Rebound>,
     pub attack_power: u16,
+    /// A spell projectile can outlive its volley and still reads live casting power.
+    pub from_spell: bool,
     pub target_point: [f32; 3],
     pub pending_launch: bool,
     ground_emitted: bool,
@@ -373,6 +375,7 @@ impl Projectile {
             seal_target: None,
             rebound_target: None,
             attack_power: 100,
+            from_spell: false,
             target_point: [0.; 3],
             pending_launch: false,
             ground_emitted: false,

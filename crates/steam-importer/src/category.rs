@@ -104,7 +104,8 @@ pub fn cook_category(
                 battle_effects::cook_enemies(&source, inputs, output, selected)
             }
             Category::EnemyRules => {
-                retired = battle_enemies::cook(&source, inputs, output, selected)?;
+                let martial = battle_martial::read(&source)?;
+                retired = battle_enemies::cook(&source, inputs, output, selected, martial, &audio)?;
                 Ok(())
             }
             Category::ResidentEffects => {

@@ -366,7 +366,9 @@ impl Selection<'_, '_> {
             }
             RecoveryTargets::LivingAllies => true,
             RecoveryTargets::OtherAllies => id != request.actor,
-            RecoveryTargets::OpponentTarget | RecoveryTargets::LivingOpponents => false,
+            RecoveryTargets::OpponentTarget
+            | RecoveryTargets::LivingOpponents
+            | RecoveryTargets::OpponentArea { .. } => false,
         }
     }
 

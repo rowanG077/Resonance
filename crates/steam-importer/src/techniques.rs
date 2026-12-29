@@ -191,6 +191,15 @@ pub(crate) fn primary_actions(image: &Image) -> Result<BTreeMap<u16, u16>> {
     Ok(actions)
 }
 
+/// Enemy callbacks and Unison recipes both select the first arte for each action.
+pub(crate) fn primary_artes(image: &Image) -> Result<NativeBindings<Entry>> {
+    let mut keys = Vec::new();
+    for (selector, id) in primary_actions(image)? {
+        keys.push((u32::from(selector), logical_key(id.into())?));
+    }
+    NativeBindings::new(keys)
+}
+
 pub(crate) fn spell_handler(image: &Image, selector: u16) -> Result<u32> {
     word(image.slice(SPELL_HANDLERS + u32::from(selector) * 4, 4)?, 0)
 }
@@ -228,12 +237,8 @@ pub(crate) fn casts(
         let Some(selector) = spell_action(image, row)? else {
             continue;
         };
-        let release = if let Some(spell) = spells.resident_spells.get(&selector) {
-            action::Release::Resident {
-                spell: spell.clone(),
-            }
-        } else if let Some(&spell) = spells.support_spells.get(&selector) {
-            action::Release::Support { spell }
+        let release = if let Some(release) = spells.get(&selector) {
+            release.clone()
         } else if let Some(scenes) = scenes {
             action::Release::Scene {
                 scene: scenes.target(selector.into())?.clone(),
@@ -246,14 +251,7 @@ pub(crate) fn casts(
         let execution = action::Execution::Cast {
             release: Box::new(release),
         };
-        output::resource(
-            library,
-            &key,
-            &action::Definition {
-                motions: BTreeMap::new(),
-                execution,
-            },
-        )?;
+        output::action(library, &key, execution)?;
         casts.insert(id);
     }
     Ok(casts)
@@ -552,8 +550,8 @@ pub(crate) fn cook(
     let indices = menu
         .image
         .slice(menu.directory(0x8b88b4)?, NATIVE_COUNT * 3 * 4)?;
-    let variants = elemental::read(menu.image)?;
-    let (learning, angel_requirements) = progression(menu.image, rows, &variants)?;
+    let martial = battle_martial::read(source)?;
+    let (learning, angel_requirements) = progression(menu.image, rows, &martial.elemental)?;
     let bindings = native_bindings()?;
     let mut techniques = BTreeMap::new();
     for id in 1..NATIVE_COUNT as u16 {
@@ -575,7 +573,7 @@ pub(crate) fn cook(
             "duplicate technique key {key}"
         );
     }
-    for variant in variants {
+    for variant in &martial.elemental {
         let base = bindings.target(variant.base.into())?;
         let key = bindings.target(variant.id.into())?;
         let mut entry = techniques
@@ -606,10 +604,9 @@ pub(crate) fn cook(
             "duplicate elemental technique key {key}"
         );
     }
-    let scenes = battle_unison::scene_mappings(source, menu.image, &[])?;
+    let scenes = battle_unison::scene_mappings(source, &primary_artes(menu.image)?, &[])?;
     let casts = casts(source, library, Some(&scenes))?;
     let skills = battle_scenes::skills(menu.image)?;
-    let martial = battle_martial::read(source)?;
     for (id, key) in bindings.iter() {
         let owner = key
             .as_str()
@@ -627,12 +624,9 @@ pub(crate) fn cook(
         if casts.contains(&id) {
             continue;
         }
-        let action = action::Definition {
-            motions: BTreeMap::new(),
-            execution: battle_martial::execution(&martial, id.try_into()?, &menu, audio)
-                .with_context(|| format!("technique action {key}"))?,
-        };
-        output::resource(library, &entry.action, &action)?;
+        let execution = battle_martial::execution(&martial, id.try_into()?, &menu, audio)
+            .with_context(|| format!("technique action {key}"))?;
+        output::action(library, &entry.action, execution)?;
     }
     output::json(&library.join(arte::document::BINDINGS), &bindings)?;
     Ok((learning, martial))

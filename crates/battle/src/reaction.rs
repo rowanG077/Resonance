@@ -524,6 +524,7 @@ impl Battle {
             ActorTask::Hurt { .. }
                 | ActorTask::Paralysis { .. }
                 | ActorTask::Knockdown(_)
+                | ActorTask::Sleeping
                 | ActorTask::Stunned { .. }
                 | ActorTask::Recovering {
                     after_hit: true,

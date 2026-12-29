@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    arte,
+    action, arte,
     battle_action::{ActionPose, EnemyActions, EnemyEvent, EnemyExecution},
     battle_voice::Sound,
     resources::NativeBindings,
@@ -29,25 +29,27 @@ pub(crate) use owner::cook;
 
 type ArteKeys = NativeBindings<arte::document::Entry>;
 
-struct Artes {
+struct ActionBindings<'a> {
     martial: Catalogue,
     keys: ArteKeys,
+    spells: BTreeMap<u16, arte::document::Key>,
+    audio: &'a crate::battle_audio::Audio<'a>,
+    inputs: &'a Path,
+    output: &'a Path,
 }
 
-/// Enemy callbacks use the same first matching technique as Unison. Derive
-/// this from the source even for category updates with no staged bindings.
-fn primary_artes(image: &pe::Image) -> Result<ArteKeys> {
-    NativeBindings::new(
-        crate::techniques::primary_actions(image)?
-            .into_iter()
-            .map(|(selector, id)| {
-                Ok((
-                    u32::from(selector),
-                    crate::techniques::logical_key(id.into())?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?,
-    )
+fn action_key(owner: &str, index: usize) -> Result<action::Key> {
+    action::Key::new(format!("battle/artes/enemies/{owner}/action-{}", index + 1))
+}
+
+fn notices(events: &mut [(u16, EnemyEvent)]) -> impl Iterator<Item = &mut String> {
+    events.iter_mut().filter_map(|(_, event)| match event {
+        EnemyEvent::SkillPresentation {
+            event: resonance_content::battle_martial::Presentation::Notice { text, .. },
+            ..
+        } => Some(text),
+        _ => None,
+    })
 }
 
 /// Enemy finishers borrow party callbacks, but use their own animation clock
@@ -59,30 +61,22 @@ pub(crate) fn localized(
     stage: &Path,
     martial: &Catalogue,
 ) -> Result<()> {
-    use resonance_content::{
-        action,
-        battle_enemy::{document::Entry, rules::Execution},
-        battle_martial::Presentation,
-    };
+    use resonance_content::battle_enemy::document::Entry;
     use resonance_importer::{authoring, output};
     let image = source.executable.as_ref();
-    let keys = primary_artes(image)?;
+    let keys = crate::techniques::primary_artes(image)?;
     for id in 0..u16::try_from(crate::monsters::count(image)?)? {
         let path = crate::monsters::enemy_key(id)?.entry_path();
         let Some(enemy) = authoring::optional_json::<Entry>(english, &path)? else {
             continue;
         };
-        for execution in enemy
-            .rules
-            .actions
-            .rows
-            .into_iter()
-            .filter(|row| row.physical_arte)
-            .filter_map(|row| row.execution)
-        {
-            let Execution::Action(key) = execution else {
-                anyhow::bail!("enemy {id} physical action references a spell");
+        for row in enemy.rules.actions.rows {
+            let (true, Some(execution)) = (row.physical_arte, row.execution) else {
+                continue;
             };
+            let key = execution
+                .action()
+                .with_context(|| format!("enemy {id} physical action references a spell"))?;
             let mut action: action::Definition = authoring::read_json(english, &key.entry_path())?;
             let action::Execution::Enemy { track } = &mut action.execution else {
                 anyhow::bail!("missing physical enemy track for {key}");
@@ -91,35 +85,23 @@ pub(crate) fn localized(
                 anyhow::bail!("missing physical enemy callbacks for {key}");
             };
             let technique = u16::try_from(keys.original(&physical.arte)?)?;
-            let callbacks = crate::battle_callbacks::enemy_finisher(image, martial, technique, id)?;
-            let mut titles = callbacks
-                .into_iter()
-                .filter_map(|(_, callback)| match callback {
-                    EnemyEvent::SkillPresentation {
-                        event: Presentation::Notice { text, .. },
-                        ..
-                    } => Some(text),
-                    _ => None,
-                });
+            let mut callbacks =
+                crate::battle_callbacks::enemy_finisher(image, martial, technique, id)?;
+            let mut titles = notices(&mut callbacks);
             let mut changed = false;
-            for (_, event) in &mut attack.events {
-                if let EnemyEvent::SkillPresentation {
-                    event: Presentation::Notice { text, .. },
-                    ..
-                } = event
-                {
-                    *text = titles
-                        .next()
-                        .context("missing translated enemy finisher notice")?;
-                    changed = true;
-                }
+            for text in notices(&mut attack.events) {
+                let title = titles
+                    .next()
+                    .context("missing translated enemy finisher notice")?;
+                *text = std::mem::take(title);
+                changed = true;
             }
             ensure!(
                 titles.next().is_none(),
                 "extra translated enemy finisher notice for {id}"
             );
             if changed {
-                output::resource(stage, &key, &action)?;
+                output::resource(stage, key, &action)?;
             }
         }
     }

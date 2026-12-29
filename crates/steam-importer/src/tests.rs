@@ -652,31 +652,37 @@ fn technique_sound(
 fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     use resonance_content::{
         action::{Definition, Execution, Release, TechniqueEvent as Event, WeaponModel},
-        arte,
-        battle_martial::Presentation,
+        arte::document::{BINDINGS, Entry},
+        battle_action::HitElement,
+        battle_martial::{HammerPattern, Presentation, ProjectileCondition},
+        battle_scene::RecipientEffect,
         battle_voice::{Choice, Sound},
+        menu_data::Element,
     };
     use resonance_importer::output;
-    use symphonia_constants::{BattleStream, PartyCharacterId};
+    use symphonia_constants::{BattleStream, PartyCharacterId, ResidentSpellId};
     let english = english_source()?;
+    let image = &english.executable;
     let base = tempfile::tempdir()?;
-    techniques::cook(english, base.path(), &technique_sound)?;
+    let root = base.path();
+    techniques::cook(english, root, &technique_sound)?;
     let resident = tempfile::tempdir()?;
     let focused = techniques::casts(english, resident.path(), None)?;
-    let bindings: NativeBindings<arte::document::Entry> =
-        json(base.path(), arte::document::BINDINGS)?;
-    let spells = techniques::spell_actions(&english.executable)?;
-    // Both Genis and the knights have Fire Ball. Enemy rows use the first matching arte.
+    let bindings: NativeBindings<Entry> = json(root, BINDINGS)?;
+    // Genis and the knights have Fire Ball. Enemy rows use the first matching arte.
+    let spells = techniques::spell_actions(image)?;
     assert_eq!(
-        &spells[&symphonia_constants::ResidentSpellId::FireBall.raw()],
+        &spells[&ResidentSpellId::FireBall.raw()],
         bindings.target(66)?
     );
+
+    let mut attacks = BTreeMap::new();
     let mut unavailable = Vec::new();
-    let mut counts = [0; 4];
+    let mut counts = [0; 3];
     for (id, key) in bindings.iter() {
-        let entry: arte::document::Entry = json(base.path(), &key.entry_path())?;
+        let entry: Entry = json(root, &key.entry_path())?;
         let path = entry.action.entry_path();
-        let action: Definition = json(base.path(), &path)?;
+        let action: Definition = json(root, &path)?;
         action.validate().with_context(|| format!("action {key}"))?;
         match action.execution {
             Execution::Technique {
@@ -685,233 +691,45 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                 alternates,
                 weapon_model,
             } => {
-                counts[0] += 1;
-                assert_eq!(
-                    entry.skill.is_some(),
-                    matches!(id, 51 | 153 | 200 | 228 | 249 | 260 | 261)
-                );
-                assert_eq!(
-                    weapon_model,
-                    match id {
-                        35..=39 | 50 => Some(WeaponModel::Techniques(0)),
-                        261 => Some(WeaponModel::Skill(14)),
-                        _ => None,
-                    }
-                );
-                match id {
-                    29 => assert!(alternates.keys().copied().eq([1])),
-                    40 => {
-                        assert!(alternates.keys().copied().eq([2]));
-                        assert!(matches!(alternates[&2].presentation.as_deref(),
-                            Some([(0, Presentation::Notice { text, duration: 90 })]) if text == "Toss Hammer"));
-                        assert!(alternates[&2].events.contains(&(
-                            7,
-                            Event::Voice(Some(technique_sound(Sound::Stream(177))?))
-                        )));
-                    }
-                    259 => {
-                        assert!(alternates.keys().copied().eq([3]));
-                        assert_eq!(track.effect, Some(137));
-                        assert_eq!(alternates[&3].effect, Some(138));
-                    }
-                    _ => assert!(alternates.is_empty()),
-                }
-                if id == 45 {
-                    // Ring Whirlwind's second take overlaps a shared selector.
-                    let second = battle_voices::stream_id(179)?;
-                    assert!(track.events.contains(&(
-                        0,
-                        Event::WeightedVoice(Choice {
-                            first_chance: 75,
-                            sounds: [
-                                Some(technique_sound(Sound::Stream(144))?),
-                                Some(technique_sound(Sound::Stream(second))?),
-                            ],
-                        })
-                    )));
-                }
-                if matches!(id, 223 | 224) {
-                    let steal = track.steal.as_ref().context("missing steal attempt")?;
-                    assert_eq!(steal.gald, id == 224);
-                    assert_eq!(steal.luck_divisor.get(), 10);
-                    assert_eq!(
-                        steal.success_voice,
-                        Some(technique_sound(BattleStream::ColetteStealSuccess.into())?)
-                    );
-                    assert_eq!(
-                        steal.failure_voice,
-                        Some(technique_sound(BattleStream::ColetteStealFailure.into())?)
-                    );
-                    assert!(
-                        steal
-                            .success_events
-                            .contains(&(steal.attempt_at, Event::ReactionArmor(60)))
-                    );
-                    let bonus = steal.bonus.as_ref().context("missing steal bonus")?;
-                    assert!(bonus.at < steal.attempt_at);
-                    assert_eq!(bonus.odds.minimum_uses, 200);
-                    assert_eq!(bonus.odds.base_percent, 10);
-                    assert_eq!(bonus.odds.luck_divisor.get(), 10);
-                    assert_eq!(bonus.odds.max_count.get(), 3);
-                }
+                let model = match id {
+                    35..=39 | 50 => Some(WeaponModel::Techniques(0)),
+                    261 => Some(WeaponModel::Skill(14)),
+                    _ => None,
+                };
+                assert_eq!(weapon_model, model, "{key}");
+                let skill = matches!(id, 51 | 153 | 200 | 228 | 249 | 260 | 261);
+                assert_eq!(entry.skill.is_some(), skill, "{key}");
+                let slot = match id {
+                    29 => Some(1),
+                    40 => Some(2),
+                    259 => Some(3),
+                    _ => None,
+                };
+                assert!(alternates.keys().copied().eq(slot), "{key}");
                 if id == 257 {
-                    use resonance_content::{battle_action::HitElement, menu_data::Element};
-                    let pow: arte::document::Entry =
-                        json(base.path(), &bindings.target(40)?.entry_path())?;
-                    let action: Definition = json(base.path(), &pow.action.entry_path())?;
-                    let Execution::Technique {
-                        track: pow,
-                        alternates,
-                        ..
-                    } = action.execution
-                    else {
-                        anyhow::bail!("missing Pow Hammer technique");
-                    };
-                    let choice = pow.lucky_alternate.context("missing Toss Hammer roll")?;
-                    assert_eq!(choice.minimum_uses, 200);
-                    assert_eq!(choice.minimum_uses, entry.menu.elemental_uses);
-                    assert_eq!(
-                        choice.luck_divisor.get(),
-                        1u16 << english.executable.byte(0x408417)?
-                    );
-                    let toss = &alternates[&choice.alternate];
-                    assert!(track.lucky_alternate.is_none() && toss.lucky_alternate.is_none());
-                    let birth = english.executable.byte(0x4085b7)?;
-                    let mut impact = None;
-                    for (index, row) in [(0, pow.as_ref()), (1, track.as_ref()), (2, toss)] {
-                        assert!(row.hammer.is_none() && row.launches.is_empty());
-                        let mut throws = row.events.iter().filter_map(|(_, event)| match event {
-                            Event::EmitProjectile {
-                                definition,
-                                hit,
-                                feedback,
-                            } => Some((definition, hit, feedback)),
-                            _ => None,
-                        });
-                        let (definition, hit, feedback) =
-                            throws.next().context("missing single hammer throw")?;
-                        assert!(throws.next().is_none());
-                        assert_eq!(
-                            definition.bindings.birth_effect.member,
-                            birth.wrapping_add(index)
-                        );
-                        if index == 1 {
-                            assert_eq!(hit.element, HitElement::Element(Element::Ice));
-                        }
-                        assert!(hit.sound.is_none() && hit.effect.is_none());
-                        let feedback = feedback.context("missing hammer feedback")?;
-                        assert!(feedback.on_guard);
-                        assert_eq!(*impact.get_or_insert(feedback), feedback);
-                    }
+                    assert_eq!(entry.menu.elemental_uses, 200);
                 }
-                if matches!(id, 41 | 42) {
-                    use resonance_content::battle_martial::{HammerPattern, ProjectileCondition};
-                    let hammer = track.hammer.as_ref().context("missing repeated hammers")?;
-                    assert!(track.lucky_alternate.is_none() && track.launches.len() >= 2);
-                    assert!(matches!(
-                        (id, &hammer.pattern),
-                        (41, HammerPattern::Volley { .. }) | (42, HammerPattern::Ring { .. })
-                    ));
-                    let [toss, ice] = hammer.variants.as_slice() else {
-                        anyhow::bail!("missing repeated hammer variants");
-                    };
-                    assert!(matches!(toss.when, ProjectileCondition::Luck { .. }));
-                    assert!(matches!(ice.when, ProjectileCondition::Element { .. }));
-                    let birth =
-                        english
-                            .executable
-                            .byte(if id == 41 { 0x408748 } else { 0x4089ad })?;
-                    assert_eq!(hammer.fallback.birth_effect, birth);
-                    assert_eq!(toss.projectile.birth_effect, birth.wrapping_add(2));
-                    assert_eq!(ice.projectile.birth_effect, birth.wrapping_add(1));
-                }
-                if matches!(id, 4 | 209 | 255 | 256) {
-                    use resonance_content::{battle_action::HitElement, menu_data::Element};
-                    for row in std::iter::once(track.as_ref()).chain(variants.values()) {
-                        assert!(row.launches.is_empty());
-                        if matches!(id, 4 | 209) {
-                            let pulses = &row.shockwaves;
-                            assert!(!pulses.is_empty());
-                            assert!(pulses.windows(2).all(|p| p[0].at < p[1].at));
-                            for (i, pulse) in pulses.iter().enumerate() {
-                                let operand = if i < 2 { 0x406f81 } else { 0x406f82 };
-                                assert_eq!(pulse.hit.recoil, english.executable.byte(operand)?);
-                            }
-                        } else {
-                            assert!(row.shockwaves.is_empty());
-                            assert!(row.events.iter().any(|(_, event)| matches!(
-                                event,
-                                Event::Projectile { hit: Some(_), .. }
-                            )));
-                            for (_, event) in &row.events {
-                                if let Event::Contact(contact) = event {
-                                    assert_eq!(
-                                        contact.hit.element,
-                                        HitElement::Element(Element::Earth)
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                if id == 30 {
-                    assert!(track.manual_trails && track.presentation.is_none());
-                }
-                if id == 207 {
-                    assert!(
-                        variants
-                            .keys()
-                            .map(|key| key.as_str())
-                            .eq(["battle/profiles/kratos"])
-                    );
-                    let kratos =
-                        resonance_importer::authoring::source_key(PartyCharacterId::Kratos)?;
-                    for (row, line) in [(track.as_ref(), 505), (&variants[&kratos], 749)] {
-                        assert!(row.events.contains(&(
-                            0,
-                            Event::Voice(Some(technique_sound(Sound::Stream(line))?))
-                        )));
-                        assert!(
-                            row.events
-                                .contains(&(8, Event::sound(technique_sound(Sound::Cue(826))?)))
-                        );
-                    }
-                }
-                if id == 228 {
-                    assert!(
-                        track
-                            .presentation
-                            .context("missing Falcon's Crest presentation")?
-                            .contains(&(
-                                130,
-                                Presentation::Notice {
-                                    text: "Falcon's Crest".into(),
-                                    duration: 90
-                                }
-                            ))
-                    );
-                }
+                attacks.insert(id, (*track, variants, alternates));
             }
             Execution::Cast { release } => {
                 assert!(entry.rules.capabilities.spell);
                 let index = match *release {
-                    Release::Scene { .. } => 1,
-                    Release::Resident { .. } => 2,
+                    Release::Scene { .. } => 0,
+                    Release::Resident { .. } => 1,
                     Release::Support { spell } => {
-                        use resonance_content::battle_scene::RecipientEffect;
                         if id == 142 {
                             assert_eq!(spell.effect, RecipientEffect::Common { member: 42 });
                         } else {
                             assert!(matches!(spell.effect, RecipientEffect::Techniques { .. }));
                         }
-                        3
+                        2
                     }
                 };
                 counts[index] += 1;
-                assert_eq!(focused.contains(&id), index >= 2);
+                assert_eq!(focused.contains(&id), index != 0, "{key}");
                 if focused.contains(&id) {
                     assert_eq!(
-                        output::read(&base.path().join(&path))?,
+                        output::read(&root.join(&path))?,
                         output::read(&resident.path().join(&path))?
                     );
                 }
@@ -920,35 +738,178 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
             _ => anyhow::bail!("unexpected action for {key}"),
         }
     }
-    assert_eq!(counts, [143, 81, 10, 20]);
+    assert_eq!(attacks.len(), 143);
+    assert_eq!(counts, [81, 10, 20]);
     assert_eq!(
         unavailable,
         [31, 32, 33, 47, 49, 53, 54, 55, 61, 87, 158, 166, 174]
     );
-    translations::stage(Language::French, base.path(), |stage| {
-        techniques::cook(
-            &english.localized(Language::French),
-            stage,
-            &technique_sound,
-        )
-        .map(drop)
+
+    let track = |id: u32| &attacks[&id].0;
+    let speech = |line| technique_sound(Sound::Stream(line)).map(Some);
+    let notice = |text: &str| Presentation::Notice {
+        text: text.into(),
+        duration: 90,
+    };
+    assert!(track(30).manual_trails && track(30).presentation.is_none());
+    let crest = track(228)
+        .presentation
+        .as_ref()
+        .context("missing Falcon's Crest presentation")?;
+    assert!(crest.contains(&(130, notice("Falcon's Crest"))));
+    let (main, _, alternates) = &attacks[&259];
+    assert_eq!(main.effect, Some(137));
+    assert_eq!(alternates[&3].effect, Some(138));
+
+    // Ring Whirlwind's second take overlaps a shared selector.
+    let choice = Choice {
+        first_chance: 75,
+        sounds: [speech(144)?, speech(battle_voices::stream_id(179)?)?],
+    };
+    assert!(
+        track(45)
+            .events
+            .contains(&(0, Event::WeightedVoice(choice)))
+    );
+    let (zelos, variants, _) = &attacks[&207];
+    let kratos = resonance_importer::authoring::source_key(PartyCharacterId::Kratos)?;
+    assert!(variants.keys().eq([&kratos]));
+    assert_eq!(kratos.as_str(), "battle/profiles/kratos");
+    for (row, line) in [(zelos, 505), (&variants[&kratos], 749)] {
+        assert!(row.events.contains(&(0, Event::Voice(speech(line)?))));
+        assert!(
+            row.events
+                .contains(&(8, Event::sound(technique_sound(Sound::Cue(826))?)))
+        );
+    }
+    for id in [223, 224] {
+        let steal = track(id).steal.as_ref().context("missing steal attempt")?;
+        assert_eq!(steal.gald, id == 224);
+        assert_eq!(steal.luck_divisor.get(), 10);
+        assert_eq!(
+            steal.success_voice,
+            speech(BattleStream::ColetteStealSuccess.raw())?
+        );
+        assert_eq!(
+            steal.failure_voice,
+            speech(BattleStream::ColetteStealFailure.raw())?
+        );
+        assert!(
+            steal
+                .success_events
+                .contains(&(steal.attempt_at, Event::ReactionArmor(60)))
+        );
+        let bonus = steal.bonus.as_ref().context("missing steal bonus")?;
+        assert!(bonus.at < steal.attempt_at);
+        assert_eq!(bonus.odds.minimum_uses, 200);
+        assert_eq!(bonus.odds.base_percent, 10);
+        assert_eq!(bonus.odds.luck_divisor.get(), 10);
+        assert_eq!(bonus.odds.max_count.get(), 3);
+    }
+
+    // Pow, Ice and Toss Hammer each emit a single shot with shared impact feedback.
+    let (pow, _, alternates) = &attacks[&40];
+    let choice = pow.lucky_alternate.context("missing Toss Hammer roll")?;
+    assert_eq!(choice.minimum_uses, 200);
+    assert_eq!(choice.luck_divisor.get(), 1u16 << image.byte(0x408417)?);
+    let toss = &alternates[&choice.alternate];
+    assert_eq!(
+        toss.presentation.as_deref(),
+        Some([(0, notice("Toss Hammer"))].as_slice())
+    );
+    assert!(toss.events.contains(&(7, Event::Voice(speech(177)?))));
+    let ice = track(257);
+    assert!(ice.lucky_alternate.is_none() && toss.lucky_alternate.is_none());
+    let birth = image.byte(0x4085b7)?;
+    let mut impact = None;
+    for (index, row) in [(0, pow), (1, ice), (2, toss)] {
+        assert!(row.hammer.is_none() && row.launches.is_empty());
+        let mut throws = row.events.iter().filter_map(|(_, event)| match event {
+            Event::EmitProjectile {
+                definition,
+                hit,
+                feedback,
+            } => Some((definition, hit, feedback)),
+            _ => None,
+        });
+        let (definition, hit, feedback) = throws.next().context("missing hammer throw")?;
+        assert!(throws.next().is_none());
+        assert_eq!(
+            definition.bindings.birth_effect.member,
+            birth.wrapping_add(index)
+        );
+        if index == 1 {
+            assert_eq!(hit.element, HitElement::Element(Element::Ice));
+        }
+        assert!(hit.sound.is_none() && hit.effect.is_none());
+        let feedback = feedback.context("missing hammer feedback")?;
+        assert!(feedback.on_guard);
+        assert_eq!(*impact.get_or_insert(feedback), feedback);
+    }
+    for (id, operand) in [(41, 0x408748), (42, 0x4089ad)] {
+        let row = track(id);
+        let hammer = row.hammer.as_ref().context("missing repeated hammers")?;
+        assert!(row.lucky_alternate.is_none() && row.launches.len() >= 2);
+        assert!(matches!(
+            (id, &hammer.pattern),
+            (41, HammerPattern::Volley { .. }) | (42, HammerPattern::Ring { .. })
+        ));
+        let [toss, ice] = hammer.variants.as_slice() else {
+            anyhow::bail!("missing repeated hammer variants");
+        };
+        assert!(matches!(toss.when, ProjectileCondition::Luck { .. }));
+        assert!(matches!(ice.when, ProjectileCondition::Element { .. }));
+        let birth = image.byte(operand)?;
+        assert_eq!(hammer.fallback.birth_effect, birth);
+        assert_eq!(toss.projectile.birth_effect, birth.wrapping_add(2));
+        assert_eq!(ice.projectile.birth_effect, birth.wrapping_add(1));
+    }
+
+    // The elemental variants replace the original shockwaves with earth contacts.
+    for id in [4, 209, 255, 256] {
+        let (main, variants, _) = &attacks[&id];
+        for row in std::iter::once(main).chain(variants.values()) {
+            assert!(row.launches.is_empty());
+            if matches!(id, 4 | 209) {
+                let pulses = &row.shockwaves;
+                assert!(!pulses.is_empty());
+                assert!(pulses.windows(2).all(|p| p[0].at < p[1].at));
+                for (i, pulse) in pulses.iter().enumerate() {
+                    let operand = if i < 2 { 0x406f81 } else { 0x406f82 };
+                    assert_eq!(pulse.hit.recoil, image.byte(operand)?);
+                }
+            } else {
+                assert!(row.shockwaves.is_empty());
+                assert!(
+                    row.events
+                        .iter()
+                        .any(|(_, e)| matches!(e, Event::Projectile { hit: Some(_), .. }))
+                );
+                for (_, event) in &row.events {
+                    if let Event::Contact(contact) = event {
+                        assert_eq!(contact.hit.element, HitElement::Element(Element::Earth));
+                    }
+                }
+            }
+        }
+    }
+
+    let french = english.localized(Language::French);
+    translations::stage(Language::French, root, |stage| {
+        techniques::cook(&french, stage, &technique_sound).map(drop)
     })?;
-    let notices: BTreeMap<String, String> = json(
-        base.path(),
-        "localization/french/battle/artes/falcons-crest/action.jsonc",
-    )?;
-    assert_eq!(
-        notices["/execution/track/presentation/6/1/notice/text"],
-        "Emblème du faucon"
-    );
-    let toss: BTreeMap<String, String> = json(
-        base.path(),
-        "localization/french/battle/artes/pow-hammer/action.jsonc",
-    )?;
-    assert_eq!(
-        toss["/execution/alternates/2/presentation/0/1/notice/text"],
-        "Lancer de marteau"
-    );
+    for (arte, path, expected) in [
+        ("falcons-crest", "track/presentation/6", "Emblème du faucon"),
+        (
+            "pow-hammer",
+            "alternates/2/presentation/0",
+            "Lancer de marteau",
+        ),
+    ] {
+        let file = format!("localization/french/battle/artes/{arte}/action.jsonc");
+        let text: BTreeMap<String, String> = json(root, &file)?;
+        assert_eq!(text[&format!("/execution/{path}/1/notice/text")], expected);
+    }
     Ok(())
 }
 

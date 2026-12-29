@@ -685,6 +685,9 @@ impl CastRun {
             {
                 duration -= i64::from(definition.spell_ticks).div_euclid(4);
             }
+            let chant = i64::from(owner.conditions.magnitude(Condition::ShortChant))
+                + i64::from(owner.conditions.magnitude(Condition::LongChant));
+            duration -= duration.max(0) * chant / 100;
             let duration = resumed.map_or(
                 duration.clamp(0, i64::from(u32::MAX)) as u32,
                 |(_, remaining)| remaining,

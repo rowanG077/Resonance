@@ -1,4 +1,5 @@
 //! Stored-scene benefits may accompany an attack or stand alone.
+use super::PatternOrigin;
 use crate::battle_conditions::Condition;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,10 @@ pub enum RecoveryTargets {
     LivingAllies,
     OtherAllies,
     LivingOpponents,
+    OpponentArea {
+        radius: f32,
+        inclusive: bool,
+    },
     Area {
         radius: f32,
         inclusive: bool,
@@ -82,12 +87,23 @@ pub enum RecoveryBenefit {
     Tp {
         amount: u16,
     },
+    Stop {
+        duration: u16,
+    },
     Haste {
         percent: u8,
         updates: u16,
     },
+    /// Prevent enemy hit contacts without changing the recipient's action clock.
+    Invulnerable {
+        duration: u16,
+    },
     CureAll,
     Resurrect {
+        percent: u8,
+    },
+    /// Heal living recipients and bring fallen recipients back with the same percentage.
+    Restore {
         percent: u8,
     },
     /// Grant one-use protection to a living ally, revive a fallen ally immediately.
@@ -160,4 +176,22 @@ pub enum RecoveryOrigin {
     CasterRoot,
     Ground,
     RecipientCenter,
+}
+
+impl Recovery {
+    pub fn scene_origin(&self) -> PatternOrigin {
+        use RecoveryTargets::{Area, OpponentArea};
+        match (self.origin, self.targets) {
+            (RecoveryOrigin::Center, _) => PatternOrigin::SceneFixed { position: [0.; 3] },
+            (RecoveryOrigin::CasterRoot, _) => PatternOrigin::SceneCasterRoot,
+            // Purify places artwork at body height but tests the radius from the feet.
+            (RecoveryOrigin::Ground, _)
+            | (RecoveryOrigin::RecipientCenter, Area { .. } | OpponentArea { .. }) => {
+                PatternOrigin::SceneGround { toward_caster: 0. }
+            }
+            (RecoveryOrigin::RecipientCenter, _) => {
+                PatternOrigin::SceneTarget { minimum_height: 0. }
+            }
+        }
+    }
 }

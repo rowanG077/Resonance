@@ -7,19 +7,25 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
+    action,
     battle_action::{ActionPose, WeaponSlot},
+    battle_martial::pose_tick,
     battle_normal::{
         Attack, Event, WeaponFlight,
         document::{Choices, Role},
     },
+    battle_rules::Normal,
 };
 use resonance_importer::{
     battle_party_native as native,
-    battle_party_rules::{Normal, Normals},
     le::{float, signed},
+    output,
 };
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::PartyCharacterId;
+
+/// Profiles keep the input policy while the action owns the timeline.
+pub(crate) type Normals = BTreeMap<PartyCharacterId, BTreeMap<Role, Normal>>;
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<Normals> {
     let image = source.executable.as_ref();
@@ -45,15 +51,15 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Normals> {
             .enumerate()
             .map(|(variant, role)| -> Result<_> {
                 let pointer = |member: usize| data(word(pointers, variant * 16 + member * 4)?);
-                let mut attack = decode(
+                let attack = decode(
+                    library,
                     (character, role),
                     [pointer(0)?, pointer(1)?, pointer(2)?, pointer(3)?],
                     rules,
                     continuation(selectors, variant)?,
                     &flights,
                 )?;
-                track_sounds(&mut attack.track.events)?;
-                Ok((role, attack.publish(library, character, role)?))
+                Ok((role, attack))
             })
             .collect::<Result<_>>()
             .with_context(|| format!("{character:?} normal attacks"))?;
@@ -137,6 +143,7 @@ fn weapon_flights(bytes: &[u8]) -> Result<[WeaponFlight; 3]> {
 }
 
 fn decode(
+    library: &Path,
     owner: (PartyCharacterId, Role),
     [config, contacts, poses, commands]: [&[u8]; 4],
     rules: &[u8],
@@ -235,16 +242,7 @@ fn decode(
         events.push((at, event));
         cursor += width;
     }
-    let elapsed = |at: u16| -> Result<u16> {
-        let delay: u32 = holds
-            .iter()
-            .filter(|(start, _)| *start < at)
-            .map(|(_, blend)| u32::from(*blend))
-            .sum();
-        (u32::from(at) + delay)
-            .try_into()
-            .context("normal attack timeline overflow")
-    };
+    let elapsed = |at| pose_tick(at, &holds).context("normal attack timeline overflow");
     let opening_hold = holds
         .first()
         .filter(|(at, _)| *at == 0)
@@ -278,31 +276,44 @@ fn decode(
         None
     };
     let retry = half(config, 6)?;
-    let recovery = half(config, 2)?;
-    Ok(Normal {
-        continuation,
-        chain_retry_at: (retry != 0).then(|| elapsed(retry)).transpose()?,
-        reach: [half(config, 20)?, half(config, 22)?],
-        track: Attack {
-            duration,
-            chain_at,
-            combo_input_until: (chain_at.is_some() && input_until < duration)
-                .then_some(input_until),
-            recovery,
-            recovery_pose: if config[9] != 0 {
-                Some(ActionPose {
-                    clip: u16::from(config[9]),
-                    start: 0.,
-                    end: None,
-                    rate: float(config, 12)?,
-                    blend: 0,
-                    repeat: false,
-                })
-            } else {
-                None
-            },
-            events,
+    let chain_retry_at = (retry != 0).then(|| elapsed(retry)).transpose()?;
+    let (character, role) = owner;
+    let name = character
+        .resource_name()
+        .context("unnamed normal attack owner")?;
+    let action = action::Key::new(format!("battle/artes/normals/{name}/{}", role.name()))?;
+    track_sounds(&mut events)?;
+    let track = Attack {
+        duration,
+        chain_at,
+        combo_input_until: (chain_at.is_some() && input_until < duration).then_some(input_until),
+        recovery: half(config, 2)?,
+        recovery_pose: if config[9] != 0 {
+            Some(ActionPose {
+                clip: u16::from(config[9]),
+                start: 0.,
+                end: None,
+                rate: float(config, 12)?,
+                blend: 0,
+                repeat: false,
+            })
+        } else {
+            None
         },
+        events,
+    };
+    output::action(
+        library,
+        &action,
+        action::Execution::Normal {
+            track: Box::new(track),
+        },
+    )?;
+    Ok(Normal {
+        action,
+        continuation,
+        chain_retry_at,
+        reach: [half(config, 20)?, half(config, 22)?],
     })
 }
 
@@ -352,29 +363,25 @@ mod tests {
         let source = crate::tests::english_source()?;
         let output = tempfile::tempdir()?;
         let normals = cook(source, output.path())?;
-        let attack = |owner, role| -> Result<_> {
-            let action: resonance_content::action::Definition =
-                resonance_importer::authoring::read_json(
-                    output.path(),
-                    &normals[&owner][&role].action.entry_path(),
-                )?;
-            let resonance_content::action::Execution::Normal { track } = action.execution else {
-                anyhow::bail!("expected a normal action");
-            };
-            Ok(track)
-        };
-        for (role, expected) in Role::ALL.into_iter().zip([23, 0, 24, 25, 0, 27, 28]) {
-            let attack = attack(PartyCharacterId::Sheena, role)?;
-            let actual = attack.events.iter().find_map(|(tick, event)| match event {
-                resonance_content::battle_normal::Event::Effect(id) if *tick == 1 => Some(*id),
-                _ => None,
-            });
-            assert_eq!(actual, (expected != 0).then_some(expected));
-        }
+        let sheena_effects = [23, 0, 24, 25, 0, 27, 28];
         for owner in PartyCharacterId::ALL {
             let mut recoveries = Vec::new();
             for role in Role::ALL {
-                if let Some(pose) = attack(owner, role)?.recovery_pose {
+                let path = normals[&owner][&role].action.entry_path();
+                let action: action::Definition =
+                    resonance_importer::authoring::read_json(output.path(), &path)?;
+                let action::Execution::Normal { track } = action.execution else {
+                    anyhow::bail!("expected a normal action");
+                };
+                if owner == PartyCharacterId::Sheena {
+                    let expected = sheena_effects[role as usize];
+                    let actual = track.events.iter().find_map(|(tick, event)| match event {
+                        Event::Effect(id) if *tick == 1 => Some(*id),
+                        _ => None,
+                    });
+                    assert_eq!(actual, (expected != 0).then_some(expected));
+                }
+                if let Some(pose) = track.recovery_pose {
                     recoveries.push((role, pose.clip, pose.rate));
                 }
             }

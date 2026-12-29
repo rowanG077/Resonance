@@ -10,15 +10,20 @@ use resonance_content::battle_scene::{
 
 pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Result<()> {
     let word = |at| pe::word(image.slice(at, 4)?, 0);
-    // A prayer gesture specifies the clip, blend, repeat flag and playback rate.
-    let gesture = |clip, rate| -> Result<_> {
-        Ok(resonance_content::battle_action::ActionPose {
+    // Both prayer gestures load the playback rate nine bytes after their tick.
+    let caster_pose = |tick, clip, lift| -> Result<_> {
+        let gesture = resonance_content::battle_action::ActionPose {
             clip: image.byte(clip)?.into(),
             start: 0.,
             end: None,
             repeat: image.byte(clip - 10)? != 0,
-            rate: image.float(word(rate)?)?,
+            rate: image.float(word(tick + 9)?)?,
             blend: image.byte(clip - 2)?,
+        };
+        Ok(PatternPolicy::CasterPose {
+            tick: image.byte(tick)?.into(),
+            gesture,
+            lift,
         })
     };
     // Both prayers push the Holy Song status mask. A zero timer lets the
@@ -45,11 +50,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
         0x418000 => {
             let mut pattern = PatternSpell::new(PatternOrigin::SceneCasterRoot);
             pattern.startup_member = image.byte(0x41810a)?.into();
-            pattern.policy = PatternPolicy::CasterPose {
-                tick: image.byte(0x41818d)?.into(),
-                gesture: gesture(0x4181b1, 0x418196)?,
-                lift: None,
-            };
+            pattern.policy = caster_pose(0x41818d, 0x4181b1, None)?;
             rules.spell_recipe = Some(SpellRecipe::FixedPattern(pattern));
             origin = RecoveryOrigin::CasterRoot;
             (
@@ -83,15 +84,12 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             let mut pattern = PatternSpell::new(PatternOrigin::SceneFixed { position: [0.; 3] });
             let burst = word(0x418a9a)?.try_into()?;
             pattern.startup_member = 0;
-            pattern.policy = PatternPolicy::CasterPose {
-                tick: image.byte(0x418a57)?.into(),
-                gesture: gesture(0x418a79, 0x418a60)?,
-                lift: Some(CasterLift {
-                    rise_speed,
-                    rise_until: burst,
-                    fall_tick: word(0x418bcf)?.try_into()?,
-                }),
+            let lift = CasterLift {
+                rise_speed,
+                rise_until: burst,
+                fall_tick: word(0x418bcf)?.try_into()?,
             };
+            pattern.policy = caster_pose(0x418a57, 0x418a79, Some(lift))?;
             pattern.contacts = vec![
                 contact(0x418936, 0x4189a0, 0)?,
                 contact(0x4189bb, 0x418a22, image.byte(0x418a38)?)?,
@@ -144,7 +142,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
         }
         _ => return Ok(()),
     };
-    rules.recovery = Some(Recovery {
+    rules.recovery.push(Recovery {
         ticks: vec![(age + 1).try_into()?],
         duration: 1,
         origin,
@@ -181,12 +179,9 @@ fn sacrifice_imports_lift_and_contact_rows() -> Result<()> {
         anyhow::bail!("missing Sacrifice lift")
     };
     assert_eq!(lift.lift_height(tick), 120.);
+    let ticks: Vec<_> = attack.effects.iter().map(|event| event.tick).collect();
     assert_eq!(
-        attack
-            .effects
-            .iter()
-            .map(|event| event.tick)
-            .collect::<Vec<_>>(),
+        ticks,
         [None, None, Some(lift.rise_until), Some(lift.rise_until)]
     );
     assert_eq!(

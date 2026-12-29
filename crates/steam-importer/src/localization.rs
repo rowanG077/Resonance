@@ -64,7 +64,7 @@ pub(crate) fn cook(
         battle_enemies::localized(source, output, stage, &martial)?;
         battle_effects::localized(source, output, stage)?;
         battle_ui::localized(source, output, stage)?;
-        battle_scenes::localized(source, output, stage)?;
+        battle_scenes::localized(source, output, stage, audio)?;
         world_landmarks::cook(source, stage)?;
         world::localized(source, output, stage)
     })

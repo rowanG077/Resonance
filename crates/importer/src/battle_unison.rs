@@ -1,46 +1,16 @@
-//! Native Unison rows directly into one named, editable battle document.
+//! Decode native Unison opening tracks and recipe rows.
 use crate::{
     battle_party_native::{action_pose, hit_rule},
     le::{half, signed, word},
-    output,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    action, arte,
     battle_action::{ActionHit, ContactAttachments, MeleeContact},
     battle_normal::Event,
     battle_projectile::{DamageKind, HitShape},
-    battle_rules::{Unison, UnisonMember, unison},
-    battle_scene::document as scene,
-    battle_unison::{Execution, Host, Opener},
-    battle_voice::Sound,
+    battle_unison::Opener,
 };
-use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::PartyCharacterId;
-
-pub struct NativeCatalogue {
-    pub host: Host,
-    /// Voices and openers follow party character order.
-    pub voices: [Option<Sound>; 9],
-    pub openers: [NativeOpener; 9],
-    /// Selection priority follows the source row order.
-    pub combinations: Vec<NativeCombination>,
-    /// Keyed by nonzero catalogue technique ID.
-    pub placements: BTreeMap<u16, NativePlacement>,
-}
-
-pub struct NativeOpener {
-    pub track: Opener,
-    pub contact_ticks: u16,
-}
-
-pub struct NativePlacement {
-    pub native_id: u16,
-    pub altitude: u32,
-    pub distance: u16,
-    /// A zero interval does not determine eligibility.
-    pub duration: u16,
-}
 
 pub struct NativeCombination {
     /// Distinct recipe rows can select the same scene.
@@ -50,33 +20,6 @@ pub struct NativeCombination {
     pub recipes: Vec<[u16; 2]>,
     pub duration: u16,
     pub camera_pitch: f32,
-}
-
-impl NativeCatalogue {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.combinations.is_empty()
-                && !self.placements.is_empty()
-                && !self.placements.contains_key(&0),
-            "invalid Unison catalogue count"
-        );
-        for opener in &self.openers {
-            ensure!(
-                opener.track.duration > 0 && opener.contact_ticks > 0,
-                "empty Unison opener"
-            );
-        }
-        for (index, row) in self.combinations.iter().enumerate() {
-            ensure!(
-                usize::from(row.id) == index + 1
-                    && row.native_id != 0
-                    && row.recipes.iter().all(|recipe| !recipe.contains(&0)),
-                "invalid Unison combination {}",
-                row.id
-            );
-        }
-        Ok(())
-    }
 }
 
 fn float(bytes: &[u8], at: usize) -> Result<f32> {
@@ -133,17 +76,16 @@ fn opening_contact(rules: &[u8], row: &[u8]) -> Result<MeleeContact> {
     })
 }
 
-/// Steam's shared opening action and per-character contact clocks.
+/// Steam's shared opening pose and commands, with a separate contact for Genis.
 pub struct OpenerSource<'a> {
     pub config: &'a [u8],
     pub rules: &'a [u8],
     pub pose: &'a [u8],
     pub contacts: [&'a [u8]; 2],
     pub commands: &'a [u8],
-    pub contact_ticks: [u16; 9],
 }
 
-pub fn decode_openers(source: OpenerSource<'_>) -> Result<[NativeOpener; 9]> {
+pub fn decode_openers(source: OpenerSource<'_>) -> Result<[Opener; 9]> {
     let pose = source
         .pose
         .get(..12)
@@ -190,6 +132,7 @@ pub fn decode_openers(source: OpenerSource<'_>) -> Result<[NativeOpener; 9]> {
         at += size;
     }
     let duration = half(source.config, 0)?;
+    ensure!(duration > 0, "empty Unison opener");
     let recovery = half(source.config, 2)?;
     let contact_events = |row: &[u8]| -> Result<Vec<_>> {
         let mut result = events.clone();
@@ -205,15 +148,8 @@ pub fn decode_openers(source: OpenerSource<'_>) -> Result<[NativeOpener; 9]> {
         recovery,
         events: contact_events(source.contacts[0])?,
     };
-    ensure!(
-        !source.contact_ticks.contains(&0),
-        "empty Unison opening contact interval"
-    );
-    let mut openers = source.contact_ticks.map(|contact_ticks| NativeOpener {
-        track: common.clone(),
-        contact_ticks,
-    });
-    openers[PartyCharacterId::Genis.index()].track.events = contact_events(source.contacts[1])?;
+    let mut openers = std::array::from_fn(|_| common.clone());
+    openers[PartyCharacterId::Genis.index()].events = contact_events(source.contacts[1])?;
     Ok(openers)
 }
 
@@ -232,8 +168,9 @@ pub fn decode_combinations(
         .iter()
         .enumerate()
         .map(|(index, row)| {
+            let native_id = half(row, 4)?;
             ensure!(
-                half(row, 6)? == 2 && row[0x3a..0x3c] == [0; 2],
+                native_id != 0 && half(row, 6)? == 2 && row[0x3a..0x3c] == [0; 2],
                 "invalid Unison combination row"
             );
             let mut recipes = Vec::new();
@@ -245,119 +182,17 @@ pub fn decode_combinations(
                     source[4..].iter().all(|&byte| byte == 0),
                     "Unison recipe exceeds participant count"
                 );
-                recipes.push([half(source, 0)?, half(source, 2)?]);
+                let pair = [half(source, 0)?, half(source, 2)?];
+                ensure!(!pair.contains(&0), "invalid Unison ingredient");
+                recipes.push(pair);
             }
             Ok(NativeCombination {
                 id: u8::try_from(index + 1)?,
                 name: caption(word(row, 0)?)?,
-                native_id: half(row, 4)?,
+                native_id,
                 recipes,
                 duration: half(row, 0x38)?,
                 camera_pitch: float(row, 0x3c)?,
-            })
-        })
-        .collect()
-}
-
-/// Publish character openers, arte aliases, recipes and their native bindings
-/// with the resource identities chosen by the source importer.
-pub fn publish(
-    library: &Path,
-    native: NativeCatalogue,
-    arte: impl Fn(u32) -> Result<arte::document::Key>,
-    scene: impl Fn(&NativeCombination) -> Result<(scene::Key, Execution)>,
-) -> Result<()> {
-    native.validate()?;
-    let audio = crate::battle_audio::sound_keys(library)?;
-    let mut members = BTreeMap::new();
-    for (index, opener) in native.openers.into_iter().enumerate() {
-        let original = PartyCharacterId::ALL[index];
-        let owner = crate::characters::source_key(original.into())?;
-        let key = action::Key::new(format!(
-            "battle/artes/unison-openers/{}",
-            original.resource_name().context("unnamed native opener")?
-        ))?;
-        output::resource(
-            library,
-            &key,
-            &action::Definition {
-                motions: BTreeMap::new(),
-                execution: action::Execution::Opener {
-                    track: Box::new(opener.track),
-                },
-            },
-        )?;
-        let voice = native.voices[index].map(&audio).transpose()?;
-        members.insert(
-            owner,
-            UnisonMember {
-                opener: key,
-                contact_ticks: opener.contact_ticks,
-                voice,
-            },
-        );
-    }
-    // The first technique row for a selector names the recipe ingredient.
-    // Later aliases retain their own placement but match that ingredient.
-    let mut ingredients = BTreeMap::new();
-    let mut placements = BTreeMap::new();
-    for (id, row) in native.placements {
-        let key = arte(id.into())?;
-        let ingredient = ingredients
-            .entry(u32::from(row.native_id))
-            .or_insert_with(|| key.clone());
-        let matches = (*ingredient != key).then(|| ingredient.clone());
-        placements.insert(
-            key,
-            unison::Placement {
-                matches,
-                altitude: row.altitude,
-                distance: row.distance,
-                duration: row.duration,
-            },
-        );
-    }
-    let matching = unison::NativeMatching::new(ingredients)?;
-    let document = Unison {
-        host: native.host,
-        members,
-        placements,
-        combinations: named_combinations(native.combinations, &matching, scene, audio)?,
-    };
-    document.validate()?;
-    output::json(&library.join(unison::MATCHING), &matching)?;
-    output::json(
-        &library.join(resonance_content::battle_unison::PATH),
-        &document,
-    )
-}
-
-fn named_combinations(
-    rows: Vec<NativeCombination>,
-    matching: &unison::NativeMatching,
-    scene: impl Fn(&NativeCombination) -> Result<(scene::Key, Execution)>,
-    audio: impl Fn(Sound) -> Result<resonance_content::sound::Key>,
-) -> Result<Vec<unison::Combination>> {
-    rows.into_iter()
-        .map(|row| {
-            let (scene, execution) =
-                scene(&row).with_context(|| format!("Unison combination {}", row.id))?;
-            Ok(unison::Combination {
-                name: row.name,
-                scene,
-                execution: execution.try_map(&audio)?,
-                recipes: row
-                    .recipes
-                    .into_iter()
-                    .map(|[a, b]| {
-                        Ok([
-                            matching.target(a.into())?.clone(),
-                            matching.target(b.into())?.clone(),
-                        ])
-                    })
-                    .collect::<Result<_>>()?,
-                duration: row.duration,
-                camera_pitch: row.camera_pitch,
             })
         })
         .collect()

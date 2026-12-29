@@ -321,7 +321,7 @@ fn cook_one(
         stage_color: None,
         camera: None,
         caster_protection: None,
-        recovery: None,
+        recovery: Vec::new(),
         spell_recipe: None,
         spell_reservation: None,
         effect_paths: Vec::new(),
@@ -370,13 +370,17 @@ fn cook_one(
 }
 
 /// Summon announcements and Holy Judgment reveal localized captions.
-pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
+pub(crate) fn localized(
+    source: &Source,
+    english: &Path,
+    stage: &Path,
+    audio: &Audio<'_>,
+) -> Result<()> {
     let image = source.executable.as_ref();
-    let audio = resonance_importer::battle_audio::sound_keys(english)?;
     for id in (284..=293u16).chain([296]) {
         let key: Key = authoring::native_key(english, document::TECHNIQUES, u32::from(id))?;
         let mut scene: Definition = authoring::read_json(english, &key.entry_path())?;
-        settings::bind(source, image, id, &mut scene, &audio)?;
+        settings::bind(source, image, id, &mut scene, audio)?;
         output::resource(stage, &key, &scene)?;
     }
     Ok(())
@@ -412,7 +416,7 @@ pub(crate) fn skills(image: &pe::Image) -> Result<Skills> {
     Ok(skills)
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
+pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result<()> {
     let image = source.executable.as_ref();
     let atlases = effect_atlas::Directory::read(image)?;
     let residents = effect_atlas::residents(source, image)?;
@@ -434,7 +438,6 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             ))?);
         }
     }
-    let audio = resonance_importer::battle_audio::sound_keys(library)?;
     let palette = Palette::read(library)?;
     let mut portraits = Portraits::default();
     let mut failures = Vec::new();
@@ -446,7 +449,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             (&atlases, &residents),
             &mut portraits,
             (id, &owner, &palette),
-            &audio,
+            audio,
         );
         if let Err(error) = result {
             eprintln!("  Stored scene {id} ({owner}): {error:#}");

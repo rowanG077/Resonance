@@ -234,6 +234,7 @@ pub enum SpellBenefit {
     Cure(crate::conditions::Cure),
     Buff(crate::conditions::Buff),
     Resurrect(u8),
+    Restore(u8),
     Revive {
         fallen_hp: u8,
     },
@@ -272,7 +273,9 @@ impl SpellRecovery {
     fn allied(&self) -> bool {
         !matches!(
             self.targets,
-            RecoveryTargets::OpponentTarget | RecoveryTargets::LivingOpponents
+            RecoveryTargets::OpponentTarget
+                | RecoveryTargets::LivingOpponents
+                | RecoveryTargets::OpponentArea { .. }
         )
     }
 
@@ -298,7 +301,7 @@ impl SpellRecovery {
             (RecoveryTargets::Area { .. }, [SpellBenefit::Cure(cure)]) => {
                 self.accepts(actor) && cure.eligible_base(actor.conditions.effective())
             }
-            (RecoveryTargets::Area { .. }, _) => true,
+            (RecoveryTargets::Area { .. } | RecoveryTargets::OpponentArea { .. }, _) => true,
             _ => self.accepts(actor),
         }
     }
@@ -308,6 +311,7 @@ impl SpellBenefit {
     fn valid(self) -> bool {
         match self {
             Self::Stop(ticks) => ticks > 0,
+            Self::Buff(crate::conditions::Buff::Invulnerable { duration }) => duration > 0,
             Self::Buff(crate::conditions::Buff::PhysicalBoost { percent, duration }) => {
                 percent > 0 && duration > 0
             }
@@ -322,6 +326,7 @@ impl SpellBenefit {
             Self::Scan { .. } | Self::Cure(_) | Self::Buff(_) => true,
             Self::DefenseDown { duration, .. } => duration != Some(0),
             Self::Resurrect(percent) | Self::Revive { fallen_hp: percent } => percent <= 100,
+            Self::Restore(percent) => (1..=100).contains(&percent),
             Self::Stat {
                 condition,
                 percent,
@@ -332,6 +337,8 @@ impl SpellBenefit {
                     crate::conditions::Condition::AttackUp
                         | crate::conditions::Condition::DefenseUp
                         | crate::conditions::Condition::MagicAttackUp
+                        | crate::conditions::Condition::ShortChant
+                        | crate::conditions::Condition::LongChant
                 ) && percent > 0
                     && duration != Some(0)
             }
@@ -343,7 +350,11 @@ impl SpellBenefit {
         if matches!(self, Self::Resurrect(_)) {
             return fallen;
         }
-        if matches!(self, Self::Revive { .. } | Self::ReviveByDistance(_)) && fallen {
+        if matches!(
+            self,
+            Self::Restore(_) | Self::Revive { .. } | Self::ReviveByDistance(_)
+        ) && fallen
+        {
             return true;
         }
         actor.available()
@@ -420,7 +431,9 @@ impl SpellBenefit {
                         cues,
                     );
                 }
-                Self::Resurrect(percent) | Self::Revive { fallen_hp: percent } => {
+                Self::Resurrect(percent)
+                | Self::Restore(percent)
+                | Self::Revive { fallen_hp: percent } => {
                     // A captured recipient can stand up before the delayed HP pulse.
                     if battle.actors[target.index()].availability == crate::ActorAvailability::Dead
                     {
@@ -465,7 +478,15 @@ impl SpellBenefit {
                     } else {
                         cues.push(Cue::ConditionLabel {
                             actor: target,
-                            kind: crate::conditions::ConditionLabel::StatUp(condition),
+                            kind: match condition {
+                                crate::conditions::Condition::LongChant => {
+                                    crate::conditions::ConditionLabel::StatusDown
+                                }
+                                crate::conditions::Condition::ShortChant => {
+                                    crate::conditions::ConditionLabel::SpeedUp
+                                }
+                                _ => crate::conditions::ConditionLabel::StatUp(condition),
+                            },
                             position: actor.condition_label_origin(),
                         });
                     }
@@ -592,7 +613,7 @@ impl PreparedSpell {
                 RecoveryTargets::Target
                 | RecoveryTargets::SceneTarget
                 | RecoveryTargets::Area { .. } => allied,
-                RecoveryTargets::OpponentTarget => !allied,
+                RecoveryTargets::OpponentTarget | RecoveryTargets::OpponentArea { .. } => !allied,
                 _ => false,
             })
     }
@@ -737,7 +758,8 @@ impl PreparedSpell {
                         && !recovery.benefits.is_empty()
                         && recovery.benefits.iter().all(|benefit| benefit.valid())
                         && match recovery.targets {
-                            RecoveryTargets::Area { radius, .. } => {
+                            RecoveryTargets::Area { radius, .. }
+                            | RecoveryTargets::OpponentArea { radius, .. } => {
                                 radius.is_finite() && radius > 0.
                             }
                             _ => true,
@@ -1689,7 +1711,8 @@ impl Volley {
                         RecoveryTargets::OpponentTarget => id == aim,
                         RecoveryTargets::LivingAllies | RecoveryTargets::LivingOpponents => true,
                         RecoveryTargets::OtherAllies => id != self.actor,
-                        RecoveryTargets::Area { radius, inclusive } => {
+                        RecoveryTargets::Area { radius, inclusive }
+                        | RecoveryTargets::OpponentArea { radius, inclusive } => {
                             in_recovery_area(actor, origin, radius, inclusive)
                                 && recovery.accepts_scene_target(actor)
                         }
@@ -2647,6 +2670,76 @@ mod advanced_tests {
                 .unwrap();
         }
         assert!(volley.recipient.is_none() && battle.projectiles.is_empty());
+    }
+
+    #[test]
+    fn opposing_areas_share_a_center_but_filter_each_side_independently() -> Result<()> {
+        use crate::conditions::Condition::{LongChant, ShortChant};
+        let (mut battle, mut volley) = fixture(SpellPolicy::Static);
+        let definition = Arc::make_mut(&mut volley.definition);
+        definition.projectiles.clear();
+        let chant = |condition| SpellBenefit::Stat {
+            condition,
+            percent: 20,
+            duration: Some(60),
+        };
+        definition.recovery = vec![
+            recovery(
+                3,
+                RecoveryTargets::Area {
+                    radius: 10.,
+                    inclusive: true,
+                },
+                chant(ShortChant),
+            ),
+            recovery(
+                3,
+                RecoveryTargets::OpponentArea {
+                    radius: 10.,
+                    inclusive: true,
+                },
+                chant(LongChant),
+            ),
+        ];
+        definition.validate()?;
+        battle.actors[1].position = [10., 0., 0.];
+        battle.actors[2].position = [11., 0., 0.];
+        for _ in 0..4 {
+            volley.step(&mut battle, ActionId(403), &mut vec![])?;
+        }
+        for (actor, (short, long)) in battle.actors.iter().zip([(20, 0), (0, -20), (0, 0)]) {
+            assert_eq!(actor.conditions.magnitude(ShortChant), short);
+            assert_eq!(actor.conditions.magnitude(LongChant), long);
+            assert_eq!(actor.time_stop, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_heals_and_revives_without_granting_auto_revival() -> Result<()> {
+        let (mut battle, _) = fixture(SpellPolicy::Static);
+        let restore = SpellBenefit::Restore(50);
+        battle.actors[0].hp = 10;
+        battle.actors[1].hp = 0;
+        battle.actors[1].availability = crate::ActorAvailability::Dead;
+        for index in [0, 1] {
+            assert!(restore.accepts(&battle.actors[index]));
+            SpellBenefit::apply_all(
+                &[restore],
+                &mut battle,
+                ActorId(0),
+                ActorId(index as u8),
+                &mut vec![],
+            )?;
+            assert!(
+                !battle.actors[index]
+                    .conditions
+                    .effective()
+                    .contains(crate::conditions::Condition::Revive)
+            );
+        }
+        assert_eq!([battle.actors[0].hp, battle.actors[1].hp], [60, 50]);
+        Ok(())
     }
 
     #[test]

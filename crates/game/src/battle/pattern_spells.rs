@@ -44,19 +44,6 @@ pub(super) fn prepare(
             radius,
         },
     };
-    if pattern.opponent_stop_ticks != 0 {
-        spell.recovery.push(resonance_battle::SpellRecovery {
-            at: TRANSITION_TICKS + stored_spells::ACTIVE_START_TICKS + pattern.opponent_stop_at,
-            duration: 1,
-            benefits: vec![resonance_battle::SpellBenefit::Stop(
-                pattern.opponent_stop_ticks,
-            )],
-            targets: resonance_battle::RecoveryTargets::LivingOpponents,
-            effect: None,
-            effect_placement: Default::default(),
-            flash: None,
-        });
-    }
     if pattern.startup_member != 0 {
         let appearance = resources
             .effects

@@ -6,7 +6,6 @@ mod elemental;
 mod lances;
 mod pulses;
 mod tetraspell;
-mod time_stop;
 pub(super) use angel::holy_judgment;
 use angel::{divine_judgment, grand_cross};
 
@@ -24,9 +23,6 @@ pub(super) fn read(
     }
     if id == 281 {
         return divine_judgment(image, points, voice).map(Some);
-    }
-    if id == 266 {
-        return time_stop::read(image).map(Some);
     }
     if matches!(id, 263 | 279) {
         return raine_finisher(image, id, voice).map(Some);

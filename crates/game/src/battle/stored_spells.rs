@@ -136,14 +136,19 @@ pub fn prepare(
         None => {
             let recovery = scene
                 .recovery
-                .as_ref()
+                .first()
                 .context("missing stored spell choreography")?;
-            scene_spell(scene, super::stored_recovery::origin(recovery))?
+            scene_spell(scene, recovery.scene_origin())?
         }
     };
-    if let Some(recovery) = &scene.recovery {
-        super::stored_recovery::attach(&mut spell, recovery, bank, common, techniques, resources)?;
-    }
+    super::stored_recovery::attach(
+        &mut spell,
+        &scene.recovery,
+        bank,
+        common,
+        techniques,
+        resources,
+    )?;
     for path in &scene.effect_paths {
         spell.effect_paths.push(resonance_battle::SpellEffectPath {
             at: TRANSITION_TICKS + 1,

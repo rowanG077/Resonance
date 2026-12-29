@@ -7,7 +7,7 @@ use resonance_content::battle_action::{
     EnemyAttack, EnemyBackRow, EnemyBehavior, EnemyPolicy, EnemyPredicate, EnemyRequirements,
     EnemyStation, EnemyWalkOverride, WeaponDrop, WeaponSlot,
 };
-use resonance_content::battle_enemy::{Physical, WeaponVisibility};
+use resonance_content::battle_enemy::{Physical, WeaponVisibility, document, rules::Execution};
 use resonance_importer::{
     battle_enemy_projectiles::{projectile, with_model_effect},
     battle_party_native::{contact as melee_contact, damage_kind, hit_condition, hit_rule},
@@ -308,38 +308,29 @@ fn silent_voice(source: &Source, banks: &mut BTreeMap<u16, Vec<u8>>, stream: u16
 }
 
 pub(super) struct Decoded {
-    pub actions: EnemyActions<Execution>,
+    pub actions: EnemyActions<Execution, resonance_content::sound::Key, document::Key>,
     pub weapon_visibility: BTreeMap<u8, WeaponVisibility>,
 }
 
-pub(super) enum Execution {
-    Spell(u16),
-    Track(Box<EnemyExecution>),
-}
-
-fn physical_callbacks(artes: &Artes, technique: u16, timing: &Timing) -> Result<Physical> {
-    let common = artes.martial.variant(Binding::enemy(technique))?;
-    let opening_blend = common
-        .events
-        .iter()
-        .filter_map(|(at, event)| match event {
-            resonance_content::battle_normal::Event::Pose(pose) if *at == 0 => {
-                Some(u16::from(pose.blend))
-            }
-            _ => None,
-        })
-        .fold(0, u16::saturating_add);
+fn physical_callbacks(
+    bindings: &ActionBindings<'_>,
+    technique: u16,
+    timing: &Timing,
+) -> Result<Physical> {
+    let common = bindings.martial.variant(Binding::enemy(technique))?;
     // The shared releases include the party opener. Store them once on
     // the same elapsed clock as this enemy's own attack events.
     let mut launches = Vec::new();
     if common.seal.is_some() || common.contact_burst.is_some() {
+        let opening_blend =
+            crate::battle_martial::opening_blends(&common.events).fold(0, u16::saturating_add);
         launches.clone_from(&common.launches);
         for launch in &mut launches {
             launch.at = timing.elapsed(launch.at.saturating_sub(opening_blend));
         }
     }
     Ok(Physical {
-        arte: artes.keys.target(u32::from(technique))?.clone(),
+        arte: bindings.keys.target(u32::from(technique))?.clone(),
         effect: common.effect,
         skill_effects: common.skill_effects,
         callback_hits: common.callback_hits.clone(),
@@ -351,14 +342,14 @@ fn physical_callbacks(artes: &Artes, technique: u16, timing: &Timing) -> Result<
     })
 }
 
-/// Decode all actions on the enemy's own animation and gameplay clocks.
+/// Decode actions on the enemy's own animation and gameplay clocks. Spells
+/// follow the named arte. Each other row owns an editable track.
 pub(super) fn decode(
     data: &[u8],
     common: &crate::package::Package<'_>,
-    library: &Path,
     enemy_id: u16,
     installation: &Source,
-    artes: &Artes,
+    bindings: &ActionBindings<'_>,
     callbacks: Callbacks,
 ) -> Result<Decoded> {
     crate::monsters::metadata(data)?;
@@ -418,27 +409,44 @@ pub(super) fn decode(
     for (index, row) in source.iter().enumerate() {
         let flags = word(row, 8)?;
         let technique = half(row, 68)?;
-        let mut action = choice(row, flags, technique, code)?;
+        let mut action = choice(row, flags, technique, code)?.try_map(
+            Ok,
+            bindings.audio,
+            crate::monsters::enemy_key,
+        )?;
+        let publish = |track| -> Result<_> {
+            let key = action_key(&name, index)?;
+            let execution = action::Execution::Enemy {
+                track: Box::new(track),
+            };
+            resonance_importer::output::action(bindings.output, &key, execution)?;
+            Ok(Execution::Action(key))
+        };
         if flags & 0x0200_0000 != 0 {
-            action.execution = Some(Execution::Track(Box::new(EnemyExecution::LeaveArena)));
+            action.execution = Some(publish(EnemyExecution::LeaveArena)?);
             rows.push(action);
             continue;
         }
         if technique >= FIRST_SPELL_ACTION {
-            action.execution = Some(Execution::Spell(technique));
+            let spell = bindings
+                .spells
+                .get(&technique)
+                .cloned()
+                .with_context(|| format!("enemy {name} spell {technique} has no arte"))?;
+            action.execution = Some(Execution::Spell { spell });
             rows.push(action);
             continue;
         }
-        let physical = technique != 0;
+        let physical = action.physical_arte;
         let (hit, recovery_ticks) = if physical {
             crate::battle_martial::enemy_rules(technique, common)?
         } else {
             (Cow::Borrowed(local_hits), row[2])
         };
-        let poses = poses::poses(data, half(row, 24)?, library, &name, physical)?;
+        let poses = poses::poses(data, half(row, 24)?, bindings.inputs, &name, physical)?;
         let timing = Timing::new(&poses, physical)?;
         let physical_track = physical
-            .then(|| physical_callbacks(artes, technique, &timing))
+            .then(|| physical_callbacks(bindings, technique, &timing))
             .transpose()?;
         let (raw_events, native_duration) = commands::commands(
             data,
@@ -446,7 +454,7 @@ pub(super) fn decode(
             half(row, 14)?,
             &timing.holds,
             timing.opening_hold,
-            &artes.keys,
+            &bindings.keys,
         )?;
         let mut events = Vec::with_capacity(raw_events.len() + poses.len());
         for (at, mut event) in raw_events {
@@ -530,7 +538,8 @@ pub(super) fn decode(
                 timing.elapsed(at)
             };
             if contact[2] == 254 {
-                let mut shot = projectile(templates, modifiers, contact, &hit, library, &name)?;
+                let mut shot =
+                    projectile(templates, modifiers, contact, &hit, bindings.inputs, &name)?;
                 bind_hit(&mut shot.hit)?;
                 audio_effects::map_projectile_feedback(&mut shot.feedback)?;
                 events.push((
@@ -604,8 +613,8 @@ pub(super) fn decode(
             let mut hit = hit_rule(&hit, 0, damage_kind(template[0x11])?, template[0x13])?;
             hit.sound = hit.sound.map(audio_effects::id).transpose()?;
             let member = code.byte(0x404129, &[0x80, 0xc2])?;
-            let first = with_model_effect(template, member, library, &name)?;
-            let second = with_model_effect(template, member + 1, library, &name)?;
+            let first = with_model_effect(template, member, bindings.inputs, &name)?;
+            let second = with_model_effect(template, member + 1, bindings.inputs, &name)?;
             let at = timing
                 .elapsed(code.age(0x403fe9, 0xbb)?)
                 .checked_sub(1)
@@ -642,7 +651,7 @@ pub(super) fn decode(
         }
         for (at, event) in battle_callbacks::enemy_finisher(
             &installation.executable,
-            &artes.martial,
+            &bindings.martial,
             technique,
             enemy_id,
         )? {
@@ -701,7 +710,7 @@ pub(super) fn decode(
         } else {
             EnemyExecution::Attack(attack)
         };
-        action.execution = Some(Execution::Track(Box::new(track)));
+        action.execution = Some(publish(track)?);
         rows.push(action);
     }
     Ok(decoded)

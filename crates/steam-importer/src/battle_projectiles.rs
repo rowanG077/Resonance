@@ -7,13 +7,16 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use resonance_content::{
+    action::Release,
     battle_action::ActionHit,
     battle_conditions::{Condition, Duration},
     battle_projectile::{
         self, DamageKind, HitShape, ProjectileTurn, RecoilDirection, ResidentSpell,
         ResidentStartup, ResidentVolume, SupportBenefit, SupportSpell, Table,
     },
-    battle_scene::{PatternAim, PatternContact, PatternEffect, PatternOrigin, PatternPlacement},
+    battle_scene::{
+        PatternAim, PatternContact, PatternEffect, PatternOrigin, PatternPlacement, RecoveryBenefit,
+    },
 };
 use resonance_importer::battle_projectiles::scene_record;
 use std::{collections::BTreeMap, path::Path};
@@ -49,12 +52,7 @@ fn rows<'a>(package: &Package<'a>) -> Result<&'a [[u8; 400]]> {
 }
 
 /// Imported actions receive their own copies of these spell schedules.
-pub(crate) struct Spells {
-    pub(crate) resident_spells: BTreeMap<u16, ResidentSpell>,
-    pub(crate) support_spells: BTreeMap<u16, SupportSpell>,
-}
-
-pub(crate) fn spells(source: &Source) -> Result<Spells> {
+pub(crate) fn spells(source: &Source) -> Result<BTreeMap<u16, Release>> {
     let image = source.executable.as_ref();
     let usual = source.require("btlusual.pac")?;
     let package = Package::parse(&usual)?;
@@ -64,32 +62,25 @@ pub(crate) fn spells(source: &Source) -> Result<Spells> {
             .member(9)?
             .context("missing resident spell parameters")?,
     )?;
-    let spell = |id: u16| parameters.member(usize::from(id - FIRST_SPELL_ACTION));
-    let mut resident_spells = BTreeMap::new();
+    let parameter = |id: u16| parameters.member(usize::from(id - FIRST_SPELL_ACTION));
+    let mut releases = BTreeMap::new();
     for action in ResidentSpellId::ALL {
         let id = action.raw();
-        let source = spell(id)?.context("missing resident attack parameters")?;
+        let source = parameter(id)?.context("missing resident attack parameters")?;
         let rules = source
             .get(pe::word(source, 0)? as usize..pe::word(source, 4)? as usize)
             .context("missing resident hit rules")?;
-        resident_spells.insert(
-            id,
-            resident_spell(image, rows, action, slot_duration(source)?, rules)?,
-        );
+        let spell = resident_spell(image, rows, action, slot_duration(source)?, rules)?;
+        releases.insert(id, Release::Resident { spell });
     }
-    let support_spells = SupportSpellId::ALL
-        .into_iter()
-        .map(|action| {
-            let id = action.raw();
-            // Purgatory Seal has no row and occupies only the release visit.
-            let duration = spell(id)?.map(slot_duration).transpose()?.unwrap_or(1);
-            Ok((id, support_spell(image, action, duration)?))
-        })
-        .collect::<Result<_>>()?;
-    Ok(Spells {
-        resident_spells,
-        support_spells,
-    })
+    for action in SupportSpellId::ALL {
+        let id = action.raw();
+        // Purgatory Seal has no row and occupies only the release visit.
+        let duration = parameter(id)?.map(slot_duration).transpose()?.unwrap_or(1);
+        let spell = support_spell(image, action, duration)?;
+        releases.insert(id, Release::Support { spell });
+    }
+    Ok(releases)
 }
 
 /// Release occupies age zero. The first update compares callback age zero
@@ -167,7 +158,8 @@ fn resident_spell(
         lifetime: None,
         turn: None,
     };
-    let recoil = match action {
+    let mut recoil = row[0x13];
+    match action {
         AquaEdge => {
             let blades = image.byte(0x4102d2)?;
             // The owner retires the blades before their last movement.
@@ -189,7 +181,6 @@ fn resident_spell(
                     ..contact(1)
                 });
             }
-            row[0x13]
         }
         FireBall => {
             let forward = image.float(0x72f3b8)?;
@@ -212,17 +203,11 @@ fn resident_spell(
                 member: operand(0x410743)?,
                 deferred: false,
             });
-            for (shot, velocity) in volley(callback(0x4107d9)?, interval)
-                .into_iter()
-                .zip(velocities)
-            {
-                spell.contacts.push(PatternContact {
-                    velocity: Some(velocity),
-                    aim,
-                    ..shot
-                });
+            spell.contacts = volley(callback(0x4107d9)?, interval).into();
+            for (shot, velocity) in spell.contacts.iter_mut().zip(velocities) {
+                shot.velocity = Some(velocity);
+                shot.aim = aim;
             }
-            row[0x13]
         }
         WindBlade => {
             let size = image.float(0x882e10)?;
@@ -238,20 +223,21 @@ fn resident_spell(
                 recoil_direction: RecoilDirection::AwayFromContact,
             });
             spell.contacts = volley(callback(0x410ebc)?, operand(0x410ecb)?).into();
-            image.byte(0x410edf)?
+            recoil = image.byte(0x410edf)?;
         }
         StoneBlast | Icicle => {
-            let (effect, radius, height, recoil) = if action == StoneBlast {
+            let (effect, radius, height) = if action == StoneBlast {
                 // Stone Blast uses the volley interval as its recoil value.
-                let interval = image.byte(0x4112cd)?;
-                spell.contacts = volley(callback(0x4112be)?, u16::from(interval)).into();
-                (0x411281, 0x8832a8, 0x882d94, interval)
+                recoil = image.byte(0x4112cd)?;
+                spell.contacts = volley(callback(0x4112be)?, u16::from(recoil)).into();
+                (0x411281, 0x8832a8, 0x882d94)
             } else {
+                recoil = image.byte(0x411e7c)?;
                 spell.contacts = vec![
                     contact(callback(0x411e78)?),
                     PatternContact::new(callback(0x411e82)?, member, Some(1)),
                 ];
-                (0x411e31, 0x730444, 0x882ea4, image.byte(0x411e7c)?)
+                (0x411e31, 0x730444, 0x882ea4)
             };
             spell.volume = Some(ResidentVolume {
                 shape: Some(HitShape::Cylinder),
@@ -266,13 +252,9 @@ fn resident_spell(
                 deferred: true,
                 heading_offset: Some(0.),
             });
-            recoil
         }
-        Lightning => {
-            spell.contacts.push(contact(callback(0x41187b)?));
-            row[0x13]
-        }
-    };
+        Lightning => spell.contacts.push(contact(callback(0x41187b)?)),
+    }
     spell.hits.push(scene_hit(rules, recoil, false)?);
     if action == Icicle {
         spell.hits.push(scene_hit(
@@ -308,7 +290,7 @@ pub(crate) fn stat_duration(
     }
 }
 
-pub(crate) fn stat(image: &pe::Image, at: u32) -> Result<(Condition, u8, Option<u16>)> {
+pub(crate) fn stat(image: &pe::Image, at: u32) -> Result<RecoveryBenefit> {
     let value = |at| word(image.slice(at, 4)?, 0);
     ensure!(
         call(image, at)? == 0x43d350,
@@ -321,23 +303,18 @@ pub(crate) fn stat(image: &pe::Image, at: u32) -> Result<(Condition, u8, Option<
         mask => bail!("unknown Steam stat boost {mask:#x}"),
     };
     let duration = stat_duration(image, image.byte(at - 16)?, image.byte(at - 12)?, default)?;
-    Ok((condition, image.byte(at - 10)?, duration))
+    Ok(RecoveryBenefit::Stat {
+        condition,
+        percent: image.byte(at - 10)?,
+        duration,
+    })
 }
 
 fn support_spell(image: &pe::Image, action: SupportSpellId, duration: u16) -> Result<SupportSpell> {
     use SupportSpellId::*;
-    use resonance_content::battle_scene::{
-        RecipientEffect, RecoveryBenefit, RecoveryEffectPlacement::*,
-    };
+    use resonance_content::battle_scene::{RecipientEffect, RecoveryEffectPlacement::*};
     let value = |address| word(image.slice(address, 4)?, 0);
-    let boost = |at| -> Result<_> {
-        let (condition, percent, duration) = stat(image, at)?;
-        Ok(SupportBenefit::Recovery(RecoveryBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        }))
-    };
+    let boost = |at| stat(image, at).map(SupportBenefit::Recovery);
     let healing = |base| -> Result<_> {
         // The callbacks subtract full distance steps from the base, then
         // multiply the remaining units by five percentage points.

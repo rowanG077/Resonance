@@ -1,5 +1,5 @@
 //! Enemy action and on-contact scripts share a halfword-indexed command stream.
-use super::{byte, elapsed, float, section, signed};
+use super::{ArteKeys, byte, elapsed, float, section, signed};
 use crate::{
     battle_voices,
     pe::{half, word},
@@ -55,7 +55,7 @@ pub(super) fn commands(
     mut deadline: u16,
     holds: &[(u16, u8)],
     opening_hold: u16,
-    artes: &super::ArteKeys,
+    artes: &ArteKeys,
 ) -> Result<(Vec<(u16, EnemyEvent)>, u16)> {
     use EnemyEvent::*;
     let mut source = stream(data, start)?;
@@ -355,21 +355,18 @@ mod tests {
 
     #[test]
     fn spell_releases_resolve_to_named_artes() -> Result<()> {
-        let data = package(&[5, 0, 39, 0, 204, 0, 0, 0, 255, 255]);
         let technique = resonance_content::arte::document::Key::new("battle/artes/fire-ball")?;
-        let keys = resonance_content::resources::NativeBindings::new([(204, technique.clone())])?;
-        let (events, _) = commands(&data, 0, 20, &[], 0, &keys)?;
-        assert_eq!(
-            events,
-            [(
-                5,
-                EnemyEvent::ReleaseSpell {
-                    technique,
-                    slot: SpellSlot::Secondary
-                }
-            )]
-        );
-        assert!(commands(&data, 0, 20, &[], 0, &Default::default()).is_err());
+        let keys = ArteKeys::new([(204, technique.clone())])?;
+        for (opcode, slot) in [(38, SpellSlot::Primary), (39, SpellSlot::Secondary)] {
+            let data = package(&[5, 0, opcode, 0, 204, 0, 0, 0, 255, 255]);
+            let (events, _) = commands(&data, 0, 20, &[], 0, &keys)?;
+            let release = EnemyEvent::ReleaseSpell {
+                technique: technique.clone(),
+                slot,
+            };
+            assert_eq!(events, [(5, release)]);
+            assert!(commands(&data, 0, 20, &[], 0, &Default::default()).is_err());
+        }
         Ok(())
     }
 
@@ -377,25 +374,12 @@ mod tests {
     fn item_commands_resolve_named_items_and_preserve_scope() -> Result<()> {
         let data = package(&[5, 0, 43, 0, 1, 0, 0, 0, 8, 0, 44, 0, 39, 0, 0, 0, 255, 255]);
         let (events, _) = commands(&data, 0, 20, &[], 0, &Default::default())?;
-        assert_eq!(
-            events,
-            [
-                (
-                    5,
-                    EnemyEvent::UseItem {
-                        item: resonance_content::items::Key::new("items/apple-gel")?,
-                        party: false,
-                    }
-                ),
-                (
-                    8,
-                    EnemyEvent::UseItem {
-                        item: resonance_content::items::Key::new("items/hourglass")?,
-                        party: true,
-                    }
-                ),
-            ]
-        );
+        let expected = [(5, "items/apple-gel", false), (8, "items/hourglass", true)];
+        assert_eq!(events.len(), expected.len());
+        for ((at, event), (tick, name, party)) in events.into_iter().zip(expected) {
+            let item = resonance_content::items::Key::new(name)?;
+            assert_eq!((at, event), (tick, EnemyEvent::UseItem { item, party }));
+        }
         Ok(())
     }
 

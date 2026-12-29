@@ -261,19 +261,24 @@ fn strike_points(image: &pe::Image, id: u16) -> Result<Vec<[f32; 3]>> {
 fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Result<()> {
     use battle_scene::RecoveryBenefit;
     use resonance_content::{
+        action::Release,
         battle_conditions::Condition::{AttackUp, DefenseUp},
         battle_projectile::SupportBenefit,
     };
     use symphonia_constants::{
-        BattleSequenceId::{AcidRain, Acuteness, FieldBarrier, Keenness, Permaguard},
-        ResidentSpellId::{AquaEdge, FireBall, Icicle, Lightning, StoneBlast, WindBlade},
-        SupportSpellId::{Barrier, Charge, FirstAid, PurgatorySeal, Sharpness},
+        BattleSequenceId::{AcidRain, Acuteness, FieldBarrier, Keenness, Permaguard, TimeStop},
+        ResidentSpellId::{self, AquaEdge, FireBall, Icicle, Lightning, StoneBlast, WindBlade},
+        SupportSpellId::{self, Barrier, Charge, FirstAid, PurgatorySeal, Sharpness},
     };
     let source = crate::tests::english_source()?;
     let image = source.executable.as_ref();
     let spells = crate::battle_projectiles::spells(source)?;
-    assert_eq!(spells.resident_spells[&FireBall.raw()].duration, 91);
-    assert_eq!(spells.resident_spells[&AquaEdge.raw()].duration, 151);
+    let resident = |id: ResidentSpellId| match &spells[&id.raw()] {
+        Release::Resident { spell } => spell,
+        _ => panic!("expected resident spell for {id}"),
+    };
+    assert_eq!(resident(FireBall).duration, 91);
+    assert_eq!(resident(AquaEdge).duration, 151);
     for (id, projectile, launches) in [
         (AquaEdge, 8, &[2, 2, 2][..]),
         (FireBall, 3, &[4, 12, 20]),
@@ -282,28 +287,25 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         (Lightning, 4, &[22]),
         (Icicle, 1, &[4, 28]),
     ] {
-        let spell = &spells.resident_spells[&id.raw()];
+        let spell = resident(id);
         spell.validate()?;
         assert!(spell.contacts.iter().all(|c| c.projectile == projectile));
-        assert_eq!(
-            spell
-                .contacts
-                .iter()
-                .map(|c| c.tick + 1)
-                .collect::<Vec<_>>(),
-            launches,
-            "{id}"
-        );
+        let ticks: Vec<_> = spell.contacts.iter().map(|c| c.tick + 1).collect();
+        assert_eq!(ticks, launches, "{id}");
     }
-    let icicle = &spells.resident_spells[&Icicle.raw()];
+    let icicle = resident(Icicle);
     assert_eq!(icicle.contacts[1].hit_variant, Some(1));
     assert!(icicle.hits[0].prevents_defeat && !icicle.hits[1].prevents_defeat);
+    let support = |id: SupportSpellId| match &spells[&id.raw()] {
+        Release::Support { spell } => spell,
+        _ => panic!("expected support spell for {id}"),
+    };
     for (id, ticks) in [(FirstAid, 91), (Charge, 161), (PurgatorySeal, 1)] {
-        assert_eq!(spells.support_spells[&id.raw()].duration, ticks, "{id}");
+        assert_eq!(support(id).duration, ticks, "{id}");
     }
     for id in [Sharpness, Barrier] {
         assert!(matches!(
-            spells.support_spells[&id.raw()].benefit,
+            support(id).benefit,
             SupportBenefit::Recovery(RecoveryBenefit::Stat {
                 percent: 10,
                 duration: Some(1800),
@@ -314,29 +316,27 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
     let benefit = |id| -> Result<_> {
         let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
         spell_style(image, id, &mut scene)?;
-        let recovery = scene.recovery.context("missing spell benefit")?;
+        let [recovery] = scene.recovery.as_slice() else {
+            anyhow::bail!("expected a single schedule for {id}");
+        };
         let [benefit] = recovery.benefits.as_slice() else {
             anyhow::bail!("expected a single effect for {id}");
         };
         Ok(*benefit)
     };
-    for (id, stat, amount, lifetime) in [
+    for (id, condition, percent, duration) in [
         (Keenness, AttackUp, 15, None),
         (Permaguard, DefenseUp, 15, None),
         (Acuteness, AttackUp, 10, Some(1800)),
         (FieldBarrier, DefenseUp, 10, Some(1800)),
     ] {
-        let RecoveryBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        } = benefit(id.raw())?
-        else {
-            anyhow::bail!("missing stat boost for {id}");
-        };
         assert_eq!(
-            (condition, percent, duration),
-            (stat, amount, lifetime),
+            benefit(id.raw())?,
+            RecoveryBenefit::Stat {
+                condition,
+                percent,
+                duration
+            },
             "{id}"
         );
     }
@@ -344,5 +344,15 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         benefit(AcidRain.raw())?,
         RecoveryBenefit::DefenseDown { duration: None, .. }
     ));
+    let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
+    spell_style(image, TimeStop.raw(), &mut scene)?;
+    let [stop] = scene.recovery.as_slice() else {
+        anyhow::bail!("expected a single Time Stop pulse")
+    };
+    assert_eq!(stop.ticks, [283]);
+    assert_eq!(stop.duration, 1);
+    assert_eq!(stop.targets, battle_scene::RecoveryTargets::LivingOpponents);
+    assert_eq!(stop.benefits, [RecoveryBenefit::Stop { duration: 300 }]);
+    assert_eq!(stop.startup_member, Some(1));
     Ok(())
 }

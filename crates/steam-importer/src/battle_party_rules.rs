@@ -1,7 +1,7 @@
 //! Party profiles and policies directly into the shared named rules document.
 use crate::{
-    audio_effects, battle_martial, battle_profiles, battle_voices, characters, package::Package,
-    pe, recoil, source::Source, techniques,
+    audio_effects, battle_audio::Audio, battle_martial, battle_normal::Normals, battle_profiles,
+    battle_voices, characters, package::Package, pe, recoil, source::Source, techniques,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
@@ -14,23 +14,6 @@ use resonance_content::{
 use resonance_importer::{authoring::read_json, battle_party_rules as shared, output};
 use std::{collections::BTreeMap, path::Path};
 use symphonia_constants::{ExSkillId, ItemId, MartialActionId, PartyCharacterId};
-
-pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-    normals: shared::Normals,
-    martial: &battle_martial::Catalogue,
-) -> Result<()> {
-    let image = source.executable.as_ref();
-    let usual = source.require("btlusual.pac")?;
-    let durations = Package::parse(&usual)?
-        .member(12)?
-        .context("missing casting voice durations")?;
-    let table = read(image, library, durations, normals, martial)?;
-    table.validate()?;
-    output::write_files(library, shared::profile_files(&table)?)?;
-    output::json(&library.join(battle_rules::PARTY), &table.common)
-}
 
 pub(crate) fn localized(english: &Path, stage: &Path) -> Result<()> {
     let mut rules: Party = read_json(english, battle_rules::PARTY)?;
@@ -169,7 +152,7 @@ fn finishers(image: &pe::Image, owner: PartyCharacterId) -> Result<Vec<battle_ru
         )?],
         PartyCharacterId::Raine => {
             // Sacred Light checks action selectors rather than arte IDs.
-            let actions = crate::techniques::primary_actions(image)?;
+            let actions = techniques::primary_artes(image)?;
             let mut rules = vec![rule(
                 word(0x425b73)?,
                 OverlimitCast {
@@ -178,13 +161,10 @@ fn finishers(image: &pe::Image, owner: PartyCharacterId) -> Result<Vec<battle_ru
                 },
             )?];
             for selector in [word(0x425b90)?, word(0x425b9a)?] {
-                let input = actions
-                    .get(&u16::try_from(selector)?)
-                    .context("missing Sacred Light spell selector")?;
                 rules.push(rule(
                     word(0x425bfc)?,
                     OverlimitCast {
-                        input: crate::techniques::logical_key((*input).into())?,
+                        input: actions.target(selector)?.clone(),
                         uses: uses(0x425bb1)?,
                     },
                 )?);
@@ -349,13 +329,14 @@ fn rescue_names(library: &Path) -> Result<[String; 5]> {
 fn combat(owner: PartyCharacterId) -> profile::Combat {
     use PartyCharacterId::{Colette, Genis, Kratos, Lloyd, Presea, Raine, Regal, Sheena, Zelos};
     use profile::WeaponAttachment;
+    let knight = matches!(owner, Zelos | Kratos);
     profile::Combat {
         normal_combo_limit: match owner {
             Colette | Genis | Raine | Presea | Regal => 2,
             Lloyd | Sheena | Zelos | Kratos => 3,
         },
-        arte_chain_limit: matches!(owner, Zelos | Kratos).then_some(3),
-        dagger_reach: matches!(owner, Zelos | Kratos),
+        arte_chain_limit: knight.then_some(3),
+        dagger_reach: knight,
         automatic_spell_charge: owner != Genis,
         weapon_attachment: match owner {
             Sheena => WeaponAttachment::PairedCards,
@@ -392,15 +373,19 @@ fn steam_combat_rules_preserve_party_limits_and_weapon_rigs() {
     );
 }
 
-fn read(
-    image: &pe::Image,
+pub(crate) fn cook(
+    source: &Source,
     library: &Path,
-    durations: &[u8],
-    mut normals: shared::Normals,
-    martial_attacks: &battle_martial::Catalogue,
-) -> Result<profile::Table> {
+    mut normals: Normals,
+    martial: &battle_martial::Catalogue,
+    audio: &Audio<'_>,
+) -> Result<()> {
+    let image = source.executable.as_ref();
+    let usual = source.require("btlusual.pac")?;
+    let durations = Package::parse(&usual)?
+        .member(12)?
+        .context("missing casting voice durations")?;
     let records = battle_profiles::party(image)?;
-    let audio = resonance_importer::battle_audio::sound_keys(library)?;
     let columns = recoil::strategy_defaults(image)?;
     let mut death_voice_pairs = Vec::new();
     for index in 0..7u32 {
@@ -489,7 +474,7 @@ fn read(
     }
     let guard_effects = party_column(image, 0x407e0c, 0x407e14, 0x407e02)?;
     let guard_sound = audio(Sound::Cue(cue(0x4080d5)?))?;
-    let casting = battle_voices::casting_policies(image, library, durations)?;
+    let casting = battle_voices::casting_policies(image, durations, &martial.elemental, audio)?;
     let overlimit = battle_voices::overlimit(image)?;
     let contacts = [
         slash, slash, blunt, blunt, blunt, slash, slash, blunt, slash,
@@ -498,26 +483,26 @@ fn read(
         records.len() == PartyCharacterId::ALL.len() && casting.len() == records.len(),
         "incomplete party profiles"
     );
-    let mut members = BTreeMap::new();
     for (original, (profile, casting_voices)) in PartyCharacterId::ALL
         .into_iter()
         .zip(records.into_iter().zip(casting))
     {
         let index = original.index();
         // The learning list binds each owner's own arte to the same guard action.
-        let guard = martial_attacks
+        let guard = martial
             .bindings
             .iter()
             .find_map(|(&arte, owners)| {
-                let binding = owners.get(&original.raw())?;
+                let binding = owners.get(&original)?;
                 (binding.member == MartialActionId::Guardian.raw()).then_some(arte)
             })
             .with_context(|| format!("missing guard for {original:?}"))?;
-        members.insert(
-            characters::source_key(original.into())?,
-            battle_rules::Character {
+        output::resource(
+            library,
+            &resonance_importer::authoring::source_key(original)?,
+            &battle_rules::Character {
                 finishers: finishers(image, original)?,
-                profile: profile.try_map(&audio)?,
+                profile: profile.try_map(audio)?,
                 combat: combat(original),
                 body_collider: shared::body_collider(original),
                 default_strategy: battle_rules::Strategy::from_ids(std::array::from_fn(|kind| {
@@ -531,7 +516,7 @@ fn read(
                     arte: techniques::logical_key(guard.into())?,
                     effect: guard_effects[index].into(),
                     sound: guard_sound.clone(),
-                    voice: guard_voice(image, index)?.map(&audio).transpose()?,
+                    voice: guard_voice(image, index)?.map(audio).transpose()?,
                 }),
                 chant_sequence: if original == PartyCharacterId::Genis {
                     chant(image)?
@@ -540,46 +525,45 @@ fn read(
                 },
                 casting_voices,
                 contact_sound: audio(Sound::Cue(contacts[index]))?,
-                overlimit_voice: overlimit[index].map(&audio).transpose()?,
+                overlimit_voice: overlimit[index].map(audio).transpose()?,
                 item_use_offset: item_use_offsets[index],
             },
-        );
+        )?;
     }
-    Ok(profile::Table {
-        members,
-        common: Party {
-            target_strategies: TargetPolicy::PARTY.into_iter().zip(targets).collect(),
-            technique_strategies: TechniqueStrategy::ALL
-                .into_iter()
-                .map(|kind| (kind, limits[kind as usize]))
-                .collect(),
-            companion_positioning: profile::CompanionPositioning {
-                idle_arrival_distance: image.float(0x72f838)?,
-                formation_radius: image.double_as_float(0x883028)?,
-                formation_occupancy_unit: image.double_as_float(0x882968)?,
-                // The approach timer advances two ticks per update.
-                approach_timeout_ticks: pe::half(image.slice(0x485bdc, 2)?, 0)?,
-            },
-            companion_normal_selection: profile::CompanionNormalSelection {
-                airborne_target_height: image.double_as_float(0x882968)?,
-            },
-            entry: profile::Entry {
-                // Playback doubles the entry clips' 60 Hz rate.
-                replacement_motion_rate: image.float(0x72f3b8)?,
-                fade_color: image.slice(0x47e512, 3)?.try_into()?,
-            },
-            death_voice_pairs,
-            affinity_voice: Some(battle_rules::AffinityVoice {
-                center: characters::source_key(PartyCharacterId::Lloyd.into())?,
-                among: PartyCharacterId::ALL
-                    .into_iter()
-                    .filter(|&id| id != PartyCharacterId::Lloyd)
-                    .map(|id| characters::source_key(id.into()))
-                    .collect::<Result<_>>()?,
-            }),
-            elemental_contact_sounds: elements.into(),
-            weapon_contact_sounds,
-            lethal_rescue_names: rescue_names(library)?.into(),
+    let party = Party {
+        target_strategies: TargetPolicy::PARTY.into_iter().zip(targets).collect(),
+        technique_strategies: TechniqueStrategy::ALL
+            .into_iter()
+            .map(|kind| (kind, limits[kind as usize]))
+            .collect(),
+        companion_positioning: profile::CompanionPositioning {
+            idle_arrival_distance: image.float(0x72f838)?,
+            formation_radius: image.double_as_float(0x883028)?,
+            formation_occupancy_unit: image.double_as_float(0x882968)?,
+            // The approach timer advances two ticks per update.
+            approach_timeout_ticks: pe::half(image.slice(0x485bdc, 2)?, 0)?,
         },
-    })
+        companion_normal_selection: profile::CompanionNormalSelection {
+            airborne_target_height: image.double_as_float(0x882968)?,
+        },
+        entry: profile::Entry {
+            // Playback doubles the entry clips' 60 Hz rate.
+            replacement_motion_rate: image.float(0x72f3b8)?,
+            fade_color: image.slice(0x47e512, 3)?.try_into()?,
+        },
+        death_voice_pairs,
+        affinity_voice: Some(battle_rules::AffinityVoice {
+            center: characters::source_key(PartyCharacterId::Lloyd.into())?,
+            among: PartyCharacterId::ALL
+                .into_iter()
+                .filter(|&id| id != PartyCharacterId::Lloyd)
+                .map(|id| characters::source_key(id.into()))
+                .collect::<Result<_>>()?,
+        }),
+        elemental_contact_sounds: elements.into(),
+        weapon_contact_sounds,
+        lethal_rescue_names: rescue_names(library)?.into(),
+    };
+    party.validate()?;
+    output::json(&library.join(battle_rules::PARTY), &party)
 }

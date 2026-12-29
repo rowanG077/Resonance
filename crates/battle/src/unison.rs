@@ -1087,6 +1087,7 @@ impl State {
                 crate::Activity::Hurt
                     | crate::Activity::KnockedDown
                     | crate::Activity::GettingUp
+                    | crate::Activity::Sleeping
                     | crate::Activity::Stunned
             )
             || definition

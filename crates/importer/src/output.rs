@@ -1,6 +1,7 @@
 //! Checked writes into a staged asset library.
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
+    action,
     animation::{BankWriter, Motion, Skeleton},
     localization::{self, Language},
     media::Binding,
@@ -72,6 +73,18 @@ pub fn resource_file<T: Resource>(key: &Key<T>, value: &T) -> Result<(String, Ve
 pub fn resource<T: Resource>(library: &Path, key: &Key<T>, value: &T) -> Result<()> {
     let (path, bytes) = resource_file(key, value)?;
     write(&library.join(path), &bytes)
+}
+
+/// Native actions use motion slots on the participant's model.
+pub fn action(library: &Path, key: &action::Key, execution: action::Execution) -> Result<()> {
+    resource(
+        library,
+        key,
+        &action::Definition {
+            motions: BTreeMap::new(),
+            execution,
+        },
+    )
 }
 
 /// A full document replacement in a mod also replaces its translations.

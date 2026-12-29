@@ -59,12 +59,6 @@ pub struct PatternSpell {
     pub hide_primary_weapons: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutin: Option<PatternCutin>,
-    /// A timed utility scene can stop opponents without creating a contact.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub opponent_stop_ticks: u16,
-    /// Active scene tick when the timed effect starts. It may outlive the scene.
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub opponent_stop_at: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -375,8 +369,6 @@ impl PatternSpell {
             contact_sound: None,
             hide_primary_weapons: false,
             cutin: None,
-            opponent_stop_at: 0,
-            opponent_stop_ticks: 0,
         }
     }
 
@@ -429,12 +421,6 @@ impl PatternSpell {
                 .iter()
                 .all(|effect| effect.tick.is_none_or(|tick| tick < lifetime)),
             "pattern effect exceeds lifetime"
-        );
-        ensure!(
-            self.opponent_stop_ticks <= lifetime
-                && self.opponent_stop_at < lifetime
-                && (self.opponent_stop_at == 0 || self.opponent_stop_ticks > 0),
-            "invalid opponent stop schedule"
         );
         ensure!(
             self.contacts.len() <= 64,
@@ -525,20 +511,30 @@ pub(crate) mod tests {
 
     #[test]
     fn fixed_pattern_can_keep_recovery_without_attacking() -> Result<()> {
-        let entry = serde_json::json!({
+        let mut entry = serde_json::json!({
             "duration": 100,
             "spell_recipe": {
                 "kind": "fixed_pattern", "origin": {"kind": "scene_fixed", "position": [0, 0, 0]},
                 "heading_offset": 0, "startup_member": 0, "startup_deferred": true,
                 "contacts": []
             },
-            "recovery": {
+            "recovery": [{
                 "ticks": [30], "duration": 1, "origin": "center",
                 "targets": {"kind": "living_allies"},
                 "benefits": [{"kind": "hp", "percent": 75}]
-            }
+            }, {
+                "ticks": [20], "duration": 1, "origin": "center",
+                "targets": {"kind": "living_opponents"},
+                "benefits": [{"kind": "stop", "duration": 90}]
+            }]
         });
-        read_scene(&entry)
+        read_scene(&entry)?;
+        entry["recovery"][1]["aid_response"] = true.into();
+        assert!(read_scene(&entry).is_err());
+        entry["recovery"][1]["aid_response"] = false.into();
+        entry["recovery"][1]["origin"] = "caster_root".into();
+        assert!(read_scene(&entry).is_err());
+        Ok(())
     }
 
     #[test]

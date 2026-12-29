@@ -41,8 +41,8 @@ pub struct Scene<W = Weapon> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caster_protection: Option<CasterProtection>,
     /// Timed healing, support or status changes, independent of projectile choreography.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<Recovery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery: Vec<Recovery>,
     /// Native strategies consume these parameters after resolving all dependencies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell_recipe: Option<SpellRecipe>,
@@ -61,7 +61,7 @@ impl<W> Scene<W> {
         }
         if matches!(self.spell_recipe, Some(SpellRecipe::Summon(_))) {
             for (field, present) in [
-                ("recovery", self.recovery.is_some()),
+                ("recovery", !self.recovery.is_empty()),
                 ("effect_paths", !self.effect_paths.is_empty()),
                 ("caster_protection", self.caster_protection.is_some()),
                 ("spell_reservation", self.spell_reservation.is_some()),
@@ -74,7 +74,12 @@ impl<W> Scene<W> {
                 }
             }
         }
-        if let Some(recovery) = &self.recovery {
+        for recovery in &self.recovery {
+            ensure!(
+                recovery.scene_origin() == self.recovery[0].scene_origin()
+                    && recovery.aid_response == self.recovery[0].aid_response,
+                "recovery schedules must share an origin and aid_response"
+            );
             ensure!(
                 !recovery.benefits.is_empty(),
                 "recovery needs at least one benefit"

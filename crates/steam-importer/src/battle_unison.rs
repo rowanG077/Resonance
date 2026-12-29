@@ -1,23 +1,30 @@
 //! Unison attack recipes, opener timings and scene bindings from the Steam executable.
-use crate::{audio_effects, battle_voices, output, pe, source::Source, techniques, text::Menu};
+use crate::{
+    battle_audio::Audio, battle_martial::track_sounds, battle_voices, characters, pe,
+    source::Source, techniques, text::Menu,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
+    action,
     battle_normal::Event,
+    battle_rules::{Unison, UnisonMember, unison},
     battle_scene::document as scene,
     battle_unison::{
         Callback, Execution, Feedback, Host, Origin, PairVoice, Prelude, Role, RolePlacement,
         RoleSource,
     },
+    battle_voice::Sound,
     resources::NativeBindings,
 };
-use resonance_importer::battle_unison::{
-    self, NativeCatalogue, NativeCombination, NativeOpener, NativePlacement, OpenerSource,
+use resonance_importer::{
+    battle_unison::{self, NativeCombination, OpenerSource},
+    output,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
-use symphonia_constants::BattleSequenceId;
+use symphonia_constants::{BattleSequenceId, PartyCharacterId};
 mod extra_lower;
 mod extra_upper;
 mod innocent;
@@ -44,40 +51,64 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     output::json(&stage.join(PATH), &catalogue)
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
+pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result<()> {
     let menu = source.menu()?;
-    let combinations = combinations(&menu)?;
+    let image = menu.image;
+    let rows = combinations(&menu)?;
+    let matching = techniques::primary_artes(image)?;
+    let scenes = scene_mappings(source, &matching, &rows)?;
     let mut placements = BTreeMap::new();
-    for (index, row) in techniques::technique_rows(menu.image)? {
-        let id = techniques::logical_id(index.into());
+    for (native, row) in techniques::technique_rows(image)? {
+        let key = techniques::source_key(native.into())?;
+        let ingredient = matching.target(pe::half(row, 0)?.into())?;
+        let matches = (*ingredient != key).then(|| ingredient.clone());
         placements.insert(
-            id.try_into()?,
-            NativePlacement {
-                native_id: pe::half(row, 0)?,
+            key,
+            unison::Placement {
+                matches,
                 altitude: u32::from(row[0x53]),
                 distance: pe::half(row, 0x54)?,
                 duration: pe::half(row, 0x56)?,
             },
         );
     }
-    let scenes = scene_mappings(source, menu.image, &combinations)?;
-    let (host, voices) = host(menu.image, &scenes)?;
-    let catalogue = NativeCatalogue {
-        host,
-        voices,
-        openers: openers(menu.image)?,
-        combinations,
-        placements,
-    };
-    battle_unison::publish(library, catalogue, techniques::logical_key, |row| {
+    let mut combinations = Vec::new();
+    for row in rows {
         let execution = match row.native_id {
-            306 => innocent::read(menu.image)?,
-            319..=322 => extra_lower::read(menu.image, row)?,
-            323..=326 => extra_upper::read(menu.image, row.native_id)?,
-            _ => stock::read(row)?,
-        };
-        Ok((scenes.target(row.native_id.into())?.clone(), execution))
-    })?;
+            306 => innocent::read(image),
+            319..=322 => extra_lower::read(image, &row),
+            323..=326 => extra_upper::read(image, row.native_id),
+            _ => stock::read(row.native_id, row.id),
+        }
+        .with_context(|| format!("Unison combination {}", row.id))?;
+        let mut recipes = Vec::new();
+        for [a, b] in row.recipes {
+            recipes.push([
+                matching.target(a.into())?.clone(),
+                matching.target(b.into())?.clone(),
+            ]);
+        }
+        combinations.push(unison::Combination {
+            name: row.name,
+            scene: scenes.target(row.native_id.into())?.clone(),
+            execution: execution.try_map(audio)?,
+            recipes,
+            duration: row.duration,
+            camera_pitch: row.camera_pitch,
+        });
+    }
+    let document = Unison {
+        host: host(image, &scenes)?,
+        members: openers(image, library, audio)?,
+        placements,
+        combinations,
+    };
+    document.validate()?;
+    output::json(&library.join(unison::MATCHING), &matching)?;
+    output::json(
+        &library.join(resonance_content::battle_unison::PATH),
+        &document,
+    )?;
     output::json(&library.join(scene::TECHNIQUES), &scenes)
 }
 
@@ -96,10 +127,10 @@ fn combinations(menu: &Menu<'_>) -> Result<Vec<NativeCombination>> {
 
 pub(crate) fn scene_mappings(
     source: &Source,
-    image: &pe::Image,
+    primary: &unison::NativeMatching,
     combinations: &[NativeCombination],
 ) -> Result<NativeBindings<scene::Definition>> {
-    let primary = techniques::primary_actions(image)?;
+    let image = &source.executable;
     let mut names = Vec::new();
     // Publish physical package identities separately from their later artwork owner.
     let sequences = (201..=298u16)
@@ -120,8 +151,7 @@ pub(crate) fn scene_mappings(
             .and_then(BattleSequenceId::resource_name)
         {
             name.to_owned()
-        } else if let Some(&arte) = primary.get(&id) {
-            let key = techniques::logical_key(arte.into())?;
+        } else if let Some(key) = primary.find(id.into()) {
             let name = key
                 .as_str()
                 .strip_prefix("battle/artes/")
@@ -151,76 +181,82 @@ pub(crate) fn scene_mappings(
     NativeBindings::new(names)
 }
 
-fn openers(image: &pe::Image) -> Result<[NativeOpener; 9]> {
-    let mut extra = [0; 9];
-    extra[..4].copy_from_slice(image.slice(0x471266, 4)?);
-    let base = u16::from(image.slice(0x4712d5, 1)?[0]);
-    let mut openers = battle_unison::decode_openers(OpenerSource {
+fn openers(
+    image: &pe::Image,
+    library: &Path,
+    audio: &Audio<'_>,
+) -> Result<BTreeMap<resonance_content::characters::Key, UnisonMember>> {
+    let tracks = battle_unison::decode_openers(OpenerSource {
         config: image.slice(0x8e3eb4, 24)?,
         rules: image.slice(0x8e3ecc, 28)?,
         pose: image.slice(0x8e3ee8, 24)?,
         contacts: [image.slice(0x8e3f00, 64)?, image.slice(0x8e3f40, 64)?],
         commands: image.slice(0x8e3f80, 24)?,
-        contact_ticks: extra.map(|extra| base + u16::from(extra)),
     })?;
-    for opener in &mut openers {
-        for (_, event) in &mut opener.track.events {
-            if let Event::Contact(contact) = event {
-                contact.hit.sound = contact.hit.sound.map(audio_effects::id).transpose()?;
-            }
-        }
+    let extra = image.slice(0x471266, 4)?;
+    let base = u16::from(image.byte(0x4712d5)?);
+    let mut members = BTreeMap::new();
+    for (original, mut track) in PartyCharacterId::ALL.into_iter().zip(tracks) {
+        track_sounds(&mut track.events)?;
+        let opener = action::Key::new(format!(
+            "battle/artes/unison-openers/{}",
+            original.resource_name().context("unnamed native opener")?
+        ))?;
+        output::action(
+            library,
+            &opener,
+            action::Execution::Opener {
+                track: Box::new(track),
+            },
+        )?;
+        let index = original.index();
+        let operand = 0x473010 + index as u32 * 8;
+        let voice = battle_voices::sound(pe::word(image.slice(operand, 4)?, 0)?)?
+            .map(audio)
+            .transpose()?;
+        members.insert(
+            characters::source_key(original.into())?,
+            UnisonMember {
+                opener,
+                contact_ticks: base + u16::from(extra.get(index).copied().unwrap_or_default()),
+                voice,
+            },
+        );
     }
-    Ok(openers)
+    Ok(members)
 }
 
-fn host(
-    image: &pe::Image,
-    scenes: &NativeBindings<scene::Definition>,
-) -> Result<(Host, [Option<resonance_content::battle_voice::Sound>; 9])> {
-    let negative = scalar(image, 0x882a00)?;
-    let mut voices = std::array::from_fn(|_| None);
-    for (index, voice) in voices.iter_mut().enumerate() {
-        let operand = 0x473010 + index as u32 * 8;
-        *voice = battle_voices::sound(pe::word(image.slice(operand, 4)?, 0)?)?;
-    }
-    let host = Host {
+fn host(image: &pe::Image, scenes: &NativeBindings<scene::Definition>) -> Result<Host> {
+    let negative = image.float(0x882a00)?;
+    Ok(Host {
         placement: [
             [0., 0., negative],
             [negative, 0., 0.],
             [1., 0., 0.],
             [0., 0., 1.],
         ],
-        minimum_distance: scalar(image, 0x882dc8)?,
-        short_weapon_penalty: double(image, 0x882dd8)?,
-        restore_height: scalar(image, 0x882e7c)?,
-        windup_rate: scalar(image, 0x72f3b8)?,
-        windup_color: [image.slice(0x46fdd2, 1)?[0]; 3],
-        entry_recovery: u16::from(image.slice(0x472d35, 1)?[0]),
-        combination_recovery: u16::from(image.slice(0x471ddf, 1)?[0]),
+        minimum_distance: image.float(0x882dc8)?,
+        short_weapon_penalty: image.double_as_float(0x882dd8)?,
+        restore_height: image.float(0x882e7c)?,
+        windup_rate: image.float(0x72f3b8)?,
+        windup_color: [image.byte(0x46fdd2)?; 3],
+        entry_recovery: u16::from(image.byte(0x472d35)?),
+        combination_recovery: u16::from(image.byte(0x471ddf)?),
         prelude: Prelude {
-            duration: u16::from(image.slice(0x471c7c, 1)?[0]),
+            duration: u16::from(image.byte(0x471c7c)?),
             // Steam subtracts slot * spacing from first_x. Three scene
             // comparisons reverse the subtraction before placing the actors.
-            first_x: double(image, 0x883ef8)?,
-            spacing: -double(image, 0x882d60)?,
+            first_x: image.double_as_float(0x883ef8)?,
+            spacing: -image.double_as_float(0x882d60)?,
             mirrored_scenes: [0x47326b, 0x473275, 0x47327f]
                 .into_iter()
                 .map(|at| scenes.target(pe::word(image.slice(at, 4)?, 0)?).cloned())
                 .collect::<Result<_>>()?,
-            camera_eye: [0., scalar(image, 0x8830a0)?, scalar(image, 0x882f5c)?],
-            camera_target: [0., scalar(image, 0x8835c0)?, 0.],
+            camera_eye: [0., image.float(0x8830a0)?, image.float(0x882f5c)?],
+            camera_target: [0., image.float(0x8835c0)?, 0.],
             color: image.slice(0x473008, 3)?.try_into()?,
         },
-    };
-    Ok((host, voices))
-}
-
-fn scalar(image: &pe::Image, at: u32) -> Result<f32> {
-    Ok(f32::from_le_bytes(image.slice(at, 4)?.try_into()?))
-}
-
-fn double(image: &pe::Image, at: u32) -> Result<f32> {
-    image.double_as_float(at)
+    })
 }
 
 fn owner(name: &str) -> resonance_content::characters::Key {
@@ -230,6 +266,10 @@ fn owner(name: &str) -> resonance_content::characters::Key {
 
 fn role(phases: &[(&str, u8)], angle: f32, distance: f32) -> Role {
     let (sin, cos) = angle.sin_cos();
+    directed(phases, [cos, 0., sin], distance)
+}
+
+fn directed(phases: &[(&str, u8)], direction: [f32; 3], distance: f32) -> Role {
     Role {
         source: RoleSource::Phases(
             phases
@@ -238,7 +278,7 @@ fn role(phases: &[(&str, u8)], angle: f32, distance: f32) -> Role {
                 .collect(),
         ),
         placement: Some(RolePlacement {
-            direction: [cos, 0., sin],
+            direction,
             distance,
         }),
         visible: true,
@@ -248,6 +288,18 @@ fn role(phases: &[(&str, u8)], angle: f32, distance: f32) -> Role {
         forward_feedback: None,
         events: Vec::new(),
     }
+}
+
+fn pair_voice(a: &str, b: &str, speaker: u8, sound: Sound) -> PairVoice {
+    PairVoice {
+        characters: Some([owner(a), owner(b)]),
+        speaker,
+        sound,
+    }
+}
+
+fn both_orders(a: &str, b: &str, sound: Sound) -> [PairVoice; 2] {
+    [pair_voice(a, b, 0, sound), pair_voice(b, a, 0, sound)]
 }
 
 fn effect(member: u16, origin: Origin, follow: bool) -> Callback {
@@ -275,16 +327,23 @@ fn voice(image: &pe::Image, operand: u32) -> Result<Callback> {
     )?)))
 }
 
+// Both participants own a feedback clock. Some scenes start it ahead
+// of a projectile on the same tick, so preserve callback insertion order.
+fn feedback(roles: &mut [Role; 2], at: u16, duration: u16, limit: u8) {
+    for role in roles {
+        role.events
+            .push((at, Callback::Feedback(Feedback { duration, limit })));
+    }
+}
+
 fn execution(
     mut roles: [Role; 2],
     voices: Vec<PairVoice>,
     color: [u8; 3],
     (at, duration, limit): (u16, u16, u8),
 ) -> Execution {
-    // Each native participant owns its own feedback clock.
+    feedback(&mut roles, at, duration, limit);
     for role in &mut roles {
-        role.events
-            .push((at, Callback::Feedback(Feedback { duration, limit })));
         role.events.sort_by_key(|(at, _)| *at);
     }
     Execution {

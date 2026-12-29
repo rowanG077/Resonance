@@ -364,6 +364,10 @@ impl Contact {
         let actor = &battle.actors[index];
         if actor.side == owner.side
             || !actor.available()
+            || actor
+                .conditions
+                .effective()
+                .contains(crate::conditions::Condition::Invulnerable)
             || !battle.unison_contact_allowed(self.owner, ActorId(index as u8))
         {
             return Ok(None);
@@ -425,7 +429,16 @@ impl Contact {
         let normal = crate::distance::planar_direction(position, point.center, [0.; 3]);
         let radius = point.radius * target.body.scale;
         let impact_position = std::array::from_fn(|i| point.center[i] + normal[i] * radius);
-        let power = match self.source {
+        // A martial arte's magic hits are uncharged, regardless of earlier spells.
+        // Spell volleys and Unison combinations retain their live casting strength.
+        let strength_percent = match self.source {
+            _ if self.rule.kind == damage::DamageKind::Magic => {
+                if projectile.is_some_and(|p| p.from_spell) || battle.unison.combined() {
+                    u16::from(owner.casting_state.power_percent)
+                } else {
+                    100
+                }
+            }
             ContactSource::Melee { .. } => owner.attack_power,
             ContactSource::Projectile(id) => battle.projectiles[&id].attack_power,
             ContactSource::Weapon { actor, slot, .. } => {
@@ -476,7 +489,7 @@ impl Contact {
                 target: battle.actors[actor_index].clone(),
                 activity,
                 rule: self.rule,
-                attack_power: power,
+                attack_power: strength_percent,
                 all_divide: battle.items.all_divide,
                 ordinary_mode: mode == damage::ContactMode::Ordinary,
             });
@@ -492,7 +505,7 @@ impl Contact {
             target,
             activity,
             self.rule,
-            power,
+            strength_percent,
             incoming,
             &mut |_draw| {
                 #[cfg(any(test, feature = "test-support"))]
@@ -758,6 +771,8 @@ impl Contact {
         let target = &mut battle.actors[actor_index];
         if petrifying || captured {
             // Petrification preserves the pose; captured victims retain their held pose.
+        } else if target.conditions.sleeping() {
+            battle.enter_sleep(actor, cues);
         } else if !result.reaction_suppressed && crate::knockdown::threshold_reached(target) {
             if target.reaction.profile.can_knock_down {
                 target.reaction.stagger.received = 0;

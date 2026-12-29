@@ -970,6 +970,8 @@ pub(crate) enum ActorTask {
     Paralysis {
         remaining: u8,
     },
+    /// The sleep condition owns the timer and can be cured early.
+    Sleeping,
     Stunned {
         remaining: u32,
         struggle_ticks: u8,
@@ -1004,6 +1006,7 @@ impl ActorTask {
             Self::Escaping => Activity::Escaping,
             Self::Hurt { .. } | Self::Paralysis { .. } => Activity::Hurt,
             Self::Recovering { .. } | Self::Released => Activity::Recovering,
+            Self::Sleeping => Activity::Sleeping,
             Self::Stunned { .. } => Activity::Stunned,
             Self::Knockdown(crate::knockdown::Recovery::Down { .. }) => Activity::KnockedDown,
             Self::Knockdown(crate::knockdown::Recovery::Rising { .. }) => Activity::GettingUp,
@@ -2430,6 +2433,7 @@ impl Battle {
                 cues.push(Cue::InitializedEffect(effect));
             }
             if let Some((target, definition)) = rebound {
+                let from_spell = projectile.from_spell;
                 let (action, owner, heading) = (
                     projectile.action,
                     projectile.frame.owner,
@@ -2437,6 +2441,7 @@ impl Battle {
                 );
                 let child =
                     self.emit_at(definition, action, owner, target, rebound_origin, heading)?;
+                self.projectiles.get_mut(&child).unwrap().from_spell = from_spell;
                 self.visit_projectile(child, true, contacts, cues)?;
             }
             Ok(())
@@ -2509,9 +2514,12 @@ impl Battle {
         // cannot submit a contact, so contact resolution stays in its usual phase.
         let newborns: Vec<_> = self
             .projectiles
-            .range(first_projectile..)
+            .range_mut(first_projectile..)
             .rev()
-            .map(|(&id, _)| id)
+            .map(|(&id, projectile)| {
+                projectile.from_spell = true;
+                id
+            })
             .collect();
         let mut contacts = Contacts::default();
         for id in newborns {
@@ -2701,6 +2709,10 @@ impl Battle {
             .is_some_and(|(_, sequence)| sequence.unison)
             || self.unison.owns_commands(actor);
         if !unison && self.action_substep.is_none() {
+            // A profile or direct ailment can also put an actor to sleep.
+            if self.actors[index].conditions.sleeping() {
+                self.enter_sleep(actor, cues);
+            }
             if matches!(self.runtime[index].task, ActorTask::EnteringGuard)
                 && self.actors[index].hit_stop == 0
             {
@@ -2796,6 +2808,7 @@ impl Battle {
                 false
             }
             ActorTask::Paralysis { remaining } => self.advance_paralysis(actor, remaining),
+            ActorTask::Sleeping => self.advance_sleep(actor),
             ActorTask::Stunned {
                 remaining,
                 struggle_ticks,
@@ -3402,6 +3415,7 @@ impl Battle {
             crate::Activity::Hurt
                 | crate::Activity::KnockedDown
                 | crate::Activity::GettingUp
+                | crate::Activity::Sleeping
                 | crate::Activity::Stunned
         ) || self.activity(request.actor) == crate::Activity::Guarding
             && self.prepared.special_guard(request.actor) != Some(request.action)

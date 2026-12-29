@@ -534,21 +534,22 @@ pub(crate) fn party_extras(
 
 pub(crate) fn casting_policies(
     image: &pe::Image,
-    library: &Path,
     durations: &[u8],
+    elemental: &[crate::techniques::elemental::Variant],
+    mut audio: &crate::battle_audio::Audio<'_>,
 ) -> Result<Vec<resonance_content::battle_profile::VoicePolicy<sound::Key, arte::document::Key>>> {
     use resonance_content::battle_profile::{VoicePolicy, VoiceSequence};
-    let audio = resonance_importer::battle_audio::sound_keys(library)?;
     // The casting table selects by magic number. Several characters learn
     // distinct named artes for the same magic, including all three Judgments.
-    let mut variants = BTreeMap::<u16, Vec<u16>>::new();
-    for (id, row) in crate::techniques::technique_rows(image)? {
-        variants
-            .entry(pe::half(row, 0)?)
-            .or_default()
-            .push(u16::try_from(crate::techniques::logical_id(id.into()))?);
+    let mut variants = BTreeMap::<u16, Vec<arte::document::Key>>::new();
+    for (native, row) in crate::techniques::technique_rows(image)? {
+        let keys = variants.entry(pe::half(row, 0)?).or_default();
+        let id = crate::techniques::logical_id(native.into());
+        keys.push(crate::techniques::logical_key(id)?);
+        for variant in elemental.iter().filter(|v| u32::from(v.base) == id) {
+            keys.push(crate::techniques::logical_key(variant.id.into())?);
+        }
     }
-    let artes = resonance_importer::battle_party_rules::casting_artes(library)?;
     let durations = Durations::read(image, durations)?;
     let lead_ticks = image.byte(0x426803)?;
     ensure!(
@@ -645,12 +646,11 @@ pub(crate) fn casting_policies(
                     lead(u32::from(native_stream(image, stream)?))
                 })?;
             }
-            policy.map_native(owner, &mut &audio, &mut |magic| {
-                let mut keys = Vec::new();
-                for &id in variants.get(&magic).context("missing casting magic")? {
-                    keys.extend(artes(owner, id)?);
-                }
-                Ok(keys)
+            policy.map_native(owner, &mut audio, &mut |magic| {
+                variants
+                    .get(&magic)
+                    .cloned()
+                    .context("missing casting magic")
             })
         })
         .collect()

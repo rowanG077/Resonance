@@ -20,7 +20,7 @@ pub type Key = crate::resources::Key<Definition>;
 impl Definition {
     pub(crate) fn validate_spell_release(&self) -> Result<()> {
         ensure!(
-            self.spell_recipe.is_some() || self.recovery.is_some(),
+            self.spell_recipe.is_some() || !self.recovery.is_empty(),
             "spell release requires a spell_recipe or recovery"
         );
         self.effects

@@ -246,7 +246,7 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("Defense System rules");
     battle_defense::cook(source, output).context("Steam Defense System")?;
     heading("Unison rules and scene mappings");
-    battle_unison::cook(source, output).context("Steam Unison rules")?;
+    battle_unison::cook(source, output, &audio).context("Steam Unison rules")?;
     heading("resident projectiles");
     battle_projectiles::cook(source, output).context("Steam resident projectiles")?;
     heading("resident battle effect banks");
@@ -258,7 +258,7 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("party normal attacks");
     let normals = battle_normal::cook(source, output).context("Steam normal attacks")?;
     heading("party battle profiles and policies");
-    battle_party_rules::cook(source, output, normals, &martial)
+    battle_party_rules::cook(source, output, normals, &martial, &audio)
         .context("Steam party battle rules")?;
     heading("equipment models and controls");
     equipment::cook(source, output).context("Steam equipment")?;
@@ -267,14 +267,15 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("battle HUD, fonts and portraits");
     battle_ui::cook(source, output).context("Steam battle UI")?;
     heading("stored battle scenes and skill artwork");
-    battle_scenes::cook(source, output).context("Steam stored battle scenes")?;
+    battle_scenes::cook(source, output, &audio).context("Steam stored battle scenes")?;
     heading("enemy models and battle motions");
     monsters::models(source, output).context("Steam enemy model media")?;
     heading("enemy effect programs, textures and models");
     battle_effects::cook_enemies(source, output, output, None)
         .context("Steam enemy effect programs, textures and models")?;
     heading("enemy rules and artwork owners");
-    battle_enemies::cook(source, output, output, None).context("Steam enemy owners")?;
+    battle_enemies::cook(source, output, output, None, martial, &audio)
+        .context("Steam enemy owners")?;
     heading("victory tracks and battle event owners");
     battle_rules_extra::cook(source, output).context("Steam battle presentation rules")?;
     heading("battle event scripts and actors");

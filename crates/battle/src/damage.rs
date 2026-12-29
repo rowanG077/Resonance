@@ -349,7 +349,7 @@ fn calculate_amount(
     target: &mut Actor,
     activity: crate::Activity,
     rule: HitRule,
-    attack_power: u16,
+    strength_percent: u16,
     available_counts: [u8; 2],
     roll: &mut dyn FnMut(Draw) -> u16,
 ) -> (i64, bool, bool) {
@@ -399,7 +399,7 @@ fn calculate_amount(
                 90 + ((accuracy - i64::from(evasion) - 5) >> 1).clamp(-10, 10)
             };
             let base = ((attack >> 1) - defense).max(1);
-            let base = percentage(base, i64::from(attack_power));
+            let base = percentage(base, i64::from(strength_percent));
             let mut base = vary(base, roll);
             if attacking.contains(Condition::Flare) {
                 base = base * 12 / 10;
@@ -447,10 +447,7 @@ fn calculate_amount(
                     i64::from(roll(Draw::MagicResistance) % level)
                 };
             let resistance = adjusted(resistance, target.combat_adjustments.intelligence);
-            let mut base = percentage(
-                intelligence - resistance,
-                i64::from(owner.casting_state.power_percent),
-            );
+            let mut base = percentage(intelligence - resistance, i64::from(strength_percent));
             // Steam truncates each multiplier separately before the critical roll.
             if attack_traits.magic_damage_boost {
                 base = percentage(base, 110);
@@ -550,7 +547,11 @@ pub(crate) fn resolve_with_condition(
         target,
         activity,
         rule,
-        attack_power,
+        if rule.kind == DamageKind::Magic {
+            u16::from(owner.casting_state.power_percent)
+        } else {
+            attack_power
+        },
         incoming,
         roll,
         all_divide,
@@ -572,7 +573,7 @@ pub(crate) fn resolve_contact(
     target: &mut Actor,
     activity: crate::Activity,
     rule: HitRule,
-    attack_power: u16,
+    strength_percent: u16,
     incoming: [f32; 3],
     roll: &mut dyn FnMut(Draw) -> u16,
     scale: impl Into<BattleDamageScale>,
@@ -610,7 +611,7 @@ pub(crate) fn resolve_contact(
         target,
         activity,
         rule,
-        attack_power,
+        strength_percent,
         available_counts,
         roll,
     );
@@ -761,6 +762,10 @@ pub(crate) fn resolve_contact(
         .saturating_sub(hit.amount)
         .max(i32::from(hp_before > 0 && survives));
     hit.hp_change = target.hp - hp_before;
+    // A damaging hit breaks existing sleep before rolling its own ailment.
+    if hit.hp_change < 0 {
+        target.conditions.wake();
+    }
     // Blocking and breaking replace the hit markers after their damage bonuses apply.
     if hit.guard == GuardResult::None {
         hit.critical = critical;
@@ -818,7 +823,9 @@ fn apply_contact_condition(
     if target.conditions.contact_ailment_guard(condition.condition) {
         return Some(ConditionLabel::ExSkillEffect);
     }
-    if target.conditions.rejects(condition.condition) {
+    if target.conditions.rejects(condition.condition)
+        || (condition.condition == Condition::Sleep && target.reaction.stun.resistance >= 100)
+    {
         return None;
     }
     let luck = i32::from(target.equipment.luck);
@@ -831,7 +838,14 @@ fn apply_contact_condition(
     {
         return Some(label);
     }
-    target.conditions.apply_hit(condition)
+    if condition.condition == Condition::Sleep {
+        target
+            .conditions
+            .apply_sleep(target.reaction.stun.resistance);
+        Some(ConditionLabel::Applied)
+    } else {
+        target.conditions.apply_hit(condition)
+    }
 }
 
 /// Deterministic stability wins before the optional physical/elemental skill roll.

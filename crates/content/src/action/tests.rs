@@ -93,8 +93,8 @@ fn recovery_scene() -> serde_json::Value {
     json!({
         "duration":100,"effects":"battle/scenes/test/effects.jsonc","stage_color":[64,64,64],
         "camera":{"minimum_distance":10,"minimum_elevation":0},
-        "recovery":{"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
-            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}
+        "recovery":[{"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
+            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}]
     })
 }
 
@@ -116,7 +116,7 @@ fn scene_releases_require_spell_choreography_in_the_final_layer() -> Result<()> 
         ("duration", json!(0)),
     ] {
         let mut edited = scene.clone();
-        edited["recovery"][field] = invalid;
+        edited["recovery"][0][field] = invalid;
         fixture.publish("mod", path, edited);
         let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
         assert!(error.contains("recovery"), "{error}");
@@ -161,7 +161,7 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
     pattern["spell_recipe"] = json!({
         "kind":"fixed_pattern","origin":{"kind":"scene_above_target"},
         "heading_offset":0,"startup_member":1,"startup_deferred":true,
-        "contacts":[],"opponent_stop_ticks":5
+        "contacts":[]
     });
     fixture.publish("base", path, pattern);
     fixture.publish("spirit", path, scene.clone());
@@ -219,8 +219,8 @@ fn spirit_summon_checks_follow_the_linked_scene_in_the_final_layer() -> Result<(
     for (field, value) in [
         (
             "recovery",
-            json!({"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
-            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}),
+            json!([{"ticks":[1],"duration":2,"origin":"center","targets":{"kind":"caster"},
+            "benefits":[{"kind":"hp","percent":5,"lucky":false}]}]),
         ),
         ("effect_paths", json!([{"member":1,"positions":[[0,0,0]]}])),
         ("caster_protection", json!({"armor": 60})),

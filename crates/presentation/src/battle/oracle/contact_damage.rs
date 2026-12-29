@@ -200,7 +200,7 @@ pub(super) fn observe(input: &ContactObservation, result: HitResult) -> Result<V
             "power":{"percent":power_percent}},
         "attacker":stats_json(stats), "defender":stats_json(defending),
         "context":{
-            "strength_percent":if physical { input.attack_power } else { u16::from(owner.casting_state.power_percent) },
+            "strength_percent":input.attack_power,
             "proficiency":[owner.proficiency,owner.proficiency,owner.proficiency],
             "familiarity_percent":target.familiarity_percent(),
             "accuracy_modifiers":accuracy_modifiers,
