@@ -22,6 +22,14 @@ pub struct Attack {
     pub events: Vec<(u16, Event)>,
 }
 
+/// A resident member uses the timeline's hit. A named projectile owns its hit and rebounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(untagged)]
+pub enum ProjectileRef {
+    Resident(u8),
+    Named(crate::action::ProjectileKey),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(
     rename_all = "snake_case",
@@ -36,7 +44,7 @@ pub enum Event<
     E = u16,
     S = u16,
     V = Sound,
-    P = u8,
+    P = ProjectileRef,
     F = crate::battle_martial::ProjectileFeedback,
     M = u16,
 > {
@@ -44,7 +52,7 @@ pub enum Event<
     Pose(ActionPose<M>),
     AnimationRate(f32),
     Contact(MeleeContact<H>),
-    /// Release a shared projectile. A missing hit retains the technique's recipe.
+    /// Release a shared projectile.
     Projectile {
         member: P,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -303,7 +303,7 @@ impl super::encounter::resources::Resources<'_> {
                 .transpose()?,
         })
     }
-    fn projectile(
+    pub(super) fn projectile(
         &mut self,
         key: &source::ProjectileKey,
         mut hit_override: Option<&source::Hit>,

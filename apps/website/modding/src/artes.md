@@ -222,6 +222,12 @@ For a custom projectile, use `emit_projectile` and set `bank` to 2 on
 its birth, trail or ground effect. Member 0 disables that effect.
 Projectile hit feedback still uses the shared technique bank.
 
+A technique can also launch a named projectile, including from an alternate
+or a successful steal. For example, `[6, {"projectile":{"member":"battle/projectiles/spark"}}]`
+uses the projectile's own hit, feedback and rebound chain. Put those fields
+in the projectile file. A numeric `member` selects a shared projectile row
+and requires a hit on the event.
+
 Keep gameplay times in elapsed updates. Adding a `pose_sequence` only
 schedules poses. A few imported tracks use `blend_timing: true` because
 their callbacks depend on the length of the equipped model's clips.

@@ -65,6 +65,8 @@ fn secondary_track_changes_remain_local_without_equal_recipe_aliases() -> Result
     let mut edited = technique();
     // Main and successful theft contacts must both stay at radius 30.
     edited["variants"][THIEF]["events"][0][1]["contact"]["radius"] = json!(31.0);
+    edited["alternates"]["2"]["events"][0][1] =
+        json!({"projectile":{"member":"battle/projectiles/rebound"}});
     assert_round_trip(edited)
 }
 
@@ -94,6 +96,11 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
         "execution.variants[battle/profiles/thief].steal.success_events[0]",
     )?;
 
+    let mut conflicting = technique();
+    conflicting["track"]["events"][1][1]["projectile"]["member"] =
+        json!("battle/projectiles/rebound");
+    rejects(conflicting, "set hit and feedback on the named projectile")?;
+
     for (path, expected) in [
         ("/track/events/1/1", "execution.track.events[1]"),
         (
@@ -105,7 +112,7 @@ fn technique_branches_are_exclusive_and_require_their_events_and_alternates() ->
         *missing_hit.pointer_mut(path).unwrap() = json!({"projectile":{"member":3}});
         rejects(
             missing_hit,
-            &format!("{expected}: technique projectile requires a hit"),
+            &format!("{expected}: resident projectile requires a hit"),
         )?;
     }
     Ok(())

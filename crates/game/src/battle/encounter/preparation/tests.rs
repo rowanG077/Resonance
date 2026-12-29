@@ -945,8 +945,11 @@ fn stationary_technique_contacts_bind_edited_sounds_and_effects() -> Result<()> 
 #[cfg(feature = "test-support")]
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Result<()> {
-    use resonance_content::{action, battle_audio, battle_normal::Event};
-    let mut fixture = GhostWolfFixture::load(&[1], false)?;
+    use resonance_content::{
+        action, battle_audio,
+        battle_normal::{Event, ProjectileRef},
+    };
+    let fixture = GhostWolfFixture::load(&[1], false)?;
     let library = fixture
         .inputs
         .files
@@ -955,12 +958,29 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
     let audio = battle_audio::document::Catalogue::capture(&mut library.snapshot(), &|| false)?;
     let options = fixture.options(1234)?;
     // Reuse Demon Fang's physical flight/contact settings in an ordinary named projectile.
-    let member = technique_track(&mut fixture.inputs, "demon-fang-lloyd")?
+    let projectile_key = action::ProjectileKey::new("battle/projectiles/ghost-wolf-test")?;
+    let demon_fang = action::Key::new("battle/artes/demon-fang-lloyd")?;
+    let mut technique = fixture.inputs.actions[&demon_fang].clone();
+    let action::Execution::Technique { track, .. } = &mut technique.execution else {
+        anyhow::bail!("Demon Fang technique missing");
+    };
+    let member = track
         .events
-        .iter()
-        .find_map(|(_, event)| match event {
-            Event::Projectile { member, .. } => Some(*member),
-            _ => None,
+        .iter_mut()
+        .find_map(|(_, event)| {
+            let Event::Projectile {
+                member: ProjectileRef::Resident(member),
+                ..
+            } = *event
+            else {
+                return None;
+            };
+            *event = Event::Projectile {
+                member: ProjectileRef::Named(projectile_key.clone()),
+                hit: None,
+                feedback: None,
+            };
+            Some(member)
         })
         .context("Demon Fang projectile missing")?;
     let physical = fixture
@@ -989,16 +1009,17 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
         .sounds
         .iter()
         .filter(|(key, sound)| sound.effect_file().is_some() && !baseline.sounds.contains(*key))
-        .take(2)
+        .take(3)
         .map(|(key, _)| key.clone())
         .collect::<Vec<_>>();
-    assert_eq!(cues.len(), 2, "need otherwise unused valid sound cues");
+    assert_eq!(cues.len(), 3, "need otherwise unused valid sound cues");
     for (_, event) in &mut attack.events {
         if let action::Event::Contact(contact) = event {
             contact.hit.sound = Some(cues[0].clone());
         }
     }
-    let projectile_key = action::ProjectileKey::new("battle/projectiles/ghost-wolf-test")?;
+    // Demon Fang takes the named hit. Ghost Wolf overrides it below.
+    projectile_hit.sound = Some(cues[2].clone());
     let projectile = action::Projectile {
         lifetime: physical.lifetime,
         velocity: physical.velocity,
@@ -1037,6 +1058,7 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
         Ok(std::fs::write(path, bytes)?)
     };
     publish(&action_key.entry_path(), serde_json::to_vec(&authored)?)?;
+    publish(&demon_fang.entry_path(), serde_json::to_vec(&technique)?)?;
     publish(
         &projectile_key.entry_path(),
         serde_json::to_vec(&projectile)?,

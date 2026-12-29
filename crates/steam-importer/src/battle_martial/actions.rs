@@ -14,7 +14,7 @@ use resonance_content::{
         ProjectileVariant, Shockwave, ShotBurst, Shots, Steal, StealBonus, StealBonusOdds,
         elapse_events, gameplay_tick,
     },
-    battle_normal::Event,
+    battle_normal::{Event, ProjectileRef},
     battle_projectile::{DamageKind, Effect, ProjectileOrigin},
 };
 use resonance_importer::{
@@ -475,7 +475,7 @@ fn attack(
             events.push((
                 at,
                 Event::Projectile {
-                    member: contact[4],
+                    member: ProjectileRef::Resident(contact[4]),
                     hit: Some(hit),
                     feedback,
                 },
@@ -617,7 +617,7 @@ pub(super) fn grave_blade(
             earth.events.push((
                 launch.at,
                 Event::Projectile {
-                    member,
+                    member: ProjectileRef::Resident(member),
                     hit: Some(rock),
                     feedback: None,
                 },

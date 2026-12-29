@@ -251,9 +251,6 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
             (Execution::Normal { .. }, Self::Projectile { .. }) => {
                 bail!("normal tracks do not support projectile")
             }
-            (Execution::Technique { .. }, Self::Projectile { hit: None, .. }) => {
-                bail!("technique projectile requires a hit")
-            }
             (Execution::Normal { .. } | Execution::Martial(_), Self::EmitProjectile { .. }) => {
                 bail!("normal and martial actions do not support emit_projectile")
             }
@@ -473,7 +470,26 @@ impl Resource for Definition {
                 ..
             } => {
                 use crate::battle_martial::validate_launches;
-                let technique_event = |event: &TechniqueEvent| event.validate_for(&self.execution);
+                use crate::battle_normal::ProjectileRef;
+                let technique_event = |event: &TechniqueEvent| {
+                    if let TechniqueEvent::Projectile {
+                        member,
+                        hit,
+                        feedback,
+                    } = event
+                    {
+                        match member {
+                            ProjectileRef::Resident(_) => {
+                                ensure!(hit.is_some(), "resident projectile requires a hit")
+                            }
+                            ProjectileRef::Named(_) => ensure!(
+                                hit.is_none() && feedback.is_none(),
+                                "set hit and feedback on the named projectile"
+                            ),
+                        }
+                    }
+                    event.validate_for(&self.execution)
+                };
                 for (slot, row) in all_tracks(track, variants, alternates) {
                     let path = match slot {
                         TrackSlot::Default => "execution.track".to_owned(),

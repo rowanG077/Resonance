@@ -9,7 +9,7 @@ use resonance_content::{
     action::TechniqueTrack as Attack,
     battle_action::ActionPose,
     battle_martial::{PoseStart, PoseStep, TrackEvent, elapse_events, gameplay_tick},
-    battle_normal::Event,
+    battle_normal::{Event, ProjectileRef},
     sound::Role,
 };
 
@@ -276,7 +276,11 @@ impl ModelTrack<'_> {
                 hit(resources, source)?,
             ))),
             Event::Projectile {
-                member,
+                member: ProjectileRef::Named(key),
+                ..
+            } => AttackEvent::projectile(resources.projectile(key, None, None)?),
+            Event::Projectile {
+                member: ProjectileRef::Resident(member),
                 hit,
                 feedback,
             } => {
