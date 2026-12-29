@@ -19,7 +19,8 @@ fn take_recovery_pose(attack: &mut PreparedAttack) -> Result<AttackPose> {
     let index = attack
         .events
         .iter()
-        .rposition(|(at, event)| *at == attack.end_at && matches!(event, AttackEvent::Pose(_)))
+        .rposition(|(at, event)| matches!(event, AttackEvent::Pose(pose)
+            if *at == attack.end_at || pose.motion.clip == crate::battle::model::MotionRole::Idle.id()))
         .context("missing aerial recovery pose")?;
     let (_, AttackEvent::Pose(pose)) = attack.events.remove(index) else {
         unreachable!()
@@ -202,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_clip_does_not_postpone_landing() -> Result<()> {
+    fn landing_takes_the_idle_pose_even_if_a_clip_runs_short_or_long() -> Result<()> {
         let pose = AttackPose {
             motion: resonance_battle::MotionBinding {
                 model: resonance_battle::ResourceId(0),
@@ -214,17 +215,22 @@ mod tests {
             rate: 1.,
             blend: 0,
         };
-        let mut attack = PreparedAttack::new(30);
-        attack.events = vec![
-            (20, AttackEvent::Pose(pose)),
-            (30, AttackEvent::Pose(pose)),
-            (100, AttackEvent::Pose(pose)),
-        ];
-        take_recovery_pose(&mut attack)?;
-        assert!(matches!(
-            attack.events.as_slice(),
-            [(20, AttackEvent::Pose(_))]
-        ));
+        let mut idle = pose;
+        idle.motion.clip = 0;
+        idle.rate = 0.5;
+        for at in [24, 30] {
+            let mut attack = PreparedAttack::new(30);
+            attack.events = vec![
+                (20, AttackEvent::Pose(pose)),
+                (at, AttackEvent::Pose(idle)),
+                (100, AttackEvent::Pose(pose)),
+            ];
+            assert_eq!(take_recovery_pose(&mut attack)?.motion.clip, 0);
+            assert!(matches!(
+                attack.events.as_slice(),
+                [(20, AttackEvent::Pose(_))]
+            ));
+        }
         Ok(())
     }
 
