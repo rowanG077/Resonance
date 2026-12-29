@@ -589,16 +589,11 @@ pub(crate) fn cook(
         entry.menu.elemental_uses = variant.uses;
         entry.menu.elemental_base = Some(base.clone());
         entry.action = action::Key::new(key.as_str())?;
-        // The six language pointers immediately precede the martial handler
-        // descriptor. Slot zero is the default-title sentinel.
         let member = half(&rows[usize::from(variant.base)], 0)?;
         let descriptor = menu.word(MARTIAL_HANDLERS + u32::from(member) * 4)?;
-        let titles = menu.directory(
-            descriptor
-                .checked_sub(24)
-                .context("missing martial titles")?,
-        )?;
-        entry.text["name"] = menu.caption(titles, variant.title.into())?.into();
+        entry.text["name"] = menu
+            .handler_caption(descriptor, variant.title.into())?
+            .into();
         ensure!(
             techniques.insert(key.clone(), entry).is_none(),
             "duplicate elemental technique key {key}"

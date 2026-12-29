@@ -326,7 +326,7 @@ fn cook_one(
         spell_reservation: None,
         effect_paths: Vec::new(),
     };
-    settings::bind(source, image, id, &mut scene, audio)?;
+    settings::bind(source, id, &mut scene, audio)?;
     if id >= 300 {
         match parameters.map(actions::read).transpose() {
             Ok(Some(actions)) => scene.actions = actions,
@@ -370,18 +370,13 @@ fn cook_one(
 }
 
 /// Summon announcements and Holy Judgment reveal localized captions.
-pub(crate) fn localized(
-    source: &Source,
-    english: &Path,
-    stage: &Path,
-    audio: &Audio<'_>,
-) -> Result<()> {
-    let image = source.executable.as_ref();
+pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
+    let scenes: NativeBindings<Definition> = authoring::read_json(english, document::TECHNIQUES)?;
     for id in (284..=293u16).chain([296]) {
-        let key: Key = authoring::native_key(english, document::TECHNIQUES, u32::from(id))?;
+        let key = scenes.target(id.into())?;
         let mut scene: Definition = authoring::read_json(english, &key.entry_path())?;
-        settings::bind(source, image, id, &mut scene, audio)?;
-        output::resource(stage, &key, &scene)?;
+        settings::localize_caption(source, id, &mut scene)?;
+        output::resource(stage, key, &scene)?;
     }
     Ok(())
 }

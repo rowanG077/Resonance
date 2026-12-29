@@ -1,6 +1,6 @@
 //! Convert Steam poses, contacts and commands to elapsed martial action events.
 use crate::{
-    battle_callbacks, battle_normal,
+    battle_callbacks,
     pe::{half, word},
 };
 use TechniqueId::*;
@@ -487,99 +487,8 @@ fn attack(
         }
         cursor += 32;
     }
-    let mut cursor = word(row, 24)? as usize * 2;
     if !steal_success {
-        let mut command_at = 0;
-        loop {
-            let at = signed(commands, cursor)?;
-            if at == -1 {
-                break;
-            }
-            let at = u16::try_from(at).context("martial command control is not prepared")?;
-            // An overdue command still waits for earlier commands in its stream.
-            command_at = command_at.max(at);
-            let at = command_at;
-            let operand = |offset| half(commands, cursor + offset);
-            let (event, width) = match operand(2)? {
-                0 => (Event::Forward(f32::from(operand(4)? as i16) / 10.), 6),
-                1 => (Event::Vertical(f32::from(operand(4)? as i16) / 10.), 6),
-                3 => (Event::Gravity(f32::from(operand(4)? as i16) / 10.), 6),
-                5 => {
-                    ensure!(
-                        operand(4)? <= 1 && operand(6)? == 0,
-                        "unsupported martial collision mode"
-                    );
-                    (Event::PassThrough(operand(4)? != 0), 8)
-                }
-                7 => (battle_normal::weapon_visibility(operand(4)?)?, 6),
-                9 => {
-                    let braking = f32::from(operand(4)? as i16) / 10.;
-                    ensure!(braking >= 0., "negative martial braking");
-                    (Event::Braking(braking), 6)
-                }
-                12 => {
-                    let enabled = operand(4)?;
-                    let duration = operand(6)? as i16;
-                    ensure!(
-                        enabled <= 1 && duration >= 0,
-                        "invalid martial reaction armor"
-                    );
-                    (
-                        Event::ReactionArmor(if enabled == 0 { 0 } else { duration as u16 }),
-                        8,
-                    )
-                }
-                13 => (
-                    Event::Trail {
-                        slot: operand(4)?
-                            .try_into()
-                            .context("martial trail slot exceeds limit")?,
-                        duration: operand(6)?,
-                    },
-                    8,
-                ),
-                23 => {
-                    let enabled = operand(4)?;
-                    ensure!(enabled <= 1, "invalid martial secondary wind mode");
-                    (
-                        Event::SecondaryWind {
-                            enabled: enabled != 0,
-                            duration: operand(6)?,
-                        },
-                        8,
-                    )
-                }
-                27 | 42 => battle_normal::voice(&commands[cursor..])?,
-                28 => {
-                    ensure!(operand(6)? == 0, "unsupported martial sound mode");
-                    (Event::sound(operand(4)?), 8)
-                }
-                37 => {
-                    let duration = operand(4)?;
-                    let distance = operand(6)?;
-                    ensure!(
-                        distance == operand(8)?,
-                        "martial camera distance range is not prepared"
-                    );
-                    ensure!(
-                        duration != 0 && distance != 0,
-                        "martial camera distance and duration must be positive"
-                    );
-                    (
-                        Event::CameraDistance {
-                            distance: f32::from(distance),
-                            duration,
-                            focus_offset: None,
-                        },
-                        10,
-                    )
-                }
-                40 if id == Some(Mirage) => (Event::Turn(f32::from(operand(4)? as i16) / 10.), 6),
-                opcode => anyhow::bail!("martial command {opcode} is not prepared"),
-            };
-            events.push((at, event));
-            cursor += width;
-        }
+        super::CommandSet::Martial(id).append(row, commands, &mut events)?;
     }
     if let Some(alternate) = source.elemental.iter().find(|v| {
         Some(v.base) == id.map(TechniqueId::raw) && v.track.map(usize::from) == Some(variant)

@@ -74,7 +74,6 @@ fn effect(code: &[u8], call: usize) -> Result<u16> {
 pub(super) fn attach(
     source: &Source,
     image: &pe::Image,
-    text: &crate::text::Bank,
     member: u16,
     bytes: &[u8],
     attack: &mut Attack,
@@ -108,16 +107,12 @@ pub(super) fn attach(
     script.weapons(image, &mut track, &mut attack.events)?;
     script.cutins(image, &mut track, &mut attack.events)?;
 
-    // The language directory immediately precedes the handler pair.
-    let directory = script.descriptor - 24 + source.language.slot() * 4;
-    let table = pe::word(image.slice(directory, 4)?, 0)?;
+    let menu = source.menu()?;
     for (index, notice) in script.notices()?.iter().enumerate() {
-        let label = pe::word(image.slice(table + index as u32 * 4, 4)?, 0)?;
-        let text = text.menu(label, encoding_rs::WINDOWS_1252)?;
         track.push((
             notice.age,
             Presentation::Notice {
-                text,
+                text: menu.handler_caption(script.descriptor, index.try_into()?)?,
                 duration: notice.duration,
             },
         ));

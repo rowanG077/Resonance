@@ -7,11 +7,40 @@ mod recovery;
 mod summons;
 pub(super) mod unison_points;
 
+fn title(source: &Source, handler: u32) -> Result<String> {
+    let title = source.menu()?.handler_caption(handler, 0)?;
+    // Holy Judgment's French title stores the final é as the broken pair A1 A6.
+    if source.language == crate::Language::French && title == "Jugement sacr¡¦" {
+        return Ok("Jugement sacré".into());
+    }
+    Ok(title)
+}
+
+/// The English scene already owns the complete recovery and contact schedules.
+pub(super) fn localize_caption(source: &Source, id: u16, rules: &mut Definition) -> Result<()> {
+    use battle_scene::SpellRecipe;
+    let caption = match (id, &mut rules.spell_recipe) {
+        (284..=293, Some(SpellRecipe::Summon(summon))) => &mut summon.title,
+        (296, Some(SpellRecipe::FixedPattern(pattern))) => {
+            let (_, text, _) = pattern
+                .cutin
+                .as_mut()
+                .and_then(|cutin| cutin.reveal.as_mut())
+                .context("missing Holy Judgment reveal")?;
+            text
+        }
+        _ => anyhow::bail!("missing scene caption for spell {id}"),
+    };
+    let handler = crate::techniques::spell_handler(&source.executable, id)?;
+    *caption = title(source, handler)?;
+    Ok(())
+}
+
 /// Stored spells specify the stage tint as RGBA and the minimum camera
 /// bounds as two floats, elevation first and distance second.
 fn spell_style(image: &pe::Image, id: u16, rules: &mut Definition) -> Result<()> {
     let word = |at| pe::word(image.slice(at, 4)?, 0);
-    let init = word(word(0x8e9b08 + u32::from(id) * 4)?)?;
+    let init = word(crate::techniques::spell_handler(image, id)?)?;
     let code = image.slice(init, 100)?;
     let call = code
         .windows(5)
@@ -88,18 +117,18 @@ fn protection(image: &pe::Image, id: u16, rules: &mut Definition) -> Result<()> 
 
 pub(super) fn bind(
     source: &Source,
-    image: &pe::Image,
     id: u16,
     rules: &mut Definition,
     audio: &Audio<'_>,
 ) -> Result<()> {
+    let image = source.executable.as_ref();
     let voice = |id| audio(crate::battle_voices::sound(id)?.context("silent scene voice")?);
     if (symphonia_constants::FIRST_SPELL_ACTION..300).contains(&id) {
         spell_style(image, id, rules)?;
         protection(image, id, rules)?;
     }
     if id == 271 {
-        let entry = pe::word(image.slice(0x8e9b08 + 271 * 4, 4)?, 0)?;
+        let entry = crate::techniques::spell_handler(image, id)?;
         ensure!(
             pe::word(image.slice(entry, 4)?, 0)? == 0x418f60
                 && pe::word(image.slice(0x41901e, 4)?, 0)? == 0x419030,
@@ -254,6 +283,32 @@ fn strike_points(image: &pe::Image, id: u16) -> Result<Vec<[f32; 3]>> {
         // strategy rotates X/height/Z, just like resident projectile offsets.
         .map(|&[z, y, x]| Ok([scalar(x)?, scalar(y)?, scalar(z)?]))
         .collect()
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_STEAM with the installed spell tables"]
+fn installed_spell_translations_only_change_captions() -> Result<()> {
+    let english = crate::tests::english_source()?;
+    let french = english.localized(crate::Language::French);
+    for (id, path, caption) in [
+        (285, "/spell_recipe/title", "-Ondine-"),
+        (296, "/spell_recipe/cutin/reveal/1", "Jugement sacré"),
+    ] {
+        let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
+        bind(english, id, &mut scene, &|_| {
+            resonance_content::sound::Key::new("audio/sounds/test")
+        })?;
+        if id == 296 {
+            assert_eq!(scene.recovery.len(), 1);
+        }
+        let base = serde_json::to_value(&scene)?;
+        localize_caption(&french, id, &mut scene)?;
+        assert_eq!(
+            resonance_content::localization::difference(&base, &serde_json::to_value(&scene)?),
+            BTreeMap::from([(path.into(), caption.into())])
+        );
+    }
+    Ok(())
 }
 
 #[test]

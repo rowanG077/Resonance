@@ -336,16 +336,27 @@ fn local_spells_validate_release_order_before_battle() -> Result<()> {
 }
 
 #[test]
-fn ordinary_artes_must_agree_with_their_final_action_kind() {
+fn ordinary_artes_must_agree_with_their_final_action_kind() -> Result<()> {
     let fixture = Fixture::new();
-    for (spell, execution) in [
-        (true, track("technique", json!([]))),
-        (false, timeline(&[1])),
-    ] {
-        fixture.arte("base", TEST, json!({"spell":spell}));
-        fixture.action("mod", TEST, execution);
-        fixture.rejects(&["mod"], &[ARTE, "rules.capabilities.spell"]);
+    let technique = track("technique", json!([]));
+    let cast = timeline(&[1]);
+    fixture.action("base", TEST, technique.clone());
+    fixture.action("base", CHANT, cast.clone());
+    for (spell, original, other, replacement) in
+        [(true, CHANT, TEST, technique), (false, TEST, CHANT, cast)]
+    {
+        fixture.arte("base", original, json!({"spell":spell}));
+        fixture.open(&[])?;
+        fixture.arte("redirect", other, json!({"spell":spell}));
+        fixture.action("replace", original, replacement);
+        for layer in ["redirect", "replace"] {
+            fixture.rejects(
+                &[layer],
+                &[ARTE, r#"$["action"]"#, "rules.capabilities.spell"],
+            );
+        }
     }
+    Ok(())
 }
 
 #[test]
@@ -519,5 +530,17 @@ fn technique_audio_is_captured_and_cues_require_effects_on_alternates_and_steal(
     fixture.action("timeline", TEST, sound_only_timeline("audio/sounds/call"));
     let cue = r#"$["execution"]["release"]["sounds"][0][1]"#;
     fixture.rejects(&["timeline"], &[ACTION, cue, "Effect"]);
+
+    let call = "audio/sounds/call";
+    let contact = json!({"contact":{"duration":1,"groups":[0],"shape":{"kind":"box"},
+        "radius":3,"height":3,"hit":{"kind":"slash","power":"normal","sound":call}}});
+    fixture.action(
+        "martial",
+        TEST,
+        json!({"kind":"martial","duration":5,"recovery":2,
+        "events":[[0,{"voice":call}],[1,contact]]}),
+    );
+    let hit = r#"$["execution"]["events"][1][1]["contact"]["hit"]["sound"]"#;
+    fixture.rejects(&["martial"], &[ACTION, hit, "Effect"]);
     Ok(())
 }

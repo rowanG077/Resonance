@@ -97,7 +97,6 @@ pub(crate) fn enemy_finisher(
 
 pub(crate) fn attach(
     source: &Source,
-    text: &crate::text::Bank,
     member: u16,
     bytes: &[u8],
     projectiles: &[u8],
@@ -110,9 +109,7 @@ pub(crate) fn attach(
         51 => grand_fall(source, image, bytes, attack)?,
         63..=73 | 77 | 80 => seals::attach(image, member, bytes, projectiles, attack)?,
         150 => guardian_field::attach(image, bytes, attack)?,
-        140 | 146..=148 | 151 | 152 => {
-            finishers::attach(source, image, text, member, bytes, attack)?
-        }
+        140 | 146..=148 | 151 | 152 => finishers::attach(source, image, member, bytes, attack)?,
         _ => return Ok(()),
     }
     // A model-dependent sequence (Falcon's Crest) keeps its raw clocks

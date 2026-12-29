@@ -248,66 +248,39 @@ pub enum Presentation {
     RestoreWeapons,
 }
 
-impl Attack {
-    pub fn sounds(&self) -> impl Iterator<Item = Sound> + '_ {
-        self.sounds_with(Event::sounds, |voice| Some(*voice))
-    }
-}
-
 impl crate::action::TechniqueTrack {
     /// Named timeline cues and voices are already indexed by the resource graph.
     pub fn sounds(&self) -> impl Iterator<Item = Sound> + '_ {
-        self.sounds_with(Event::feedback_sounds, |_| None)
-    }
-}
-
-impl<E, V> Attack<E, V> {
-    fn sounds_with<'a, I: Iterator<Item = Sound> + 'a>(
-        &'a self,
-        event_sounds: impl Fn(&'a E) -> I + 'a,
-        voice: impl Fn(&V) -> Option<Sound>,
-    ) -> impl Iterator<Item = Sound> + 'a {
-        let mut extra = Vec::new();
         let hits = self
             .callback_hits
             .values()
             .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
             .chain(self.contact_burst.iter().map(|burst| &burst.hit));
-        extra.extend(hits.filter_map(|hit| hit.sound).map(Sound::Cue));
+        let mut cues: Vec<_> = hits.filter_map(|hit| hit.sound).collect();
+        if let Some(bonus) = self.steal.as_ref().and_then(|steal| steal.bonus.as_ref()) {
+            cues.extend(bonus.hit.sound);
+        }
         if let Some(LandingKind::Dive { sound, .. }) = self.landing.map(|landing| landing.kind) {
-            extra.push(Sound::Cue(sound));
+            cues.push(sound);
         }
         if let Some(hammer) = &self.hammer {
-            extra.push(Sound::Cue(hammer.impact_sound));
-            extra.extend(hammer.fallback.hit.sound.map(Sound::Cue));
-            extra.extend(
+            cues.push(hammer.impact_sound);
+            cues.extend(hammer.fallback.hit.sound);
+            cues.extend(
                 hammer
                     .variants
                     .iter()
-                    .filter_map(|variant| variant.projectile.hit.sound)
-                    .map(Sound::Cue),
+                    .filter_map(|variant| variant.projectile.hit.sound),
             );
             if let HammerPattern::Ring { opening_hit, .. } = &hammer.pattern {
-                extra.extend(opening_hit.sound.map(Sound::Cue));
-            }
-        }
-        if let Some(steal) = &self.steal {
-            extra.extend(steal.success_voice.as_ref().and_then(&voice));
-            extra.extend(steal.failure_voice.as_ref().and_then(voice));
-            extra.extend(
-                steal
-                    .success_events
-                    .iter()
-                    .flat_map(|(_, event)| event_sounds(event)),
-            );
-            if let Some(bonus) = &steal.bonus {
-                extra.extend(bonus.hit.sound.map(Sound::Cue));
+                cues.extend(opening_hit.sound);
             }
         }
         self.events
             .iter()
-            .flat_map(move |(_, event)| event_sounds(event))
-            .chain(extra)
+            .chain(self.steal.iter().flat_map(|steal| &steal.success_events))
+            .flat_map(|(_, event)| event.feedback_sounds())
+            .chain(cues.into_iter().map(Sound::Cue))
     }
 }
 
@@ -720,14 +693,14 @@ mod tests {
     }
 
     #[test]
-    fn audio_discovery_includes_contacts_and_alternate_action_branches() -> anyhow::Result<()> {
+    fn technique_audio_discovers_native_feedback_on_both_steal_outcomes() -> anyhow::Result<()> {
         use super::*;
         use serde_json::json;
         let hit = |sound| json!({"kind":"slash","power":"normal","sound":sound});
-        let mut attack: Attack = serde_json::from_value(json!({
+        let mut attack: crate::action::TechniqueTrack = serde_json::from_value(json!({
             "duration":10,"recovery":0,
-            "events":[[0,{"voice":{"cue":1}}],
-                [0,{"weighted_voice":{"sounds":[null,{"stream":17}],"first_chance":25}}],
+            "events":[[0,{"voice":"audio/sounds/call"}],
+                [0,{"weighted_voice":{"sounds":[null,"audio/sounds/chance"],"first_chance":25}}],
                 [1,{"projectile":{"member":0,"hit":hit(2),"feedback":{"effect":0,"sound":3,"on_guard":false}}}]],
             "callback_hits":{"0":hit(4),"1":hit(5)},
             "hammer":{"member":7,
@@ -740,8 +713,8 @@ mod tests {
                         "projectile":{"birth_effect":16,"hit":hit(7)}}],
                 "impact_effect":0,"impact_sound":9},
             "steal":{"attempt_at":0,"luck_divisor":10,"success_duration":10,
-                "success_voice":{"stream":18},"failure_voice":{"stream":19},
-                "success_events":[[0,{"sound":{"cue":10,"priority":2}}],[0,{"voice":{"stream":15}}],
+                "success_voice":"audio/sounds/success","failure_voice":"audio/sounds/failure",
+                "success_events":[[0,{"sound":{"cue":"audio/sounds/loot","priority":2}}],[0,{"voice":"audio/sounds/take"}],
                     [1,{"projectile":{"member":0,"hit":hit(20),"feedback":{"effect":0,"sound":0,"on_guard":false}}}]],
                 "bonus":{"at":1,"member":7,"effect":14,"hit":hit(11),
                     "odds":{"minimum_uses":200,"base_percent":10,"luck_divisor":10,"max_count":3},
@@ -752,22 +725,7 @@ mod tests {
             ],
             "contact_burst":{"hit":hit(14),"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}
         }))?;
-        let observed: std::collections::BTreeSet<_> = attack.sounds().collect();
-        let expected = (1..=14)
-            .map(Sound::Cue)
-            .chain([Sound::Cue(20)])
-            .chain([15, 17, 18, 19].map(Sound::Stream))
-            .collect();
-        assert_eq!(observed, expected);
-
-        fn named<T>(_: T) -> Result<crate::sound::Key> {
-            crate::sound::Key::new("audio/sounds/example")
-        }
-        let technique: crate::action::TechniqueTrack = attack.clone().try_map(
-            |event| event.try_map(Ok, Ok, named, named, Ok, Ok, Ok),
-            named,
-        )?;
-        let feedback: std::collections::BTreeSet<_> = technique.sounds().collect();
+        let feedback: std::collections::BTreeSet<_> = attack.sounds().collect();
         let expected = (2..=9).chain(11..=14).chain([20]).map(Sound::Cue).collect();
         assert_eq!(feedback, expected);
 
@@ -828,6 +786,7 @@ mod tests {
 #[cfg(test)]
 mod authored_tests {
     use super::*;
+    use crate::library::tests::Fixture;
 
     fn action_document() -> serde_json::Value {
         serde_json::json!({
@@ -842,25 +801,19 @@ mod authored_tests {
 
     #[test]
     fn authored_actions_preserve_generic_timeline_and_resources() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let fixture = Fixture::new();
         let document = action_document();
-        for (path, value) in [
-            (
-                crate::library::DESCRIPTOR,
-                serde_json::json!({
-                "version":crate::library::VERSION,"game":crate::library::GAME}),
-            ),
-            ("battle/artes/example/action.jsonc", document.clone()),
-            (
-                "battle/effects/example/effect.jsonc",
-                serde_json::json!({"programs":{"main":[]}}),
-            ),
-        ] {
-            let path = root.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(path, serde_json::to_vec(&value)?)?;
-        }
-        let library = crate::library::Library::open(root.path(), &[])?;
+        fixture.publish(
+            "base",
+            "battle/artes/example/action.jsonc",
+            document.clone(),
+        );
+        fixture.publish(
+            "base",
+            "battle/effects/example/effect.jsonc",
+            serde_json::json!({"programs":{"main":[]}}),
+        );
+        let library = fixture.open(&[])?;
         let action = library
             .catalogue::<crate::action::Definition>()?
             .get(&crate::action::Key::new("battle/artes/example")?)?;
@@ -922,40 +875,26 @@ mod authored_tests {
 
     #[test]
     fn ghost_wolf_assets_are_editable_with_imported_artwork() -> Result<()> {
-        use crate::{
-            action,
-            library::{DESCRIPTOR, Descriptor, Library},
-            resources::Key,
-        };
+        use crate::{action, library::Library, resources::Key};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/ghost-wolf");
-        let base = tempfile::tempdir()?;
-        let publish = |path: &str, value: serde_json::Value| -> Result<()> {
-            let path = base.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            Ok(std::fs::write(path, serde_json::to_vec(&value)?)?)
-        };
-        publish(
-            DESCRIPTOR,
-            serde_json::to_value(Descriptor {
-                version: crate::library::VERSION,
-                game: crate::library::GAME.into(),
-            })?,
-        )?;
+        let fixture = Fixture::new();
+        let base = fixture.0.path().join("base");
+        let publish = |path: &str, value| fixture.publish("base", path, value);
         publish(
             "characters/lloyd/character.jsonc",
             serde_json::json!({"name":"Lloyd"}),
-        )?;
-        publish("characters/lloyd/learning.jsonc", serde_json::json!({}))?;
+        );
+        publish("characters/lloyd/learning.jsonc", serde_json::json!({}));
         publish(
             "audio/sounds/speech/btlstr/line-0094/sound.jsonc",
             serde_json::json!({
                 "kind":"voice", "source":{"silence":{"frames":1,"sample_rate":22050,"channels":1}}
             }),
-        )?;
+        );
         publish(
             "audio/sounds/effects/btl/effect-058/sound.jsonc",
             serde_json::json!({"kind":"effect","file":"fixture.flac"}),
-        )?;
+        );
         publish(
             "battle/unison.jsonc",
             serde_json::json!({
@@ -965,7 +904,7 @@ mod authored_tests {
                     "prelude":{"duration":76,"first_x":0,"spacing":1,"camera_eye":[0,0,1],"camera_target":[0,0,0],"color":[255,255,255]}},
                 "members":{}, "combinations":[]
             }),
-        )?;
+        );
         let imported_artwork = [
             "battle/arenas/tethealla-base-2/effects/sprites#ray",
             "battle/effects/common/sprites#opaque",
@@ -983,12 +922,11 @@ mod authored_tests {
             sprites[*image] = serde_json::json!({"source":sheet, "region":[x,0,1,1]});
             assert!(!root.join(crate::media::loose_path(image, "ktx2")?).exists());
         }
-        publish("sprites.collection.jsonc", sprites)?;
-        std::fs::create_dir_all(base.path().join("_packed"))?;
-        std::fs::write(
-            base.path().join(sheet),
-            resonance_asset_writer::ktx2::encode_rgba8(8, 1, &[255; 32])?,
-        )?;
+        publish("sprites.collection.jsonc", sprites);
+        fixture.write(
+            &format!("base/{sheet}"),
+            &resonance_asset_writer::ktx2::encode_rgba8(8, 1, &[255; 32])?,
+        );
         let reference_path = "_packed/lloyd.glb";
         publish(
             "battle/party/lloyd.collection.jsonc",
@@ -997,9 +935,7 @@ mod authored_tests {
                     "source": reference_path, "clip": "Reference"
                 }
             }),
-        )?;
-        let path = base.path().join(reference_path);
-        std::fs::create_dir_all(path.parent().unwrap())?;
+        );
         let mut node = crate::animation::NodeTrack::new(Default::default());
         node.translation = Some(crate::animation::Channel {
             interpolation: crate::animation::Interpolation::Step,
@@ -1024,8 +960,8 @@ mod authored_tests {
             &reference,
             &crate::animation::Skeleton::single("mo6-hips"),
         )?;
-        std::fs::write(path, bank.finish()?.remove(0))?;
-        let library = Library::open_paths(base.path(), std::slice::from_ref(&root))?;
+        fixture.write(&format!("base/{reference_path}"), &bank.finish()?.remove(0));
+        let library = Library::open_paths(&base, std::slice::from_ref(&root))?;
         let key = Key::new("battle/artes/ghost-wolf")?;
         let technique = library
             .catalogue::<crate::arte::document::Entry>()?
@@ -1143,7 +1079,7 @@ mod authored_tests {
             })
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(pages.len(), imported_artwork.len());
-        std::fs::remove_file(base.path().join(reference_path))?;
+        std::fs::remove_file(base.join(reference_path))?;
         let error = action::capture(&mut library.snapshot(), &technique.action, &|| false)
             .err()
             .context("missing reference must fail capture")?;

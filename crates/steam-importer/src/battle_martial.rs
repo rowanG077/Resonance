@@ -12,7 +12,10 @@ use resonance_content::{
 use std::{borrow::Cow, collections::BTreeMap};
 use symphonia_constants::{FIRST_SPELL_ACTION, MartialActionId, PartyCharacterId, TechniqueId};
 mod actions;
+mod commands;
 mod landing;
+
+pub(crate) use commands::CommandSet;
 
 // Each added Steam member has a single track. Some replace existing technique
 // rows, so their row numbers cannot identify behavior.
@@ -130,7 +133,6 @@ pub(crate) fn execution(
 
 pub(crate) fn read(source: &Source) -> Result<Catalogue> {
     let image = source.executable.as_ref();
-    let text = source.text()?;
     let usual = source.require("btlusual.pac")?;
     let package = Package::parse(&usual)?;
     let directory = Package::parse(package.member(8)?.context("missing martial directory")?)?;
@@ -173,15 +175,8 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
             }
             let mut attack = actions::prepare(technique, variant, &tracks, &input)
                 .with_context(|| format!("martial action {id} variant {variant}"))?;
-            crate::battle_callbacks::attach(
-                source,
-                text,
-                id,
-                bytes,
-                input.projectiles,
-                &mut attack,
-            )
-            .with_context(|| format!("martial callbacks {id} variant {variant}"))?;
+            crate::battle_callbacks::attach(source, id, bytes, input.projectiles, &mut attack)
+                .with_context(|| format!("martial callbacks {id} variant {variant}"))?;
             let binding = Binding::new(id, variant.try_into()?);
             if id == MartialActionId::FierceDemonFang.raw() {
                 let alternate = actions::grave_blade(&mut attack, variant, &tracks, &input)?;

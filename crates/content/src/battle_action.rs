@@ -944,15 +944,6 @@ pub struct EnemyAction<E = EnemyExecution, A = crate::battle_voice::Sound, I = u
     pub unsupported_reason: Option<String>,
 }
 
-impl<E, A, I> EnemyAction<E, A, I> {
-    pub fn try_map_execution<T, Error>(
-        self,
-        f: impl FnOnce(E) -> Result<T, Error>,
-    ) -> Result<EnemyAction<T, A, I>, Error> {
-        self.try_map(f, Ok, Ok)
-    }
-}
-
 #[derive(
     Debug,
     Clone,

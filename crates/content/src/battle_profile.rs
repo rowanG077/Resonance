@@ -352,19 +352,6 @@ impl VoicePolicy {
         })
     }
 }
-impl VoiceSequence {
-    pub fn sounds(self) -> impl Iterator<Item = Sound> {
-        let Self {
-            chant,
-            chant_ticks: _,
-            self_chant,
-            release,
-            fallback,
-            fallback_ticks: _,
-        } = self;
-        [chant, self_chant, release, fallback].into_iter().flatten()
-    }
-}
 
 /// Actor capabilities resolved during asset import. False leaves ordinary behavior enabled.
 #[derive(

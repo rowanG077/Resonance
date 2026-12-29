@@ -32,10 +32,8 @@ pub(super) fn bind(
             crate::audio_effects::selector(image, at)?,
         )?))
     };
-    let entry = word(0x8e9b08 + 4 * u32::from(id))?;
+    let entry = crate::techniques::spell_handler(image, id)?;
     let init = word(entry)?;
-    let index = word(word(entry - 24 + source.language.slot() * 4)?)?;
-    let title = source.text()?.menu(index, encoding_rs::WINDOWS_1252)?;
 
     let direction = |at| -> Result<_> {
         Ok(SummonOrigin::TargetDirection {
@@ -330,7 +328,7 @@ pub(super) fn bind(
         row.projectile.bindings.trail_effect.bank = 6;
     }
     rules.spell_recipe = Some(SpellRecipe::Summon(SummonSpell {
-        title,
+        title: title(source, entry)?,
         origin,
         effects,
         contacts,

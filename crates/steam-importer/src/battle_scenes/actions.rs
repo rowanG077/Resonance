@@ -1,12 +1,13 @@
 //! The small native participant tracks used by the thrust combination scenes.
 use crate::{
-    audio_effects, battle_projectiles, battle_voices,
+    battle_martial::CommandSet,
+    battle_projectiles,
     pe::{half, word},
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_action::{ActionPose, ContactAttachments, MeleeContact},
-    battle_martial::{animation_rate_tick, gameplay_tick, pose_tick},
+    battle_martial::{animation_rate_tick, elapse_events, gameplay_tick, pose_tick},
     battle_normal::Event,
     battle_projectile::HitShape,
     battle_scene::{SceneAction, UnisonTrack},
@@ -113,7 +114,7 @@ fn variant(
         holds.push((at, source[3]));
         cursor += 12;
     }
-    let mut preceding = 0;
+    let pose_count = events.len();
     let mut cursor = word(row, 16)? as usize * 32;
     loop {
         let source = contacts
@@ -124,92 +125,11 @@ fn variant(
             break;
         }
         ensure!(at >= 0, "unsupported combination contact control");
-        events.push((
-            gameplay_tick(at as u16, preceding, &holds)?,
-            Event::Contact(contact(source, rules)?),
-        ));
-        preceding += 1;
+        events.push((at as u16, Event::Contact(contact(source, rules)?)));
         cursor += 32;
     }
-    let mut cursor = word(row, 24)? as usize * 2;
-    let mut command_at = 0;
-    loop {
-        let at = half(commands, cursor)? as i16;
-        if at == -1 {
-            break;
-        }
-        ensure!(at >= 0, "unsupported combination command control");
-        command_at = command_at.max(at as u16);
-        let opcode = half(commands, cursor + 2)?;
-        let (event, width) = match opcode {
-            0 => (
-                Event::Forward(f32::from(half(commands, cursor + 4)? as i16) / 10.),
-                6,
-            ),
-            1 => (
-                Event::Vertical(f32::from(half(commands, cursor + 4)? as i16) / 10.),
-                6,
-            ),
-            3 => (
-                Event::Gravity(f32::from(half(commands, cursor + 4)? as i16) / 10.),
-                6,
-            ),
-            5 => {
-                ensure!(
-                    half(commands, cursor + 4)? <= 1 && half(commands, cursor + 6)? == 0,
-                    "unsupported combination pass-through mode"
-                );
-                (Event::PassThrough(half(commands, cursor + 4)? != 0), 8)
-            }
-            9 => {
-                let braking = f32::from(half(commands, cursor + 4)? as i16) / 10.;
-                ensure!(braking >= 0., "negative combination braking");
-                (Event::Braking(braking), 6)
-            }
-            13 => (
-                Event::Trail {
-                    slot: half(commands, cursor + 4)?.try_into()?,
-                    duration: half(commands, cursor + 6)?,
-                },
-                8,
-            ),
-            27 => {
-                ensure!(
-                    word(commands, cursor + 4)? == 2,
-                    "unsupported participant voice priority"
-                );
-                (
-                    Event::Voice(battle_voices::sound(word(commands, cursor + 8)?)?),
-                    12,
-                )
-            }
-            28 => {
-                ensure!(
-                    half(commands, cursor + 6)? == 0,
-                    "unsupported combination sound mode"
-                );
-                (
-                    Event::sound(audio_effects::id(half(commands, cursor + 4)?)?),
-                    8,
-                )
-            }
-            _ => anyhow::bail!("unsupported combination command {opcode}"),
-        };
-        let tick = if command_at == 0 {
-            if matches!(
-                event,
-                Event::Forward(_) | Event::Vertical(_) | Event::Gravity(_)
-            ) {
-                holds.first().map_or(0, |(_, blend)| u16::from(*blend))
-            } else {
-                0
-            }
-        } else {
-            gameplay_tick(command_at, 0, &holds)?
-        };
-        events.push((tick, event));
-        cursor += width;
-    }
+    CommandSet::Participant.append(row, commands, &mut events)?;
+    elapse_events(&mut events[pose_count..], &holds, 0)?;
     events.sort_by_key(|(at, _)| *at);
     let duration = gameplay_tick(half(row, 0)?, 0, &holds)?
         .checked_sub(1)
@@ -278,8 +198,8 @@ mod tests {
     use resonance_content::battle_voice::Sound;
     #[test]
     fn expanded_voice_command_keeps_bank_identity_after_shared_track_compile() -> Result<()> {
-        let mut bytes = vec![0; 258];
-        for (at, value) in [(0, 128u32), (4, 156), (8, 220), (12, 244)] {
+        let mut bytes = [0; 270];
+        for (at, value) in [(0, 128u32), (4, 156), (8, 220), (12, 256)] {
             bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         bytes[16..18].copy_from_slice(&30u16.to_le_bytes());
@@ -302,54 +222,30 @@ mod tests {
         bytes[226] = 8;
         bytes[227] = 255;
         bytes[228..232].copy_from_slice(&1f32.to_le_bytes());
-        bytes[232..234].copy_from_slice(&(-2i16).to_le_bytes());
-        bytes[246..248].copy_from_slice(&27u16.to_le_bytes());
-        bytes[248..252].copy_from_slice(&2u32.to_le_bytes());
-        bytes[252..256].copy_from_slice(&0x0a0001u32.to_le_bytes());
-        bytes[256..258].copy_from_slice(&u16::MAX.to_le_bytes());
-        // Stored combinations also change the current clip's speed without
-        // rebinding a pose, using the same control as ordinary martial tracks.
-        let mut rate = [0; 12];
-        rate[..2].copy_from_slice(&14u16.to_le_bytes());
-        rate[2] = 254;
-        rate[8..12].copy_from_slice(&0.5f32.to_le_bytes());
-        bytes.splice(232..232, rate);
-        bytes[12..16].copy_from_slice(&256u32.to_le_bytes());
+        // Rate changes apply on the next sample after the opening blend.
+        bytes[232..234].copy_from_slice(&14u16.to_le_bytes());
+        bytes[234] = 254;
+        bytes[240..244].copy_from_slice(&0.5f32.to_le_bytes());
+        bytes[244..246].copy_from_slice(&(-2i16).to_le_bytes());
+        bytes[258..260].copy_from_slice(&27u16.to_le_bytes());
+        bytes[260..264].copy_from_slice(&2u32.to_le_bytes());
+        bytes[264..268].copy_from_slice(&0x0a0001u32.to_le_bytes());
+        bytes[268..270].copy_from_slice(&u16::MAX.to_le_bytes());
         let actions = read(&bytes)?;
-        let SceneAction::Prepared(action) = &actions[&0] else {
-            anyhow::bail!("participant action was not prepared")
-        };
-        ensure!(
-            action.effect == Some(1),
-            "participant startup effect lost its native low half"
-        );
-        ensure!(
-            action
-                .events
-                .iter()
-                .any(|(at, event)| *at == 14 + 8 + 1 && matches!(event, Event::AnimationRate(0.5))),
-            "combination rate must apply after the blend and the authored sample"
-        );
-        ensure!(
-            action
-                .events
-                .iter()
-                .any(|(_, event)| matches!(event, Event::Voice(Some(Sound::Stream(0x8901))))),
-            "expanded voice lost its native bank"
-        );
-        ensure!(
-            action
-                .events
-                .iter()
-                .any(|(_, event)| matches!(event,Event::Contact(contact) if contact.radius==10.)),
-            "contact geometry was not compiled"
+        let action = actions[&0].prepared()?;
+        assert_eq!(action.effect, Some(1));
+        assert!(
+            matches!(action.events.as_slice(), [
+            (0, Event::Pose(_)),
+            (0, Event::Voice(Some(Sound::Stream(0x8901)))),
+            (8, Event::Contact(contact)),
+            (23, Event::AnimationRate(0.5)),
+        ] if contact.radius == 10.),
+            "{:?}",
+            action.events
         );
         bytes[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
-        let without_effect = read(&bytes)?;
-        ensure!(
-            without_effect[&0].prepared()?.effect.is_none(),
-            "participant no-effect sentinel changed"
-        );
+        assert_eq!(read(&bytes)?[&0].prepared()?.effect, None);
         Ok(())
     }
 }

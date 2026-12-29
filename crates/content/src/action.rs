@@ -527,7 +527,7 @@ impl Resource for Definition {
         }
         Ok(())
     }
-    fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
         if let Execution::Cast { release } = &self.execution
             && let Release::Scene { scene } = release.as_ref()
         {
@@ -554,7 +554,7 @@ impl Resource for Definition {
                 }
             }
         }
-        self.validate_sounds(library)
+        self.validate_sounds(owner, library)
     }
 }
 impl Projectile {
@@ -626,7 +626,7 @@ impl Definition {
         }
     }
 
-    fn validate_sounds(&self, library: &crate::library::Library) -> Result<()> {
+    fn validate_sounds(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
         let effect = |path, key: &sound::Key| {
             crate::resources::property(path, sound::require_role(library, key, sound::Role::Effect))
         };
@@ -659,35 +659,20 @@ impl Definition {
                 }
             }
         } else if let Execution::Martial(action) = &self.execution {
+            let document = owner.entry_path();
             for (index, (_, event)) in action.events.iter().enumerate() {
-                let check = |field: &str, key: Option<&sound::Key>| {
-                    if let Some(key) = key {
-                        effect(
-                            format!(r#"$["execution"]["events"][{index}][1]{field}"#),
-                            key,
-                        )?;
+                let cue = match event {
+                    Event::Sound { cue, .. } => Some(cue),
+                    Event::Projectile { feedback, .. } => {
+                        feedback.as_ref().and_then(|f| f.sound.as_ref())
                     }
-                    Ok::<_, anyhow::Error>(())
+                    _ => None,
                 };
-                match event {
-                    Event::Sound { cue, .. } => check(r#"["sound"]["cue"]"#, Some(cue))?,
-                    Event::Contact(contact) => {
-                        check(r#"["contact"]["hit"]["sound"]"#, contact.hit.sound.as_ref())?
-                    }
-                    Event::Throw { hit, .. } => {
-                        check(r#"["throw"]["hit"]["sound"]"#, hit.sound.as_ref())?
-                    }
-                    Event::Projectile { feedback, hit, .. } => {
-                        check(
-                            r#"["projectile"]["feedback"]["sound"]"#,
-                            feedback.as_ref().and_then(|f| f.sound.as_ref()),
-                        )?;
-                        check(
-                            r#"["projectile"]["hit"]["sound"]"#,
-                            hit.as_ref().and_then(|h| h.sound.as_ref()),
-                        )?;
-                    }
-                    _ => {}
+                let hit = event.hit().and_then(|hit| hit.sound.as_ref());
+                for key in cue.into_iter().chain(hit) {
+                    // The same key may also be used as a voice in a different event.
+                    let prefix = format!(r#"$["execution"]["events"][{index}][1]"#);
+                    sound::require_role_at(library, &document, &prefix, key, sound::Role::Effect)?;
                 }
             }
         } else if let Execution::Cast { release } = &self.execution

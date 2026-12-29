@@ -31,7 +31,7 @@ pub(super) fn read(
         return angel::judgment(image, points, None).map(Some);
     }
     let word = |at| pe::word(image.slice(at, 4)?, 0);
-    let init = word(word(0x8e9b08 + u32::from(id) * 4)?)?;
+    let init = word(crate::techniques::spell_handler(image, id)?)?;
     for read in [pulses::read, elemental::read, lances::read, angel::read] {
         if let Some(pattern) = read(image, init)? {
             return Ok(Some(SpellRecipe::FixedPattern(pattern)));
