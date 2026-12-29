@@ -3543,6 +3543,7 @@ impl Battle {
         }
         let index = request.actor.index();
         self.runtime[index].set_target(request.target);
+        self.runtime[index].support_target = request.actor;
         self.actors[index].guard.active = false;
         self.actors[index].attack_power = 100;
         if matches!(sequence.execution, Execution::Casting(_)) {

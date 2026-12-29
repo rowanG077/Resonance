@@ -560,6 +560,16 @@ fn elemental_spell_keeps_the_base_recipe_and_finishes_its_longer_volley() -> Res
     let release = Arc::make_mut(&mut crate::tests::cast_mut(&mut spell).release);
     release.duration = 70;
     release.projectiles[0].at = 60;
+    // The enemy aim leaves no ally selection. A previous order healed the leader.
+    battle.runtime[caster.index()].support_target = ActorId(0);
+    release.recovery.push(crate::tests::recovery(
+        60,
+        crate::RecoveryTargets::Target,
+        crate::RecoveryBenefit::Hp {
+            percent: 10,
+            lucky: false,
+        },
+    ));
     let variant = crate::PreparedTechnique {
         action: battle.prepared.actions.insert(spell),
         catalogue: TechniqueId(2),
@@ -602,6 +612,7 @@ fn elemental_spell_keeps_the_base_recipe_and_finishes_its_longer_volley() -> Res
         assert_eq!(battle.technique_uses(caster, variant.catalogue), Some(49));
         advance_to_phase(&mut battle, UnisonPhase::CombinationPose, 110);
         assert!(battle.actors[2].hp < hp, "late projectile did not hit");
+        assert_eq!([battle.actors[0].hp, battle.actors[1].hp], [50, 60]);
     }
     Ok(())
 }
