@@ -1,0 +1,37 @@
+script library;
+use game::paint;
+use game::paint::Button;
+use game::slots;
+use game::slots::Status;
+use game::view;
+use menu::captions;
+use menu::file_list;
+use menu::layout;
+use menu::pixels;
+use menu::slots_state;
+use std::format;
+use std::text::Text;
+const White: i32 = 9;
+const Gold: i32 = 8;
+fn column(value: Text, x: i32) {
+    pixels::rect(x - 42, 15, 1, 30, 255, 226, 176, 84);
+    layout::centered(value, x, 28, 20, 22, 79, 22, White);
+}
+fn stat(label: Text, value: Text, x: i32) {
+    column(value, x);
+    layout::centered(label, x, 9, 17, 18, 79, 18, Gold);
+}
+pub fn statistics(info: slots::Directory, entry: slots::Entry) {
+    stat(view::label(captions::SlotNumber), file_list::number(slots_state::row), 158);
+    if info.latest >= 0 {
+        column(file_list::number(info.latest), 242);
+        paint::prompt(Button::Alternate, 205.0, 10.0, 16.0, false);
+        layout::centered(view::label(captions::SlotLatest), 251, 9, 17, 18, 59, 18, Gold);
+    }
+    if entry.status == Status::Saved {
+        stat(view::label(captions::PlayTime), file_list::duration(entry.time), 326);
+        stat(view::label(captions::Gald), format::decimal(entry.gald), 410);
+        stat(view::label(captions::Encounters), format::decimal(entry.battles), 494);
+        stat(view::label(captions::MaxCombo), format::decimal(entry.combo), 578);
+    }
+}

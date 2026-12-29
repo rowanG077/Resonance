@@ -52,6 +52,8 @@ pub struct Frame {
     pub managed: bool,
     /// Optional paint pass with a fresh, read-only view of this snapshot.
     pub paint: Option<Paint>,
+    /// Save previews requested by this layout, in zero-based directory rows.
+    pub slot_page: std::ops::Range<usize>,
     pub(crate) preview: Option<crate::menu::preview::Preview>,
     pub ui: super::UiState,
     pub foreground: u8,

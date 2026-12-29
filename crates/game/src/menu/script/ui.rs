@@ -308,7 +308,7 @@ menu_api! {
     page::leave() => |h, _| {
         h.require_plain_screen()?;
         h.require_update()?;
-        if h.access.is_some() {
+        if matches!(h.access, Some(Page::Slots(_))) {
             h.menu.slot_consent = None;
         }
         // Automatic System destinations return through Main's opening slide.

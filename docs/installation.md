@@ -133,6 +133,19 @@ and `config.toml` are
 For a custom location, pass `--save-directory "/path/to/player-data"` to the
 game and importer. Choose the parent directory of `saves/`.
 
+In **Save** and **Load**, press Up or Down to select a slot and Left or
+Right to change pages. Keep scrolling for more slots. The number in
+**Slot** matches the selected file in `saves/`, starting at `slot-001.json`
+and continuing past `slot-999.json` to `slot-1000.json` and beyond.
+Empty slots take no disk space. Each save includes a screenshot when
+available. You can scroll while the browser loads the visible previews
+and prepares the previous and next pages.
+
+Press **X** on the default keyboard layout to jump to **Latest**.
+The browser uses the file's modification time until it
+reads its recorded save time. Dates use the computer's local time zone
+when available.
+
 **Learn Elemental Artes** and **Both T/S Arte Paths** apply to every save.
 If you used either option, enable it in **Customize** on the title screen
 before saving a new configuration or loading other slots. A saved setting

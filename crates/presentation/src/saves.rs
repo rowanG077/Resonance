@@ -5,6 +5,7 @@ mod menu;
 mod menu_probe;
 mod overworld_test;
 mod replay;
+pub(crate) mod thumbnail;
 pub use fixture::prepare_checkpoint_fixture;
 pub use overworld_test::{prepare_overworld_test_fixture, run_overworld_field_probe};
 #[cfg(test)]

@@ -2,9 +2,9 @@
 
 `v32.zip` contains 84 loadable slots collected in December 2026.
 All 84 slots use `arte_bindings` for directional shortcuts and recorded
-controls. The inactive loadout in A-083 stores the original four empty EX
-gem slots explicitly. A-084 was converted from the unchanged v10
-quicksave in `legacy/quicksaves/`. A-082 has the same
+controls. The inactive loadout in 083 stores the original four empty EX
+gem slots explicitly. 084 was converted from the unchanged v10
+quicksave in `legacy/quicksaves/`. 082 has the same
 timestamp but a different party order. The archive covers 52 field saves
 (including clear data) and 32 world map saves.
 

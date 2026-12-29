@@ -1,178 +1,207 @@
 script menu;
-use menu::widgets;
 use game::paint;
+use game::paint::Button;
 use game::paint::Portrait;
-use menu::captions;
-use menu::widgets::GaugeLayout;
 use game::paint::Sprite;
+use game::paint::Texture;
 use game::slots;
 use game::slots::Status;
 use game::ui;
 use game::view;
+use menu::captions;
 use menu::file_list;
 use menu::layout;
-use menu::paint::typography;
+use menu::paint::file_header;
 use menu::paint::popup;
-use menu::paint::roster;
+use menu::paint::typography;
+use menu::pixels;
 use menu::popup_state;
 use menu::skin;
 use menu::slots_state;
-use std;
+use menu::widgets;
+use menu::widgets::GaugeLayout;
 use std::format;
-use std::text::Text;
+use std::math;
+use std::text;
 const White: i32 = 9;
 const Gold: i32 = 8;
 const Disabled: i32 = 7;
-const Top: i32 = 86;
-const Pitch: i32 = 48;
-const PreviewX: i32 = 120;
-const PreviewY: i32 = 60;
-const PreviewWidth: i32 = 500;
-fn bank_x(index: i32) -> i32 {
-    return 336 + index * 144;
-}
-fn bank_label(index: i32, label: Text, selected: i32, listed: bool) {
-    let x = bank_x(index);
-    if index == selected {
-        layout::highlight(x, 22, 120, 24, skin::pick(listed, 127, 255));
+const Red: i32 = 2;
+const Top: i32 = 62;
+const Pitch: i32 = 34;
+const Center: i32 = 464;
+const Active: i32 = 4;
+const Capacity: i32 = 8;
+fn file(slot: i32, y: i32, selected: bool, latest: bool, extra: i32) {
+    let entry = slots::entry(slot);
+    if selected {
+        pixels::rect(21, y + 1, 270, Pitch - 2, 255, 230, 170, 35);
+        pixels::rect(21, y + 1, 3, Pitch - 2, 255, 207, 135, 232);
+        layout::highlight(34, y + 5, 44 + extra, 24, 255);
     }
-    layout::fitted(label, x, 22, 24, 24, 120, skin::pick(index == selected, White, Disabled));
-}
-fn header(bank: i32, listed: bool, saving: bool) {
-    if saving {
-        typography::heading(view::label(captions::Save), 16, 16, 32);
+    layout::centered(file_list::number(slot), 56 + extra / 2, y + 5, 22, 24, 55 + extra, 24, skin::pick(selected, White, Gold));
+    if entry.status == Status::Saved {
+        let dated = entry.saved_at.year > 0;
+        let top = y + skin::pick(dated, 0, 7);
+        layout::fitted(entry.location, 87 + extra, top, 18, 18, 138 - extra, White);
+        layout::centered(file_list::duration(entry.time), 256, top, 17, 18, 60, 18, Gold);
+        if dated {
+            layout::fitted(file_list::timestamp(entry.saved_at), 87 + extra, y + 17, 16, 16, 138 - extra, White);
+        }
+        if latest {
+            layout::centered(view::label(captions::SlotLatest), 256, y + 17, 15, 16, 60, 16, Gold);
+        }
+    } else if entry.status == Status::Loading {
+        layout::text(text::literal("..."), 87 + extra, y + 7, 18, 20, Disabled);
     } else {
-        typography::heading(view::label(captions::Load), 16, 16, 32);
+        let damaged = entry.status == Status::Damaged;
+        let label = skin::pick_text(damaged, view::label(captions::SlotCannotLoad), view::label(captions::Empty));
+        layout::fitted(label, 87 + extra, y + 7, 18, 20, 193 - extra, skin::pick(damaged, Red, skin::pick(selected, White, Disabled)));
     }
-    layout::frame(324, 18, 296, 32);
-    bank_label(0, view::label(captions::SlotA), bank, listed);
-    bank_label(1, view::label(captions::SlotB), bank, listed);
 }
-fn message(text: Text, x: i32, width: i32, color: i32) {
-    layout::fitted(text, x, 201, width, 24, PreviewX + PreviewWidth - 12 - x, color);
-}
-// The list uses proportional text. Only the footer has a fixed-width clock.
-fn duration(time: game::party::PlayTime) -> Text {
-    let mut separator = std::text::literal(":");
-    if time.minutes < 10 {
-        separator = std::text::literal(":0");
-    }
-    let prefix = std::text::concat(time.hours, separator);
-    return std::text::concat(prefix, format::decimal(time.minutes));
-}
-fn directory(bank: i32, first: i32, row: i32, count: i32) {
-    let end = first + file_list::rows();
-    let mut total = 0;
-    let mut position = 0;
-    for slot in 0 .. count {
-        let entry = slots::entry(bank, slot);
-        if entry.status == Status::Saved {
-            total += 1;
-            if slot <= row {
-                position = total;
-            }
+fn directory(first: i32, row: i32, info: slots::Directory) {
+    layout::frame(16, 56, 284, 216);
+    let visible = file_list::rows();
+    let extra = (text::length(file_list::number(first + visible - 1)) - 3) * 6;
+    for index in 0 .. visible {
+        let y = Top + index * Pitch;
+        if index > 0 {
+            pixels::rect(32, y, 250, 1, 230, 244, 255, 47);
         }
-        if slot >= first && slot < end {
-            let y = Top +(slot - first) * Pitch;
-            layout::frame(16, y, 92, 39);
-            layout::text(format::decimal(slot + 1), 24, y + 2, 16, 16, Gold);
-            if entry.status == Status::Saved {
-                layout::text(duration(entry.time), 32, y + 18, 12, 20, White);
-            }
-        }
+        file(first + index, y, first + index == row, first + index == info.latest, extra);
     }
-    layout::frame(16, 376, 604, 56);
-    let mut label = std::text::literal("-/-");
-    if total > 0 {
-        label = format::ratio(position, total);
-    }
-    layout::text(label, 112 - layout::width(label, 14), 60, 14, 16, White);
     if first > 0 {
-        widgets::arrow(false, 50.0, 70.0);
+        widgets::arrow(false, 104.0, 45.0);
     }
-    if end < count {
-        widgets::arrow(true, 50.0, 358.0);
+    if first + visible < file_list::MaxNumber {
+        widgets::arrow(true, 104.0, 260.0);
     }
 }
-fn member(bank: i32, slot: i32, index: i32) {
-    let x = PreviewX + index / 4 * 255;
-    let y = PreviewY + index % 4 * 79;
-    layout::frame(x, y, 245, 69);
-    paint::portrait(Portrait::Saved(bank, slot, index), f32(x + 16), f32(y + 3));
-    let person = slots::saved_member(bank, slot, index);
-    layout::number(index + 1, x + 16, y + 21, 16, 24, roster::number_color(index, person.leader));
+fn member(row: i32, index: i32, x: i32, y: i32) {
+    let person = slots::saved_member(row, index);
+    if person.role >= 0 {
+        paint::plane(0);
+        paint::portrait(Portrait::Saved(row, index), f32(x), f32(y));
+        paint::plane(1);
+    }
     if person.leader {
-        layout::sprite(Sprite::Leader, 0, x, y - 2);
+        layout::scaled_sprite(Sprite::Leader, 0, x - 2, y - 2, 18, 18);
     }
-    layout::text(person.name, x + 80, y + 2, 16, 24, White);
-    roster::party_level(person.level, x + 176, y + 2, 12);
-    widgets::gauge(false, f32(x + 148), f32(y + 26), 14.0, 20.0, person.hp, person.max_hp, GaugeLayout::Compact);
-    widgets::gauge(true, f32(x + 148), f32(y + 46), 14.0, 20.0, person.tp, person.max_tp, GaugeLayout::Compact);
+    let left = x + 68;
+    layout::fitted(person.name, left, y - 2, 18, 18, 76, White);
+    let level = view::label(captions::Level);
+    layout::fitted(level, left, y + 15, 16, 16, 42, Gold);
+    layout::text(format::decimal(person.level), left + layout::fitted_length(level, 16, 42) + 4, y + 15, 16, 16, White);
+    widgets::gauge(false, f32(left), f32(y + 31), 11.0, 17.0, person.hp, person.max_hp, GaugeLayout::Compact);
+    widgets::gauge(true, f32(left), f32(y + 48), 11.0, 17.0, person.tp, person.max_tp, GaugeLayout::Compact);
 }
-fn preview(bank: i32, row: i32, summary: slots::Entry) {
-    for index in 0 .. summary.members {
-        member(bank, row, index);
+fn party(row: i32, count: i32) {
+    for group in 0 .. 2 {
+        let start = group * Active;
+        if start >= count {
+            return;
+        }
+        let y = skin::pick(start == 0, 276, 355);
+        paint::plane(0);
+        layout::member_frame(16, y, 604, 76, start == 0);
+        paint::plane(1);
+        let size = math::min(count - start, Active);
+        let overflow = start == Active && count > Capacity;
+        let pitch = skin::pick(overflow, 143, 148);
+        let left = 320 - size * pitch / 2 - skin::pick(overflow, 11, 0);
+        for i in 0 .. size {
+            member(row, start + i, left + i * pitch, y + 6);
+        }
+        if overflow {
+            let more = text::concat(text::literal("+"), format::decimal(count - Capacity));
+            layout::centered(more, 605, y + 27, 16, 20, 22, 20, Gold);
+        }
     }
-    layout::fitted(view::label(captions::Gald), 32, 380, 20, 24, 92, Gold);
-    layout::fitted(view::label(captions::PlayTime), 32, 406, 20, 24, 140, Gold);
-    layout::fitted(view::label(captions::Encounters), 320, 380, 20, 24, 144, Gold);
-    layout::fitted(view::label(captions::MaxCombo), 320, 406, 20, 24, 144, Gold);
-    skin::currency(format::decimal(summary.gald), 268, 380, 16.0, 16.0);
-    roster::clock(summary.time, 172, 406, 16, 24, White, false);
-    layout::number(summary.battles, 544, 380, 16, 24, White);
-    layout::number(summary.combo, 544, 406, 16, 24, White);
 }
-fn cursors(bank: i32, listed: bool, active_row: i32) {
+fn preview(row: i32, entry: slots::Entry) {
+    let location = skin::pick_text(text::length(entry.location) > 0, entry.location, file_list::number(row));
+    if entry.screenshot {
+        layout::centered(location, Center, 59, 21, 21, 294, 21, White);
+        pixels::rect(318, 81, 292, 2, 0, 0, 0, 195);
+        pixels::rect(318, 245, 292, 2, 0, 0, 0, 195);
+        pixels::rect(318, 83, 2, 162, 0, 0, 0, 195);
+        pixels::rect(608, 83, 2, 162, 0, 0, 0, 195);
+        paint::texture(Texture::Screenshot(row), 320.0, 83.0, 288.0, 162.0);
+        layout::centered(entry.synopsis, Center, 247, 20, 20, 294, 20, Gold);
+    } else {
+        layout::centered(location, Center, 125, 25, 26, 286, 26, White);
+        pixels::rect(384, 160, 160, 1, 255, 222, 169, 148);
+        layout::centered(entry.synopsis, Center, 172, 22, 24, 286, 24, Gold);
+    }
+    party(row, entry.members);
+}
+fn controls(saving: bool, status: Status) {
+    widgets::frame(16.0, 355.0, 604.0, 76.0, true, false, paint::WindowStyle::Normal);
+    let confirm = status != Status::Loading &&(saving || status == Status::Saved);
+    let x = skin::pick(confirm, 34, 72);
+    paint::prompt(Button::MoveUp, f32(x), 381.0, 24.0, false);
+    layout::hint(Button::MoveDown, view::label(captions::SlotSelect), x + 24, 381, x + 170, false);
+    paint::prompt(Button::MoveLeft, f32(x + 182), 381.0, 24.0, false);
+    layout::hint(Button::MoveRight, view::label(captions::SlotPage), x + 206, 381, x + 330, false);
+    if confirm {
+        let label = skin::pick_text(saving, view::label(captions::Save), view::label(captions::Load));
+        layout::hint(Button::Confirm, label, 386, 381, 502, false);
+    }
+    layout::hint(Button::Cancel, view::label(captions::SlotBack), skin::pick(confirm, 512, 464), 381, 604, false);
+}
+fn wait_message() {
+    layout::centered(view::label(captions::SlotWait), Center, 155, 24, 26, 290, 26, White);
+}
+fn vacant(row: i32, damaged: bool) {
+    let label = skin::pick_text(damaged, view::label(captions::SlotCannotLoad), view::label(captions::Empty));
+    pixels::rect(336, 145, 68, 1, 255, 222, 169, 148);
+    pixels::rect(524, 145, 68, 1, 255, 222, 169, 148);
+    layout::centered(file_list::number(row), Center, 123, 42, 44, 110, 44, Gold);
+    layout::centered(label, Center, 176, 24, 26, 280, 26, skin::pick(damaged, Red, White));
+}
+fn cursor(x: i32, y: i32) {
     if popup_state::opacity == 0 {
         paint::plane(2);
     }
-    // As soon as a prompt starts closing the list regains its active cursor.
+    // A closing prompt releases focus even while its text is fading.
     let modal = slots_state::answer >= 0 || ui::context().notice;
-    let alpha = skin::pick(modal, 127, 255);
-    if listed {
-        widgets::cursor(f32(bank_x(bank)), 30.0, paint::Cursor::Fixed(127));
-    }
-    if listed && active_row >= 0 {
-        widgets::cursor(32.0, f32(Top + 24 + active_row * Pitch), paint::Cursor::Trail(alpha));
-    } else {
-        widgets::cursor(f32(bank_x(bank)), 30.0, paint::Cursor::Trail(alpha));
-    }
+    widgets::cursor(f32(x), f32(y), paint::Cursor::Trail(skin::pick(modal, 127, 255)));
 }
 fn browser() {
-    let bank = slots_state::bank;
-    let listed = slots_state::listed;
     let info = slots::directory();
+    let title = skin::pick_text(info.saving, view::label(captions::Save), view::label(captions::Load));
+    typography::heading(title, 16, 16, i32(layout::fitted_width(title, 32.0, 70.0)));
     let busy = view::frame().busy;
-    let row = slots_state::row;
-    header(bank, listed, info.saving);
-    if info.count == 0 {
-        layout::frame(PreviewX, PreviewY, PreviewWidth, 306);
-        if busy {
-            message(view::label(captions::SlotWait), 160, 20, White);
-        } else {
-            message(view::label(captions::SlotRetry), 160, 20, White);
-            cursors(bank, listed, - 1);
+    if !info.ready {
+        layout::frame(16, 60, 604, 370);
+        let label = skin::pick_text(busy, view::label(captions::SlotWait), view::label(captions::SlotRetry));
+        layout::centered(label, 318, 230, 23, 26, 548, 26, White);
+        if !busy {
+            cursor(318 - layout::fitted_length(label, 23, 548) / 2, 238);
         }
         return;
     }
-    let entry = slots::entry(bank, row);
-    if busy || !listed || entry.status != Status::Saved {
-        layout::frame(PreviewX, PreviewY, PreviewWidth, 306);
-    }
-    let first = file_list::first(slots_state::first, row, info.count);
-    directory(bank, first, row, info.count);
+    let row = slots_state::row;
+    let first = file_list::first(slots_state::first, row);
+    directory(first, row, info);
+    layout::frame(308, 56, 312, 216);
     if busy {
-        message(view::label(captions::SlotWait), 264, 24, White);
+        wait_message();
         return;
     }
-    if listed && entry.status == Status::Saved {
-        preview(bank, row, entry);
-    } else if listed && entry.status == Status::Damaged {
-        message(view::label(captions::SlotCannotLoad), 236, 24, Disabled);
-    } else if listed {
-        message(view::label(captions::Empty), 310, 24, White);
+    let entry = slots::entry(row);
+    file_header::statistics(info, entry);
+    if entry.status == Status::Loading {
+        wait_message();
+    } else if entry.status == Status::Saved {
+        preview(row, entry);
+    } else {
+        vacant(row, entry.status == Status::Damaged);
     }
-    cursors(bank, listed, row - first);
+    if entry.status != Status::Saved || entry.members <= Active {
+        controls(info.saving, entry.status);
+    }
+    cursor(32, Top + 13 +(row - first) * Pitch);
 }
 pub task run() {
     skin::background();

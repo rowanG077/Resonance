@@ -138,16 +138,12 @@
     {"update":6182,"keys":[]},
     {"update":6241,"keys":["interact"]},
     {"update":6242,"keys":[]},
-    {"update":6301,"keys":["interact"]},
-    {"update":6302,"keys":[]},
     {"update":6361,"keys":["interact"]},
     {"update":6362,"keys":[]},
     {"update":6561,"keys":["interact"]},
     {"update":6562,"keys":[]},
     {"update":6631,"keys":["interact"]},
     {"update":6632,"keys":[]},
-    {"update":6661,"keys":["cancel"]},
-    {"update":6662,"keys":[]},
     {"update":6691,"keys":["cancel"]},
     {"update":6692,"keys":[]},
     {"update":6731,"keys":["menu"]},
@@ -162,8 +158,6 @@
     {"update":6862,"keys":[]},
     {"update":6891,"keys":["interact"]},
     {"update":6892,"keys":[]},
-    {"update":6931,"keys":["interact"]},
-    {"update":6932,"keys":[]},
     {"update":6961,"keys":["interact"]},
     {"update":6962,"keys":[]},
     {"update":7021,"keys":["interact"]},
@@ -179,7 +173,7 @@
     "5343": "classroom-revisit",
     "5483": "school-revisit",
     "6090": "circle-tutorial",
-    "6270": "save-banks",
+    "6270": "save-list",
     "6530": "save-confirm",
     "6600": "save-success",
     "6730": "saved-field",
@@ -232,13 +226,13 @@
       "map_id": 332,
       "story": 2500,
       "free_control": false,
-      "saved_slot": "a-001"
+      "saved_slot": "001"
     },
     "6730": {
       "map_id": 332,
       "story": 2500,
       "free_control": true,
-      "saved_slot": "a-001"
+      "saved_slot": "001"
     },
     "6860": {
       "map_id": 332,
@@ -254,7 +248,7 @@
       "map_id": 332,
       "story": 2500,
       "free_control": true,
-      "saved_slot": "a-001"
+      "saved_slot": "001"
     }
   }
 }

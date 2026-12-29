@@ -1,5 +1,6 @@
 //! Save/load menu coverage through real keyboard input and the shared scenario runner.
 use super::*;
+use base64::prelude::*;
 use replay::{
     Event, Key, MenuPage,
     MenuPage::{Load, Main, Save, System},
@@ -8,20 +9,17 @@ use replay::{
 use std::{fs, path::Path};
 
 pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
-    let expected = field_save(&fs::read(save)?)?;
+    let expected = field_save(resonance_persistence::decode(&fs::read(save)?)?.state)?;
     let mut app = harness::app(root, save, output, crate::Resolution::default())?;
     let mut steps = vec![
         field(&expected),
         Step::wait(Event::SavePoint, 1),
         Step::capture("baseline"),
     ];
-    steps.extend(Step::tap(Key::Interact));
-    steps.push(slots(Save, "menu::slots_state::listed", 0));
-    steps.push(settled(Save));
+    open_list(&mut steps, Save);
     steps.push(Step::capture("save-empty"));
     select_ninth(&mut steps, Save);
     steps.push(Step::capture("save-selected"));
-    steps.extend(Step::tap(Key::Cancel));
     steps.extend(Step::tap(Key::Cancel));
     steps.push(field(&expected));
     open_list(&mut steps, Save);
@@ -37,7 +35,6 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
     steps.push(settled(Save));
     steps.push(Step::capture("save-success"));
     steps.extend(Step::tap(Key::Interact));
-    steps.extend(Step::tap(Key::Cancel));
     steps.extend(Step::tap(Key::Cancel));
     steps.push(field(&expected));
     steps.push(Step::capture("save-closed"));
@@ -85,23 +82,29 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
     ] {
         check_position(&capture_from(&report, name)?["menu"]["ui"], name)?;
     }
-    let index = resonance_game::menu::SLOTS_PER_BANK + 8;
+    let index = "8";
     ensure!(
         capture_from(&report, "save-success")?["menu"]["slots"][index] == "saved"
             && capture_from(&report, "load-slot")?["menu"]["slots"][index] == "saved",
         "save/load menu lost its saved slot"
     );
     let store = Store::new(output.join("slots"));
-    let bytes = store.read(&SlotId::new("b-009")?)?;
-    let persisted = field_save(&bytes)?;
+    let bytes = store.read(&SlotId::new("009")?)?;
+    let saved = resonance_persistence::decode(&bytes)?;
+    let screenshot = saved
+        .screenshot
+        .as_ref()
+        .context("save menu did not persist a field screenshot")?;
+    thumbnail::decode(&BASE64_STANDARD.decode(screenshot)?)?;
+    let persisted = field_save(saved.state)?;
     ensure!(
         serde_json::to_value(&persisted)?
             == capture_from(&report, "save-submitted")?["menu"]["checkpoint"]["field"],
         "save menu changed the submitted checkpoint"
     );
     let (restored, continued) = restored_field(&report, &persisted)?;
-    // The separate title-loading probe opens A-001 after starting a fresh process.
-    store.write(&SlotId::new("a-001")?, &bytes)?;
+    // The separate title-loading probe opens 001 after starting a fresh process.
+    store.write(&SlotId::new("001")?, &bytes)?;
     fs::write(
         output.join("result.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
@@ -119,28 +122,25 @@ pub(super) fn slots(page: MenuPage, key: &str, value: i32) -> Step {
     Step::wait(Event::menu_value(page, key, value), 600)
 }
 
-pub(super) fn field_save(bytes: &[u8]) -> Result<FieldCheckpoint> {
-    match resonance_persistence::decode(bytes)?.into_parts().1 {
+pub(super) fn field_save(scene: SceneCheckpoint) -> Result<FieldCheckpoint> {
+    match scene {
         SceneCheckpoint::Field(checkpoint) => Ok(checkpoint),
         _ => anyhow::bail!("probe requires a field save"),
     }
 }
 
 pub(super) fn open_list(steps: &mut Vec<Step>, page: MenuPage) {
-    for listed in [0, 1] {
-        steps.extend(Step::tap(Key::Interact));
-        steps.push(slots(page, "menu::slots_state::listed", listed));
-    }
+    steps.extend(Step::tap(Key::Interact));
     steps.push(settled(page));
 }
 
 pub(super) fn select_ninth(steps: &mut Vec<Step>, page: MenuPage) {
     steps.extend(Step::tap(Key::Right));
-    steps.extend(Step::tap(Key::Interact));
-    steps.push(slots(page, "menu::slots_state::listed", 1));
-    for _ in 0..8 {
+    steps.push(slots(page, "menu::slots_state::first", 6));
+    for _ in 0..2 {
         steps.extend(Step::tap(Key::Down));
     }
+    steps.push(settled(page));
 }
 
 pub(super) fn load_field(steps: &mut Vec<Step>, expected: &FieldCheckpoint) {
@@ -156,9 +156,7 @@ pub(super) fn load_field(steps: &mut Vec<Step>, expected: &FieldCheckpoint) {
 
 pub(super) fn check_position(ui: &serde_json::Value, name: &str) -> Result<()> {
     ensure!(
-        ui["menu::slots_state::bank"] == 1
-            && ui["menu::slots_state::row"] == 8
-            && ui["menu::slots_state::first"] == 3,
+        ui["menu::slots_state::row"] == 8 && ui["menu::slots_state::first"] == 6,
         "{name} lost the shared save/load position: {ui}"
     );
     Ok(())

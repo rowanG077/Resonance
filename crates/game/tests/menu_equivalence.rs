@@ -263,7 +263,11 @@ impl<'a> Replay<'a> {
         // archived replay. Quiet ticks exercise in-flight animations too.
         assert_eq!(a.ui, b.ui, "{:?}, tick {}, {input:?}", a.page(), a.tick);
         let reference = archive::snapshot(a, &mut self.history[0]);
-        self.trace.record(a, cue, &reference);
+        // The single file list has no native counterpart. Compare the two
+        // scripts on every tick and assert its behavior in exercise_field.
+        if !matches!(a.page(), Page::Slots(_)) {
+            self.trace.record(a, cue, &reference);
+        }
         assert_eq!(
             reference,
             archive::snapshot(b, &mut self.history[1]),
@@ -289,8 +293,12 @@ impl<'a> Replay<'a> {
             self.bundled.page(),
             self.bundled.tick
         );
-        self.trace
-            .record_changes(self.bundled.page(), &before, &after);
+        if matches!(self.bundled.page(), Page::Slots(_)) {
+            assert_eq!(before, after, "file browser changed the active checkpoint");
+        } else {
+            self.trace
+                .record_changes(self.bundled.page(), &before, &after);
+        }
     }
 
     fn press(&mut self, buttons: &[Button]) {
@@ -669,17 +677,34 @@ fn exercise_field(main: &Replay) {
         slots.expect(Page::Slots(mode), key);
         for menu in slots.both() {
             assert_eq!(menu.take_command(), Some(Command::ReadSlots));
-            menu.slots[0] = Slot::Saved {
-                location: "Field".into(),
-                played_ticks: 120,
-                party: Box::new(menu.party().clone()),
-                vitals: Default::default(),
-            };
+            let mut directory = menu::SlotDirectory::default();
+            directory.insert(
+                0,
+                Slot::Saved {
+                    location: "Field".into(),
+                    saved_at: None,
+                    synopsis: "Chapter one".into(),
+                    screenshot: None,
+                    played_ticks: 120,
+                    party: menu.party().clone().into(),
+                },
+            );
+            menu.slots = Some(directory.into());
             menu.finish(None);
         }
         slots.probe_controls();
-        slots.press(&[Right, Left, Accept]);
-        slots.probe_controls();
+        slots.press(&[Left, Right]);
+        assert_eq!(slots.published.ui.value("menu::slots_state::row"), Some(6));
+        assert_eq!(
+            slots.published.ui.value("menu::slots_state::first"),
+            Some(6)
+        );
+        slots.press(&[Left]);
+        assert_eq!(slots.published.ui.value("menu::slots_state::row"), Some(0));
+        assert_eq!(
+            slots.published.ui.value("menu::slots_state::first"),
+            Some(0)
+        );
         let mut held = slots.clone();
         held.hold_direction([0., -1.], 40);
         held.wait(1);
@@ -688,12 +713,15 @@ fn exercise_field(main: &Replay) {
             "held direction did not repeat"
         );
         slots.press_and_wait(&[NextPage, PreviousPage, Accept], 12);
-        assert!(slots.published.ui.get("menu::slots_state::answer", -1) >= 0);
+        assert_eq!(
+            slots.published.ui.get("menu::slots_state::answer", -1),
+            i32::from(mode == Mode::Load),
+            "overwrite defaults to No and loading defaults to Yes"
+        );
         let mut recovered = slots.published.clone();
         recovered.recover_render_failure();
         assert_eq!(recovered.page(), Page::Main);
         assert_eq!(recovered.ui.get("menu::slots_state::answer", -1), -1);
-        assert_eq!(recovered.ui.get("menu::slots_state::listed", 0), 0);
         slots.probe_controls();
         let mut dismissed = slots.clone();
         dismissed.press_and_wait(&[Up, Down, Cancel], 12);
@@ -707,7 +735,9 @@ fn exercise_field(main: &Replay) {
             assert_eq!(menu.take_command(), Some(command));
             menu.finish(Some("Done".into()));
         }
-        slots.press_and_wait(&[Accept, Cancel, Cancel], 28);
+        // Keep the notice fade at the same tick when returning to Main.
+        slots.press_and_wait(&[Accept], 1);
+        slots.press_and_wait(&[Cancel], 28);
         slots.expect(Page::Main, "menus/main");
     }
 }

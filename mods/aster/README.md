@@ -4,7 +4,8 @@ Aster replaces the field and battle menus. It keeps story unlocks, party order
 and gameplay rules. The stock GameCube layout remains available without the mod.
 
 From the repository root, use a [current Steam import](../../crates/steam-importer/README.md#rebuild-the-library).
-If the library is already current, refresh the `menu-scripts` category after updating Resonance.
+For an existing library in the current format, refresh `menu-scripts`
+for the file browser and `menu-art` for the translated prompts.
 
 ```sh
 target/debug/resonance --assets local/steam-assets --no-default-mods --mod mods/aster
@@ -19,6 +20,17 @@ Use Up and Down to choose a command. The shoulder buttons page between the
 active four and reserves. Start switches between HP/TP and combat stats.
 Choose Formation to move between characters. Confirm sets the leader. Press
 Menu to pick up a character, move to a new position, then Confirm to swap.
+
+## Save and Load
+
+Use Up and Down to select a file and Left and Right to turn pages.
+Save and Load remember the same selection. A gold diamond marks the newest
+save. The stock header shows the selected slot, latest file number, play time,
+Gald, encounters and maximum combo.
+The [preview](scripts/menu/paint/file_browser.sym) shows the save date and
+time, location, latest synopsis title and a screenshot when available.
+Portraits appear in formation order with each character's level, HP and TP.
+Press Back to leave the list.
 
 ## Artes
 

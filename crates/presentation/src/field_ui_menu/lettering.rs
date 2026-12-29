@@ -50,6 +50,8 @@ impl Canvas<'_, '_> {
                 let size = dimension(size)?;
                 let map = if default_keys != 0 {
                     &Keymap::default()
+                } else if let Some(settings) = self.draw.preferences {
+                    &settings.keymap
                 } else {
                     &self.party()?.settings.preferences.keymap
                 };

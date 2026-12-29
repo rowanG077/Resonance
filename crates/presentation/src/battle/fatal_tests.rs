@@ -120,7 +120,7 @@ impl Fixture {
         let entry = Entry::capture(&session, &request, &resident)?;
         let mut package = await_preparation(&loading::BattlePending::battle(entry, &resident)?)?;
         let store = Store::new(directory.path());
-        store.write(&SlotId::new("a-001")?, &bytes)?;
+        store.write(&SlotId::new("001")?, &bytes)?;
         let title = crate::title_field::prepare(&library, false, resident.diagnostics.clone())?;
         let mut app = App::new();
         loading::resident_source(&mut app, &resident);
@@ -536,6 +536,7 @@ impl Fixture {
     fn wait_slots(&mut self) -> Result<()> {
         self.wait_for("load slot scan", |world| {
             !world.resource::<TitleMenu>().0.busy
+                && !world.resource::<TitleMenu>().0.visible_slots_pending()
                 && world
                     .get_resource::<crate::field_ui::MenuOverlay>()
                     .is_some_and(|art| art.ready(world.resource()))
@@ -547,7 +548,14 @@ impl Fixture {
         self.choose(false)?;
         self.wait_slots()?;
         let menu = &self.app.world().resource::<TitleMenu>().0;
-        assert_eq!(menu.ui.get("menu::slots_state::listed", 0), 0);
+        assert_eq!(
+            menu.script_frame().unwrap().value("menu::slots_state::row"),
+            Some(0)
+        );
+        assert!(matches!(
+            menu.save_slot(0),
+            Ok(resonance_game::menu::Slot::Saved { .. })
+        ));
         Ok(())
     }
 
@@ -1234,7 +1242,7 @@ fn failed_item_selector_hides_previous_actor_and_recovers_input_by_policy() -> R
 fn fatal_completion_keeps_request_and_music_then_loads_a_new_field_once() -> Result<()> {
     let mut fixture = Fixture::new("load")?;
     fixture.select_load()?;
-    fixture.press_each(&[Enter; 3])?;
+    fixture.press_each(&[Enter; 2])?;
     fixture.wait_for("saved field load", |world| {
         world.contains_resource::<new_game::Session>()
     })?;
@@ -1277,10 +1285,10 @@ fn failed_fatal_load_stays_in_menu_and_cancel_restarts_title_once() -> Result<()
     fixture.select_load()?;
     // The actual load re-reads and validates a file changed after slot scanning.
     std::fs::write(
-        fixture.store.path(&SlotId::new("a-001")?),
+        fixture.store.path(&SlotId::new("001")?),
         b"invalid checkpoint",
     )?;
-    fixture.press_each(&[Enter; 3])?;
+    fixture.press_each(&[Enter; 2])?;
     fixture.wait_for("invalid load notice", |world| {
         world.resource::<TitleMenu>().0.notice.is_some()
     })?;
@@ -1303,7 +1311,7 @@ fn fatal_quit_cancels_the_request_and_restarts_title_once() -> Result<()> {
     for saved in [true, false] {
         let mut fixture = Fixture::new("title")?;
         if !saved {
-            std::fs::remove_file(fixture.store.path(&SlotId::new("a-001")?))?;
+            std::fs::remove_file(fixture.store.path(&SlotId::new("001")?))?;
         }
         fixture.enter_game_over()?;
         fixture.choose(true)?;

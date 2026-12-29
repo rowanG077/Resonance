@@ -19,7 +19,7 @@ Use `menu_settled` before capture to let entrance slides and selection trails
 finish. Ordinary taps need only one press update and one release update.
 Decorative cursor bobs and blinking markers continue normally.
 
-`title-menus.json` opens Continue, navigates its save banks, cancels back to the
+`title-menus.json` opens Continue, pages through save slots, cancels back to the
 title, opens and edits Customize, returns, and enters New Game setup. It uses
 the current installed library and the normal input/render path.
 

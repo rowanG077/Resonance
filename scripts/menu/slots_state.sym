@@ -1,6 +1,4 @@
 script library;
-pub session bank: i32 = 0;
 pub session first: i32 = 0;
 pub session row: i32 = 0;
 pub instance answer: i32 = - 1;
-pub instance listed: bool = false;

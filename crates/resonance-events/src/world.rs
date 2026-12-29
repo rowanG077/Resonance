@@ -1403,12 +1403,18 @@ impl GameWorld {
 pub struct EventRecord {
     pub value: u8,
     pub extra: u8,
+    /// Story tick of the current unlock, independent of later script writes.
     pub tick: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<u8>,
     /// UTC seconds at the script write, independent of saved play time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at: Option<i64>,
+}
+impl EventRecord {
+    pub fn unlocked(&self) -> bool {
+        (1..=3).contains(&self.value)
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Emote {

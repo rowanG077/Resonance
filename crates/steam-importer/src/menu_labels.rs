@@ -1,4 +1,4 @@
-//! Native menu captions, with numbered saves normalized to the shared A/B banks.
+//! Native menu captions and engine translations.
 use crate::{Language, source::Source};
 use anyhow::{Context, Result, ensure};
 use resonance_content::menu::{self, EngineLabels};
@@ -140,17 +140,14 @@ fn save(source: &Source, labels: &mut BTreeMap<String, String>) -> Result<()> {
     ] {
         labels.insert(key.into(), caption(native)?);
     }
-    // Steam inserts the selected save number into each prompt.
-    // Resonance needs a separate caption for each save bank.
+    // Keep the placeholder so the browser can insert the selected file number.
     for action in ["save", "load", "overwrite"] {
         let text = caption(&format!("mn_data_{action}confirm"))?;
         ensure!(
             text.matches('%').count() == 1 && text.contains("%d"),
             "unexpected Steam save prompt format"
         );
-        for (key, bank) in [("a", "A"), ("b", "B")] {
-            labels.insert(format!("confirm_{action}_{key}"), text.replace("%d", bank));
-        }
+        labels.insert(format!("confirm_{action}"), text);
     }
     Ok(())
 }

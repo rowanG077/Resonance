@@ -791,6 +791,10 @@ pub(super) fn active_menu(world: &mut World) -> Option<Mut<'_, super::field_ui::
         .filter_map_unchanged(|art| art.ui.as_mut().map(|ui| &mut ui.common))
 }
 
+pub(super) fn menu_artwork(world: &World) -> Option<&super::field_ui::Artwork> {
+    Some(&world.get_resource::<Art>()?.ui.as_ref()?.common)
+}
+
 impl Art {
     fn skit_ready(
         &mut self,

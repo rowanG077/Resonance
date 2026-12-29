@@ -1,6 +1,6 @@
 script library;
 // A closing notice keeps fading after its screen returns to the caller.
-pub visit bank: i32 = 0;
+pub visit row: i32 = 0;
 pub visit kind: i32 = 0;
 pub visit notice: bool = false;
 pub visit opacity: i32 = 0;

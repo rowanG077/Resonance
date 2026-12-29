@@ -2,7 +2,11 @@
 use crate::{Checkpoint, DirectionRepeat, field::FieldInput};
 use anyhow::Context;
 use resonance_content::{input::StandardAction, menu_data, prepared::Files};
-use std::sync::Arc;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use symphonia_constants::ServiceCue;
 pub mod collection;
 pub mod cooking;
@@ -145,15 +149,9 @@ fn resolve_input(input: FieldInput, directions: [bool; 6]) -> Input {
     })
 }
 
-pub const SLOTS_PER_BANK: usize = 127;
+/// A browser can request and draw one screenshot for every slot on a page.
+pub const MAX_SLOT_PAGE: usize = 32;
 pub const VISIBLE_PARTY: usize = 4;
-
-/// Stable slot names shared by the save menu and import of retired quicksaves.
-pub fn save_slot_name(index: usize) -> anyhow::Result<String> {
-    anyhow::ensure!(index < SLOTS_PER_BANK * 2, "save slot is out of range");
-    let bank = if index < SLOTS_PER_BANK { 'a' } else { 'b' };
-    Ok(format!("{bank}-{:03}", index % SLOTS_PER_BANK + 1))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -192,17 +190,65 @@ pub enum Command {
     Save(usize),
     Load(usize),
 }
+
 #[derive(Debug, Clone, Default)]
 pub enum Slot {
     #[default]
     Empty,
+    /// Occupied, with only a directory timestamp until the page is read.
+    Loading(Option<i64>),
     Saved {
         location: String,
+        saved_at: Option<time::OffsetDateTime>,
+        /// Title of the latest unlocked synopsis, or empty before the first entry.
+        synopsis: String,
+        /// Compressed PNG shared only while this preview is cached or drawn.
+        screenshot: Option<Arc<[u8]>>,
         played_ticks: u64,
-        party: Box<resonance_events::party::Party>,
-        vitals: std::collections::BTreeMap<resonance_content::characters::Key, [u16; 2]>,
+        party: Arc<resonance_events::party::Party>,
     },
     Invalid(String),
+}
+
+/// Missing rows are vacant. Only files on disk need storage, even if a player
+/// puts a save far beyond the last contiguous file.
+#[derive(Debug, Clone, Default)]
+pub struct SlotDirectory {
+    files: BTreeMap<usize, Slot>,
+    // Include undated saves in the count. The lower row wins timestamp ties.
+    by_time: BTreeSet<(Option<i64>, Reverse<usize>)>,
+}
+
+impl SlotDirectory {
+    pub fn get(&self, row: usize) -> &Slot {
+        self.files.get(&row).unwrap_or(&Slot::Empty)
+    }
+
+    pub fn insert(&mut self, row: usize, slot: Slot) {
+        let key = |slot: &Slot| {
+            let time = match slot {
+                Slot::Saved { saved_at, .. } => saved_at.map(|t| t.unix_timestamp()),
+                Slot::Loading(modified) => *modified,
+                _ => return None,
+            };
+            Some((time, Reverse(row)))
+        };
+        if let Some(old) = key(self.get(row)) {
+            self.by_time.remove(&old);
+        }
+        if let Some(new) = key(&slot) {
+            self.by_time.insert(new);
+        }
+        if matches!(slot, Slot::Empty) {
+            self.files.remove(&row);
+        } else {
+            self.files.insert(row, slot);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
 }
 
 /// Host-side values that belong to one screen, including while its VM is suspended.
@@ -238,7 +284,8 @@ pub struct Menu {
     initial_field_leader: Option<resonance_content::characters::Key>,
     pub play_time: crate::clock::PlayTime,
     slot_consent: Option<usize>,
-    pub slots: Vec<Slot>,
+    /// None until listing succeeds. Predicted frames share the listed files.
+    pub slots: Option<Arc<SlotDirectory>>,
     pub notice: Option<String>,
     /// Retain the localized message while a script animates its dismissal.
     pub popup_notice: Option<String>,
@@ -366,7 +413,7 @@ impl Menu {
                 .and_then(|c| c.progress().party.field_leader.clone()),
             play_time: Default::default(),
             slot_consent: None,
-            slots: vec![Slot::Empty; SLOTS_PER_BANK * 2],
+            slots: Default::default(),
             notice: None,
             popup_notice: None,
             busy: direct,
@@ -697,27 +744,27 @@ mod tests {
         assert_eq!(menu.ui.get("menu::system_state::closing", 0), 1);
         assert!(menu.scripts.pending.is_none());
         let mut slots = Menu::new(Page::Slots(Mode::Save), None, true);
+        slots.slots = Some(Default::default());
         slots.finish(None);
         slots.step(FieldInput {
             pressed_buttons: [resonance_events::input::Button::Accept].into(),
             direction: [1., 0.],
             ..Default::default()
         });
-        assert_eq!(slots.ui.get("menu::slots_state::listed", 0), 1);
-        assert_eq!(slots.ui.get("menu::slots_state::bank", 0), 0);
+        assert_eq!(slots.ui.get("menu::slots_state::answer", -1), 1);
+        assert_eq!(slots.slot_consent, Some(0));
     }
 
     #[test]
     fn a_slot_needs_explicit_confirmation_and_a_write_holds_input() {
         let mut menu = Menu::new(Page::Slots(Mode::Save), None, true);
         assert_eq!(menu.take_command(), Some(Command::ReadSlots));
+        menu.slots = Some(Default::default());
         menu.finish(None);
         let accept = FieldInput {
             pressed_buttons: [Button::Accept].into(),
             ..Default::default()
         };
-        menu.step(accept);
-        assert_eq!(menu.ui.get("menu::slots_state::listed", 0), 1);
         menu.step(accept);
         assert_eq!(menu.ui.get("menu::slots_state::answer", -1), 1);
         assert!(menu.take_command().is_none());
@@ -745,11 +792,6 @@ mod tests {
             pressed_buttons: [Button::Cancel].into(),
             ..Default::default()
         });
-        assert!(!menu.closed);
-        menu.step(FieldInput {
-            pressed_buttons: [Button::Cancel].into(),
-            ..Default::default()
-        });
         assert!(menu.closed);
     }
 
@@ -757,13 +799,14 @@ mod tests {
     fn overwriting_an_unreadable_slot_defaults_to_no() {
         let mut menu = Menu::new(Page::Slots(Mode::Save), None, true);
         menu.take_command();
+        let mut slots = SlotDirectory::default();
+        slots.insert(0, Slot::Invalid("Invalid save".into()));
+        menu.slots = Some(slots.into());
         menu.finish(None);
-        menu.slots[0] = Slot::Invalid("Invalid save".into());
         let accept = FieldInput {
             pressed_buttons: [Button::Accept].into(),
             ..Default::default()
         };
-        menu.step(accept);
         menu.step(accept);
         assert_eq!(menu.ui.get("menu::slots_state::answer", -1), 0);
         assert_eq!(

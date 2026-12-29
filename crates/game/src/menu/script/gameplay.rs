@@ -94,8 +94,8 @@ pub(super) fn member(
     t: &mut symphonia_script::stdlib::TextStore,
     party: &Party,
     m: &Member,
-    [max_hp, max_tp]: [u16; 2],
 ) -> Reply {
+    let [max_hp, max_tp] = m.maximum_vitals();
     let library = h.library();
     let characters = library.and_then(|l| l.catalogue::<characters::Entry>().ok());
     let role = characters.and_then(|entries| entries.get(&m.character).ok()?.native_role);
@@ -222,7 +222,7 @@ menu_reads! {
     party::member(actor: ACTOR) -> MEMBER => |h, a, t| {
         let who = actor(h,a)?;
         let party = h.party()?;
-        member(h,t,party,who,who.maximum_vitals())
+        member(h,t,party,who)
     };
     party::stats(actor: ACTOR) -> STATS => |h, a| {
         Ok(stats(actor_stats(h, a, actor(h, a)?)?))

@@ -295,6 +295,7 @@ fn menu_settled(world: &World, menu: &resonance_game::menu::Menu) -> bool {
     } else {
         world
             .get_resource::<crate::field_ui::Artwork>()
+            .or_else(|| crate::overworld::menu_artwork(world))
             .is_some_and(|art| art.menu_settled(menu, tick))
     }
 }
@@ -1502,15 +1503,19 @@ fn menu_observation(world: &World, menu: &resonance_game::menu::Menu) -> Result<
     result["strategy_name"] = to_value(&menu.drafts().strategy_name)?;
     result["cooked_meal"] = to_value(&menu.drafts().cooked_meal)?;
     result["customize"] = to_value(&menu.customize.draft)?;
-    result["slots"] = menu
-        .slots
-        .iter()
-        .map(|slot| match slot {
-            Slot::Empty => "empty",
-            Slot::Saved { .. } => "saved",
-            Slot::Invalid(_) => "invalid",
-        })
-        .collect();
+    if let (Some(slots), Some(frame)) = (&menu.slots, menu.script_frame()) {
+        // Record only the visible page, keyed by zero-based row.
+        let visible = frame.slot_page.clone().map(|row| {
+            let status = match slots.get(row) {
+                Slot::Empty => "empty",
+                Slot::Loading(_) => "loading",
+                Slot::Saved { .. } => "saved",
+                Slot::Invalid(_) => "invalid",
+            };
+            (row.to_string(), json!(status))
+        });
+        result["slots"] = visible.collect();
+    }
     if menu.page() == Page::Main {
         let rows = 0..menu.main_entries().len();
         let commands = rows.filter_map(|row| menu.main_entry_key(row));
