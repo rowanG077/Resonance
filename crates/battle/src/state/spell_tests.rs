@@ -941,6 +941,8 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
         );
     }
     assert!(battle.command_admission_allowed());
+    // The opening volley will claim the scene after this tick's actor visits.
+    assert!(battle.martial_finisher_blocked());
     assert_eq!(battle.actors[0].reaction.protection.remaining, 0);
     let frame = battle.step(BattleInput::default()).unwrap();
     assert_eq!(frame.clock, BattleClock::Running);
@@ -979,6 +981,7 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
         let frame = battle.step(BattleInput::default()).unwrap();
         assert!(!frame.model_requests.contains(&gesture));
         assert!(battle.command_admission_allowed());
+        assert!(!battle.martial_finisher_blocked());
         assert_eq!(battle.spell_active(ActorId(0), SpellSlot::Primary), age < 8);
         assert_eq!(
             frame.cues.contains(&Cue::Completed { action: resident }),

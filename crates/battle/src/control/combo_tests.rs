@@ -131,6 +131,110 @@ fn martial(battle: &mut Battle, action: crate::ActionKey) -> Result<ActionId> {
     Ok(id)
 }
 
+fn form_battle(
+    mode: Control,
+    trigger: crate::MartialTrigger,
+) -> Result<(Battle, [crate::PreparedTechnique; 3])> {
+    let mut prepared = shared_prepared(mode);
+    prepared.actors[0].equipment.base_element = Some(crate::Element::Fire);
+    let setup = &mut prepared.resources.actor_setup[0];
+    setup.battle_form = true;
+    let [base, variant, output] = setup.techniques.get_disjoint_mut([0, 1, 2]).unwrap();
+    base.player_range = [0., 25.];
+    variant.player_range = base.player_range;
+    variant.element = Some(crate::Element::Fire);
+    output.capabilities.family = Some(crate::ArteFamily::Finisher);
+    output.capabilities.requires_overlimit = true;
+    Arc::make_mut(&mut prepared.resources.actions.entries[output.action.0]).tp_cost = 20;
+    setup.martial_finishers.push(crate::MartialFinisher {
+        trigger,
+        output: output.action,
+        learn_on_victory: None,
+    });
+    let substitution = (base.catalogue, crate::Element::Fire, variant.catalogue, 50);
+    let artes = [*base, *variant, *output];
+    let battle = prepared.with_elemental_variants([substitution])?.finish()?;
+    Ok((battle, artes))
+}
+
+#[test]
+fn reselecting_a_form_arte_uses_the_finishers_reach_and_fixed_cost() -> Result<()> {
+    let actor = ActorId(0);
+    let (mut battle, [base, variant, finisher]) = form_battle(
+        Control::SemiAuto,
+        crate::MartialTrigger::Replace(vec![TechniqueId(1)]),
+    )?;
+    let command = ControlInput {
+        assigned_arte: Some(base.catalogue),
+        ..ControlInput::neutral(actor)
+    };
+    battle.step(command.into())?;
+    assert!(battle.approach_moving(0));
+    battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+
+    // An uninterrupted approach keeps its original short-range arte.
+    let mut ordinary = battle.clone();
+    wait_for_action(&mut ordinary, variant.action)?;
+    assert_eq!(ordinary.actors[0].tp, 36);
+    assert!(ordinary.actors[0].overlimit.is_active());
+
+    ordinary.actors[0].tp = 19;
+    assert_eq!(ordinary.technique_tp_cost(actor, base.action), Some(4));
+
+    // Neither a free arte nor a TP discount changes the price of a form finisher.
+    battle.actors[0].equipment.tp_cost_reduction = true;
+    battle.runtime[0].free_arte_pending = true;
+    for remaining in [20, 0] {
+        battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+        assert!(!battle.technique_queue_admitted(actor, finisher.action));
+        assert_eq!(battle.technique_tp_cost(actor, base.action), Some(20));
+        battle.step(command.into())?;
+        assert!(battle.approach_within_range(0));
+        wait_for_action(&mut battle, finisher.action)?;
+        assert!(!battle.actors[0].overlimit.is_active());
+        step_idle(&mut battle, 20)?;
+        assert_eq!(battle.actors[0].tp, remaining);
+    }
+    assert_eq!(battle.technique_uses(actor, base.catalogue), Some(49));
+    assert_eq!(battle.technique_uses(actor, finisher.catalogue), Some(51));
+    Ok(())
+}
+
+#[test]
+fn form_follow_up_requires_contact_and_held_attack_after_the_elemental_variant() -> Result<()> {
+    let actor = ActorId(0);
+    let (mut initial, [base, variant, finisher]) = form_battle(
+        Control::Manual,
+        crate::MartialTrigger::FollowUp {
+            after: vec![TechniqueId(35)],
+            hold_attack: true,
+        },
+    )?;
+    initial.actors[0].overlimit = crate::OverLimit::active(100)?;
+    martial(&mut initial, base.action)?;
+    until_age(&mut initial, 3)?;
+    assert_eq!(actor_sequence(&initial).1.action, variant.action);
+    for (hit, held) in [(false, true), (true, false), (true, true)] {
+        let mut battle = initial.clone();
+        if hit {
+            battle.confirm_actor_contact(actor);
+        }
+        let frame = battle.step(player_buttons(held, false, false, [0; 2]))?;
+        let linked = hit && held;
+        let cue = Cue::TechniqueLinked {
+            actor,
+            action: finisher.action,
+        };
+        assert_eq!(frame.cues.contains(&cue), linked);
+        let expected = if linked { finisher } else { variant };
+        assert_eq!(actor_sequence(&battle).1.action, expected.action);
+        assert_eq!(battle.actors[0].overlimit.is_active(), !linked);
+        step_idle(&mut battle, 1)?;
+        assert_eq!(battle.actors[0].tp, if linked { 16 } else { 36 });
+    }
+    Ok(())
+}
+
 #[test]
 fn buffered_arte_keeps_its_action_during_hit_stop_and_pays_once() -> Result<()> {
     for (mode, cursed) in [
@@ -760,7 +864,10 @@ fn adjacent_arte_grades_skip_their_direct_upgrade() -> Result<()> {
         let mut battle = prepared.finish()?;
         battle.actors[0].equipment.combo_traits.super_chain = true;
         martial(&mut battle, opener)?;
-        assert_eq!(battle.chain_descriptor_available(actor, upgrade), allowed);
+        assert_eq!(
+            battle.chain_descriptor_available(actor, upgrade, None),
+            allowed
+        );
     }
     Ok(())
 }
@@ -1216,7 +1323,7 @@ fn elemental_combo_checks_the_executed_family_and_repeated_attack() -> Result<()
             assert_eq!(battle.technique_uses(actor, variant.catalogue), Some(50));
             // Removing the element makes the same shortcut a different, legal follow-up.
             battle.actors[0].equipment.base_element = None;
-            assert!(battle.chain_technique_available(actor, base.action));
+            assert!(battle.chain_technique_available(actor, base.action, None));
         }
     }
     Ok(())

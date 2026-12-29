@@ -41,6 +41,13 @@ pub(crate) enum Origin {
 pub(crate) struct Contacts(pub Vec<Contact>);
 
 impl Contacts {
+    pub(crate) fn pending_melee(&self, action: ActionId, victim: ActorId) -> bool {
+        self.0.iter().any(|contact| {
+            matches!(contact.source, ContactSource::Melee { action: id, .. } if id == action)
+                && !contact.struck.contains(&victim)
+        })
+    }
+
     pub fn weapon(&mut self, owner: ActorId, flight: &crate::weapon_flight::Flight) -> Result<()> {
         let definition = &flight.definition;
         self.push(Contact {
@@ -473,6 +480,15 @@ impl Contact {
             captured,
         ) {
             (damage::ContactMode::Ordinary, true) => damage::ContactMode::Captured,
+            (damage::ContactMode::Ordinary, false)
+                if self.rule.reaction.hits_down
+                    && activity == crate::Activity::KnockedDown
+                    && target.reaction.stagger.window == 0
+                    && target.reaction.stagger.get_up_held_by == Some(source_action)
+                    && battle.sequence(&source_action).is_some() =>
+            {
+                damage::ContactMode::DeferredGetUp
+            }
             (damage::ContactMode::Unison { bonus, .. }, true) => {
                 damage::ContactMode::Unison { held: true, bonus }
             }
@@ -718,6 +734,15 @@ impl Contact {
             && *action == source_action
         {
             sequence.contact_made = true;
+            if combo_hits > previous_combo
+                && sequence.target == actor
+                && let Some(scene) = battle
+                    .action_scenes
+                    .iter_mut()
+                    .find(|s| s.action == source_action)
+            {
+                scene.hit_target = true;
+            }
             true
         } else {
             false

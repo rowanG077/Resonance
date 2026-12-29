@@ -107,6 +107,7 @@ impl Battle {
         remaining: u32,
         struggle_ticks: u8,
         struggle: bool,
+        contacts: &crate::contact::Contacts,
         cues: &mut Vec<Cue>,
     ) -> bool {
         let index = id.index();
@@ -121,7 +122,10 @@ impl Battle {
                 struggle_ticks.saturating_sub(1)
             };
         let elapsed = u32::from(grounded) + u32::from(struggle_ticks != 0);
-        let remaining = remaining.saturating_sub(elapsed);
+        let mut remaining = remaining.saturating_sub(elapsed);
+        if remaining == 0 && self.pending_mystic_combo(id, contacts).is_some() {
+            remaining = 1;
+        }
         self.set_task(
             index,
             ActorTask::Stunned {

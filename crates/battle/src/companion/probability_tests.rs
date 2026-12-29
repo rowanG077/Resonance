@@ -53,7 +53,7 @@ fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()
                 battle.runtime[2].combo.buffered,
                 Some(BufferedAction::Technique(base.action))
             );
-            assert!(battle.chain_technique_available(owner, base.action));
+            assert!(battle.chain_technique_available(owner, base.action, None));
             let (action, alternate) = battle.elemental_action(owner, base.action);
             assert_eq!(action, base.action);
             assert!(alternate.is_some());
@@ -66,7 +66,7 @@ fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()
         battle.actors[2].equipment.luck = luck;
         let mut random = battle.random;
         assert_eq!(
-            battle.chain_descriptor_available(owner, base.action),
+            battle.chain_descriptor_available(owner, base.action, None),
             allowed
         );
         assert_eq!(battle.random, random);

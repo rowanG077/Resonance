@@ -173,6 +173,8 @@ pub(crate) struct PendingTechnique {
     pub action: crate::ActionKey,
     pub target: Option<ActorId>,
     pub issuer: Option<ControllerPort>,
+    /// The form's approach choice, including an ordinary dive, until descent.
+    pub dive_selection: Option<crate::ActionKey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +231,9 @@ impl Controller {
     pub(crate) fn cancel_action(&mut self) {
         self.run_ticks = 0;
         self.guard_hold = 0;
+        if let Some(pending) = &mut self.queued_technique {
+            pending.dive_selection = None;
+        }
     }
 
     pub(crate) fn resume_ground_input(&mut self) {
@@ -628,7 +633,12 @@ impl Battle {
     pub fn technique_tp_cost(&self, actor: ActorId, action: crate::ActionKey) -> Option<u32> {
         self.actors.get(actor.index())?;
         self.prepared.actions.get(action)?;
-        Some(self.action_quote(actor, action))
+        let selected = if self.prepared.actor_setup[actor.index()].battle_form {
+            self.technique_readiness(actor, action).unwrap_or(action)
+        } else {
+            action
+        };
+        Some(self.action_quote(actor, selected))
     }
 
     pub fn technique_queue_admitted(&self, actor: ActorId, action: crate::ActionKey) -> bool {
@@ -747,6 +757,7 @@ impl Battle {
             action,
             target,
             issuer: Some(issuer),
+            dive_selection: None,
         });
         self.pending_cues.push(Cue::TechniqueQueued { actor });
         Ok(true)
@@ -1097,28 +1108,39 @@ impl Battle {
         (sequence.age >= window.opens_at).then_some(window)
     }
 
-    /// Links are in priority order. Only a player can hold Attack.
+    /// Auto makes the equivalent choice through its offensive combo policy.
     pub(crate) fn overlimit_finisher(&self, actor: ActorId) -> Option<crate::ActionKey> {
+        self.follow_up_if(actor, |_| true)
+    }
+
+    pub(crate) fn follow_up_if(
+        &self,
+        actor: ActorId,
+        eligible: impl Fn(crate::ActionKey) -> bool,
+    ) -> Option<crate::ActionKey> {
         let index = actor.index();
         let owner = &self.actors[index];
-        let auto = owner.control == Control::Auto;
-        if !owner.overlimit.is_active() || !self.runtime[index].combo.confirmed_contact {
+        if !owner.overlimit.is_active()
+            || !self.runtime[index].combo.confirmed_contact
+            || self.martial_finisher_blocked()
+        {
             return None;
         }
-        let current = self.combo_technique(actor)?;
-        let held = !auto
-            && self.runtime[index]
+        let current = self.combo_technique(actor)?.catalogue;
+        let held = owner.control == Control::Auto
+            || self.runtime[index]
                 .control
                 .as_ref()
                 .is_some_and(|control| control.combo_input.attack.held);
-        for link in &self.prepared.actor_setup[index].overlimit_links {
-            if (!link.hold_attack || held)
-                && link.after.contains(&current.catalogue)
-                && let Some(next) = self.prepared_technique(actor, link.finisher)
-                && (!auto || self.technique_enabled(actor, next.action))
-                && self.technique_ready(actor, next.action)
+        for rule in &self.prepared.actor_setup[index].martial_finishers {
+            if let crate::MartialTrigger::FollowUp { after, hold_attack } = &rule.trigger
+                && (!hold_attack || held)
+                && after.contains(&current)
+                && eligible(rule.output)
+                && self.linked_finisher_ready(actor, rule.output, owner.airborne())
+                && self.chain_technique_available(actor, rule.output, None)
             {
-                return Some(next.action);
+                return Some(rule.output);
             }
         }
         None
@@ -1152,7 +1174,9 @@ impl Battle {
             {
                 return Ok(false);
             }
-        } else if let Some(action) = self.overlimit_finisher(actor) {
+        } else if let Some(action) = self.follow_up_if(actor, |next| {
+            self.player_arte_height_allows(actor, next, height)
+        }) {
             self.runtime[index].combo.buffered = Some(BufferedAction::Technique(action));
         }
         let Some(pending) = self.runtime[index].combo.buffered.take() else {
@@ -1160,14 +1184,21 @@ impl Battle {
         };
         let started = match pending {
             BufferedAction::Technique(action) => {
-                if self.can_use_aerial_spell(actor, action, height) {
+                let auto = self.actors[index].control == Control::Auto;
+                let selection =
+                    (!auto && self.prepared.actor_setup[index].battle_form).then(|| {
+                        self.attack_finisher_at(actor, action, height)
+                            .unwrap_or(action)
+                    });
+                let can_chain = (auto || self.player_arte_height_allows(actor, action, height))
+                    && self.chain_technique_available(actor, action, selection);
+                if self.can_use_aerial_spell(actor, action, height)
+                    && !(can_chain && selection.is_some_and(|output| output != action))
+                {
                     self.try_aerial_spell_selection(actor, action, height, Some(id), cues)?;
                     return Ok(false);
                 }
-                if self.actors[index].control != Control::Auto
-                    && !self.player_arte_height_allows(actor, action, height)
-                    || !self.chain_technique_available(actor, action)
-                {
+                if !can_chain {
                     return Ok(false);
                 }
                 let explicit_target = self.runtime[index]
@@ -1184,12 +1215,13 @@ impl Battle {
                 }
                 // Starting the successor clears the outgoing attack's contact flag.
                 let connected = self.runtime[index].combo.confirmed_contact;
-                let started = self.start_actor_command(
+                let started = self.start_actor_command_with_selection(
                     ActionRequest {
                         actor,
                         action,
                         target: explicit_target.unwrap_or(self.runtime[index].target),
                     },
+                    selection,
                     cues,
                 )?;
                 if started {
@@ -1197,7 +1229,10 @@ impl Battle {
                     let action = self.runtime[index]
                         .combo
                         .last
-                        .filter(|&selected| self.used_finishers.contains(&(actor, selected)))
+                        .filter(|&selected| {
+                            self.used_finishers.contains(&(actor, selected))
+                                || self.is_form_finisher(actor, selected)
+                        })
                         .unwrap_or(action);
                     cues.push(Cue::TechniqueLinked { actor, action });
                     let kinds = self.runtime[index].combo.normal_kinds;
@@ -1249,9 +1284,10 @@ impl Battle {
         &self,
         actor: ActorId,
         action: crate::ActionKey,
+        selection: Option<crate::ActionKey>,
     ) -> bool {
         self.chain_count_available(actor, self.runtime[actor.index()].combo.normal_links)
-            && self.chain_descriptor_available(actor, action)
+            && self.chain_descriptor_available(actor, action, selection)
     }
 
     fn apply_combo_flash(&mut self, actor: ActorId) {
@@ -1303,7 +1339,7 @@ impl Battle {
         } else {
             if self.pending_technique(actor) != Some(action)
                 && !self.technique_enabled(actor, action)
-                || !self.chain_technique_available(actor, action)
+                || !self.chain_technique_available(actor, action, None)
             {
                 return Ok(false);
             }

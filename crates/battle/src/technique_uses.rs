@@ -121,6 +121,8 @@ impl Battle {
             current: current_catalogue,
             airborne: owner.airborne(),
         };
+        // A free learning use must obey the same scene lock as a command.
+        let block_finishers = self.martial_finisher_blocked();
         let resources = &self.prepared;
         let setup = &resources.actor_setup[actor.index()];
         let selected = row.member.select_after_count(
@@ -128,9 +130,10 @@ impl Battle {
             |id| {
                 // A form already knows its base artes. Only variants can be learned by use.
                 (!setup.battle_form || resources.elemental_base(id).is_some())
-                    && setup
-                        .technique_by_id(id)
-                        .is_some_and(|&row| resources.meets_activation_requirements(owner, row))
+                    && setup.technique_by_id(id).is_some_and(|&row| {
+                        resources.meets_activation_requirements(owner, row)
+                            && !(block_finishers && row.is_martial_finisher())
+                    })
             },
             || u32::from(self.random.next_u16()),
         )?;

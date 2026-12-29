@@ -1307,6 +1307,15 @@ impl Battle {
         actor: ActorId,
         action: crate::ActionKey,
     ) -> Result<crate::ActionKey, Rejection> {
+        self.check_technique_selection(actor, action, None)
+    }
+
+    pub(crate) fn check_technique_selection(
+        &self,
+        actor: ActorId,
+        action: crate::ActionKey,
+        approach: Option<crate::ActionKey>,
+    ) -> Result<crate::ActionKey, Rejection> {
         let owner = &self.actors[actor.index()];
         let technique = self
             .learned_technique(actor, action)
@@ -1318,10 +1327,17 @@ impl Battle {
         {
             return Err(Rejection::Unavailable);
         }
-        let selected = if let Some(selected) = self.approach_selection(actor, action) {
-            if selected != action && self.martial_finisher_blocked() {
-                return Err(Rejection::Busy);
-            }
+        // Include elemental substitutions and replacements chosen on approach
+        // when checking whether a finisher must wait for the camera.
+        if self.martial_finisher_blocked()
+            && (self
+                .combo_descriptor(actor, technique, self.random, approach)
+                .is_martial_finisher()
+                || approach.is_some_and(|chosen| chosen != action))
+        {
+            return Err(Rejection::Busy);
+        }
+        let selected = if let Some(selected) = approach {
             if selected != action && self.used_finishers.contains(&(actor, selected)) {
                 return Err(Rejection::Unavailable);
             }
@@ -1346,6 +1362,18 @@ impl Battle {
             })
     }
 
+    pub(crate) fn is_form_finisher(&self, actor: ActorId, key: crate::ActionKey) -> bool {
+        let setup = &self.prepared.actor_setup[actor.index()];
+        setup.battle_form
+            && setup.martial_finishers.iter().any(|rule| {
+                rule.output == key
+                    && matches!(
+                        rule.trigger,
+                        crate::MartialTrigger::Replace(_) | crate::MartialTrigger::FollowUp { .. }
+                    )
+            })
+    }
+
     pub(crate) fn action_quote(&self, actor: ActorId, key: crate::ActionKey) -> u32 {
         let resolved = if self.actors[actor.index()].equipment.casting.reducer
             && let Some(row) = self.prepared.technique(actor, key)
@@ -1366,6 +1394,11 @@ impl Battle {
         resolved: crate::ActionKey,
     ) -> u32 {
         let action = &self.prepared.actions[key];
+        // A form finisher has a fixed TP requirement, including when a
+        // discount or a free ordinary arte would otherwise change the quote.
+        if self.is_form_finisher(actor, key) {
+            return u32::from(action.tp_cost);
+        }
         if self.runtime[actor.index()].free_arte_pending && action.normal.is_none() {
             return 0;
         }
@@ -2248,6 +2281,7 @@ impl Battle {
                         actor,
                         recovery,
                         knockdown_pose_finished.contains(actor),
+                        &contacts,
                         cues,
                     )?;
                 }
@@ -2758,7 +2792,9 @@ impl Battle {
         let task_movement = match self.runtime[index].task {
             ActorTask::Approach(_) => self.update_approach(actor, cues)?,
             ActorTask::Returning(state) => self.update_recovery_return(actor, state, cues),
-            ActorTask::Hurt { remaining } => self.advance_hurt(actor, remaining, input, cues)?,
+            ActorTask::Hurt { remaining } => {
+                self.advance_hurt(actor, remaining, input, contacts, cues)?
+            }
             ActorTask::Recovering {
                 remaining,
                 after_hit,
@@ -2822,6 +2858,7 @@ impl Battle {
                 remaining,
                 struggle_ticks,
                 controls.horizontal_pressed != 0,
+                contacts,
                 cues,
             ),
             ActorTask::Knockdown(_) => true,
@@ -3206,10 +3243,7 @@ impl Battle {
                 && actor.movement.vertical > crate::movement::GROUND_TOLERANCE
                 && let Some(crate::action_selection::BufferedAction::Technique(action)) =
                     self.runtime[index].combo.buffered
-                && matches!(
-                    self.prepared.actions[action].execution,
-                    crate::ActionExecution::Attack(_)
-                )
+                && self.player_ground_attack(sequence.actor, action)
                 && self.chain_normal(id, sequence, actor.position[1], cues)?
             {
                 self.actors[index].movement.vertical = previous_vertical;
@@ -3397,20 +3431,14 @@ impl Battle {
     }
 
     pub(crate) fn action_rejection(&self, request: ActionRequest) -> Result<Option<Rejection>> {
-        self.action_rejection_inner(request, false)
+        self.action_rejection_inner(request, None, false)
     }
 
-    /// Only a committed jump callback handoff can reach this admission path.
-    pub(crate) fn jump_action_rejection(
+    /// Approaches and buffered links can retain a selection made before movement.
+    pub(crate) fn action_rejection_inner(
         &self,
         request: ActionRequest,
-    ) -> Result<Option<Rejection>> {
-        self.action_rejection_inner(request, self.ordinary_escape_ending())
-    }
-
-    fn action_rejection_inner(
-        &self,
-        request: ActionRequest,
+        approach: Option<crate::ActionKey>,
         escape_jump: bool,
     ) -> Result<Option<Rejection>> {
         let actor = self.actor(request.actor)?;
@@ -3444,10 +3472,12 @@ impl Battle {
         {
             Some(Rejection::Busy)
         } else {
-            self.action_candidate(
+            self.approach_candidate(
                 request.actor,
                 request.action,
                 self.selection_range(request.actor, request.action),
+                false,
+                approach,
             )
             .err()
         };
@@ -3459,14 +3489,28 @@ impl Battle {
         request: ActionRequest,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        if let Some(reason) = self.action_rejection(request)? {
+        self.start_actor_command_with_selection(request, None, cues)
+    }
+
+    pub(crate) fn start_actor_command_with_selection(
+        &mut self,
+        request: ActionRequest,
+        selection: Option<crate::ActionKey>,
+        cues: &mut Vec<Cue>,
+    ) -> Result<bool> {
+        if let Some(reason) = self.action_rejection_inner(request, selection, false)? {
             cues.push(Cue::Rejected {
                 actor: request.actor,
                 reason,
             });
             return Ok(false);
         }
-        self.start_admitted_action(request, cues)?;
+        if let Some(selected) = selection {
+            let finisher = (selected != request.action).then_some(selected);
+            self.start_selected_action(request, finisher, cues)?;
+        } else {
+            self.start_admitted_action(request, cues)?;
+        }
         Ok(true)
     }
 
@@ -3606,10 +3650,13 @@ impl Battle {
         };
         let selected = action;
         let mut learning = false;
-        if finisher.is_some() {
-            self.used_finishers.insert((request.actor, action));
+        // Neither a replacement nor a linked follow-up can turn into a learned arte.
+        if finisher.is_some() || self.is_form_finisher(request.actor, action) {
             self.record_technique_use(request.actor, action, false);
-            self.end_overlimit(request.actor)?;
+            if !self.is_form_finisher(request.actor, action) {
+                self.used_finishers.insert((request.actor, action));
+                self.end_overlimit(request.actor)?;
+            }
         } else if matches!(
             &self.prepared.actions[action].execution,
             crate::ActionExecution::Attack(_)
@@ -3666,10 +3713,12 @@ impl Battle {
                     .admit_technique(row.catalogue, self.actors[index].control);
             }
             let technique = technique.map(|row| row.capabilities);
-            if matches!(
-                sequence.definition.execution,
-                crate::ActionExecution::Attack(_)
-            ) && technique.is_some_and(|row| row.requires_overlimit)
+            let enemy_finisher = self.record_enemy_action(request.actor, action);
+            if enemy_finisher
+                || matches!(
+                    sequence.definition.execution,
+                    crate::ActionExecution::Attack(_)
+                ) && technique.is_some_and(|row| row.requires_overlimit)
             {
                 self.end_overlimit(request.actor)?;
             }
@@ -3709,7 +3758,6 @@ impl Battle {
             self.begin_action_scene(id, request.actor, protection);
         }
         self.put_sequence(id, sequence);
-        self.record_enemy_action(request.actor, action);
         cues.push(Cue::Started {
             definition: Some(action),
             action: id,

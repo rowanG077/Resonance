@@ -67,6 +67,7 @@ pub(crate) struct Terminal {
     // matrices.
     pub ordinary_camera_finished: bool,
     victory_pending: bool,
+    defeat_deferred: bool,
     victory_feedback: Option<u64>,
     retired: bool,
     departure: Option<DepartureReason>,
@@ -141,12 +142,18 @@ impl Battle {
         if self.ended || self.terminal.result.is_some() {
             return self.terminal.result;
         }
-        // Only an active spell transition postpones recognition; a released spell slot alone
-        // does not.
+        // A released spell slot alone does not postpone recognition.
         if self.target_selector_active() || self.unison.active() {
             return None;
         }
-        if self.terminal.departure.is_none()
+        let party_unavailable = self.side_unavailable(Side::Party);
+        // A retreat that comes due while a lethal scene finishes cannot
+        // overtake defeat, including on the visit that releases the scene.
+        if !party_unavailable {
+            self.terminal.defeat_deferred = false;
+        }
+        if !self.terminal.defeat_deferred
+            && self.terminal.departure.is_none()
             && self.phase() == BattlePhase::Combat
             && !self.clock.paused()
             && !self.is_paused()
@@ -172,7 +179,16 @@ impl Battle {
             Some(DepartureReason::ForcedEscape | DepartureReason::EnemyRetreat)
         ) {
             Some(BattleResult::Escaped)
-        } else if self.side_unavailable(Side::Party) {
+        } else if party_unavailable {
+            // Let a lethal martial scene finish before playing the victory cues.
+            if self
+                .action_scenes
+                .iter()
+                .any(|scene| self.actors[scene.owner.index()].side == Side::Enemy)
+            {
+                self.terminal.defeat_deferred = true;
+                return None;
+            }
             Some(BattleResult::Defeat)
         } else if self.side_unavailable(Side::Enemy) {
             Some(BattleResult::Victory)

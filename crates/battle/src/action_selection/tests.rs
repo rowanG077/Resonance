@@ -113,6 +113,74 @@ fn previews_do_not_spend_or_reserve_a_combo_and_interruption_resets_it() -> anyh
 }
 
 #[test]
+fn enemy_scene_blocks_elemental_finishers_on_selection_and_approach() -> anyhow::Result<()> {
+    for battle_form in [false, true] {
+        let mut prepared = prepared_fixture();
+        let setup = &mut prepared.resources.actor_setup[0];
+        setup.battle_form = battle_form;
+        let base = setup.techniques[0].catalogue;
+        let variant = &mut setup.techniques[1];
+        variant.capabilities.family = Some(ArteFamily::Finisher);
+        variant.element = Some(Element::Fire);
+        let variant = variant.catalogue;
+        let mut battle = prepared
+            .with_elemental_variants([(base, Element::Fire, variant, 0)])?
+            .finish()?;
+        let command = ActionRequest {
+            actor: ActorId(0),
+            target: ActorId(1),
+            action: BASIC,
+        };
+        let scene = battle.allocate_action_id()?;
+        battle.begin_action_scene(scene, ActorId(1), 30);
+        assert_eq!(battle.action_rejection(command)?, None);
+        battle.actors[0].equipment.base_element = Some(Element::Fire);
+        assert_eq!(battle.action_rejection(command)?, Some(Rejection::Busy));
+        assert_eq!(
+            battle.action_rejection_inner(command, Some(BASIC), false)?,
+            Some(Rejection::Busy)
+        );
+        battle.end_action_scene(scene);
+        crate::tests::step_idle(&mut battle, 2)?;
+        let frame = battle.step(command.into())?;
+        assert_eq!(
+            battle.action_definition(frame.actions[0].0),
+            Some(SECOND_BASIC)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ground_only_form_finisher_leaves_an_aerial_command_intact() -> anyhow::Result<()> {
+    let actor = ActorId(0);
+    let mut prepared = prepared_fixture();
+    let setup = &mut prepared.resources.actor_setup[0];
+    setup.battle_form = true;
+    setup.techniques[1].capabilities.family = Some(ArteFamily::Finisher);
+    setup.techniques[1].capabilities.requires_overlimit = true;
+    setup.martial_finishers.push(MartialFinisher {
+        trigger: MartialTrigger::Replace(vec![TechniqueId(ARCANE.0 as u16)]),
+        output: SECOND_BASIC,
+        learn_on_victory: None,
+    });
+    let mut battle = prepared.finish()?;
+    battle.actors[0].overlimit = OverLimit::active(100)?;
+    assert_eq!(battle.attack_finisher(actor, ARCANE), Some(SECOND_BASIC));
+    battle.actors[0].position[1] = 200.;
+    battle.actors[0].equipment.combo_traits.aerial_arte = true;
+    let request = ActionRequest {
+        actor,
+        target: ActorId(1),
+        action: ARCANE,
+    };
+    let frame = battle.step(request.into())?;
+    assert_eq!(battle.action_definition(frame.actions[0].0), Some(ARCANE));
+    assert!(battle.actors[0].overlimit.is_active());
+    Ok(())
+}
+
+#[test]
 fn admission_distinguishes_airborne_ineligibility_from_insufficient_tp() -> anyhow::Result<()> {
     for (height, skill, action, tp, rejection) in [
         (0., false, ARCANE, 20, None),

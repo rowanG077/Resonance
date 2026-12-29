@@ -442,7 +442,12 @@ fn mystic_combo_needs_a_contact_tick_after_the_blend() -> anyhow::Result<()> {
             recipients(&battle.step(BattleInput::default())?),
             [ActorId(1)]
         );
-        assert_eq!(battle.mystic_combo_pending(ActorId(1)), pending);
+        assert_eq!(
+            battle
+                .pending_mystic_combo(ActorId(1), &Default::default())
+                .is_some(),
+            pending
+        );
     }
     Ok(())
 }

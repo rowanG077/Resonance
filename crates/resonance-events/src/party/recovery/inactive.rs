@@ -125,6 +125,23 @@ fn required<T: Eq + Clone>(
     }
 }
 
+// A doll can disappear even when its artes remain in the catalogue.
+// Without rules, only park known missing techniques and let validation
+// reject invalid assignments.
+fn binding_available(
+    data: &SessionData,
+    learned: &BTreeSet<ArteKey>,
+    missing: &BTreeSet<ArteKey>,
+    key: &ArteKey,
+) -> bool {
+    match &data.rules {
+        Some(rules) => {
+            rules.techniques.contains_key(key) && techniques::can_bind_arte(data, learned, key)
+        }
+        None => !missing.contains(key),
+    }
+}
+
 impl Party {
     pub(super) fn recover_content(&mut self, data: &SessionData) -> anyhow::Result<()> {
         self.recover_roster(data)?;
@@ -286,9 +303,14 @@ impl Inactive {
         members: &mut [Member],
         data: &SessionData,
     ) -> anyhow::Result<()> {
-        for member in members {
+        for member in members.iter_mut() {
             let saved = self.loadouts.entry(member.character.clone()).or_default();
             saved.reconcile(member, data, &mut self.items)?;
+        }
+        // A binding can depend on another caster's restored repertoire.
+        for index in 0..members.len() {
+            let member = &mut members[index];
+            let saved = self.loadouts.get_mut(&member.character).unwrap();
             saved.restore_bindings(member);
             let mut slots = BTreeSet::new();
             anyhow::ensure!(
@@ -301,23 +323,21 @@ impl Inactive {
                 }),
                 "invalid saved arte assignment"
             );
-            park(
-                &mut member.arte_bindings,
-                &mut saved.arte_bindings,
-                |binding| {
-                    if let Some(caster) = &binding.caster {
-                        return data.characters.get(caster).is_none_or(|owner| {
-                            !owner.allowed_techniques.contains(&binding.technique)
-                                && !techniques::is_form_arte(data, &binding.technique)
-                        });
-                    }
-                    saved.techniques.contains(&binding.technique)
-                        || data
-                            .rules
-                            .as_ref()
-                            .is_some_and(|rules| !rules.techniques.contains_key(&binding.technique))
-                },
-            );
+            let mut bindings = std::mem::take(&mut member.arte_bindings);
+            park(&mut bindings, &mut saved.arte_bindings, |binding| {
+                if let Some(caster) = &binding.caster {
+                    return !members.iter().any(|m| {
+                        &m.character == caster && m.can_bind_arte(data, &binding.technique)
+                    });
+                }
+                !binding_available(
+                    data,
+                    &members[index].techniques,
+                    &saved.techniques,
+                    &binding.technique,
+                )
+            });
+            members[index].arte_bindings = bindings;
         }
         self.loadouts
             .retain(|_, saved| *saved != Loadout::default());
@@ -423,13 +443,7 @@ impl Loadout {
         reconcile(
             &mut member.disabled_techniques,
             &mut self.disabled_techniques,
-            |key| {
-                available(key)
-                    && data
-                        .rules
-                        .as_ref()
-                        .is_none_or(|rules| rules.techniques.contains_key(key))
-            },
+            |key| binding_available(data, &member.techniques, &self.techniques, key),
         );
         selection(&mut member.unison_arte, &mut self.unison_arte, available);
         let ex = data

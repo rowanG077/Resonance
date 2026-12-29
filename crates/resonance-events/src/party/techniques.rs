@@ -3,15 +3,15 @@ use super::*;
 use resonance_content::menu_data::{MenuData, Technique, TechniqueUse};
 use symphonia_constants::ServiceCue;
 
-fn forms(data: &SessionData) -> impl Iterator<Item = &resonance_content::menu_data::BattleForm> {
-    data.rules
-        .iter()
-        .flat_map(|rules| rules.items.values())
-        .filter_map(|item| item.properties.battle_form.as_ref())
-}
-
-pub(super) fn is_form_arte(data: &SessionData, id: &ArteKey) -> bool {
-    forms(data).any(|form| form.artes.contains(id))
+/// A different doll can offer the same key as an ordinary arte.
+pub(super) fn can_bind_arte(data: &SessionData, learned: &BTreeSet<ArteKey>, id: &ArteKey) -> bool {
+    learned.contains(id)
+        || data
+            .rules
+            .iter()
+            .flat_map(|rules| rules.items.values())
+            .filter_map(|item| item.properties.battle_form.as_ref())
+            .any(|form| form.artes.contains(id) && !form.hidden.contains(id))
 }
 
 impl Member {
@@ -37,7 +37,7 @@ impl Member {
             .as_ref()
     }
 
-    /// A variant becomes independently selectable only after permanent learning.
+    /// Variants become selectable after learning. Linked finishers stay hidden.
     pub fn active_arte(&self, id: &ArteKey) -> bool {
         if let Some(form) = self.battle_form() {
             form.starts_with(id)
@@ -80,7 +80,7 @@ impl Member {
 
     /// Bindings may remain dormant while the item is unequipped.
     pub(super) fn can_bind_arte(&self, data: &SessionData, id: &ArteKey) -> bool {
-        self.techniques.contains(id) || is_form_arte(data, id)
+        can_bind_arte(data, &self.techniques, id)
     }
 
     pub(super) fn acquire_level_techniques(

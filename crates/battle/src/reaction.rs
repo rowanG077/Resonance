@@ -383,6 +383,7 @@ impl Battle {
         id: ActorId,
         remaining: u32,
         input: &[crate::ControlInput],
+        contacts: &crate::contact::Contacts,
         cues: &mut Vec<crate::Cue>,
     ) -> Result<bool> {
         let index = id.index();
@@ -439,7 +440,8 @@ impl Battle {
         }
         // Keep integrating recoil normally. Only defer the transition that
         // would end the combo, including a breakfall between strikes.
-        let hold_combo = (remaining <= 1 || kind.contact()) && self.mystic_combo_pending(id);
+        let hold_combo =
+            (remaining <= 1 || kind.contact()) && self.pending_mystic_combo(id, contacts).is_some();
         if !hold_combo && self.begin_contact_recovery(id, true, cues) {
             return Ok(true);
         }

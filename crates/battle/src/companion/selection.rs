@@ -168,10 +168,7 @@ impl Selection<'_, '_> {
         let target = battle.runtime[owner.index()].target;
         let combo = battle.runtime[owner.index()].combo;
         if let Some(action) = self.offensive_combo_choice(target, normal)
-            && matches!(
-                battle.prepared.actions[action].execution,
-                crate::ActionExecution::Attack(_)
-            )
+            && battle.player_ground_attack(owner, action)
             && battle.chain_count_available(owner, combo.normal_links)
         {
             return Some(BufferedAction::Technique(action));
@@ -435,7 +432,13 @@ impl Selection<'_, '_> {
         self.techniques()
             .filter_map(move |row| {
                 // Score the altered arte, but submit the original command.
-                let effective = self.battle.autonomous_technique(self.owner, *row)?;
+                let effective = if self.battle_form()
+                    && let Some(output) = self.battle.attack_finisher(self.owner, row.action)
+                {
+                    *self.battle.prepared.technique(self.owner, output)?
+                } else {
+                    self.battle.autonomous_technique(self.owner, *row)?
+                };
                 if effective.capabilities.target == TechniqueTarget::Enemy
                     && !self
                         .battle
@@ -509,7 +512,7 @@ impl Selection<'_, '_> {
             if let Some(action) = self.battle.overlimit_finisher(self.owner) {
                 return self
                     .battle
-                    .chain_descriptor_available_at(self.owner, action, *self.random)
+                    .chain_descriptor_available_at(self.owner, action, *self.random, None)
                     .then_some(action);
             }
         }
@@ -540,8 +543,12 @@ impl Selection<'_, '_> {
                 after_sample.next_u16();
                 choices.clear();
                 choices.extend(candidates.iter().filter(|row| {
-                    self.battle
-                        .chain_descriptor_available_at(self.owner, row.action, after_sample)
+                    self.battle.chain_descriptor_available_at(
+                        self.owner,
+                        row.action,
+                        after_sample,
+                        None,
+                    )
                 }));
             }
             let choice = sample(&choices, self.random)?;

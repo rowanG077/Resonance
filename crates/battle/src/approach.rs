@@ -68,20 +68,12 @@ impl Approach {
 }
 
 impl Battle {
-    pub(crate) fn approach_selection(
-        &self,
-        actor: ActorId,
-        command: crate::ActionKey,
-    ) -> Option<crate::ActionKey> {
-        let approach = self.runtime[actor.index()].task().approach()?;
-        (approach.action == command).then_some(approach.finisher.unwrap_or(command))
-    }
-
     pub(crate) fn player_ground_attack(&self, actor: ActorId, action: crate::ActionKey) -> bool {
         self.prepared.actions[action].normal.is_some()
             || self.prepared.technique(actor, action).is_some()
                 && matches!(
-                    self.prepared.actions[action].execution,
+                    self.prepared.actions[self.attack_finisher(actor, action).unwrap_or(action)]
+                        .execution,
                     crate::ActionExecution::Attack(_)
                 )
     }
@@ -179,6 +171,7 @@ impl Battle {
             },
             range_required,
             Origin::TargetRequest,
+            None,
         )
     }
 
@@ -201,6 +194,7 @@ impl Battle {
             parameters,
             range_required,
             Origin::Ordinary,
+            None,
         )
     }
 
@@ -211,6 +205,7 @@ impl Battle {
         parameters: ApproachParameters,
         range_required: bool,
         origin: Origin,
+        selection: Option<crate::ActionKey>,
     ) -> Result<bool> {
         let ActionRequest {
             actor,
@@ -275,7 +270,10 @@ impl Battle {
             && owner.control == crate::Control::Enemy
             && self.approach_body_gap(actor, target) < parameters.minimum;
         let index = actor.index();
-        let finisher = self.attack_finisher(actor, action);
+        let finisher = match selection {
+            Some(selected) => (selected != action).then_some(selected),
+            None => self.attack_finisher(actor, action),
+        };
         self.select_weapon_trail_palette(actor, action);
         self.runtime[index].combo = Default::default();
         if let Some(control) = &mut self.runtime[index].control {
@@ -370,8 +368,9 @@ impl Battle {
         &mut self,
         request: ActionRequest,
         parameters: ApproachParameters,
+        selection: Option<crate::ActionKey>,
     ) -> Result<()> {
-        self.begin_approach_from(request, None, parameters, false, Origin::Jump)?;
+        self.begin_approach_from(request, None, parameters, false, Origin::Jump, selection)?;
         Ok(())
     }
 
@@ -488,20 +487,26 @@ impl Battle {
         let entry_pending = approach.entry_pending;
         approach.entry_pending = false;
         let gap = self.approach_body_gap(actor, approach.target);
+        let selected = approach.finisher.unwrap_or(approach.action);
+        let ordered_mid_run = matches!(approach.origin, Origin::TargetRequest) && command.is_some();
         // A weapon swap or enchantment can change the arte even during the final turn.
         // Explicit orders keep player reach, even on an Auto companion.
-        if approach.finisher.is_none()
+        if (approach.finisher.is_none() || ordered_mid_run)
             && !matches!(approach.origin, Origin::Jump)
             && matches!(
                 self.actors[index].control,
                 crate::Control::Auto | crate::Control::SemiAuto
             )
-            && let Some(row) = self.prepared.technique(actor, approach.action)
+            && let Some(row) = self.prepared.technique(actor, selected)
         {
             let autonomous = matches!(approach.origin, Origin::TargetRequest)
                 && self.actors[index].control == crate::Control::Auto
                 && command.is_none();
-            let effective = if autonomous {
+            let effective = if approach.finisher.is_some() {
+                // Retain the selected finisher, adopting its player reach once.
+                approach.origin = Origin::Ordinary;
+                Some(*row)
+            } else if autonomous {
                 self.autonomous_technique(actor, *row)
                     // A different support move needs a fresh target and coverage decision.
                     .filter(|next| approach.support_action.is_none_or(|key| next.action == key))
@@ -582,10 +587,10 @@ impl Battle {
         {
             // A pursuer can keep a caster inside its preferred distance forever.
             // After a failed retreat, allow the spell within its ordinary reach.
-            let [minimum, maximum] = self.selection_range(actor, approach.action);
+            let [minimum, maximum] = self.selection_range(actor, selected);
             if policy.position == crate::companion::PositionStrategy::HoldPosition
                 || gap >= approach.parameters.minimum
-                || self.prepared.casting(approach.action).is_none()
+                || self.prepared.casting(selected).is_none()
                 || !(minimum..=maximum).contains(&gap)
             {
                 self.cancel_approach(index);
@@ -658,7 +663,10 @@ impl Battle {
                     }
                 }
                 // Equipment and conditions can change while the fighter runs into range.
-                if in_range && let Some(reason) = self.action_rejection(request)? {
+                if in_range
+                    && let Some(reason) =
+                        self.action_rejection_inner(request, Some(selected), false)?
+                {
                     cues.push(Cue::Rejected { actor, reason });
                     self.enter_idle(actor);
                     return Ok(true);
@@ -780,7 +788,7 @@ impl Battle {
             }
             // An order received mid-run needs its own target and approach range.
             if self.pending_aerial_jump(actor, command.map(|pending| pending.action)) {
-                self.begin_queued_jump(actor);
+                self.begin_queued_jump(actor, selected);
                 return self.update_mobility(actor, cues);
             }
             if entry_pending && self.actors[index].side == crate::Side::Party {
@@ -821,12 +829,7 @@ impl Battle {
                 };
                 request.target = target;
             }
-            // Admission still needs the approach's selected action for its TP check.
-            let rejection = if escape_jump {
-                self.jump_action_rejection(request)?
-            } else {
-                self.action_rejection(request)?
-            };
+            let rejection = self.action_rejection_inner(request, Some(selected), escape_jump)?;
             self.set_task(index, ActorTask::None);
             if let Some(reason) = rejection {
                 cues.push(Cue::Rejected { actor, reason });
@@ -849,6 +852,10 @@ impl Battle {
                 self.runtime[index].combo = Default::default();
             }
             self.start_selected_action(request, approach.finisher, cues)?;
+            // Start the replacement's traversal on its opening tick.
+            if approach.finisher.is_some() && self.prepared.actor_setup[index].battle_form {
+                return Ok(false);
+            }
             // A jump normal holds its first swing at the selected height.
             // Direct aerial artes continue their vertical motion on that visit.
             let jump_normal = matches!(approach.origin, Origin::Jump)

@@ -68,17 +68,29 @@ fn final_tick_throw_holds_the_combo_only_during_recovery() -> Result<()> {
     crate::tests::step_idle(&mut battle, 2)?;
     let action = battle.weapon_flights[&key].action;
     assert_eq!(battle.action_recovery_remaining(action), Some(1));
-    assert!(battle.mystic_combo_pending(victim));
+    assert!(
+        battle
+            .pending_mystic_combo(victim, &Default::default())
+            .is_some()
+    );
 
     let mut interrupted = battle.clone();
     interrupted.interrupt_actor(key.0, &mut vec![]);
     assert!(interrupted.weapon_flights[&key].can_hit(victim));
-    assert!(!interrupted.mystic_combo_pending(victim));
+    assert!(
+        interrupted
+            .pending_mystic_combo(victim, &Default::default())
+            .is_none()
+    );
 
     crate::tests::step_idle(&mut battle, 2)?;
     assert!(battle.sequence(&action).is_none());
     assert!(battle.weapon_flights[&key].can_hit(victim));
-    assert!(!battle.mystic_combo_pending(victim));
+    assert!(
+        battle
+            .pending_mystic_combo(victim, &Default::default())
+            .is_none()
+    );
     Ok(())
 }
 
@@ -88,19 +100,34 @@ fn mystic_combo_waits_for_a_throw_until_it_hits_or_is_caught() -> Result<()> {
     let victim = ActorId(1);
     let key = (ActorId(0), WeaponSlot(0));
     assert!(battle.weapon_flights.is_empty());
-    assert!(battle.mystic_combo_pending(victim));
+    assert!(
+        battle
+            .pending_mystic_combo(victim, &Default::default())
+            .is_some()
+    );
 
     crate::tests::step_idle(&mut battle, 2)?;
     assert!(battle.weapon_flights.contains_key(&key));
-    assert!(battle.mystic_combo_pending(victim));
+    assert!(
+        battle
+            .pending_mystic_combo(victim, &Default::default())
+            .is_some()
+    );
     let mut hit = battle.clone();
     hit.weapon_flights.get_mut(&key).unwrap().hit(victim);
-    assert!(!hit.mystic_combo_pending(victim));
+    assert!(
+        hit.pending_mystic_combo(victim, &Default::default())
+            .is_none()
+    );
 
     // An unstruck target can still be hit on the return trip.
     crate::tests::step_idle(&mut battle, 8)?;
     assert!(battle.weapon_flights[&key].age > 8);
-    assert!(battle.mystic_combo_pending(victim));
+    assert!(
+        battle
+            .pending_mystic_combo(victim, &Default::default())
+            .is_some()
+    );
     for _ in 0..100 {
         battle.step(Default::default())?;
         if battle.weapon_flights[&key].caught {
@@ -108,7 +135,11 @@ fn mystic_combo_waits_for_a_throw_until_it_hits_or_is_caught() -> Result<()> {
         }
     }
     assert!(battle.weapon_flights[&key].caught);
-    assert!(!battle.mystic_combo_pending(victim));
+    assert!(
+        battle
+            .pending_mystic_combo(victim, &Default::default())
+            .is_none()
+    );
     Ok(())
 }
 

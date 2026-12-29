@@ -90,7 +90,7 @@ impl Battle {
         if let Some(id) = input.assigned_arte {
             intent.action = self
                 .assigned_action(actor, id)
-                .and_then(|action| self.project_local_technique(actor, action, cues));
+                .and_then(|action| self.project_technique_selection(actor, action, None, cues));
         } else if input.guard.held {
             intent.motion = if self.pursuing_ground_normal(index) {
                 GroundMotion::Stop
@@ -126,7 +126,7 @@ impl Battle {
             .assigned_arte
             .and_then(|id| self.assigned_action(actor, id));
         if let Some(action) = technique {
-            self.project_local_technique(actor, action, cues)
+            self.project_technique_selection(actor, action, None, cues)
         } else if input.attack.pressed && input.assigned_arte.is_none() && allow_normal {
             let direction =
                 NormalAttack::from_input(input.stick, self.actors[actor.index()].airborne())
@@ -139,20 +139,26 @@ impl Battle {
         }
     }
 
-    pub(crate) fn project_local_technique(
+    pub(crate) fn project_technique_selection(
         &self,
         actor: ActorId,
         action: crate::ActionKey,
+        selection: Option<crate::ActionKey>,
         cues: &mut Vec<Cue>,
     ) -> Option<ActionCandidate> {
         let height = self.actors[actor.index()].position[1];
         let result = self
             .learned_technique(actor, action)
             .filter(|_| self.player_arte_height_allows(actor, action, height))
+            .filter(|_| {
+                selection.is_none_or(|selected| {
+                    selected == action || self.player_arte_height_allows(actor, selected, height)
+                })
+            })
             .ok_or(Rejection::Unavailable)
             .and_then(|row| {
                 let range = self.selection_technique(actor, row).player_range;
-                self.action_candidate(actor, action, range)
+                self.approach_candidate(actor, action, range, false, selection)
             });
         match result {
             Ok(candidate) => Some(candidate),

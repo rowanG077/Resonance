@@ -175,8 +175,8 @@ pub use particle::{
     ParticleState, ParticleTemplate,
 };
 pub use prepare::{
-    ActionDefinition, ActionDefinitions, ActionExecution, ActionKey, ActorSetup, OverlimitLink,
-    PeriodicSpell, PreparedBattle, ResourceId, Sound,
+    ActionDefinition, ActionDefinitions, ActionExecution, ActionKey, ActorSetup, PeriodicSpell,
+    PreparedBattle, ResourceId, Sound,
 };
 pub use projectile::{
     EffectAppearance, ProjectileBoneDirection, ProjectileContact, ProjectileContactFeedback,

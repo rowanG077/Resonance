@@ -535,6 +535,33 @@ fn dormant_martial() -> Result<PreparedBattle> {
 }
 
 #[test]
+fn unavailable_finishers_do_not_roll_for_learning() -> Result<()> {
+    use crate::ArteFamily::{Basic, Finisher};
+
+    // A form has no unlocked link. An ordinary actor is in an enemy scene.
+    for (form, family) in [(true, Finisher), (false, Finisher), (false, Basic)] {
+        let mut prepared = dormant_martial()?;
+        let setup = &mut prepared.resources.actor_setup[0];
+        setup.battle_form = form;
+        setup.techniques[0].capabilities.family = Some(family);
+        setup.techniques[0].capabilities.requires_overlimit = form;
+        let mut battle = prepared.finish()?;
+        if !form {
+            let scene = battle.allocate_action_id()?;
+            battle.begin_action_scene(scene, ActorId(1), 30);
+        }
+        let random = battle.random_state();
+        let learned = battle.commit_martial_use(ActorId(0), crate::ActionKey(1), &mut vec![])?;
+        assert_eq!(battle.random_state() != random, family == Basic);
+        if family == Finisher {
+            assert_eq!(learned, None);
+            assert!(battle.technique_acquisitions().is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn acquired_action_keeps_its_proficiency_after_forgetting() -> Result<()> {
     let mut battle = dormant_martial()?.finish()?;
     battle.record_technique_acquisition(ActorId(0), TechniqueId(1))?;

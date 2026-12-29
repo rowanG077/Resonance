@@ -361,6 +361,12 @@ fn doll_session() -> anyhow::Result<SessionData> {
     let variant = key::<ArteEntry>(1);
     let hidden = key::<ArteEntry>(2);
     let reward = key::<ArteEntry>(3);
+    // The first wearer can also learn the finisher's key outside the doll.
+    data.characters
+        .get_mut(&key(0))
+        .unwrap()
+        .allowed_techniques
+        .push(hidden.clone());
     data.items.get_mut(&doll).unwrap().equipment_kind = Some(NARIKIRI_KIND);
     data.initial.items.insert(doll.clone(), 1);
     data.initial.formation.push(key(1));
@@ -373,6 +379,7 @@ fn doll_session() -> anyhow::Result<SessionData> {
             "battle_usable": false, "equipment_stats": [0,0,0,0,0,0,0], "price": 0,
             "properties": {"battle_form": {
                 "model": "battle/party/test", "profile": "battle/profiles/test",
+                "overlimit_links": [{"after": [base], "finisher": hidden, "hold_attack": true}],
                 "artes": [base, variant, hidden, reward], "guard": base, "normal_combo_limit": 3,
                 "shortcuts": [base, null, null, null],
                 "ex_skills": {
@@ -554,6 +561,155 @@ fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<
     assert!(wearer.active_arte(&reward));
     assert_eq!(wearer.active_shortcuts(), [None, Some(reward), None, None]);
     party.validate(&data)
+}
+
+#[test]
+fn linked_finishers_keep_usage_but_lose_old_assignments_on_load() -> anyhow::Result<()> {
+    use resonance_content::input::{ArteBinding, InputChord, PhysicalInput};
+    use resonance_content::session::NARIKIRI_SLOT;
+
+    let data = doll_session()?;
+    let doll = key::<ItemEntry>(3);
+    let mut party = Party::new(&data, Default::default())?;
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+    let base = key::<ArteEntry>(0);
+    let finisher = key::<ArteEntry>(2);
+    let shortcut = |technique| TechniqueShortcut {
+        character: key(0),
+        technique,
+    };
+    assert!(!party.members[0].active_arte(&finisher));
+    for (member, slot) in [(0, 1), (1, 4)] {
+        assert!(
+            party
+                .assign_technique(member, slot, Some(shortcut(finisher.clone())))
+                .is_err()
+        );
+    }
+
+    // Simulate a save made when both artes could be assigned directly.
+    let wearer = &mut party.members[0];
+    let progress = wearer.doll_progress.as_mut().unwrap();
+    progress.arte_bindings.push(ArteBinding {
+        chord: InputChord::shortcut(1).unwrap(),
+        technique: finisher.clone(),
+        caster: None,
+    });
+    progress.uses.insert(finisher.clone(), 42);
+    for (technique, button) in [(&base, "F10"), (&finisher, "F11")] {
+        wearer.disabled_techniques.insert(technique.clone());
+        wearer.arte_bindings.push(ArteBinding {
+            caster: None,
+            technique: technique.clone(),
+            chord: InputChord(vec![PhysicalInput::Key(button.into())]),
+        });
+    }
+    for (slot, technique) in [(4, finisher.clone()), (5, base.clone())] {
+        party.members[1].arte_bindings.push(ArteBinding {
+            chord: InputChord::shortcut(slot).unwrap(),
+            technique,
+            caster: Some(key(0)),
+        });
+    }
+    let mut party = load(serde_json::to_value(SavedProgress::new(party))?, &data)?;
+    let wearer = &party.members[0];
+    assert_eq!(
+        wearer.active_shortcuts(),
+        [Some(base.clone()), None, None, None]
+    );
+    assert_eq!(wearer.doll_progress.as_ref().unwrap().uses[&finisher], 42);
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
+    let party = load(serde_json::to_value(SavedProgress::new(party))?, &data)?;
+    let owner = &party.members[0];
+    assert_eq!(owner.disabled_techniques, [base.clone()].into());
+    assert_eq!(owner.arte_bindings.len(), 1);
+    assert_eq!(owner.arte_bindings[0].technique, base);
+    assert_eq!(
+        party.members[1].assist_shortcuts(),
+        [None, Some(shortcut(base))]
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_arte_assignments_wait_for_a_bindable_doll_to_return() -> anyhow::Result<()> {
+    use resonance_content::input::{InputChord, PhysicalInput};
+    use resonance_content::session::NARIKIRI_SLOT;
+    use std::sync::Arc;
+
+    let mut data = doll_session()?;
+    let linked = key::<ItemEntry>(3);
+    let ordinary = key::<ItemEntry>(4);
+    let shared = key::<ArteEntry>(2);
+    data.items
+        .insert(ordinary.clone(), data.items[&linked].clone());
+    data.initial.items.insert(ordinary.clone(), 1);
+    let rules = Arc::make_mut(data.rules.as_mut().unwrap());
+    let mut item = rules.items[&linked].clone();
+    let form = item.properties.battle_form.as_mut().unwrap();
+    form.overlimit_links.clear();
+    form.hidden.clear();
+    rules.items.insert(ordinary.clone(), item);
+
+    let mut party = Party::new(&data, Default::default())?;
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&ordinary))?);
+    let chord = InputChord(vec![PhysicalInput::Key("F11".into())]);
+    let assist = TechniqueShortcut {
+        character: key(0),
+        technique: shared.clone(),
+    };
+    assert_eq!(
+        party.assign_arte_binding(0, shared.clone(), chord.clone()),
+        Ok(true)
+    );
+    assert_eq!(party.assign_technique(1, 4, Some(assist.clone())), Ok(true));
+    party.members[0].disabled_techniques.insert(shared.clone());
+    party.validate(&data)?;
+
+    let mut reduced = data.clone();
+    for doll in [ordinary, linked] {
+        reduced.items.remove(&doll);
+        reduced.initial.items.remove(&doll);
+        Arc::make_mut(reduced.rules.as_mut().unwrap())
+            .items
+            .shift_remove(&doll);
+        party = load(serde_json::to_value(SavedProgress::new(party))?, &reduced)?;
+        assert!(party.members[0].arte_bindings.is_empty());
+        assert!(!party.members[0].disabled_techniques.contains(&shared));
+        assert_eq!(party.members[1].assist_shortcuts()[0], None);
+    }
+    let party = load(serde_json::to_value(SavedProgress::new(party))?, &data)?;
+    assert_eq!(party.arte_binding_target(0, &chord), Some(assist.clone()));
+    assert!(party.members[0].disabled_techniques.contains(&shared));
+    assert_eq!(party.members[1].assist_shortcuts()[0], Some(assist));
+    Ok(())
+}
+
+#[test]
+fn a_naturally_learned_finisher_keeps_its_dormant_assignments() -> anyhow::Result<()> {
+    use resonance_content::session::NARIKIRI_SLOT;
+
+    let data = doll_session()?;
+    let doll = key::<ItemEntry>(3);
+    let finisher = key::<ArteEntry>(2);
+    let mut party = Party::new(&data, Default::default())?;
+    party.members[0].techniques.insert(finisher.clone());
+    party.members[0]
+        .disabled_techniques
+        .insert(finisher.clone());
+    let assist = TechniqueShortcut {
+        character: key(0),
+        technique: finisher.clone(),
+    };
+    assert_eq!(party.assign_technique(1, 4, Some(assist.clone())), Ok(true));
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+    let mut party = load(serde_json::to_value(SavedProgress::new(party))?, &data)?;
+    assert!(!party.members[0].active_arte(&finisher));
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
+    assert!(party.members[0].active_arte(&finisher));
+    assert!(party.members[0].disabled_techniques.contains(&finisher));
+    assert_eq!(party.members[1].assist_shortcuts()[0], Some(assist));
+    Ok(())
 }
 
 #[test]
