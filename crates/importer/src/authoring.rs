@@ -1,4 +1,4 @@
-//! Reads of explicit prerequisites produced by earlier native conversion stages.
+//! Resource names and prerequisites shared by native conversion stages.
 use anyhow::{Context, Result};
 use resonance_content::resources::{Key, NativeBindings, Resource};
 use std::{collections::BTreeSet, path::Path};
@@ -9,6 +9,11 @@ pub fn source_key<T: Resource>(id: impl KnownId) -> Result<Key<T>> {
         .resource_name()
         .context("native ID has no maintained resource name")?;
     Key::new(format!("{}/{name}", T::ROOT))
+}
+
+/// Steam and the GameCube mod use the same public path for each recording.
+pub fn music_recording(key: &resonance_content::music::Key) -> String {
+    format!("{key}.flac")
 }
 
 pub fn native_bindings<T: Resource, I: KnownId>() -> Result<NativeBindings<T>> {

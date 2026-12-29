@@ -4815,6 +4815,7 @@ dependencies = [
  "nod",
  "resonance-asset-writer",
  "resonance-audio",
+ "resonance-audio-cook",
  "resonance-content",
  "resonance-script-content",
  "same-file",

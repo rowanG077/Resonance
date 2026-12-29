@@ -20,8 +20,10 @@ fn main() -> Result<()> {
     let seconds: f64 = args.next().unwrap_or_else(|| "640".into()).parse()?;
     let budget = Duration::try_from_secs_f64(seconds)?;
     let stall: u64 = args.next().unwrap_or_else(|| "200".into()).parse()?;
-    let period: u32 = args.next().unwrap_or_else(|| "512".into()).parse()?;
-    let device = resonance_audio_device::Device::with_period(period)?;
+    let device = match args.next() {
+        Some(period) => resonance_audio_device::Device::with_period(period.parse()?)?,
+        None => resonance_audio_device::Device::default_output()?,
+    };
     println!("Device: {:?}; forced_silent=true", device.description);
     let output = device.output();
     let (control, mixer) = Mixer::new(output.clock.clone());

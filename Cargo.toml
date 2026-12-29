@@ -22,6 +22,7 @@ resonance-audio-device = { path = "crates/audio-device" }
 anyhow = "1"
 resonance-media = { path = "crates/media" }
 resonance-audio = { path = "crates/audio" }
+resonance-audio-cook = { path = "crates/audio-cook" }
 thiserror = "2"
 tracing = "0.1"
 symphonia-script = { path = "crates/symphonia-script" }

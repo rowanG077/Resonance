@@ -19,7 +19,7 @@ reader before replacing `local/steam-assets`. Keep your edits in `local/mods`.
   assumes the rest of the library already uses the current format.
 - **Ghost Wolf** installs only if `000100-ghost-wolf` is absent. Move an old
   copy aside before importing to refresh it and preserve your edits.
-- **[GameCube augmentation](../../docs/installation.md#optional-gamecube-visuals)**
+- **[GameCube augmentation](../../docs/installation.md#optional-gamecube-augmentation)**
   stays in place during a Steam-only import. Use `augment` to rebuild it
   after its inputs change. Keep the hidden `.resonance-gamecube` marker
   so the importer recognizes the generated directory.

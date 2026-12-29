@@ -4,7 +4,7 @@ The Steam library includes the [import corrections](../crates/steam-importer/src
 The importer installs Ghost Wolf in `local/mods/000100-ghost-wolf` if the
 directory is missing or empty. It leaves existing files alone. To refresh
 an older example, move the folder outside `local/mods` before importing.
-The [optional GameCube mod](../docs/installation.md#optional-gamecube-visuals) loads
+The [optional GameCube mod](../docs/installation.md#optional-gamecube-augmentation) loads
 before it at priority `000001`.
 
 ## Enable a mod

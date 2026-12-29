@@ -34,14 +34,12 @@ pub struct Rendered {
 /// A caller publishes only after successful rendering and FLAC finalization.
 pub fn render<B: Read + Write + Seek>(
     loaded: Arc<Loaded>,
-    reverbs: [[f32; 5]; 2],
     write: &mut impl FnMut([i16; 2]) -> Result<()>,
     scratch: &mut B,
     cancelled: impl Fn() -> bool,
 ) -> Result<Rendered> {
     render_bounded(
         loaded,
-        reverbs,
         write,
         scratch,
         MAX_FRAMES,
@@ -52,7 +50,6 @@ pub fn render<B: Read + Write + Seek>(
 
 fn render_bounded<B: Read + Write + Seek>(
     loaded: Arc<Loaded>,
-    reverbs: [[f32; 5]; 2],
     write: &mut impl FnMut([i16; 2]) -> Result<()>,
     scratch: &mut B,
     mut limit: u64,
@@ -64,6 +61,7 @@ fn render_bounded<B: Read + Write + Seek>(
         "music recording requires a sequence"
     );
     let looping = !loaded.score().loop_events.is_empty();
+    let reverbs = loaded.reverbs();
     let mut stream = Stream::new(loaded, looping)?;
     let mut studio = Studio::new(reverbs)?;
     let mut frames = 0;

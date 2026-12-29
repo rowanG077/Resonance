@@ -71,8 +71,7 @@ fn score(looping: bool) -> Arc<Loaded> {
 fn render_bytes(loaded: Arc<Loaded>) -> Result<(Rendered, Vec<i16>)> {
     let mut pcm = Vec::new();
     let result = render(
-        loaded.clone(),
-        loaded.reverbs(),
+        loaded,
         &mut |frame| {
             pcm.extend(frame);
             Ok(())
@@ -125,7 +124,6 @@ fn music_rendering_cancels_and_bounds_unending_programs() -> Result<()> {
     for cancelled in [false, true] {
         let result = render_bounded(
             loaded.clone(),
-            loaded.reverbs(),
             &mut |_| Ok(()),
             &mut Cursor::new(Vec::new()),
             320,
@@ -281,7 +279,6 @@ fn repeating_dry_music_bakes_its_own_reverb_tail_without_editing_the_join() -> R
     ] {
         let result = render_bounded(
             loaded.clone(),
-            reverbs,
             &mut |_| Ok(()),
             &mut Cursor::new(Vec::new()),
             search_limit,

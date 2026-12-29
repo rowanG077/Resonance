@@ -9,10 +9,19 @@ use std::{
 };
 
 pub fn for_each<T: Sync>(items: &[T], work: impl Fn(usize, &T) -> Result<()> + Sync) -> Result<()> {
+    for_each_limited(items, items.len(), work)
+}
+
+/// Bound simultaneous jobs when each worker needs substantial temporary storage.
+pub(crate) fn for_each_limited<T: Sync>(
+    items: &[T],
+    limit: usize,
+    work: impl Fn(usize, &T) -> Result<()> + Sync,
+) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    let workers = workers().min(items.len());
+    let workers = workers().min(items.len()).min(limit.max(1));
     eprintln!("  Using {workers} worker threads for {} jobs", items.len());
     if workers <= 1 {
         return items
