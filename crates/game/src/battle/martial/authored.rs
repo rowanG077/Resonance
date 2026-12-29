@@ -18,6 +18,7 @@ type TimedEvent<H, E, S, V, P, F> = (u16, Event<H, E, S, V, P, F>);
 pub(super) struct Continuation {
     attempt: u16,
     rates: Vec<(u16, f32)>,
+    contacts: u16,
 }
 
 fn rate_change<H, E, S, V, P, F>((at, event): &TimedEvent<H, E, S, V, P, F>) -> Option<(u16, f32)> {
@@ -28,7 +29,7 @@ fn rate_change<H, E, S, V, P, F>((at, event): &TimedEvent<H, E, S, V, P, F>) -> 
 }
 
 impl Continuation {
-    pub(super) fn at_steal(attempt: u16, original: &Attack, resolved: &Attack) -> Self {
+    pub(super) fn at_steal(attempt: u16, original: &Attack, resolved: &Attack) -> Result<Self> {
         // The attempt uses elapsed ticks, but clip completion needs the original
         // rate clock. Blend holds preserve the order of rate changes.
         let rates = original
@@ -39,7 +40,18 @@ impl Continuation {
             .take_while(|(_, (tick, _))| *tick <= attempt)
             .map(|(source, _)| source)
             .collect();
-        Self { attempt, rates }
+        let contacts = resolved
+            .events
+            .iter()
+            .take_while(|(tick, _)| *tick <= attempt)
+            .filter(|(_, event)| matches!(event, Event::Contact(_)))
+            .count()
+            .try_into()?;
+        Ok(Self {
+            attempt,
+            rates,
+            contacts,
+        })
     }
 }
 
@@ -131,14 +143,16 @@ fn resolve_timing(
     motion_duration: impl Fn(u16) -> Option<f32>,
 ) -> Result<()> {
     let explicit = attack.events.len();
-    let attempt = continuation.as_ref().map(|branch| branch.attempt);
+    let (attempt, rates, contacts) = continuation
+        .map(|branch| (Some(branch.attempt), branch.rates, branch.contacts))
+        .unwrap_or_default();
     let blend_timing = std::mem::take(&mut attack.blend_timing);
     let holds = append_poses(
         &attack.pose_sequence,
         &mut attack.events,
         motion_duration,
         blend_timing,
-        continuation.map(|branch| branch.rates).unwrap_or_default(),
+        rates,
     )?;
     if blend_timing {
         let elapsed = |at: u16| -> Result<u16> {
@@ -147,7 +161,7 @@ fn resolve_timing(
             }
             gameplay_tick(at, 0, &holds)
         };
-        elapse_events(&mut attack.events, &holds)?;
+        elapse_events(&mut attack.events, &holds, contacts)?;
         attack.duration = elapsed(attack.duration)?
             .checked_sub(1)
             .context("empty martial action")?;
@@ -539,6 +553,7 @@ mod tests {
         Some(Continuation {
             attempt,
             rates: Vec::new(),
+            contacts: 0,
         })
     }
 
@@ -593,7 +608,7 @@ mod tests {
             }))?;
             let mut success = primary.clone();
             resolve_timing(&mut primary, None, |_| Some(10.))?;
-            let branch = Continuation::at_steal(16, &success, &primary);
+            let branch = Continuation::at_steal(16, &success, &primary)?;
             success.events = vec![(17, Event::AnimationRate(1.0))];
             resolve_timing(&mut success, Some(branch), |_| Some(10.))?;
             assert!(
@@ -609,6 +624,25 @@ mod tests {
             );
             assert!(success.events[1].0 < primary.events.last().unwrap().0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn steal_continues_the_contact_clock_through_the_attempt() -> Result<()> {
+        let mut main: Attack = serde_json::from_value(serde_json::json!({
+            "duration":20,"recovery":3,"blend_timing":true,
+            "events":[[2,{"contact":{"duration":1,"groups":[0],"shape":{"kind":"box"},
+                "radius":10.0,"height":10.0,"hit":{"kind":"slash","power":"normal"}}}],
+                [6,{"projectile":{"member":1,"hit":{"kind":"slash","power":"normal"}}}]]
+        }))?;
+        let mut success = main.clone();
+        resolve_timing(&mut main, None, |_| None)?;
+        let branch = Continuation::at_steal(5, &success, &main)?;
+        let shot = success.events.pop().unwrap().1;
+        success.events = vec![(4, shot.clone()), (6, shot)];
+        resolve_timing(&mut success, Some(branch), |_| None)?;
+        assert_eq!(success.events[0].0, 5);
+        assert_eq!(success.events[1].0, main.events[1].0);
         Ok(())
     }
 

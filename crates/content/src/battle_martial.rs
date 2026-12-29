@@ -57,8 +57,8 @@ pub type TrackEvent<S, V> = Event<ActionHit, u16, S, V>;
 pub fn elapse_events<S, V>(
     events: &mut [(u16, TrackEvent<S, V>)],
     holds: &[(u16, u8)],
+    mut preceding_contacts: u16,
 ) -> Result<()> {
-    let mut preceding_contacts = 0;
     for (at, event) in events {
         *at = match event {
             Event::Contact(_) => {

@@ -21,7 +21,7 @@ impl Technique<'_> {
     ) -> Result<PreparedAttack> {
         let mut tail = timeline.clone();
         let mut definition = self.prepare_track(resources, model, &mut timeline, None)?;
-        let branch = Continuation::at_steal(recipe.attempt_at, &tail, &timeline);
+        let branch = Continuation::at_steal(recipe.attempt_at, &tail, &timeline)?;
         tail.duration = recipe.success_duration;
         tail.chain_at = None;
         tail.events = recipe.success_events;

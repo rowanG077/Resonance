@@ -602,7 +602,7 @@ fn attack(
         gameplay_tick(at, 0, &holds)
     };
     if !model_timing {
-        elapse_events(&mut events, &holds)?;
+        elapse_events(&mut events, &holds, 0)?;
     }
     let opening_blend = events
         .iter()
