@@ -318,6 +318,30 @@ fn enemy_seals_accept_only_launch_times() -> Result<()> {
     let validate =
         |document| serde_json::from_value::<crate::action::Definition>(document)?.validate();
     validate(document.clone())?;
+    let physical = &mut document["execution"]["track"]["physical"];
+    physical["attack"]["events"] = json!([[10,{"sound":8}]]);
+    physical["callbacks"]["launches"][0]["at"] = json!(10);
+    physical["callbacks"]["shockwaves"] = json!([{
+        "at":10,"hit":{"kind":"slash","power":"normal"},
+        "offset":[0,20,40],"lifetime":2,"size":90.0
+    }]);
+    validate(document.clone())?;
+    for path in [
+        "/attack/events/0/0",
+        "/callbacks/launches/0/at",
+        "/callbacks/shockwaves/0/at",
+    ] {
+        let mut late = document.clone();
+        *late["execution"]["track"]["physical"]
+            .pointer_mut(path)
+            .unwrap() = json!(11);
+        assert!(
+            validate(late)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds final tick 10")
+        );
+    }
     document["execution"]["track"]["physical"]["callbacks"]["launches"][0]["secondary"] =
         json!(true);
     let error = validate(document).unwrap_err().to_string();

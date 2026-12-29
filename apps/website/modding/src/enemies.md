@@ -134,6 +134,8 @@ artes have their own `execution.track.physical.attack` timeline and
 `execution.track.physical.callbacks` for the arte key and extra hits.
 Set `callbacks.launches` on the same elapsed clock as the attack events.
 Changing an animation blend leaves those release times unchanged.
+When shortening a move, retime its events, launches and shockwaves to
+start by its last tick. Active contacts can finish later.
 The model supplies the motion slots. The physical track uses the artwork
 of `callbacks.arte` when `skill_effects` is enabled. An event's optional
 `skill` overrides the artwork for that event alone. A regular attack needs

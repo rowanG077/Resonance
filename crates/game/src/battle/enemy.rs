@@ -453,9 +453,6 @@ impl super::encounter::resources::Resources<'_> {
                 model.map_or(&[][..], |model| model.weapons.as_slice())
             };
         for (at, event) in &attack.events {
-            if *at > attack.duration {
-                continue;
-            }
             if !body_motion
                 && matches!(
                     event,

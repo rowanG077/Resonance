@@ -653,6 +653,9 @@ pub(super) fn decode(
             );
             events.push((at, event));
         }
+        // Some retail tracks end before their last commands. Publish only
+        // the events that the enemy can actually reach.
+        events.retain(|(at, _)| *at <= duration);
         events.sort_by_key(|(at, _)| *at);
         let contact_recovery = if flags & 0x100 != 0 {
             let pose = if row[53] == 0 {

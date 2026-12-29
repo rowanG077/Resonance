@@ -703,10 +703,28 @@ impl EnemyExecution {
                     physical.seal,
                     physical.contact_burst.is_some(),
                 )?;
+                for tick in physical
+                    .launches
+                    .iter()
+                    .map(|launch| launch.at)
+                    .chain(physical.shockwaves.iter().map(|wave| wave.at))
+                {
+                    ensure!(
+                        tick <= attack.duration,
+                        "enemy release at tick {tick} exceeds final tick {}",
+                        attack.duration
+                    );
+                }
                 attack
             }
         };
-        // The source can leave later cues on the track when an attack ends early.
+        if let Some((tick, _)) = attack.events.last() {
+            ensure!(
+                *tick <= attack.duration,
+                "enemy event at tick {tick} exceeds final tick {}",
+                attack.duration
+            );
+        }
         ensure!(
             attack.duration > 0
                 && attack.chain_at.is_none_or(|at| at <= attack.duration)
