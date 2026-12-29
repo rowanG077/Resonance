@@ -39,6 +39,9 @@ impl Header {
 #[serde(deny_unknown_fields)]
 pub struct Save<T> {
     pub header: Header,
+    /// Optional base64 PNG of the scene, separate from the playable checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
     pub state: T,
 }
 
@@ -49,9 +52,18 @@ impl<T> Save<T> {
 }
 
 pub fn encode<T: Serialize>(header: &Header, state: &T) -> Result<Vec<u8>> {
+    encode_with_screenshot(header, state, None)
+}
+
+pub fn encode_with_screenshot<T: Serialize>(
+    header: &Header,
+    state: &T,
+    screenshot: Option<String>,
+) -> Result<Vec<u8>> {
     header.validate()?;
     let bytes = serde_json::to_vec_pretty(&Save {
         header: header.clone(),
+        screenshot,
         state,
     })?;
     ensure!(bytes.len() <= MAX_FILE_BYTES, "save exceeds 1 MiB");
