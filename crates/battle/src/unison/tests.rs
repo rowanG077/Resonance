@@ -417,6 +417,17 @@ fn unison_uses_party_slots_across_a_nonparticipant() -> Result<()> {
 }
 
 #[test]
+fn sleeping_teammate_cannot_join_another_actors_unison() -> Result<()> {
+    let mut battle = party_fixture(false, [0, 1, 2]);
+    battle.actors[1].apply_rolled_ailment(crate::conditions::Condition::Sleep, 0, false);
+    reach_selection(&mut battle);
+    let frame = battle.step(select(0b110))?.unison.unwrap();
+    assert_eq!(frame.selected, [ActorId(2)]);
+    assert_eq!(frame.blocked_slots, !0b001);
+    Ok(())
+}
+
+#[test]
 fn unison_cannot_bypass_activation_requirements() {
     let mut battle = fixture(false);
     let definition = Arc::unwrap_or_clone(battle.unison.definition.take().unwrap());

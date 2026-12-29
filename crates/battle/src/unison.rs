@@ -524,7 +524,7 @@ impl State {
 
 impl crate::Actor {
     pub(crate) fn can_perform_unison_arte(&self) -> bool {
-        self.available() && self.conditions.arte_queue_allowed()
+        self.available() && !self.conditions.sleeping() && self.conditions.arte_queue_allowed()
     }
 }
 
