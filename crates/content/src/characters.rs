@@ -200,9 +200,12 @@ impl crate::resources::Resource for Learning {
         library: &crate::library::Library,
     ) -> Result<()> {
         // A character may exist before it becomes playable.
-        library
+        let character = library
             .catalogue::<Entry>()?
             .get(&Key::new(sheet.as_str())?)?;
+        if let Some(profile) = &character.battle {
+            crate::arte::document::validate_profile_skills(library, profile, self.keys())?;
+        }
         Ok(())
     }
 }

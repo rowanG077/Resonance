@@ -74,7 +74,7 @@ impl<W> Scene<W> {
                 }
             }
         }
-        for recovery in &self.recovery {
+        for (index, recovery) in self.recovery.iter().enumerate() {
             ensure!(
                 recovery.scene_origin() == self.recovery[0].scene_origin()
                     && recovery.aid_response == self.recovery[0].aid_response,
@@ -84,6 +84,9 @@ impl<W> Scene<W> {
                 !recovery.benefits.is_empty(),
                 "recovery needs at least one benefit"
             );
+            for (i, benefit) in recovery.benefits.iter().enumerate() {
+                benefit.validate_at(format!(r#"$["recovery"][{index}]["benefits"][{i}]"#))?;
+            }
             ensure!(
                 !recovery.ticks.is_empty() && recovery.duration > 0,
                 "empty recovery schedule"

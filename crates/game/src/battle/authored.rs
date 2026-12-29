@@ -2,12 +2,8 @@
 use anyhow::{Context, Result, ensure};
 use resonance_battle as engine;
 use resonance_content::{
-    action::{self as source, TechniqueTrack as Attack},
-    battle_action::ActionPose,
-    battle_normal::Event,
-    battle_rules::ProfileKey,
-    prepared::Files,
-    sound,
+    action as source, battle_action::ActionPose, battle_normal::Event, battle_rules::ProfileKey,
+    prepared::Files, sound,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -26,33 +22,10 @@ fn local_motion_slots_preserve_empty_model_slots() -> Result<()> {
     Ok(())
 }
 
-/// Motion loading and battle preparation must select the same owner's tracks.
-pub(super) fn technique_tracks<'a>(
-    action: &'a source::Definition,
-    profile: &ProfileKey,
-) -> Option<(&'a Attack, Option<&'a Attack>)> {
-    use resonance_content::battle_martial::LandingKind;
-    let source::Execution::Technique {
-        track,
-        variants,
-        alternates,
-        ..
-    } = &action.execution
-    else {
-        return None;
-    };
-    let track = variants.get(profile).unwrap_or(track);
-    let alternate = match track.landing.map(|landing| landing.kind) {
-        Some(LandingKind::Dive { airborne, .. }) => Some(airborne),
-        _ => track.lucky_alternate.map(|choice| choice.alternate),
-    };
-    Some((track, alternate.and_then(|id| alternates.get(&id))))
-}
-
 /// A fighter can borrow a skill's portrait or effects without its weapon rig.
 pub(super) fn equips_skill_weapon(action: &source::Definition, profile: &ProfileKey) -> bool {
     use resonance_content::battle_martial::Presentation;
-    let Some((track, alternate)) = technique_tracks(action, profile) else {
+    let Some((track, alternate)) = action.technique_tracks(Some(profile)) else {
         return false;
     };
     std::iter::once(track)
@@ -66,7 +39,7 @@ fn technique_slots(
     action: &source::Definition,
     profile: &ProfileKey,
 ) -> Option<std::collections::BTreeSet<u16>> {
-    let (track, alternate) = technique_tracks(action, profile)?;
+    let (track, alternate) = action.technique_tracks(Some(profile))?;
     let mut slots = std::collections::BTreeSet::new();
     for row in std::iter::once(track).chain(alternate) {
         slots.extend(row.pose_sequence.iter().map(|step| step.pose.clip));
@@ -522,19 +495,6 @@ impl super::encounter::resources::Resources<'_> {
                 })
             })
             .collect::<Result<_>>()?;
-        let recovery = spell
-            .benefits
-            .iter()
-            .map(|(at, benefit)| engine::SpellRecovery {
-                at: *at,
-                duration: 1,
-                targets: super::stored_recovery::recipient(aim),
-                benefits: vec![super::stored_recovery::benefit(*benefit)],
-                effect: None,
-                effect_placement: Default::default(),
-                flash: None,
-            })
-            .collect();
         let origin = match spell.origin {
             source::Origin::Caster => engine::SpellOrigin::Caster,
             source::Origin::CasterRoot => engine::SpellOrigin::CasterRoot,
@@ -551,7 +511,7 @@ impl super::encounter::resources::Resources<'_> {
                 .collect::<Result<_>>()?,
             projectiles,
             effects,
-            recovery,
+            recovery: super::stored_recovery::timeline(spell, aim),
             ..engine::PreparedSpell::new(origin, spell.duration)
         })
     }

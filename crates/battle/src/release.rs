@@ -333,40 +333,58 @@ impl SpellRecovery {
 
 impl SpellBenefit {
     fn valid(self) -> bool {
-        match self {
-            Self::Stop(ticks) => ticks > 0,
-            Self::Buff(crate::conditions::Buff::Invulnerable { duration }) => duration > 0,
-            Self::Buff(crate::conditions::Buff::PhysicalBoost { percent, duration }) => {
-                percent > 0 && duration > 0
+        use crate::conditions::Buff;
+        use resonance_content::battle_scene::RecoveryBenefit as Benefit;
+        let benefit = match self {
+            Self::Stop(duration) => Benefit::Stop { duration },
+            Self::Buff(Buff::Invulnerable { duration }) => Benefit::Invulnerable { duration },
+            Self::Buff(Buff::PhysicalBoost { percent, duration }) => {
+                Benefit::PhysicalBoost { percent, duration }
             }
-            Self::ReviveByDistance(rule) => rule.distance_step > 0,
+            Self::ReviveByDistance(rule) => Benefit::ReviveByDistance(rule),
             Self::HpByDistance {
                 percent,
                 distance_step,
                 penalty_per_step,
                 maximum_penalty,
-            } => percent > 0 && distance_step > 0 && penalty_per_step > 0 && maximum_penalty > 0,
-            Self::Hp(_) | Self::HpWithoutLuck(_) | Self::Tp(_) | Self::Haste { .. } => true,
-            Self::Scan { .. } | Self::Cure(_) | Self::Buff(_) => true,
-            Self::DefenseDown { duration, .. } => duration != Some(0),
-            Self::Resurrect(percent) | Self::Revive { fallen_hp: percent } => percent <= 100,
-            Self::Restore(percent) => (1..=100).contains(&percent),
+            } => Benefit::HpByDistance {
+                percent,
+                distance_step,
+                penalty_per_step,
+                maximum_penalty,
+            },
+            Self::DefenseDown {
+                amount,
+                chance,
+                duration,
+                tint,
+            } => Benefit::DefenseDown {
+                amount,
+                chance,
+                duration,
+                tint,
+            },
+            Self::Resurrect(percent) => Benefit::Resurrect { percent },
+            Self::Revive { fallen_hp } => Benefit::Revive { fallen_hp },
+            Self::Restore(percent) => Benefit::Restore { percent },
             Self::Stat {
                 condition,
                 percent,
                 duration,
-            } => {
-                matches!(
-                    condition,
-                    crate::conditions::Condition::AttackUp
-                        | crate::conditions::Condition::DefenseUp
-                        | crate::conditions::Condition::MagicAttackUp
-                        | crate::conditions::Condition::ShortChant
-                        | crate::conditions::Condition::LongChant
-                ) && percent > 0
-                    && duration != Some(0)
-            }
-        }
+            } => Benefit::Stat {
+                condition,
+                percent,
+                duration,
+            },
+            Self::Hp(_)
+            | Self::HpWithoutLuck(_)
+            | Self::Tp(_)
+            | Self::Haste { .. }
+            | Self::Scan { .. }
+            | Self::Cure(_)
+            | Self::Buff(_) => return true,
+        };
+        benefit.invalid_reason().is_none()
     }
 
     pub(crate) fn accepts(self, actor: &crate::Actor) -> bool {

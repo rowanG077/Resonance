@@ -58,6 +58,18 @@ pub struct EffectResource {
     pub models: std::collections::BTreeMap<u8, resonance_battle::PreparedEffectModel>,
 }
 
+#[cfg(test)]
+impl EffectResource {
+    fn empty(id: u32) -> Self {
+        Self {
+            bank: None,
+            resource: resonance_battle::ResourceId(id),
+            members: Vec::new(),
+            models: Default::default(),
+        }
+    }
+}
+
 /// Effect banks collected while resolving native action resources.
 #[derive(Default)]
 pub struct ActionResources {

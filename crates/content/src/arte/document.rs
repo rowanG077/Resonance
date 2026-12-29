@@ -1,10 +1,13 @@
 //! Actual named arte rules; runtime handles belong only to encounter preparation.
-use super::{Catalogue, Definition};
+use super::{Catalogue, Definition, MAX_USES};
 use crate::{
     action::{self, Execution, Release},
+    battle_projectile::SupportBenefit,
+    battle_rules::ProfileKey,
     battle_scene::{SpellRecipe, document as scene},
     library::Library,
     menu_data::{MenuTechniques, NamedText, Technique, TechniqueUse},
+    resources::property,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -17,9 +20,37 @@ impl crate::resources::Resource for Entry {
     const ROOT: &'static str = "battle/artes";
     const ENTRY: &'static str = "arte.jsonc";
     fn validate_links(&self, _: &Key, library: &Library) -> Result<()> {
-        crate::resources::property(r#"$["action"]"#, self.validate_action(library))?;
+        let action = library
+            .catalogue::<action::Definition>()?
+            .get(&self.action)?;
+        property(
+            r#"$["action"]"#,
+            self.validate_action(library, &action.execution),
+        )?;
+        if let Execution::Technique { variants, .. } = &action.execution
+            && variants.is_empty()
+        {
+            self.validate_skill(library, action, None)?;
+        }
+        if let Execution::Cast { release } = &action.execution
+            && let Release::Support { spell } = release.as_ref()
+            && matches!(spell.benefit, SupportBenefit::Enchant { .. })
+        {
+            property(
+                r#"$["rules"]["element"]"#,
+                self.rules
+                    .element
+                    .with_context(|| format!("enchantment {} requires rules.element", self.action)),
+            )?;
+        }
         if let Some(base) = &self.menu.elemental_base {
-            crate::resources::property(
+            if self.menu.elemental_uses > MAX_USES {
+                return property(
+                    r#"$["menu"]["elemental_uses"]"#,
+                    Err(anyhow::anyhow!("elemental_uses cannot exceed {MAX_USES}")),
+                );
+            }
+            property(
                 r#"$["menu"]["elemental_base"]"#,
                 library
                     .catalogue::<Entry>()?
@@ -53,12 +84,9 @@ impl Entry {
             .validate_elemental_variant(base.rules.capabilities)
     }
 
-    fn validate_action(&self, library: &Library) -> Result<()> {
-        let action = library
-            .catalogue::<action::Definition>()?
-            .get(&self.action)?;
+    fn validate_action(&self, library: &Library, execution: &Execution) -> Result<()> {
         let spell = self.rules.capabilities.spell;
-        let valid = match action.execution {
+        let valid = match execution {
             Execution::Technique { .. } | Execution::Martial(_) => !spell,
             Execution::Cast { .. } => spell,
             Execution::Unavailable => true,
@@ -77,7 +105,7 @@ impl Entry {
         if let Execution::Technique {
             weapon_model: Some(action::WeaponModel::Skill(_)),
             ..
-        } = action.execution
+        } = execution
         {
             ensure!(
                 self.skill.is_some(),
@@ -87,12 +115,64 @@ impl Entry {
         }
         // Summon Heart has the capability but uses an ordinary fixed pattern.
         ensure!(
-            self.rules.capabilities.summon || !is_spirit_summon(library, &action.execution)?,
+            self.rules.capabilities.summon || !is_spirit_summon(library, execution)?,
             "spirit summon action {} requires rules.capabilities.summon=true",
             self.action
         );
         Ok(())
     }
+
+    fn validate_skill(
+        &self,
+        library: &Library,
+        action: &action::Definition,
+        profile: Option<&ProfileKey>,
+    ) -> Result<()> {
+        use crate::battle_martial::Presentation;
+        let Some((track, alternate)) = action.technique_tracks(profile) else {
+            return Ok(());
+        };
+        let needs_bank = std::iter::once(track).chain(alternate).any(|row| {
+            row.skill_effects
+                || row
+                    .presentation
+                    .iter()
+                    .flatten()
+                    .any(|(_, event)| matches!(event, Presentation::SkillEffect { .. }))
+        });
+        if needs_bank {
+            let scenes = library.catalogue::<scene::Definition>()?;
+            let scene = self.skill.as_ref().map(|key| scenes.get(key)).transpose()?;
+            let effects = scene.and_then(|scene| scene.effects.as_ref());
+            let action = &self.action;
+            property(
+                r#"$["skill"]"#,
+                effects.with_context(|| format!("{action} requires a skill effects bank")),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// A profile can replace the default track completely. Check only the tracks
+/// selected by this learning list or battle form.
+pub(crate) fn validate_profile_skills<'a>(
+    library: &Library,
+    profile: &ProfileKey,
+    keys: impl IntoIterator<Item = &'a Key>,
+) -> Result<()> {
+    let artes = library.catalogue::<Entry>()?;
+    let actions = library.catalogue::<action::Definition>()?;
+    for key in keys {
+        let arte = artes.get(key)?;
+        let action = actions.get(&arte.action)?;
+        if matches!(&action.execution, Execution::Technique { variants, .. } if !variants.is_empty())
+        {
+            arte.validate_skill(library, action, Some(profile))
+                .map_err(|error| library.attribute(&key.entry_path(), error))?;
+        }
+    }
+    Ok(())
 }
 
 fn is_spirit_summon(library: &Library, execution: &Execution) -> Result<bool> {
@@ -127,7 +207,6 @@ pub(crate) fn require_enemy_spell<'a>(
 }
 
 pub(crate) fn require_periodic_spell(library: &Library, key: &Key) -> Result<()> {
-    use crate::battle_projectile::SupportBenefit;
     let (arte, release) = require_enemy_spell(library, key)?;
     // Only enemy aim produces an opponent pulse. Charge transfers TP directly.
     let allied = arte.rules.capabilities.target != super::TechniqueTarget::Enemy;
@@ -302,6 +381,27 @@ mod tests {
     }
 
     #[test]
+    fn skill_effects_follow_the_selected_profile() -> Result<()> {
+        let fixture = Fixture::new();
+        let library = fixture.open(&[])?;
+        let arte: Entry = serde_json::from_value(json!({"action":"battle/artes/test","rules":{}}))?;
+        let action: action::Definition = serde_json::from_value(json!({"execution":{
+            "kind":"technique",
+            "track":{"duration":10,"recovery":2,"events":[]},
+            "variants":{"battle/profiles/caster":{"duration":10,"recovery":2,"events":[],
+                "presentation":[[0,{"skill_effect":{"member":1}}]]}}
+        }}))?;
+        let caster = ProfileKey::new("battle/profiles/caster")?;
+        let fighter = ProfileKey::new("battle/profiles/fighter")?;
+        arte.validate_skill(&library, &action, Some(&fighter))?;
+        assert!(
+            arte.validate_skill(&library, &action, Some(&caster))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn elemental_base_drives_menu_membership_and_checks_the_final_pair() -> Result<()> {
         let fixture = Fixture::new();
         let base = Key::new("battle/artes/thrust")?;
@@ -324,6 +424,14 @@ mod tests {
         let prepared = load_namespace(&fixture.open(&[])?)?;
         assert!(!prepared.menu[&base].elemental);
         assert!(prepared.menu[&variant].elemental);
+        let mut threshold = linked.clone();
+        threshold["menu"]["elemental_uses"] = json!(999);
+        fixture.publish("mod", &variant.entry_path(), threshold.clone());
+        fixture.open(&["mod"])?;
+        threshold["menu"]["elemental_uses"] = json!(1000);
+        fixture.publish("mod", &variant.entry_path(), threshold);
+        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
+        assert!(error.contains(r#"$["menu"]["elemental_uses"]"#), "{error}");
         for capabilities in [
             json!({"requires_overlimit":true}),
             json!({"hp_below_percent":30}),

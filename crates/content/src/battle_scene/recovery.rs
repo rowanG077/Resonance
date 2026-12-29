@@ -142,6 +142,60 @@ pub enum RecoveryBenefit {
     },
 }
 
+impl RecoveryBenefit {
+    /// Prepared battle spells and authored releases share these limits.
+    pub fn invalid_reason(self) -> Option<&'static str> {
+        use Condition::{AttackUp, DefenseUp, LongChant, MagicAttackUp, ShortChant};
+        Some(match self {
+            Self::Stop { duration: 0 }
+            | Self::Invulnerable { duration: 0 }
+            | Self::PhysicalBoost { duration: 0, .. }
+            | Self::DefenseDown {
+                duration: Some(0), ..
+            }
+            | Self::Stat {
+                duration: Some(0), ..
+            } => "benefit duration must be positive",
+            Self::PhysicalBoost { percent: 0, .. }
+            | Self::HpByDistance { percent: 0, .. }
+            | Self::Stat { percent: 0, .. } => "benefit percent must be positive",
+            Self::ReviveByDistance(DistanceRecovery {
+                distance_step: 0, ..
+            })
+            | Self::HpByDistance {
+                distance_step: 0, ..
+            } => "distance_step must be positive",
+            Self::HpByDistance {
+                penalty_per_step: 0,
+                ..
+            }
+            | Self::HpByDistance {
+                maximum_penalty: 0, ..
+            } => "distance penalties must be positive",
+            Self::Resurrect { percent: 101.. } | Self::Revive { fallen_hp: 101.. } => {
+                "revival percentage cannot exceed 100"
+            }
+            Self::Restore { percent: 0 | 101.. } => "restore percent must be in 1..=100",
+            Self::Stat { condition, .. }
+                if !matches!(
+                    condition,
+                    AttackUp | DefenseUp | MagicAttackUp | ShortChant | LongChant
+                ) =>
+            {
+                "unsupported stat condition"
+            }
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn validate_at(self, path: impl Into<String>) -> anyhow::Result<()> {
+        if let Some(reason) = self.invalid_reason() {
+            return crate::resources::property(path, Err(anyhow::anyhow!("{reason} ({self:?})")));
+        }
+        Ok(())
+    }
+}
+
 /// Subtract one point per full horizontal step. Below the threshold the
 /// callback replaces the result with a fixed percentage, even if higher.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]

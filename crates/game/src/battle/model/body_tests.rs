@@ -346,12 +346,7 @@ fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
                 voices_enabled: false,
                 model: Some(&model),
                 null_motions: &null_motions,
-                common: &battle::EffectResource {
-                    bank: None,
-                    resource: ResourceId(10),
-                    members: vec![],
-                    models: Default::default(),
-                },
+                common: &battle::EffectResource::empty(10),
                 tints: None,
                 recoil: &recoil,
             },

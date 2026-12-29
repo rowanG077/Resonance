@@ -1,7 +1,8 @@
 //! Editable actions. Model-slot tracks and local-motion timelines share one namespace.
 use crate::{
     battle_action::{ActionPose, EnemyEvent, EnemyExecution},
-    battle_martial::PoseStep,
+    battle_martial::{LandingKind, PoseStep},
+    battle_rules::ProfileKey,
     resources::{Key as ResourceKey, Resource},
     sound,
 };
@@ -87,6 +88,52 @@ pub enum Execution {
         track: Box<crate::battle_action::EnemyExecution>,
     },
     Martial(Martial),
+}
+
+enum TrackSlot<'a> {
+    Default,
+    Variant(&'a ProfileKey),
+    Alternate(u8),
+}
+
+/// Document checks cover all tracks, including branches unused by current fighters.
+fn all_tracks<'a>(
+    track: &'a TechniqueTrack,
+    variants: &'a BTreeMap<ProfileKey, TechniqueTrack>,
+    alternates: &'a BTreeMap<u8, TechniqueTrack>,
+) -> impl Iterator<Item = (TrackSlot<'a>, &'a TechniqueTrack)> {
+    let main = std::iter::once((TrackSlot::Default, track));
+    let variants = variants
+        .iter()
+        .map(|(key, row)| (TrackSlot::Variant(key), row));
+    let alternates = alternates
+        .iter()
+        .map(|(&slot, row)| (TrackSlot::Alternate(slot), row));
+    main.chain(variants).chain(alternates)
+}
+
+impl Definition {
+    /// Artwork, model slots and playback must use the same owner's reachable tracks.
+    pub fn technique_tracks(
+        &self,
+        profile: Option<&ProfileKey>,
+    ) -> Option<(&TechniqueTrack, Option<&TechniqueTrack>)> {
+        let Execution::Technique {
+            track,
+            variants,
+            alternates,
+            ..
+        } = &self.execution
+        else {
+            return None;
+        };
+        let track = profile.and_then(|key| variants.get(key)).unwrap_or(track);
+        let alternate = match track.landing.map(|landing| landing.kind) {
+            Some(LandingKind::Dive { airborne, .. }) => Some(airborne),
+            _ => track.lucky_alternate.map(|choice| choice.alternate),
+        };
+        Some((track, alternate.and_then(|id| alternates.get(&id))))
+    }
 }
 
 /// Model slot that displays the equipped weapon in an effect bank.
@@ -333,6 +380,9 @@ impl Spell {
         )?;
         check("effects", last, self.effects.iter().map(|row| row.0))?;
         check("benefits", last, self.benefits.iter().map(|row| row.0))?;
+        for (i, (_, benefit)) in self.benefits.iter().enumerate() {
+            benefit.validate_at(format!(r#"$["execution"]["release"]["benefits"][{i}][1]"#))?;
+        }
         check("sounds", last, self.sounds.iter().map(|row| row.0))?;
         for (_, value) in &self.chant {
             action.validate_pose(value)?;
@@ -391,14 +441,15 @@ impl Resource for Definition {
                         spell.duration > 0 && spell.at <= spell.duration,
                         "invalid support spell timeline"
                     );
-                    if let crate::battle_projectile::SupportBenefit::Charge {
-                        speed, apex, ..
-                    } = spell.benefit
-                    {
-                        ensure!(
+                    use crate::battle_projectile::SupportBenefit;
+                    match spell.benefit {
+                        SupportBenefit::Charge { speed, apex, .. } => ensure!(
                             spell.at == 0 && apex.is_finite() && speed.is_finite() && speed > 0.,
                             "invalid transfer spell trajectory or release time"
-                        );
+                        ),
+                        SupportBenefit::Recovery(benefit) => benefit
+                            .validate_at(r#"$["execution"]["release"]["spell"]["benefit"]"#)?,
+                        SupportBenefit::Inspect { .. } | SupportBenefit::Enchant { .. } => {}
                     }
                 }
             },
@@ -421,16 +472,14 @@ impl Resource for Definition {
                 alternates,
                 ..
             } => {
-                use crate::battle_martial::{LandingKind, validate_launches};
+                use crate::battle_martial::validate_launches;
                 let technique_event = |event: &TechniqueEvent| event.validate_for(&self.execution);
-                let main = std::iter::once(("execution.track".to_owned(), track.as_ref(), false));
-                let variants = variants
-                    .iter()
-                    .map(|(key, row)| (format!("execution.variants[{key}]"), row, false));
-                let branches = alternates
-                    .iter()
-                    .map(|(key, row)| (format!("execution.alternates[{key}]"), row, true));
-                for (path, row, alternate) in main.chain(variants).chain(branches) {
+                for (slot, row) in all_tracks(track, variants, alternates) {
+                    let path = match slot {
+                        TrackSlot::Default => "execution.track".to_owned(),
+                        TrackSlot::Variant(key) => format!("execution.variants[{key}]"),
+                        TrackSlot::Alternate(key) => format!("execution.alternates[{key}]"),
+                    };
                     let choices = [
                         row.lucky_alternate.is_some(),
                         row.steal.is_some(),
@@ -440,7 +489,7 @@ impl Resource for Definition {
                     .filter(|enabled| *enabled)
                     .count();
                     ensure!(
-                        !alternate || choices == 0,
+                        !matches!(slot, TrackSlot::Alternate(_)) || choices == 0,
                         "{path}: alternate tracks cannot use lucky_alternate, steal or landing"
                     );
                     ensure!(
@@ -637,14 +686,14 @@ impl Definition {
             ..
         } = &self.execution
         {
-            let main = std::iter::once((r#"$["execution"]["track"]"#.to_owned(), track.as_ref()));
-            let variants = variants
-                .iter()
-                .map(|(key, row)| (format!(r#"$["execution"]["variants"]["{key}"]"#), row));
-            let alternates = alternates
-                .iter()
-                .map(|(slot, row)| (format!(r#"$["execution"]["alternates"]["{slot}"]"#), row));
-            for (path, row) in main.chain(variants).chain(alternates) {
+            for (slot, row) in all_tracks(track, variants, alternates) {
+                let path = match slot {
+                    TrackSlot::Default => r#"$["execution"]["track"]"#.to_owned(),
+                    TrackSlot::Variant(key) => format!(r#"$["execution"]["variants"]["{key}"]"#),
+                    TrackSlot::Alternate(key) => {
+                        format!(r#"$["execution"]["alternates"]["{key}"]"#)
+                    }
+                };
                 let events = std::iter::once((r#"["events"]"#, &row.events));
                 let success = row
                     .steal
@@ -711,7 +760,7 @@ pub fn capture_additional(
     snapshot: &mut crate::library::Snapshot,
     key: &Key,
     cancelled: &impl Fn() -> bool,
-    has_bank: impl Fn(&EffectKey) -> bool,
+    mut has_bank: impl FnMut(&EffectKey) -> bool,
 ) -> Result<Captured> {
     let action: Definition = snapshot.capture_resource(key)?;
     for motion in action.motions.values() {

@@ -11,7 +11,7 @@ use crate::menu::{
     script::{External, UiState},
 };
 use resonance_battle::{BattleFrame, BattleInput, ButtonInput};
-use resonance_content::diagnostics::Diagnostics;
+use resonance_content::{diagnostics::Diagnostics, library::Library};
 use resonance_events::battle::DefeatPolicy;
 
 impl Candidate {
@@ -519,6 +519,68 @@ pub(crate) struct LoadedFixture {
     pub(super) catalogue: Arc<Catalogue>,
 }
 
+pub(in crate::battle) fn fixture_base() -> Result<(std::path::PathBuf, Library)> {
+    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets")
+        });
+    // Share only the immutable stock index. Each encounter captures a fresh
+    // snapshot and any fixture edits open a separate layered library below.
+    static STOCK: std::sync::OnceLock<Result<Library>> = std::sync::OnceLock::new();
+    let library = STOCK
+        .get_or_init(|| Library::open(&root, &[]))
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))?
+        .clone();
+    Ok((root, library))
+}
+
+type FixtureSession = (
+    Arc<SessionData>,
+    Arc<MenuData>,
+    Arc<crate::menu::script::Catalog>,
+);
+
+pub(in crate::battle) fn fixture_session(
+    library: &Library,
+    diagnostics: &Diagnostics,
+) -> Result<FixtureSession> {
+    let files =
+        resonance_content::preparation::capture(library, &[], || false, diagnostics.clone())?;
+    let session = Arc::new(SessionData::load(&files)?);
+    let menus = session
+        .rules
+        .clone()
+        .context("missing fixture menu rules")?;
+    let scripts = Arc::new(crate::menu::script::Catalog::prepare(&files)?);
+    Ok((session, menus, scripts))
+}
+
+pub(in crate::battle) fn capture_fixture(
+    library: &Library,
+    menus: &MenuData,
+    session: &SessionData,
+    party: &Party,
+    encounter: u16,
+    diagnostics: Diagnostics,
+) -> Result<Assets> {
+    Assets::capture(
+        &mut library.snapshot(),
+        menus,
+        session,
+        party,
+        crate::battle::encounter::fixtures::native_formation(
+            library,
+            u32::from(encounter),
+            13,
+            DefeatPolicy::ResumeEvent,
+        )?,
+        diagnostics,
+        &|| false,
+    )
+}
+
 pub(crate) fn load_fixture(
     formation: &[u8],
     encounter: u16,
@@ -532,33 +594,8 @@ pub(crate) fn load_fixture(
         &std::path::Path,
     ) -> Result<()>,
 ) -> Result<LoadedFixture> {
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets")
-        });
-
-    let load = |library: &resonance_content::library::Library| -> Result<_> {
-        let files =
-            resonance_content::preparation::capture(library, &[], || false, diagnostics.clone())?;
-        let session = Arc::new(SessionData::load(&files)?);
-        let menus = session
-            .rules
-            .clone()
-            .context("missing fixture menu rules")?;
-        let scripts = Arc::new(crate::menu::script::Catalog::prepare(&files)?);
-        Ok((session, menus, scripts))
-    };
-    // Share only the immutable stock index. Each encounter captures a fresh
-    // snapshot and any fixture edits open a separate layered library below.
-    static STOCK: std::sync::OnceLock<Result<resonance_content::library::Library>> =
-        std::sync::OnceLock::new();
-    let mut library = STOCK
-        .get_or_init(|| resonance_content::library::Library::open(&root, &[]))
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error:#}"))?
-        .clone();
-    let (mut session, mut menus, mut scripts) = load(&library)?;
+    let (root, mut library) = fixture_base()?;
+    let (mut session, mut menus, mut scripts) = fixture_session(&library, &diagnostics)?;
     let mut party = Party::new(&session, Default::default())?;
     party.formation = formation_keys(&session, formation)?;
     party.field_leader = party.formation.first().cloned();
@@ -605,31 +642,18 @@ pub(crate) fn load_fixture(
         .transpose()?
         .is_some()
     {
-        library = resonance_content::library::Library::open(
+        library = Library::open(
             &root,
             &[resonance_content::library::Mod {
                 name: "battle fixture edits".into(),
                 root: modification.path().into(),
             }],
         )?;
-        (session, menus, scripts) = load(&library)?;
+        (session, menus, scripts) = fixture_session(&library, &diagnostics)?;
     }
     party.bind_rules(&session);
     party.validate(&session)?;
-    let inputs = Assets::capture(
-        &mut library.snapshot(),
-        &menus,
-        &session,
-        &party,
-        crate::battle::encounter::fixtures::native_formation(
-            &library,
-            u32::from(encounter),
-            13,
-            DefeatPolicy::ResumeEvent,
-        )?,
-        diagnostics,
-        &|| false,
-    )?;
+    let inputs = capture_fixture(&library, &menus, &session, &party, encounter, diagnostics)?;
     let catalogue = inputs.catalogue.clone();
     Ok(LoadedFixture {
         inputs,

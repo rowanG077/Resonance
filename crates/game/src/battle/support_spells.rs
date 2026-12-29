@@ -79,12 +79,6 @@ pub fn prepare(
 fn changing_a_benefit_keeps_its_effect_and_aim() -> Result<()> {
     use resonance_battle::{RecoveryTargets, ResourceId};
     use resonance_content::arte::TechniqueTarget;
-    let bank = |id| EffectResource {
-        resource: ResourceId(id),
-        bank: None,
-        members: Vec::new(),
-        models: Default::default(),
-    };
     let mut arte = resonance_content::arte::Definition::default();
     arte.capabilities.target = TechniqueTarget::Enemy;
     for benefit in [
@@ -99,11 +93,17 @@ fn changing_a_benefit_keeps_its_effect_and_aim() -> Result<()> {
             &spell,
             &arte,
             None,
-            &bank(1),
-            &bank(2),
+            &EffectResource::empty(1),
+            &EffectResource::empty(2),
             &mut ActionResources::default(),
         )?;
+        assert_eq!(prepared.recovery.len(), 1);
         let pulse = &prepared.recovery[0];
+        assert!(matches!(
+            (benefit["kind"].as_str(), pulse.benefits.as_slice()),
+            (Some("resurrect"), [SpellBenefit::Resurrect(30)])
+                | (Some("revive"), [SpellBenefit::Revive { fallen_hp: 5 }])
+        ));
         assert_eq!(pulse.targets, RecoveryTargets::OpponentTarget);
         assert_eq!(pulse.effect.unwrap().0.resource, ResourceId(2));
     }

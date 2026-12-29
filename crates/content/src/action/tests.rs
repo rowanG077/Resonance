@@ -336,6 +336,88 @@ fn local_spells_validate_release_order_before_battle() -> Result<()> {
 }
 
 #[test]
+fn all_release_formats_validate_the_edited_benefit() -> Result<()> {
+    let fixture = Fixture::new();
+    let mut cast = timeline(&[0, 3]);
+    cast["release"]["benefits"][1][1] = json!({"kind":"restore","percent":100});
+    fixture.action("base", TEST, cast.clone());
+    fixture.open(&[])?;
+    cast["release"]["benefits"][1][1]["percent"] = json!(101);
+    fixture.action("mod", TEST, cast);
+    fixture.rejects(
+        &["mod"],
+        &[ACTION, r#"["benefits"][1][1]"#, "restore percent"],
+    );
+
+    fixture.action("mod", TEST, support(json!({"kind":"stop","duration":0})));
+    fixture.rejects(&["mod"], &[ACTION, r#"["spell"]["benefit"]"#, "duration"]);
+
+    let mut scene = recovery_scene();
+    scene["recovery"][0]["benefits"][0] = json!({"kind":"stat","condition":"sleep","percent":10});
+    fixture.publish("mod", SCENE, scene);
+    fixture.action("mod", TEST, scene_cast());
+    fixture.rejects(
+        &["mod"],
+        &[SCENE, r#"["recovery"][0]["benefits"][0]"#, "stat condition"],
+    );
+    Ok(())
+}
+
+#[test]
+fn enchantment_checks_the_element_on_each_linked_arte() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.action(
+        "base",
+        CHANT,
+        support(json!({"kind":"enchant","duration":{"ticks":60,"prolonged":90}})),
+    );
+    fixture.publish(
+        "base",
+        ARTE,
+        json!({"action":CHANT,"rules":{"element":"fire","capabilities":{"spell":true}}}),
+    );
+    fixture.open(&[])?;
+    fixture.arte("mod", CHANT, json!({"spell":true}));
+    fixture.rejects(&["mod"], &[ARTE, r#"$["rules"]["element"]"#, CHANT]);
+    Ok(())
+}
+
+#[test]
+fn skill_effects_need_a_bank_only_on_reachable_tracks() -> Result<()> {
+    let fixture = Fixture::new();
+    let mut action = track("technique", json!([]));
+    action["track"]["skill_effects"] = json!(true);
+    fixture.action("base", TEST, action.clone());
+    fixture.arte("base", TEST, json!({}));
+    let missing = [ARTE, r#"$["skill"]"#, "effects bank"];
+    fixture.rejects(&[], &missing);
+
+    fixture.publish(
+        "base",
+        ARTE,
+        json!({"action":TEST,"skill":"battle/scenes/test","rules":{}}),
+    );
+    fixture.publish(
+        "base",
+        SCENE,
+        json!({"duration":10,"cutin":{"images":[{"image":"portrait.ktx2","size":[4,4]}]}}),
+    );
+    fixture.rejects(&[], &missing);
+    fixture.publish("bank", SCENE, recovery_scene());
+    fixture.open(&["bank"])?;
+
+    action["alternates"] = json!({"2":action["track"]});
+    action["track"]["skill_effects"] = json!(false);
+    action["track"]["presentation"] = json!([[0,{"cutin":{"duration":4}}]]);
+    fixture.action("base", TEST, action.clone());
+    fixture.open(&[])?;
+    action["track"]["lucky_alternate"] = json!({"minimum_uses":0,"luck_divisor":8,"alternate":2});
+    fixture.action("mod", TEST, action);
+    fixture.rejects(&["mod"], &missing);
+    Ok(())
+}
+
+#[test]
 fn ordinary_artes_must_agree_with_their_final_action_kind() -> Result<()> {
     let fixture = Fixture::new();
     let technique = track("technique", json!([]));

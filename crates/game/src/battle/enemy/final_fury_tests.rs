@@ -3,24 +3,20 @@ use super::*;
 #[test]
 #[ignore = "requires current source-cooked enemy226, martial and skill200 owners"]
 fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Result<()> {
-    use crate::battle::encounter::{Assets, PrepareOptions, fixtures::native_formation};
-    use crate::battle::results::item_tests::native_handle;
-    use resonance_content::{
-        diagnostics::Diagnostics, library::Library, preparation::JSON_LIMIT, session::SessionData,
+    use crate::battle::{
+        encounter::PrepareOptions,
+        results::item_tests::{capture_fixture, fixture_base, fixture_session, native_handle},
     };
-    use resonance_events::{battle::DefeatPolicy, party::Party};
-    let root = std::path::PathBuf::from(
-        std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
-    );
+    use resonance_content::{diagnostics::Diagnostics, library::Library, preparation::JSON_LIMIT};
+    use resonance_events::party::Party;
+    let (root, library) = fixture_base()?;
     // Regal borrows Indignation Judgment while Convict still uses the original skill.
     let layer = tempfile::tempdir()?;
     resonance_content::library::init_mod(layer.path())?;
-    let mut base = Library::open_paths(&root, &[])?.snapshot();
+    let mut base = library.snapshot();
     let mut read = |path: &str| base.json::<serde_json::Value>(path, JSON_LIMIT);
-    let write = |path: &str, value: serde_json::Value| -> Result<()> {
-        let path = layer.path().join(path);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        Ok(std::fs::write(path, serde_json::to_vec(&value)?)?)
+    let write = |path: &str, value: serde_json::Value| {
+        crate::menu_fixture::write(layer.path(), path, &value)
     };
     let path = "battle/artes/fanged-finality/arte.jsonc";
     let mut entry = read(path)?;
@@ -77,28 +73,18 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     cutin["deferred_notice"] = serde_json::json!([0, 120]);
     write(path, scene)?;
     drop(base);
+    drop(library);
     let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
     let diagnostics = Diagnostics::new(true);
-    let files =
-        resonance_content::preparation::capture(&library, &[], || false, diagnostics.clone())?;
-    let session = SessionData::load(&files)?;
-    let menus = session.rules.as_deref().context("missing menu rules")?;
-    let mut party = Party::new(&session, Default::default()).map_err(anyhow::Error::msg)?;
+    let (session, menus, _) = fixture_session(&library, &diagnostics)?;
+    let mut party = Party::new(&session, Default::default())?;
     let regal = library.native_key::<resonance_content::characters::Entry>(8)?;
     party
         .acquire_member(&session, &regal)
         .map_err(anyhow::Error::msg)?;
     party.formation = vec![regal.clone()];
     party.field_leader = Some(regal);
-    let inputs = Assets::capture(
-        &mut library.snapshot(),
-        menus,
-        &session,
-        &party,
-        native_formation(&library, 42, 13, DefeatPolicy::ResumeEvent)?,
-        diagnostics.clone(),
-        &|| false,
-    )?;
+    let inputs = capture_fixture(&library, &menus, &session, &party, 42, diagnostics.clone())?;
     let final_fury = native_handle::<resonance_content::arte::document::Entry>(&session, 200)?;
     use resonance_battle::ArteScene;
     let cutins = inputs.cutins();
@@ -114,7 +100,7 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
         portrait(ArteScene::Spell(final_fury))?,
     );
     let prepared = inputs.prepare(
-        menus,
+        &menus,
         PrepareOptions {
             random_seed: 1234,
             field: Some(library.native_key(332)?),

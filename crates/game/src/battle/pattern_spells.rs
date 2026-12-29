@@ -208,12 +208,7 @@ pub(crate) mod tests {
                 0.,
                 &[contact],
                 &[],
-                &EffectResource {
-                    resource: ResourceId(1),
-                    bank: None,
-                    members: Vec::new(),
-                    models: Default::default(),
-                },
+                &EffectResource::empty(1),
                 &mut ActionResources::default(),
             )?;
             Ok(spell.projectiles[0].definition.velocity)
@@ -305,6 +300,24 @@ pub(crate) mod tests {
         ))
     }
 
+    pub(in crate::battle) fn prepare_cooked(
+        files: &Files,
+        selected: &EncounterScene<EffectResource>,
+        effects: &mut ActionResources,
+    ) -> Result<PreparedSpell> {
+        stored_spells::prepare(
+            selected,
+            &mut stored_spells::SpellResources {
+                files,
+                recoil: &recoil::Parameters::load(files)?,
+                effects,
+                sound: &mut |sound| Ok(Some(sound)),
+                common: &selected.bank,
+                techniques: &selected.bank,
+            },
+        )
+    }
+
     #[test]
     #[ignore = "requires cooked Sacrifice at RESONANCE_TEST_ASSETS"]
     fn sacrifice_uses_custom_speed_and_repeated_contact_rows() -> Result<()> {
@@ -326,17 +339,7 @@ pub(crate) mod tests {
             offset: [0., 20., 0.],
             ..PatternContact::new(198, 1, Some(0))
         });
-        let spell = stored_spells::prepare(
-            &selected,
-            &mut stored_spells::SpellResources {
-                files: &files,
-                recoil: &recoil::Parameters::load(&files)?,
-                effects: &mut ActionResources::default(),
-                sound: &mut |sound| Ok(Some(sound)),
-                common: &selected.bank,
-                techniques: &selected.bank,
-            },
-        )?;
+        let spell = prepare_cooked(&files, &selected, &mut ActionResources::default())?;
         let resonance_battle::SpellPolicy::CasterPose {
             lift: Some(lift), ..
         } = spell.policy

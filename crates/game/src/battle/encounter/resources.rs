@@ -186,9 +186,9 @@ impl Resources<'_> {
                     }
                 }
                 Execution::Technique { .. } => {
-                    let (track, alternate) =
-                        battle::authored::technique_tracks(selected, &input.action_profile)
-                            .context("missing party technique")?;
+                    let (track, alternate) = selected
+                        .technique_tracks(Some(&input.action_profile))
+                        .context("missing party technique")?;
                     let motions = self.authored_motions.overrides(
                         model.context("missing martial action model")?,
                         &entry.action,

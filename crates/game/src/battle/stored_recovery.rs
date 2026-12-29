@@ -20,6 +20,25 @@ pub(super) fn recipient(aim: resonance_content::arte::TechniqueTarget) -> Recove
     }
 }
 
+pub(super) fn timeline(
+    spell: &resonance_content::action::Spell,
+    aim: resonance_content::arte::TechniqueTarget,
+) -> Vec<SpellRecovery> {
+    spell
+        .benefits
+        .iter()
+        .map(|&(at, source)| SpellRecovery {
+            at,
+            duration: 1,
+            targets: recipient(aim),
+            benefits: vec![benefit(source)],
+            effect: None,
+            effect_placement: Default::default(),
+            flash: None,
+        })
+        .collect()
+}
+
 /// All release formats share the same benefit semantics.
 pub(super) fn benefit(source: RecoveryBenefit) -> SpellBenefit {
     match source {
@@ -192,7 +211,7 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::recoil;
+    use crate::battle::pattern_spells::tests::{cooked_scene, prepare_cooked};
     const SCENE: u16 = 279;
 
     #[test]
@@ -200,14 +219,33 @@ mod tests {
         use resonance_content::{arte::TechniqueTarget as Aim, battle_projectile::SupportBenefit};
         let json =
             serde_json::json!({"kind":"defense_down","amount":-20,"chance":100,"tint":[1,2,3]});
-        let local: RecoveryBenefit = serde_json::from_value(json.clone())?;
+        let spell: resonance_content::action::Spell = serde_json::from_value(serde_json::json!({
+            "cast_ticks": 1, "recovery_ticks": 2, "duration": 8, "origin": {"kind":"caster"},
+            "benefits": [[4, json]]
+        }))?;
         let SupportBenefit::Recovery(shared) = serde_json::from_value(json)? else {
             panic!("expected a recovery benefit");
         };
-        assert_eq!(shared, local);
-        assert_eq!(recipient(Aim::Enemy), RecoveryTargets::OpponentTarget);
-        assert_eq!(recipient(Aim::SelfTarget), RecoveryTargets::Caster);
-        assert_eq!(recipient(Aim::Ally), RecoveryTargets::Target);
+        assert_eq!(spell.benefits, [(4, shared)]);
+        for (aim, targets) in [
+            (Aim::Enemy, RecoveryTargets::OpponentTarget),
+            (Aim::SelfTarget, RecoveryTargets::Caster),
+            (Aim::Ally, RecoveryTargets::Target),
+        ] {
+            let pulses = timeline(&spell, aim);
+            assert_eq!(pulses.len(), 1);
+            let pulse = &pulses[0];
+            assert_eq!((pulse.at, pulse.duration, pulse.targets), (4, 1, targets));
+            assert!(matches!(
+                pulse.benefits.as_slice(),
+                [SpellBenefit::DefenseDown {
+                    amount: -20,
+                    chance: 100,
+                    duration: None,
+                    tint: [1, 2, 3]
+                }]
+            ));
+        }
         Ok(())
     }
 
@@ -229,12 +267,7 @@ mod tests {
             "benefits": [{ "kind": "stop", "duration": 300 }],
             "defeat_caster": true
         }]))?;
-        let bank = EffectResource {
-            resource: resonance_battle::ResourceId(1),
-            bank: None,
-            members: Vec::new(),
-            models: Default::default(),
-        };
+        let bank = EffectResource::empty(1);
         let mut spell = PreparedSpell::new(schedules[0].scene_origin(), INITIALIZATION + 12);
         let mut resources = ActionResources::default();
         let emitter = resources.effect_member(&bank, 1)?;
@@ -277,19 +310,9 @@ mod tests {
     #[test]
     #[ignore = "requires cooked Fairy Circle at RESONANCE_TEST_ASSETS"]
     fn fairy_circle_prepares_healing_attack_and_four_moving_emitters() -> Result<()> {
-        let (files, selected) = super::super::pattern_spells::tests::cooked_scene(SCENE)?;
+        let (files, selected) = cooked_scene(SCENE)?;
         let mut resources = ActionResources::default();
-        let spell = stored_spells::prepare(
-            &selected,
-            &mut stored_spells::SpellResources {
-                files: &files,
-                recoil: &recoil::Parameters::load(&files)?,
-                effects: &mut resources,
-                sound: &mut |sound| Ok(Some(sound)),
-                common: &selected.bank,
-                techniques: &selected.bank,
-            },
-        )?;
+        let spell = prepare_cooked(&files, &selected, &mut resources)?;
         assert_eq!(spell.effect_paths.len(), 4);
         assert!(
             spell

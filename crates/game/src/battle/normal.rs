@@ -401,12 +401,7 @@ mod tests {
             voices_enabled: false,
             model: None,
             null_motions: &BTreeSet::new(),
-            common: &EffectResource {
-                bank: None,
-                resource: resonance_battle::ResourceId(10),
-                members: vec![],
-                models: Default::default(),
-            },
+            common: &EffectResource::empty(10),
             tints: None,
             recoil: &recoil::Parameters::from_table(resonance_content::battle_recoil::Table {
                 impulses: vec![[0., 0.]; 2],
