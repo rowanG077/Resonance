@@ -1,11 +1,12 @@
 # Changelog
 
-Pending changes live in `entries/`. Released changes live in the top-level
-[`CHANGELOG.md`](../CHANGELOG.md); consumed fragments are deleted.
+In `nix develop`, run [`qlog entry`](https://github.com/qbaylogic/qlog) and
+enter the PR number when prompted. Describe what changed for players or mod
+authors. Run `qlog check` to validate the latest entry and commit the file
+under [`entries/`](entries/).
 
-Use [qlog](https://github.com/qbaylogic/qlog), available in `nix develop`, to
-manage entries. Each entry should link to its relevant PR.
-Keep entry filenames free of spaces and Windows-reserved characters.
+For a direct commit with no related PR or issue, set `no-links: true` in the
+entry's YAML header. Run `qlog check --all` to validate all pending entries.
 
-Follow [the release guide](../docs/releasing.md) to consolidate notes locally
-before pushing. CI publishes the prepared release section from `CHANGELOG.md`.
+At [release time](../docs/releasing.md), qlog collects the entries into
+[`CHANGELOG.md`](../CHANGELOG.md) and deletes the collected files.

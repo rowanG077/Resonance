@@ -19,14 +19,13 @@ Check that the `resonance` requirement in each example's `mod.jsonc`
 includes the new version, including the Ghost Wolf package embedded in
 the importer and the Trail Log sample in the modding guide. Update the
 requirements after testing the examples on the new release.
-Check that each [changelog entry](../changelog/README.md) links to its PR.
+Review the pending [changelog entries](../changelog/README.md).
 
 ```sh
 cargo update --offline --workspace
 cargo update --offline --workspace --manifest-path apps/website/Cargo.toml
 qlog check --all
 qlog collect --version "$version" --insert CHANGELOG.md --delete
-qlog clean
 python3 tools/ci/release_notes.py "v$version"
 git diff -- Cargo.toml Cargo.lock apps/website/Cargo.lock CHANGELOG.md changelog ':(glob)**/mod.jsonc'
 ```
