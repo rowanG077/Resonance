@@ -706,13 +706,12 @@ impl Conditions {
             element,
         }
     }
-    /// Remove curable mutable effects. Return whether their enchantment also needs clearing.
-    pub(crate) fn cure(&mut self, cure: Cure) -> bool {
-        self.remove(match cure {
-            Cure::Physical => PHYSICAL_AILMENTS,
-            Cure::Ailments => PHYSICAL_AILMENTS.union(ANTI_MAGIC_REMOVALS),
-            Cure::AntiMagic => ANTI_MAGIC_REMOVALS,
-            Cure::All => self.base().without(ConditionSet::of(&[
+    /// A spell can remove bonuses that would not justify spending a cure item.
+    pub(crate) fn cure_targets(&self, cure: Cure) -> ConditionSet {
+        let base = self.base();
+        match cure {
+            Cure::AntiMagic => base.intersection(ANTI_MAGIC_REMOVALS),
+            Cure::All => base.without(ConditionSet::of(&[
                 ShortStun,
                 AilmentResistance,
                 KillHpRecovery,
@@ -722,7 +721,13 @@ impl Conditions {
                 CastingSpeed,
                 MovementBoost,
             ])),
-        })
+            Cure::Physical | Cure::Ailments => base.intersection(cure.eligible_conditions()),
+        }
+    }
+
+    /// Remove curable mutable effects. Return whether their enchantment also needs clearing.
+    pub(crate) fn cure(&mut self, cure: Cure) -> bool {
+        self.remove(self.cure_targets(cure))
     }
 
     fn sync_periodic(&mut self) {

@@ -302,7 +302,9 @@ impl SpellRecovery {
             // A cure seeks an afflicted ally. Healing areas remain centered
             // on the selected position even when that ally has fallen.
             (RecoveryTargets::Area { .. }, [benefit]) => benefit.cure().is_none_or(|cure| {
-                self.accepts(actor) && cure.eligible_base(actor.conditions.effective())
+                self.accepts(actor)
+                    && (!actor.conditions.cure_targets(cure).is_empty()
+                        || cure == crate::conditions::Cure::All && actor.haste.remaining() > 0)
             }),
             (RecoveryTargets::Area { .. } | RecoveryTargets::OpponentArea { .. }, _) => true,
             _ => self.accepts(actor),
@@ -2765,15 +2767,12 @@ mod advanced_tests {
                 duration: Some(60),
             })
         };
+        let allies = RecoveryTargets::Area {
+            radius: 10.,
+            inclusive: true,
+        };
         definition.recovery = vec![
-            recovery(
-                3,
-                RecoveryTargets::Area {
-                    radius: 10.,
-                    inclusive: true,
-                },
-                chant(ShortChant),
-            ),
+            recovery(3, allies, chant(ShortChant)),
             recovery(
                 3,
                 RecoveryTargets::OpponentArea {
@@ -2782,6 +2781,7 @@ mod advanced_tests {
                 },
                 chant(LongChant),
             ),
+            recovery(4, allies, Benefit::CureAll),
         ];
         definition.validate()?;
         battle.actors[1].position = [10., 0., 0.];
@@ -2794,6 +2794,10 @@ mod advanced_tests {
             assert_eq!(actor.conditions.magnitude(LongChant), long);
             assert_eq!(actor.time_stop, 0);
         }
+        // An area cure_all strips a blessing even when the ally has no ailments.
+        volley.step(&mut battle, ActionId(403), &mut vec![])?;
+        assert!(!battle.actors[0].conditions.base().contains(ShortChant));
+        assert_eq!(battle.actors[1].conditions.magnitude(LongChant), -20);
         Ok(())
     }
 
