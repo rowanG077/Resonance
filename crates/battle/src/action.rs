@@ -202,7 +202,9 @@ impl Sequence {
             actor.reaction.armor.received = 0;
         }
         if self.unison {
-            battle.restore_combination_weapons(id, self.actor);
+            if let Some(models) = &mut battle.models {
+                models.restore_action_weapons(self.actor, id);
+            }
             Ok(())
         } else {
             battle.discharge_stored_spell(id, self.actor, cues)

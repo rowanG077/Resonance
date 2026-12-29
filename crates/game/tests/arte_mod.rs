@@ -510,6 +510,10 @@ fn borrowed_portraits_keep_ray_thrust_and_paired_card_weapons() -> Result<()> {
         write_mod(root, &key.entry_path(), &entry)?;
         let path = format!("battle/artes/{name}/action.jsonc");
         let mut action: Value = cooked(&path);
+        if name == "pyre-seal" {
+            // Borrow only the portrait. An unused model slot must not require effect playback.
+            action["execution"]["weapon_model"] = json!({"skill": 14});
+        }
         action["execution"]["track"]["presentation"] =
             json!([[0, {"cutin":{"duration":15, "hold_ticks":0}}]]);
         write_mod(root, &path, &action)?;

@@ -1754,6 +1754,11 @@ impl Battle {
                 action: item.action,
             }),
             ActorTask::Action { id, sequence } => {
+                if sequence.unison
+                    && let Some(models) = &mut self.models
+                {
+                    models.restore_action_weapons(actor, id);
+                }
                 if matches!(sequence.execution, Execution::LeavingArena) {
                     self.actors[actor.index()].movement.steering.leaving_arena = false;
                 }

@@ -2625,11 +2625,13 @@ impl Assets {
             self.files.diagnostics(),
         )?;
         for (resource, model_slot, slot, variants) in thrown_weapons {
-            effect_banks
+            // Only banks with requested effects are compiled. A cut-in alone needs no model.
+            if let Some(bank) = effect_banks
                 .iter_mut()
                 .find(|bank| bank.resource() == resource)
-                .context("equipped-weapon effect bank is not prepared")?
-                .bind_weapon_models(model_slot, ids[slot], WeaponSlot(0), variants);
+            {
+                bank.bind_weapon_models(model_slot, ids[slot], WeaponSlot(0), variants);
+            }
         }
         if self.enemies.settings.entry_voice && self.events.is_none() {
             let mut choices = Vec::new();

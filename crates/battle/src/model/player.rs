@@ -386,15 +386,20 @@ impl Models {
     }
 
     pub(crate) fn begin_unison_weapons(&mut self) {
-        for (index, model) in self.models.iter().enumerate() {
-            if let Some(model) = model {
-                self.weapon_overrides
-                    .entry(ActorId(index as u8))
-                    .or_insert_with(|| SavedWeapons {
-                        action: None,
-                        ordinary: model.weapons.clone(),
-                        overridden: BTreeSet::new(),
-                    });
+        for (index, model) in self.models.iter_mut().enumerate() {
+            let Some(model) = model else { continue };
+            let saved = self
+                .weapon_overrides
+                .entry(ActorId(index as u8))
+                .or_insert_with(|| SavedWeapons {
+                    action: None,
+                    ordinary: model.weapons.clone(),
+                    overridden: BTreeSet::new(),
+                });
+            // A companion's previous action may still have a temporary weapon equipped.
+            if saved.action.take().is_some() {
+                model.install_weapons(saved.ordinary.clone());
+                saved.overridden.clear();
             }
         }
     }
@@ -420,31 +425,30 @@ impl Models {
                 overridden: BTreeSet::new(),
             });
         ensure!(
-            saved.action == Some(action),
+            saved.action.is_none_or(|owner| owner == action),
             "temporary weapon already has another owner"
         );
         self.override_weapons(actor, definitions)
     }
 
     pub(crate) fn restore_action_weapons(&mut self, actor: ActorId, action: crate::ActionId) {
-        if self
-            .weapon_overrides
-            .get(&actor)
-            .is_some_and(|saved| saved.action == Some(action))
-        {
-            let saved = self.weapon_overrides.remove(&actor).unwrap();
-            if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
-                model.install_weapons(saved.ordinary);
+        let Some(saved) = self.weapon_overrides.get_mut(&actor) else {
+            return;
+        };
+        let ordinary = match saved.action {
+            // The scene owns this snapshot across ingredients and combined roles.
+            None => {
+                saved.overridden.clear();
+                saved.ordinary.clone()
             }
+            Some(owner) if owner == action => {
+                self.weapon_overrides.remove(&actor).unwrap().ordinary
+            }
+            Some(_) => return,
+        };
+        if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
+            model.install_weapons(ordinary);
         }
-    }
-
-    pub(crate) fn override_unison_weapons(
-        &mut self,
-        actor: ActorId,
-        definitions: &[Arc<WeaponDefinition>],
-    ) -> Result<()> {
-        self.override_weapons(actor, definitions)
     }
 
     pub(crate) fn select_primary_weapons(
@@ -478,7 +482,7 @@ impl Models {
         Ok(())
     }
 
-    fn override_weapons(
+    pub(crate) fn override_weapons(
         &mut self,
         actor: ActorId,
         definitions: &[Arc<WeaponDefinition>],
@@ -513,15 +517,6 @@ impl Models {
         model.rebind_contacts();
         saved.overridden.extend(slots);
         Ok(())
-    }
-
-    pub(crate) fn restore_unison_weapons(&mut self, actor: ActorId) {
-        if let Some(saved) = self.weapon_overrides.get_mut(&actor) {
-            if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
-                model.install_weapons(saved.ordinary.clone());
-            }
-            saved.overridden.clear();
-        }
     }
 
     pub(crate) fn end_unison_weapons(&mut self) {

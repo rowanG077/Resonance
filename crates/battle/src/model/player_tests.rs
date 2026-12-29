@@ -394,19 +394,25 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
     models.advance(&mut frame, BattleClock::Held, false)?;
     assert!(frame.weapons[1].visible);
     assert!(!frame.weapons[1].draw_visible());
+    let action = crate::ActionId(7);
+    models.override_action_weapons(owner, crate::ActionId(6), std::slice::from_ref(&temporary))?;
+    assert!(models.override_action_weapons(owner, action, &[]).is_err());
     models.begin_unison_weapons();
+    assert_eq!(models.models[0].as_ref().unwrap().weapon_frames(), ordinary);
     frame.actors[0].hidden_normal_weapons.clear();
-    models.override_unison_weapons(owner, std::slice::from_ref(&temporary))?;
+    // An ingredient may change visibility and equip a weapon before the combined role.
+    models.override_action_weapons(owner, action, &[])?;
+    models.override_action_weapons(owner, action, std::slice::from_ref(&temporary))?;
     assert_eq!(sampled(&models)?, [60., 70., 0., 20., 0.]);
     let shown = models.models[0].as_ref().unwrap().weapon_frames();
     assert_eq!(shown[0].resource, ResourceId(12));
     assert!(shown[0].visible);
     assert_eq!(shown[1], ordinary[1]);
-    models.restore_unison_weapons(owner);
+    models.restore_action_weapons(owner, action);
     assert_eq!(sampled(&models)?, [30., 40., 0., 20., 0.]);
     assert_eq!(models.models[0].as_ref().unwrap().weapon_frames(), ordinary);
 
-    models.override_unison_weapons(owner, &[temporary])?;
+    models.override_weapons(owner, &[temporary])?;
     battle.replace_equipment_batch(vec![EquipmentReplacement {
         actor: owner,
         attributes: battle.actors[0].equipment.clone(),

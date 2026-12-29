@@ -292,7 +292,6 @@ struct Combined {
     actors: [ActorId; 2],
     roles: [UnisonRole; 2],
     entry_bodies: [Option<EntryBody>; 2],
-    actions: [Option<ActionId>; 2],
 }
 
 #[derive(Clone)]
@@ -797,19 +796,6 @@ impl Battle {
                 .is_some_and(|run| run.pending_defeat.is_some())
     }
 
-    pub(crate) fn restore_combination_weapons(&mut self, action: ActionId, actor: ActorId) {
-        if self
-            .unison
-            .run
-            .as_ref()
-            .and_then(|run| run.combined.as_ref())
-            .is_some_and(|combined| combined.actions.contains(&Some(action)))
-            && let Some(models) = &mut self.models
-        {
-            models.restore_unison_weapons(actor);
-        }
-    }
-
     pub(crate) fn unison_feedback(&mut self, duration: u16, limit: u8) {
         let Some(run) = &mut self.unison.run else {
             return;
@@ -1299,7 +1285,6 @@ impl Run {
                         actors,
                         roles: roles.map(Clone::clone),
                         entry_bodies: [None; 2],
-                        actions: [None; 2],
                     });
                     self.combination_pose(battle, definition, recipe.prelude_x, cues);
                     return true;
@@ -1396,16 +1381,12 @@ impl Run {
                 },
                 cues,
             )?;
-            combined.actions[index] = battle.runtime[role.actor.index()]
-                .task()
-                .action()
-                .map(|(id, _)| *id);
             if !role.temporary_weapons.is_empty() {
                 battle
                     .models
                     .as_mut()
                     .context("Unison temporary weapons need prepared models")?
-                    .override_unison_weapons(role.actor, &role.temporary_weapons)?;
+                    .override_weapons(role.actor, &role.temporary_weapons)?;
             }
         }
         self.phase = UnisonPhase::Combined;
