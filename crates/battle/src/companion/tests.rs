@@ -514,37 +514,56 @@ fn companion_checks_the_area_of_a_self_targeted_heal() -> Result<()> {
 #[test]
 fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Result<()> {
     use crate::conditions::{Condition::*, Conditions, Cure, Layers};
+    use resonance_content::arte::AiTargetScope::{Group, Single};
 
-    for (condition, should_cast) in [(PoisonMild, true), (Weak, true), (Flare, false)] {
+    for (condition, scope, count, should_cast) in [
+        (PoisonMild, Single, 1, true),
+        (Weak, Single, 1, true),
+        (Flare, Single, 1, false),
+        (PoisonMild, Group, 1, false),
+        (PoisonMild, Group, 2, true),
+    ] {
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
             spell: true,
+            ai_target_scope: scope,
             target: crate::TechniqueTarget::Ally,
             ..Default::default()
         })?;
         let pulse = &mut support_spell(&mut prepared).recovery[0];
         pulse.benefits = vec![crate::SpellBenefit::Cure(Cure::Ailments)];
-        prepared.actors[0].conditions = Conditions::new(Layers {
-            base: condition.into(),
-            ..Default::default()
-        });
+        if scope == Group {
+            pulse.targets = crate::RecoveryTargets::LivingAllies;
+        }
+        for actor in &mut prepared.actors[..count] {
+            actor.conditions = Conditions::new(Layers {
+                base: condition.into(),
+                ..Default::default()
+            });
+        }
+        let selected = support_opening(prepared)?;
         assert_eq!(
-            support_opening(prepared)?,
-            should_cast.then_some(ActorId(0)),
-            "{condition:?}"
+            selected.is_some(),
+            should_cast,
+            "{condition:?} {scope:?} {count}"
         );
+        if let Some(target) = selected {
+            assert!(target.index() < count);
+        }
     }
     Ok(())
 }
 
 #[test]
-fn companions_skip_resurrection_heals_and_buffs_for_living_allies() -> Result<()> {
+fn companions_seek_beneficial_heals_and_buffs_for_living_allies() -> Result<()> {
     use crate::SpellBenefit::{Hp, Restore, Resurrect, Revive, ReviveByDistance, Stat};
+    use crate::conditions::Condition::{AttackUp, LongChant};
 
-    let boost = Stat {
-        condition: crate::conditions::Condition::AttackUp,
+    let stat = |condition| Stat {
+        condition,
         percent: 10,
         duration: Some(600),
     };
+    let boost = stat(AttackUp);
     let distance_heal = ReviveByDistance(resonance_content::battle_scene::DistanceRecovery {
         percent: 50,
         distance_step: 36,
@@ -559,6 +578,7 @@ fn companions_skip_resurrection_heals_and_buffs_for_living_allies() -> Result<()
         (true, vec![Hp(20)], false),
         (true, vec![distance_heal], false),
         (false, vec![boost], true),
+        (false, vec![stat(LongChant)], false),
         (false, vec![Hp(20)], true),
         (false, vec![Restore(30)], true),
         (false, vec![distance_heal], true),

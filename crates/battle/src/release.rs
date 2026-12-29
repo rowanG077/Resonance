@@ -1719,10 +1719,10 @@ impl Volley {
                 });
             }
         }
+        let actor = &mut battle.actors[self.actor.index()];
         if self.definition.defeat_caster_at.map(u32::from) == Some(self.age)
-            && battle.actors[self.actor.index()].available()
+            && (actor.available() || actor.is_petrified())
         {
-            let actor = &mut battle.actors[self.actor.index()];
             let amount = actor.hp;
             actor.hp = 0;
             cues.push(Cue::IncidentalDamage {
@@ -2096,6 +2096,8 @@ mod advanced_tests {
         }
         assert_eq!(volley.target, ally);
         assert!(battle.actors[caster.index()].available());
+        // Petrification after release cannot waive the cost.
+        battle.enter_petrified(caster, &mut cues);
         volley.step(&mut battle, ActionId(1), &mut cues)?;
         assert_eq!(
             battle.actors[caster.index()].availability,

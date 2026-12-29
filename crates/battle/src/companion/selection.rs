@@ -274,8 +274,7 @@ impl Selection<'_, '_> {
             .map(|(id, _)| id)
             .collect();
         let target = sample(&targets, self.random)?;
-        let group = category.is_none() && targets.len() >= 2;
-        self.support_spell(target, Support::Condition(category), group)
+        self.support_spell(target, Support::Condition(category), targets.len() >= 2)
     }
 
     fn support_spell(
@@ -598,7 +597,8 @@ fn condition_benefit_needed(
                 cure.eligible_base(base.intersection(category.eligible_conditions()))
             }
             (None, SpellBenefit::Stat { condition, .. }) => {
-                !actor.conditions.rejects(condition)
+                !crate::conditions::MAGICAL_AILMENTS.contains(condition)
+                    && !actor.conditions.rejects(condition)
                     && !actor.conditions.effective().contains(condition)
             }
             (None, SpellBenefit::Revive { .. }) => {
