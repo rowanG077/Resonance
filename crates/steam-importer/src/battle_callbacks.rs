@@ -21,6 +21,105 @@ pub(crate) fn luck_divisor(multiplier: u32, shift: u8) -> Result<u16> {
         .try_into()?)
 }
 
+pub(crate) fn toss_hammer(menu: &crate::text::Menu<'_>) -> Result<String> {
+    let title = menu.word(0x86bdcc + (menu.slot - 1) * 12)?;
+    menu.bank.plain(title, encoding_rs::WINDOWS_1252)
+}
+
+/// Publish the already timed track once. Translating just its notice slots
+/// keeps enemy blend holds, filtered callbacks and alternate tracks intact.
+pub(crate) fn publish_action(
+    source: &Source,
+    library: &std::path::Path,
+    key: &resonance_content::action::Key,
+    member: u16,
+    execution: resonance_content::action::Execution,
+) -> Result<()> {
+    use resonance_content::{
+        action::{Definition, Execution},
+        battle_action::{EnemyEvent, EnemyExecution},
+    };
+    use resonance_importer::output;
+
+    fn notices(execution: &mut Execution) -> Vec<&mut String> {
+        match execution {
+            Execution::Technique {
+                track, alternates, ..
+            } => std::iter::once(track.as_mut())
+                .chain(alternates.values_mut())
+                .flat_map(|row| row.presentation.iter_mut().flatten())
+                .filter_map(|(_, event)| match event {
+                    Presentation::Notice { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect(),
+            Execution::Enemy { track } => {
+                let EnemyExecution::Physical { attack, .. } = track.as_mut() else {
+                    return Vec::new();
+                };
+                attack
+                    .events
+                    .iter_mut()
+                    .filter_map(|(_, event)| match event {
+                        EnemyEvent::SkillPresentation {
+                            event: Presentation::Notice { text, .. },
+                            ..
+                        } => Some(text),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    let mut action = Definition {
+        motions: Default::default(),
+        execution,
+    };
+    output::resource(library, key, &action)?;
+    let count = notices(&mut action.execution).len();
+    if count == 0 {
+        return Ok(());
+    }
+
+    // Only Toss Hammer uses the lucky alternate's independent title table.
+    let mut titles = Vec::new();
+    if let Execution::Technique { track, .. } = &action.execution
+        && track.lucky_alternate.is_some()
+    {
+        titles.push(None);
+    } else {
+        let callback = Callback::read(&source.executable, member)?;
+        let enemy = matches!(action.execution, Execution::Enemy { .. });
+        for (index, notice) in callback.notices()?.iter().enumerate() {
+            if !enemy || !notice.party_only {
+                titles.push(Some((callback.descriptor, index.try_into()?)));
+            }
+        }
+    }
+    ensure!(titles.len() == count, "unexpected notice count for {key}");
+    let base = serde_json::to_value(&action)?;
+    for language in crate::Language::ALL.into_iter().skip(1) {
+        let translated = source.localized(language);
+        let menu = translated.menu()?;
+        for (text, title) in notices(&mut action.execution).into_iter().zip(&titles) {
+            *text = match *title {
+                Some((descriptor, index)) => menu.handler_caption(descriptor, index)?,
+                None => toss_hammer(&menu)?,
+            };
+        }
+        crate::translations::publish_json(
+            language,
+            library,
+            &key.entry_path(),
+            &base,
+            &serde_json::to_value(&action)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// The same callbacks run on enemies with their own pose tracks. Keep raw
 /// callback ages here so the enemy compiler applies those blend holds once.
 pub(crate) fn enemy_finisher(

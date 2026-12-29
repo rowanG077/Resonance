@@ -70,14 +70,16 @@ impl Catalogue {
     }
 }
 
-pub(crate) fn execution(
+pub(crate) fn publish(
+    source: &Source,
+    library: &std::path::Path,
+    key: &resonance_content::action::Key,
     catalogue: &Catalogue,
     id: u16,
-    menu: &crate::text::Menu<'_>,
     audio: &crate::battle_audio::Audio<'_>,
-) -> Result<Execution> {
+) -> Result<()> {
     let Some(owners) = catalogue.bindings.get(&id) else {
-        return Ok(Execution::Unavailable);
+        return resonance_importer::output::action(library, key, Execution::Unavailable);
     };
     // The first owner supplies the default. The two knights sometimes use
     // different choreography, while all owners of Guardian share one track.
@@ -105,8 +107,7 @@ pub(crate) fn execution(
     let alternate = |variant| publish(Binding { variant, ..binding });
     if let Some(choice) = track.lucky_alternate {
         let mut attack = alternate(choice.alternate)?;
-        let title = menu.word(0x86bdcc + (menu.slot - 1) * 12)?;
-        let text = menu.bank.plain(title, encoding_rs::WINDOWS_1252)?;
+        let text = crate::battle_callbacks::toss_hammer(&source.menu()?)?;
         attack
             .presentation
             .get_or_insert_default()
@@ -123,12 +124,13 @@ pub(crate) fn execution(
         261 => Some(WeaponModel::Skill(14)), // Crimson Devastation's equipped axe.
         _ => None,
     };
-    Ok(Execution::Technique {
+    let execution = Execution::Technique {
         track: Box::new(track),
         variants,
         alternates,
         weapon_model,
-    })
+    };
+    crate::battle_callbacks::publish_action(source, library, key, binding.member, execution)
 }
 
 pub(crate) fn read(source: &Source) -> Result<Catalogue> {

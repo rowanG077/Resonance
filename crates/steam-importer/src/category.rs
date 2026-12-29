@@ -114,7 +114,7 @@ pub fn cook_category(
                 battle_effects::cook_resident(&source, output)
             }
         }?;
-        localization::category(&source, output, category, &audio)?;
+        localization::category(&source, output, category)?;
         if matches!(category, Category::PartyModels | Category::EnemyModels) {
             corrections::motion::apply(output)?;
         }

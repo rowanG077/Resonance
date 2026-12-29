@@ -117,28 +117,28 @@ fn cook_tables(
     script::treasure(source, output).context("Steam treasure notices")?;
     heading("field directory and foraging");
     field_directory::cook(source, output).context("Steam field directory")?;
-    let tables = cook_table_text(source, output, audio, heading)?;
+    heading("techniques and battle actions");
+    let (learning, martial) =
+        techniques::cook(source, output, audio).context("Steam techniques")?;
+    let atlas = cook_table_text(source, output, learning, heading)?;
     heading("battle formations");
     formations::cook(source, output).context("Steam battle formations")?;
     heading("recoil");
     recoil::cook(source, output).context("Steam battle recoil")?;
-    Ok(tables)
+    Ok((atlas, martial))
 }
 
 fn cook_table_text(
     source: &source::Source,
     output: &Path,
-    audio: &battle_audio::Audio<'_>,
+    learning: techniques::Learning,
     heading: &mut impl FnMut(&'static str),
-) -> Result<(menu_art::Atlas, battle_martial::Catalogue)> {
+) -> Result<menu_art::Atlas> {
     heading("items");
     let atlas = menu_art::sprites(source).context("Steam menu sprites")?;
     items::cook(source, output, &atlas).context("Steam items")?;
     heading("recipes and ingredient groups");
     cooking::cook(source, output, &atlas).context("Steam cooking rules")?;
-    heading("techniques and battle actions");
-    let (learning, martial) =
-        techniques::cook(source, output, audio).context("Steam techniques")?;
     heading("EX skills");
     let menu = source.menu().context("Steam EX skills")?;
     let ex = ex_skills::cook(output, &menu).context("Steam EX skills")?;
@@ -146,7 +146,7 @@ fn cook_table_text(
     let titles = titles::cook(source, output).context("Steam titles")?;
     heading("character defaults and progression");
     characters::cook(output, &menu, &ex, learning, &titles).context("Steam characters")?;
-    Ok((atlas, martial))
+    Ok(atlas)
 }
 
 fn cook_menu_text(
@@ -285,7 +285,7 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("world terrain, travel and cinematics");
     world::cook(source, output).context("Steam world owners")?;
     heading("localized text and artwork");
-    localization::cook(source, output, &font, &audio)?;
+    localization::cook(source, output, &font)?;
     heading("model and effect corrections");
     corrections::finish(source, output)?;
     drop(heading);

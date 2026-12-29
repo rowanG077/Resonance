@@ -542,6 +542,32 @@ pub(crate) fn cook(
     audio: &crate::battle_audio::Audio<'_>,
 ) -> Result<(Learning, battle_martial::Catalogue)> {
     let menu = source.menu()?;
+    let martial = battle_martial::read(source)?;
+    let scenes = battle_unison::scene_mappings(source, &primary_artes(menu.image)?, &[])?;
+    let casts = casts(source, library, Some(&scenes))?;
+    let learning = entries(&menu, library, &martial.elemental, |id, key| {
+        if !casts.contains(&id) {
+            battle_martial::publish(source, library, key, &martial, id.try_into()?, audio)
+                .with_context(|| format!("technique action {key}"))?;
+        }
+        Ok(())
+    })?;
+    Ok((learning, martial))
+}
+
+// The character tables also need the learning lists in each language.
+// Action notices are published alongside the English tracks.
+pub(crate) fn localized(source: &Source, stage: &Path) -> Result<Learning> {
+    let menu = source.menu()?;
+    entries(&menu, stage, &elemental::read(menu.image)?, |_, _| Ok(()))
+}
+
+fn entries(
+    menu: &Menu<'_>,
+    library: &Path,
+    variants: &[elemental::Variant],
+    mut publish: impl FnMut(u32, &action::Key) -> Result<()>,
+) -> Result<Learning> {
     let rows = menu
         .image
         .slice(TECHNIQUES, NATIVE_COUNT * STRIDE)?
@@ -550,8 +576,7 @@ pub(crate) fn cook(
     let indices = menu
         .image
         .slice(menu.directory(0x8b88b4)?, NATIVE_COUNT * 3 * 4)?;
-    let martial = battle_martial::read(source)?;
-    let (learning, angel_requirements) = progression(menu.image, rows, &martial.elemental)?;
+    let (learning, angel_requirements) = progression(menu.image, rows, variants)?;
     let bindings = native_bindings()?;
     let mut techniques = BTreeMap::new();
     for id in 1..NATIVE_COUNT as u16 {
@@ -559,7 +584,7 @@ pub(crate) fn cook(
         let minimum_angel_progress = angel_requirements.get(&id).copied().unwrap_or_default();
         let (rules, options) = rules(menu.image, rows, id, minimum_angel_progress)
             .with_context(|| format!("technique {id}"))?;
-        let text = captions(&menu, indices, rows, usize::from(id))
+        let text = captions(menu, indices, rows, usize::from(id))
             .with_context(|| format!("technique {id}"))?;
         let entry = Entry {
             action: action::Key::new(key.as_str())?,
@@ -573,7 +598,7 @@ pub(crate) fn cook(
             "duplicate technique key {key}"
         );
     }
-    for variant in &martial.elemental {
+    for variant in variants {
         let base = bindings.target(variant.base.into())?;
         let key = bindings.target(variant.id.into())?;
         let mut entry = techniques
@@ -599,8 +624,6 @@ pub(crate) fn cook(
             "duplicate elemental technique key {key}"
         );
     }
-    let scenes = battle_unison::scene_mappings(source, &primary_artes(menu.image)?, &[])?;
-    let casts = casts(source, library, Some(&scenes))?;
     let skills = battle_scenes::skills(menu.image)?;
     for (id, key) in bindings.iter() {
         let owner = key
@@ -616,13 +639,8 @@ pub(crate) fn cook(
             .with_context(|| format!("missing native arte {key}"))?;
         entry.skill = skills.by_arte.get(&id).cloned();
         output::resource(library, key, entry)?;
-        if casts.contains(&id) {
-            continue;
-        }
-        let execution = battle_martial::execution(&martial, id.try_into()?, &menu, audio)
-            .with_context(|| format!("technique action {key}"))?;
-        output::action(library, &entry.action, execution)?;
+        publish(id, &entry.action)?;
     }
     output::json(&library.join(arte::document::BINDINGS), &bindings)?;
-    Ok((learning, martial))
+    Ok(learning)
 }

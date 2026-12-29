@@ -886,19 +886,16 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                         .iter()
                         .any(|(_, e)| matches!(e, Event::Projectile { hit: Some(_), .. }))
                 );
-                for (_, event) in &row.events {
-                    if let Event::Contact(contact) = event {
-                        assert_eq!(contact.hit.element, HitElement::Element(Element::Earth));
-                    }
-                }
+                let mut contacts = row.events.iter().filter_map(|(_, event)| match event {
+                    Event::Contact(contact) => Some(contact.hit.element),
+                    _ => None,
+                });
+                assert_eq!(contacts.next(), Some(HitElement::Element(Element::Earth)));
+                assert!(contacts.next().is_none());
             }
         }
     }
 
-    let french = english.localized(Language::French);
-    translations::stage(Language::French, root, |stage| {
-        techniques::cook(&french, stage, &technique_sound).map(drop)
-    })?;
     for (arte, path, expected) in [
         ("falcons-crest", "track/presentation/6", "Emblème du faucon"),
         (
@@ -910,6 +907,49 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
         let file = format!("localization/french/battle/artes/{arte}/action.jsonc");
         let text: BTreeMap<String, String> = json(root, &file)?;
         assert_eq!(text[&format!("/execution/{path}/1/notice/text")], expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_STEAM and a reference RESONANCE_TEST_LIBRARY"]
+fn installed_focused_arte_patches_match_all_languages() -> Result<()> {
+    use resonance_content::localization::path;
+    use serde_json::Value;
+
+    let english = english_source()?;
+    let reference = PathBuf::from(
+        std::env::var_os("RESONANCE_TEST_LIBRARY").context("set RESONANCE_TEST_LIBRARY")?,
+    );
+    let stage = tempfile::tempdir()?;
+    let root = stage.path();
+    let (_, martial) = techniques::cook(english, root, &technique_sound)?;
+    localization::category(english, root, Category::MartialAttacks)?;
+    // The six enemy owners include both Holy Binds callbacks and a boss
+    // with two finishers. The focused stage has no other enemy resources.
+    let owners = [215, 226, 234, 235, 239, 241];
+    battle_enemies::cook(
+        english,
+        &reference,
+        root,
+        Some(&owners),
+        martial,
+        &technique_sound,
+    )?;
+    let files = translations::files(root)?;
+    for language in Language::ALL.into_iter().skip(1) {
+        let prefix = path(language, "battle/artes/");
+        let mut expected: BTreeMap<String, Value> =
+            json(&reference, &path(language, "battle.collection.jsonc"))?;
+        expected.retain(|key, _| key.starts_with(&prefix));
+        for key in files.iter().filter(|key| key.starts_with(&prefix)) {
+            assert_eq!(expected.remove(key), Some(json(root, key)?), "{key}");
+        }
+        assert!(
+            expected.is_empty(),
+            "missing {language:?} patches: {:?}",
+            expected.keys()
+        );
     }
     Ok(())
 }
@@ -928,14 +968,14 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
     for language in Language::ALL {
         let source = &english.localized(language);
         let stage;
-        let (output, (atlas, _)) = if language == Language::English {
+        let (output, atlas) = if language == Language::English {
             (
                 &base,
-                cook_tables(english, base.path(), &technique_sound, &mut |_| {})?,
+                cook_tables(english, base.path(), &technique_sound, &mut |_| {})?.0,
             )
         } else {
             stage = tempfile::tempdir()?;
-            let tables = localization::tables(source, base.path(), stage.path(), &technique_sound)?;
+            let tables = localization::tables(source, base.path(), stage.path())?;
             (&stage, tables)
         };
         // These are the only regional cells in the shared icon sheet.

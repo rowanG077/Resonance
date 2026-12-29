@@ -419,7 +419,13 @@ pub(super) fn decode(
             let execution = action::Execution::Enemy {
                 track: Box::new(track),
             };
-            resonance_importer::output::action(bindings.output, &key, execution)?;
+            battle_callbacks::publish_action(
+                installation,
+                bindings.output,
+                &key,
+                technique,
+                execution,
+            )?;
             Ok(Execution::Action(key))
         };
         if flags & 0x0200_0000 != 0 {

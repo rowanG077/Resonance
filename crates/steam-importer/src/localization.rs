@@ -1,11 +1,10 @@
 //! Only run converters that read a text directory or localized artwork. The
 //! complete English library supplies all shared media and native bindings.
 use crate::{
-    Category, Language, battle_audio::Audio, battle_defense, battle_effects, battle_enemies,
-    battle_martial, battle_party_rules, battle_scenes, battle_ui, battle_unison, cook_menu_text,
-    cook_table_text, field_overlays, field_settings, figurines, game_over, menu_art, menu_settings,
-    monsters, movies, skits, source::Source, startup, techniques, translations, world,
-    world_landmarks,
+    Category, Language, battle_defense, battle_effects, battle_party_rules, battle_scenes,
+    battle_ui, battle_unison, cook_menu_text, cook_table_text, field_overlays, field_settings,
+    figurines, game_over, menu_art, menu_settings, monsters, movies, skits, source::Source,
+    startup, techniques, translations, world, world_landmarks,
 };
 use anyhow::{Context, Result};
 use resonance_content::{font::BitmapFont, library::FIELDS};
@@ -25,28 +24,19 @@ fn translate(
     Ok(())
 }
 
-pub(super) fn tables(
-    source: &Source,
-    english: &Path,
-    stage: &Path,
-    audio: &Audio<'_>,
-) -> Result<(menu_art::Atlas, battle_martial::Catalogue)> {
+pub(super) fn tables(source: &Source, english: &Path, stage: &Path) -> Result<menu_art::Atlas> {
     // Characters and shops refer to fields by the common English bindings.
     output::write(
         &stage.join(FIELDS),
         &authoring::read_document(english, FIELDS)?,
     )?;
-    cook_table_text(source, stage, audio, &mut |_| {})
+    let learning = techniques::localized(source, stage)?;
+    cook_table_text(source, stage, learning, &mut |_| {})
 }
 
-pub(crate) fn cook(
-    source: &Source,
-    output: &Path,
-    font: &BitmapFont,
-    audio: &Audio<'_>,
-) -> Result<()> {
+pub(crate) fn cook(source: &Source, output: &Path, font: &BitmapFont) -> Result<()> {
     translate(source, output, |source, stage| {
-        let (atlas, martial) = tables(source, output, stage, audio)?;
+        let atlas = tables(source, output, stage)?;
         menu_settings::cook(source, stage)?;
         menu_art::localized(source, output, stage, atlas)?;
         game_over::localized(source, output, stage)?;
@@ -61,7 +51,6 @@ pub(crate) fn cook(
         battle_defense::publish(source, output, stage)?;
         battle_party_rules::localized(output, stage)?;
         battle_unison::localized(source, output, stage)?;
-        battle_enemies::localized(source, output, stage, &martial)?;
         battle_effects::localized(source, output, stage)?;
         battle_ui::localized(source, output, stage)?;
         battle_scenes::localized(source, output, stage)?;
@@ -70,15 +59,10 @@ pub(crate) fn cook(
     })
 }
 
-pub(crate) fn category(
-    source: &Source,
-    output: &Path,
-    category: Category,
-    audio: &Audio<'_>,
-) -> Result<()> {
+pub(crate) fn category(source: &Source, output: &Path, category: Category) -> Result<()> {
     match category {
         Category::Tables => translate(source, output, |source, stage| {
-            tables(source, output, stage, audio).map(drop)
+            tables(source, output, stage).map(drop)
         }),
         Category::MenuArt => translate(source, output, |source, stage| {
             menu_art::localized(source, output, stage, menu_art::sprites(source)?)
@@ -90,10 +74,7 @@ pub(crate) fn category(
             field_settings::localized(source, output, stage)
         }),
         Category::MartialAttacks => translate(source, output, |source, stage| {
-            techniques::cook(source, stage, audio).map(drop)
-        }),
-        Category::EnemyRules => translate(source, output, |source, stage| {
-            battle_enemies::localized(source, output, stage, &battle_martial::read(source)?)
+            techniques::localized(source, stage).map(drop)
         }),
         Category::EnemyEffects => translate(source, output, |source, stage| {
             battle_effects::localized(source, output, stage)
