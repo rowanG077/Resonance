@@ -649,24 +649,11 @@ impl EnemyExecution {
         &'a self,
         event: &'a EnemyEvent,
     ) -> anyhow::Result<Option<&'a crate::arte::document::Key>> {
-        use crate::{battle_martial::Presentation, battle_normal::Event};
+        use crate::battle_martial::Presentation;
         let skill = match event {
-            EnemyEvent::AuthoredCallback { skill, event } => {
-                let Event::EmitProjectile { definition, .. } = event.as_ref() else {
-                    return Ok(None);
-                };
-                let bindings = &definition.bindings;
-                let effects = [
-                    bindings.birth_effect,
-                    bindings.trail_effect,
-                    bindings.ground_effect,
-                ];
-                if !effects
-                    .iter()
-                    .any(|effect| effect.bank == 2 && effect.member != 0)
-                {
-                    return Ok(None);
-                }
+            EnemyEvent::AuthoredCallback { skill, event }
+                if event.uses_skill_projectile_effect() =>
+            {
                 skill
             }
             EnemyEvent::SkillPresentation {

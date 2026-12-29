@@ -135,6 +135,9 @@ impl Entry {
         let needs_bank = std::iter::once(track).chain(alternate).any(|row| {
             row.skill_effects
                 || row
+                    .all_events()
+                    .any(|event| event.uses_skill_projectile_effect())
+                || row
                     .presentation
                     .iter()
                     .flatten()
@@ -163,9 +166,20 @@ pub(crate) fn validate_profile_skills<'a>(
 ) -> Result<()> {
     let artes = library.catalogue::<Entry>()?;
     let actions = library.catalogue::<action::Definition>()?;
-    for key in keys {
+    let known = keys.into_iter().collect::<BTreeSet<_>>();
+    let mut variants = BTreeMap::new();
+    for &key in &known {
         let arte = artes.get(key)?;
         let action = actions.get(&arte.action)?;
+        if let Some(base) = &arte.menu.elemental_base {
+            ensure!(
+                known.contains(base),
+                "elemental arte {key} requires {base} in the same list"
+            );
+            if let Some(other) = variants.insert((base, arte.rules.element), key) {
+                anyhow::bail!("{other} and {key} replace {base} with the same element");
+            }
+        }
         if matches!(&action.execution, Execution::Technique { variants, .. } if !variants.is_empty())
         {
             arte.validate_skill(library, action, Some(profile))
@@ -421,7 +435,19 @@ mod tests {
             "menu":{"elemental_base":base}
         });
         fixture.publish("base", &variant.entry_path(), linked.clone());
-        let prepared = load_namespace(&fixture.open(&[])?)?;
+        let copy = Key::new("battle/artes/other-ice-thrust")?;
+        fixture.publish("base", &copy.entry_path(), linked.clone());
+        let library = fixture.open(&[])?;
+        let profile = ProfileKey::new("battle/profiles/fighter")?;
+        validate_profile_skills(&library, &profile, [&base, &variant])?;
+        validate_profile_skills(&library, &profile, [&base, &copy])?;
+        assert!(validate_profile_skills(&library, &profile, [&variant]).is_err());
+        let error =
+            validate_profile_skills(&library, &profile, [&base, &variant, &copy]).unwrap_err();
+        for key in [&base, &variant, &copy] {
+            assert!(error.to_string().contains(key.as_str()), "{error}");
+        }
+        let prepared = load_namespace(&library)?;
         assert!(!prepared.menu[&base].elemental);
         assert!(prepared.menu[&variant].elemental);
         let mut threshold = linked.clone();

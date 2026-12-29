@@ -196,14 +196,17 @@ impl SelectedArtes {
         let index = u16::try_from(catalogue.entries().resolve(key)?)?;
         match &definition.execution {
             Execution::Technique { weapon_model, .. } => {
-                if let Some(model) = *weapon_model {
-                    self.weapon_models.insert(match model {
-                        WeaponModel::Techniques(slot) => (None, slot),
-                        WeaponModel::Skill(slot) => (Some(index), slot),
-                    });
+                if let Some(WeaponModel::Techniques(slot)) = *weapon_model {
+                    self.weapon_models.insert((None, slot));
                 }
                 if let Some(scene) = &arte.skill {
                     self.scenes.insert(ArteScene::Skill(index), scene.clone());
+                    // A portrait-only scene has no effect bank to attach a weapon to.
+                    if let Some(WeaponModel::Skill(slot)) = *weapon_model
+                        && library.catalogue()?.get(scene)?.effects.is_some()
+                    {
+                        self.weapon_models.insert((Some(index), slot));
+                    }
                 }
             }
             Execution::Cast { release } => {

@@ -753,8 +753,8 @@ mod tests {
             json!({"action":key, "skill":scene, "rules":{}}),
         )?;
         for (binding, expected) in [
-            (json!({"techniques":0}), None),
-            (json!({"skill":0}), Some(0)),
+            (json!({"techniques":0}), BTreeSet::from([(None, 0)])),
+            (json!({"skill":0}), BTreeSet::new()),
         ] {
             publish(
                 "battle/artes/test/action.jsonc",
@@ -769,7 +769,7 @@ mod tests {
                 selected.scenes[&resonance_battle::ArteScene::Skill(0)],
                 scene
             );
-            assert_eq!(selected.weapon_models, BTreeSet::from([(expected, 0)]));
+            assert_eq!(selected.weapon_models, expected);
         }
         publish(&key.entry_path(), json!({"action":key, "rules":{}}))?;
         let error = format!("{:#}", Library::open(root.path(), &[]).unwrap_err());

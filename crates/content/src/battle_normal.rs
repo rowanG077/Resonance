@@ -175,6 +175,16 @@ impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
 }
 
 impl<S, V> Event<ActionHit, u16, S, V> {
+    pub(crate) fn uses_skill_projectile_effect(&self) -> bool {
+        let Self::EmitProjectile { definition, .. } = self else {
+            return false;
+        };
+        let row = &definition.bindings;
+        [row.birth_effect, row.trail_effect, row.ground_effect]
+            .iter()
+            .any(|effect| effect.bank == 2 && effect.member != 0)
+    }
+
     pub(crate) fn feedback_sounds(&self) -> impl Iterator<Item = Sound> {
         let contact = self.hit().and_then(|hit| hit.sound).map(Sound::Cue);
         let projectile = match self {

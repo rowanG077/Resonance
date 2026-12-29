@@ -249,6 +249,13 @@ pub enum Presentation {
 }
 
 impl crate::action::TechniqueTrack {
+    pub(crate) fn all_events(&self) -> impl Iterator<Item = &crate::action::TechniqueEvent> {
+        self.events
+            .iter()
+            .chain(self.steal.iter().flat_map(|steal| &steal.success_events))
+            .map(|(_, event)| event)
+    }
+
     /// Named timeline cues and voices are already indexed by the resource graph.
     pub fn sounds(&self) -> impl Iterator<Item = Sound> + '_ {
         let hits = self
@@ -276,10 +283,8 @@ impl crate::action::TechniqueTrack {
                 cues.extend(opening_hit.sound);
             }
         }
-        self.events
-            .iter()
-            .chain(self.steal.iter().flat_map(|steal| &steal.success_events))
-            .flat_map(|(_, event)| event.feedback_sounds())
+        self.all_events()
+            .flat_map(|event| event.feedback_sounds())
             .chain(cues.into_iter().map(Sound::Cue))
     }
 }

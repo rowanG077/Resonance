@@ -503,7 +503,7 @@ fn enemy_releases_check_the_arte_even_without_a_casting_row() -> Result<()> {
 }
 
 #[test]
-fn enemy_events_only_require_the_skill_artwork_they_use() -> Result<()> {
+fn projectiles_only_require_the_skill_artwork_they_use() -> Result<()> {
     let fixture = Fixture::new();
     let shot = json!({
         "velocity":[0,0,1],"motion":{},
@@ -523,13 +523,25 @@ fn enemy_events_only_require_the_skill_artwork_they_use() -> Result<()> {
         ]));
         json!({"kind":"enemy","track":{"attack":attack}})
     };
+    let technique = |definition: &Value| {
+        track(
+            "technique",
+            json!([[0,{"emit_projectile":{
+                "definition":definition,"hit":{"kind":"magic","power":"normal"}
+            }}]]),
+        )
+    };
     fixture.action("base", TEST, projectile(&shot));
+    fixture.action("base", CHANT, technique(&shot));
+    fixture.arte("base", CHANT, json!({}));
     fixture.open(&[])?;
     for field in ["birth_effect", "trail_effect", "ground_effect"] {
         let mut edited = shot.clone();
         edited[field] = json!({"bank":2,"member":1});
         fixture.action(field, TEST, projectile(&edited));
         fixture.rejects(&[field], &[r#"["attack"]["events"][4]"#, "explicit skill"]);
+        fixture.action("party", CHANT, technique(&edited));
+        fixture.rejects(&["party"], &[ARTE, "requires a skill effects bank"]);
     }
     Ok(())
 }

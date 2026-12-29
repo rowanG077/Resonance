@@ -219,18 +219,12 @@ impl BattleForm {
         );
         let entries = artes.catalogue.entries();
         for id in &self.artes {
-            let variant = entries.get(id)?;
-            let Some(base_id) = &variant.menu.elemental_base else {
-                continue;
-            };
-            ensure!(
-                !self.hidden.contains(id) && self.learnable.insert(id.clone()),
-                "elemental arte {id} cannot be a finisher or victory reward"
-            );
-            ensure!(
-                known.contains(base_id),
-                "elemental arte {id} requires {base_id} in form artes"
-            );
+            if entries.get(id)?.menu.elemental_base.is_some() {
+                ensure!(
+                    !self.hidden.contains(id) && self.learnable.insert(id.clone()),
+                    "elemental arte {id} cannot be a finisher or victory reward"
+                );
+            }
         }
         // A reassigned guard is self-targeted, even if its shared arte has a placement.
         self.unison_artes.retain(|id| id != &self.guard);
