@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Result<()> {
     let character = crate::menu_fixture::character(1);
     let technique = crate::menu_fixture::arte(1);
-    let guard_key = crate::menu_fixture::arte(34);
+    let guard_key = crate::menu_fixture::arte(2);
     let allowed = vec![
         technique.clone(),
-        crate::menu_fixture::arte(2),
+        crate::menu_fixture::arte(34),
         guard_key.clone(),
     ];
     let entry = arte::document::Entry {
@@ -63,6 +63,11 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
         assert_eq!(row.ai_range, [ai_minimum, maximum]);
         assert_eq!(row.capabilities.uses_weapon_reach, uses_weapon_reach);
     }
+    // A reassigned guard changes targeting but keeps its activation requirements.
+    let caps = &mut entries.get_mut(&guard_key).unwrap().rules.capabilities;
+    caps.target = arte::TechniqueTarget::Enemy;
+    caps.requires_overlimit = true;
+    caps.hp_below_percent = Some(30);
     let guard = prepare(
         &entries,
         &BTreeMap::from([(guard_id, resonance_battle::ActionKey(1))]),
@@ -75,6 +80,8 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
     assert!(!guard.capabilities.uses_weapon_reach);
     assert_eq!(guard.player_range, [0.; 2]);
     assert_eq!(guard.capabilities.target, arte::TechniqueTarget::SelfTarget);
+    assert!(guard.capabilities.requires_overlimit);
+    assert_eq!(guard.capabilities.hp_below_percent, Some(30));
     assert!(prepare(&entries, &BTreeMap::new())?.is_empty());
     assert!(
         battle::control::techniques(

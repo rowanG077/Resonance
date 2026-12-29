@@ -1,25 +1,22 @@
 //! Short spell patterns use the shared projectile table and the release clock.
-use super::{ActionResources, EffectResource, pattern_spells, recoil, stored_spells};
+use super::{pattern_spells, stored_spells};
 use anyhow::Result;
 use resonance_battle::{PreparedSpell, SpellStartup};
-use resonance_content::{battle_projectile, prepared::Files};
+use resonance_content::battle_projectile;
 
 pub fn prepare(
-    files: &Files,
-    recoil: &recoil::Parameters,
     table: &battle_projectile::Table,
     rule: &battle_projectile::ResidentSpell,
-    [common, techniques]: [&EffectResource; 2],
-    resources: &mut ActionResources,
-    sound: &mut dyn FnMut(resonance_battle::Sound) -> Result<Option<resonance_battle::Sound>>,
+    bindings: &mut stored_spells::SpellResources<'_>,
 ) -> Result<PreparedSpell> {
     rule.validate()?;
+    let (common, techniques) = (bindings.common, bindings.techniques);
     let mut spell = PreparedSpell::new(rule.origin, rule.duration);
     if let Some(cue) = rule.sound {
-        spell.sound = sound(cue)?;
+        spell.sound = (bindings.sound)(cue)?;
     }
     if let Some(startup) = rule.startup {
-        let appearance = resources.effect_member(techniques, startup.member)?;
+        let appearance = bindings.effects.effect_member(techniques, startup.member)?;
         spell.startup.push((
             startup.tick,
             if startup.deferred {
@@ -29,12 +26,6 @@ pub fn prepare(
             },
         ));
     }
-    let mut bindings = stored_spells::SpellResources {
-        files,
-        recoil,
-        effects: resources,
-        sound,
-    };
     spell.projectiles = stored_spells::schedule(
         0,
         pattern_spells::launches(&rule.contacts),
@@ -61,7 +52,7 @@ pub fn prepare(
         &rule.contacts,
         &rule.effects,
         techniques,
-        resources,
+        bindings.effects,
     )?;
     Ok(spell)
 }

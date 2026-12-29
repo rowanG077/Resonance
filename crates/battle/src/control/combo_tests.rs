@@ -720,7 +720,7 @@ fn add_chain_learning(
     table.rules[34].required_level = 1;
     table.rules[34].learning.parent = Some(crate::tests::arte_key(1));
     table.rules[34].learning.parent_uses = 50;
-    let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?;
+    let learner = table.member(ActorId(0), current, &[(1, 49), (34, 49)])?;
     prepared.random_seed = seed;
     let row = prepared.resources.actor_setup[0]
         .techniques
@@ -728,19 +728,7 @@ fn add_chain_learning(
         .find(|row| row.action == action)
         .expect("prepared learning action");
     row.catalogue = TechniqueId(1);
-    prepared.with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
-        actor: ActorId(0),
-        member: catalogue.prepare_member(crate::learning::LearningEntry {
-            character: crate::tests::learning_owner(),
-            level: 1,
-            balance: 0,
-            angel_progress: 1,
-            current: current.iter().copied().map(TechniqueId).collect(),
-            counts: [(TechniqueId(1), 49), (TechniqueId(34), 49)]
-                .into_iter()
-                .collect(),
-        })?,
-    }])
+    prepared.with_technique_learning_members(vec![learner])
 }
 
 fn learning_chain_fixture(mode: Control, seed: u64) -> Result<Battle> {

@@ -484,14 +484,15 @@ impl Battle {
         let gap = self.approach_body_gap(actor, approach.target);
         // A weapon swap or enchantment can change the arte even during the final turn.
         // Explicit orders keep player reach, even on an Auto companion.
-        if self.prepared.actor_setup[index].battle_form
-            && approach.finisher.is_none()
+        if approach.finisher.is_none()
             && !matches!(approach.origin, Origin::Jump)
             && matches!(
                 self.actors[index].control,
                 crate::Control::Auto | crate::Control::SemiAuto
             )
             && let Some(row) = self.prepared.technique(actor, approach.action)
+            && row.capabilities.target == crate::TechniqueTarget::Enemy
+            && self.prepared.actor_setup[index].uses_elemental_range(row)
         {
             let range = if matches!(approach.origin, Origin::TargetRequest)
                 && self.actors[index].control == crate::Control::Auto
@@ -505,9 +506,7 @@ impl Battle {
             } else {
                 self.selection_technique(actor, *row).player_range
             };
-            if row.capabilities.target == crate::TechniqueTarget::Enemy
-                && range != [approach.parameters.minimum, approach.parameters.maximum]
-            {
+            if range != [approach.parameters.minimum, approach.parameters.maximum] {
                 [approach.parameters.minimum, approach.parameters.maximum] = range;
                 if !(range[0]..=range[1]).contains(&gap) {
                     approach.range_required = true;

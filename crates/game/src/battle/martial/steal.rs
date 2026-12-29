@@ -40,13 +40,12 @@ impl Technique<'_> {
                 bonus.at <= end,
                 "steal bonus starts after the final tick {end}"
             );
-            let recoil = resources.recoil;
             let mut row = resources.projectiles.member(bonus.member)?.clone();
             row.bindings.birth_effect.member = bonus.effect;
             row.bindings.spawn_offset = bonus.offset;
             row.velocity[2] = bonus.forward_speed;
             row.motion.velocity_jitter = bonus.velocity_jitter;
-            let projectile = super::projectile::prepare(resources, &row, &bonus.hit, None, recoil)?;
+            let projectile = resources.martial_projectile(&row, &bonus.hit, None, None)?;
             let event = (
                 bonus.at,
                 AttackEvent::StealBonus {

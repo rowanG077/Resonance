@@ -44,7 +44,7 @@ impl Resources<'_> {
                 };
                 events.push((release(0)?, AttackEvent::Seal(definition)));
                 if let Some(shot) = pinion {
-                    let mut projectile = super::projectile::callback(self, shot, hits)?;
+                    let mut projectile = self.callback_projectile(shot, hits)?;
                     Arc::make_mut(&mut projectile).effects.seal = Some(definition);
                     events.push((release(1)?, AttackEvent::projectile(projectile)));
                 }
@@ -96,7 +96,7 @@ impl Resources<'_> {
                     events.push((
                         release(index)?,
                         AttackEvent::CycloneContact {
-                            definition: super::projectile::callback(self, shot, hits)?,
+                            definition: self.callback_projectile(shot, hits)?,
                             appearance: self.prepared.effect_member(&self.techniques, member)?,
                             capture: (index == 0).then_some(capture),
                         },

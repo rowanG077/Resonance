@@ -387,23 +387,6 @@ mod tests {
     }
 
     #[test]
-    fn a_suppressed_weighted_voice_still_schedules_the_draw() -> Result<()> {
-        let event: Event = Event::WeightedVoice(Choice {
-            sounds: [None, Some(Sound::Cue(1))],
-            first_chance: 30,
-        });
-        let muted = |_: &Sound| Ok(None);
-        let Some(AttackEvent::WeightedVoice { choice, .. }) =
-            voice_or_movement(&event, Some(muted))?
-        else {
-            panic!("expected a weighted voice event")
-        };
-        assert_eq!(choice.sounds, [None; 2]);
-        assert_eq!(choice.first_chance, 30);
-        Ok(())
-    }
-
-    #[test]
     fn normal_track_binds_centered_contacts_and_feedback_without_a_character_role() -> Result<()> {
         let track = serde_json::from_value(serde_json::json!({
             "duration": 12, "recovery": 3,

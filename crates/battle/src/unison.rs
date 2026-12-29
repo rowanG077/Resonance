@@ -1,8 +1,7 @@
 //! A team attack temporarily owns actor admission and scene placement.
 use crate::{
-    ActionDefinition, ActionExecution, ActionId, ActionKey, ActionRequest, ActorId, Battle,
-    CameraPose, Cue, EffectAppearance, EffectRequest, MotionBinding, Pose, PreparedAttack, Side,
-    Sound, TechniqueId,
+    ActionExecution, ActionId, ActionKey, ActionRequest, ActorId, Battle, CameraPose, Cue,
+    EffectAppearance, EffectRequest, MotionBinding, Pose, Side, Sound, TechniqueId,
 };
 use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeSet, sync::Arc};
@@ -39,7 +38,7 @@ pub struct UnisonArte {
 #[derive(Debug, Clone)]
 pub struct UnisonMember {
     pub actor: ActorId,
-    pub opener: PreparedAttack,
+    pub opener: ActionKey,
     pub opener_contact_ticks: u16,
     pub windup_motion: MotionBinding,
     pub windup_pose: Pose,
@@ -325,7 +324,6 @@ struct Run {
 #[derive(Default, Clone)]
 pub(crate) struct State {
     definition: Option<Arc<UnisonDefinition>>,
-    openers: Vec<ActionKey>,
     run: Option<Run>,
     generation: u64,
     completion: Option<UnisonCompletion>,
@@ -348,14 +346,9 @@ impl UnisonArteEdit<'_> {
 impl State {
     pub(crate) fn reorder_party(&mut self, order: &[ActorId]) {
         if let Some(definition) = &mut self.definition {
-            let members = &mut Arc::make_mut(definition).members;
-            let mut entries: Vec<_> = std::mem::take(members)
-                .into_iter()
-                .zip(std::mem::take(&mut self.openers))
-                .collect();
-            entries
-                .sort_by_key(|(member, _)| order.iter().position(|&actor| actor == member.actor));
-            (*members, self.openers) = entries.into_iter().unzip();
+            Arc::make_mut(definition)
+                .members
+                .sort_by_key(|member| order.iter().position(|&actor| actor == member.actor));
         }
     }
 
@@ -650,7 +643,13 @@ impl Battle {
                 actors.insert(member.actor) && self.actor(member.actor)?.side == Side::Party,
                 "invalid Unison member"
             );
-            member.opener.validate()?;
+            ensure!(
+                self.prepared
+                    .actions
+                    .get(member.opener)
+                    .is_some_and(|action| matches!(action.execution, ActionExecution::Attack(_))),
+                "invalid Unison opener"
+            );
             ensure!(
                 member.opener_contact_ticks > 0,
                 "missing Unison opener deadline"
@@ -737,15 +736,6 @@ impl Battle {
                 );
             }
         }
-        self.unison.openers = definition
-            .members
-            .iter()
-            .map(|member| {
-                self.prepared
-                    .actions
-                    .insert(ActionDefinition::attack(member.opener.clone(), 0))
-            })
-            .collect();
         self.unison.definition = Some(Arc::new(definition));
         Ok(())
     }
@@ -971,29 +961,29 @@ impl State {
         }
         match run.phase {
             UnisonPhase::Windup if run.elapsed > u32::from(WINDUP_TICKS) => {
-                let member_index = definition
+                let member = definition
                     .members
                     .iter()
-                    .position(|member| member.actor == run.initiator)
+                    .find(|member| member.actor == run.initiator)
                     .unwrap();
                 let target = battle
                     .target(run.initiator)
                     .context("Unison opener has no target")?;
                 battle.interrupt_actor(run.initiator, cues);
                 let (id, mut sequence) =
-                    battle.allocate_sequence(self.openers[member_index], run.initiator, target)?;
+                    battle.allocate_sequence(member.opener, run.initiator, target)?;
                 sequence.unison = true;
                 sequence.combo = None;
                 battle.put_sequence(id, sequence);
                 run.opener_action = Some(id);
                 cues.push(Cue::Started {
-                    definition: Some(self.openers[member_index]),
+                    definition: Some(member.opener),
                     action: id,
                     actor: run.initiator,
                 });
                 run.phase = UnisonPhase::Opening;
                 run.elapsed = 1;
-                run.deadline = u32::from(definition.members[member_index].opener_contact_ticks);
+                run.deadline = u32::from(member.opener_contact_ticks);
                 return Ok(());
             }
             UnisonPhase::Opening if run.elapsed >= run.deadline => {

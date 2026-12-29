@@ -930,9 +930,9 @@ mod tests {
         >>("bindings/costumes.jsonc")?;
         let default_costume = costumes[&lloyd].target(0)?.clone();
         let alternate_costume = costumes[&lloyd].target(1)?.clone();
-        let formation_key = library.native_key::<resonance_content::battle_rules::Formation>(1)?;
-        let arena =
-            library.native_key::<resonance_content::battle_stage::document::Definition>(13)?;
+        use crate::battle::encounter::fixtures::native_formation;
+        use resonance_events::battle::DefeatPolicy;
+        let mut setup = native_formation(&library, 1, 13, DefeatPolicy::GameOver)?;
         let alternate = common.prepare_costume(&lloyd, &alternate_costume, &|| false)?;
         assert!(!alternate.inputs.is_empty());
         let alternate_owner = Arc::downgrade(&alternate);
@@ -946,13 +946,6 @@ mod tests {
             party.members[lloyd_index].costume = costumes[&lloyd].target(costume)?.clone();
             party.formation = formation.into_iter().map(owner).collect::<Result<_>>()?;
             party.field_leader = party.formation.first().cloned();
-            let setup = resonance_events::battle::Setup {
-                encounter: resonance_events::battle::Encounter::Formation(formation_key.clone()),
-                arena: arena.clone(),
-                route: [0; 5],
-                music: None,
-                defeat: resonance_events::battle::DefeatPolicy::GameOver,
-            };
             let fresh = Assets::capture(
                 &mut library.snapshot_with(&common.files)?,
                 menus,
@@ -967,7 +960,7 @@ mod tests {
                 menus,
                 &data,
                 &party,
-                setup,
+                setup.clone(),
                 diagnostics.clone(),
                 &|| false,
                 &common,
@@ -1058,13 +1051,7 @@ mod tests {
         let menus = data.rules.as_ref().context("overlay menu rules missing")?;
         assert_eq!(warmed.bodies.len(), 8);
         assert!(warmed.body(&last_owner, last_costume).is_none());
-        let setup = resonance_events::battle::Setup {
-            encounter: resonance_events::battle::Encounter::Formation(formation_key.clone()),
-            arena: arena.clone(),
-            route: [0; 5],
-            music: None,
-            defeat: resonance_events::battle::DefeatPolicy::ResumeEvent,
-        };
+        setup.defeat = DefeatPolicy::ResumeEvent;
         let mismatch = Assets::capture_with_common(
             &mut different.snapshot(),
             menus,

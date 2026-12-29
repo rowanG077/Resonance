@@ -1,11 +1,9 @@
 use super::*;
+use crate::battle::encounter::fixtures::native_formation;
 use resonance_content::{
     diagnostics::Diagnostics, library::Library, preparation, session::SessionData,
 };
-use resonance_events::{
-    battle::{DefeatPolicy, Encounter, Setup},
-    party::Party,
-};
+use resonance_events::{battle::DefeatPolicy, party::Party};
 
 #[test]
 #[ignore = "requires current cooked Steam costume props; CPU preparation and unchanged-stat checks"]
@@ -37,13 +35,7 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
                 menus,
                 &data,
                 &party,
-                Setup {
-                    route: [0; 5],
-                    encounter: Encounter::Formation(library.native_key(1)?),
-                    arena: library.native_key(13)?,
-                    music: None,
-                    defeat: DefeatPolicy::ResumeEvent,
-                },
+                native_formation(&library, 1, 13, DefeatPolicy::ResumeEvent)?,
                 Diagnostics::new(true),
                 &|| false,
             )?;

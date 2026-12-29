@@ -1,16 +1,13 @@
 //! CPU fixture for releasing a native technique through the public Tech command.
 use crate::battle::{
-    encounter::{Assets, PrepareOptions},
+    encounter::{Assets, PrepareOptions, fixtures::native_formation},
     party::Character,
     results::item_tests::native_key,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActionKey, ActorId, Battle, BattleInput, BattlePhase, TechniqueId};
 use resonance_content::{arte, diagnostics::Diagnostics, library::Library, session::SessionData};
-use resonance_events::{
-    battle::{DefeatPolicy, Encounter, Setup},
-    party::Party,
-};
+use resonance_events::{battle::DefeatPolicy, party::Party};
 
 pub(super) struct Fixture {
     pub core: Battle,
@@ -53,13 +50,7 @@ pub(super) fn release(
         menus,
         &data,
         &party,
-        Setup {
-            route: [0; 5],
-            encounter: Encounter::Formation(native_key(&data, 1)?),
-            arena: native_key(&data, 13)?,
-            music: None,
-            defeat: DefeatPolicy::ResumeEvent,
-        },
+        native_formation(library, 1, 13, DefeatPolicy::ResumeEvent)?,
         diagnostics.clone(),
         &|| false,
     )?;
@@ -75,16 +66,10 @@ pub(super) fn release(
         .prepare(
             menus,
             PrepareOptions {
-                hunting_symbol: None,
-                event_flags: Default::default(),
                 random_seed: 1234,
-                field: Some(native_key(&data, 332)?),
-                world_music: 0,
+                field: Some(library.native_key(332)?),
                 story: 2500,
-                colette_state: 0,
-                victory_story_flags: [false; 2],
-                devils_arms_unlocked: false,
-                overlimit_boost: false,
+                ..Default::default()
             },
             |request| Ok(Some(request)),
         )?
@@ -101,7 +86,7 @@ pub(super) fn release(
         core.advance_models(&mut frame, clock, true)?;
     }
     ensure!(
-        core.phase() == BattlePhase::Combat,
+        core.phase() == BattlePhase::Combat && !core.is_paused(),
         "battle entry never finished"
     );
     let action = core

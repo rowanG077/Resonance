@@ -429,11 +429,10 @@ impl Contact {
         let normal = crate::distance::planar_direction(position, point.center, [0.; 3]);
         let radius = point.radius * target.body.scale;
         let impact_position = std::array::from_fn(|i| point.center[i] + normal[i] * radius);
-        // A martial arte's magic hits are uncharged, regardless of earlier spells.
-        // Spell volleys and Unison combinations retain their live casting strength.
+        // Only spell emissions use casting power. A Unison attack can also deal magic damage.
         let strength_percent = match self.source {
             _ if self.rule.kind == damage::DamageKind::Magic => {
-                if projectile.is_some_and(|p| p.from_spell) || battle.unison.combined() {
+                if projectile.is_some_and(|p| p.from_spell) {
                     u16::from(owner.casting_state.power_percent)
                 } else {
                     100

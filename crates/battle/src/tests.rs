@@ -1396,12 +1396,38 @@ pub(crate) fn learning_owner() -> resonance_content::characters::Key {
 pub(crate) struct LearningFixture {
     pub rules: Vec<resonance_content::arte::Definition>,
     pub allowed: Vec<resonance_content::arte::document::Key>,
+    pub elemental_learning: bool,
     menus: std::collections::BTreeMap<u16, resonance_content::arte::document::Menu>,
 }
 impl LearningFixture {
     pub fn link_elemental(&mut self, base: u16, variant: u16, element: crate::Element) {
         self.rules[usize::from(variant)].element = Some(element);
         self.menus.entry(variant).or_default().elemental_base = Some(arte_key(base));
+    }
+
+    pub fn member(
+        self,
+        actor: ActorId,
+        current: &[u16],
+        counts: &[(u16, u16)],
+    ) -> anyhow::Result<crate::learning::TechniqueLearningMember> {
+        use crate::learning::{LearningCatalogue, LearningEntry, TechniqueLearningMember};
+
+        let enabled = self.elemental_learning;
+        let member = LearningCatalogue::new(Arc::new(self.build()))?
+            .with_elemental_learning(enabled)
+            .prepare_member(LearningEntry {
+                character: learning_owner(),
+                level: 1,
+                balance: 0,
+                angel_progress: 1,
+                current: current.iter().copied().map(TechniqueId).collect(),
+                counts: counts
+                    .iter()
+                    .map(|&(id, count)| (TechniqueId(id), count))
+                    .collect(),
+            })?;
+        Ok(TechniqueLearningMember { actor, member })
     }
 
     pub fn build(mut self) -> resonance_content::arte::Catalogue {
@@ -1428,6 +1454,7 @@ pub(crate) fn learning_catalogue(count: usize, allowed: &[u16]) -> LearningFixtu
     LearningFixture {
         rules: vec![Default::default(); count],
         allowed: allowed.iter().copied().map(arte_key).collect(),
+        elemental_learning: false,
         menus: Default::default(),
     }
 }
@@ -1446,23 +1473,7 @@ pub(crate) fn counted_techniques(
         usize::from(ids.last().copied().unwrap_or(0)) + 1,
         &ids.into_iter().collect::<Vec<_>>(),
     );
-    crate::learning::TechniqueLearningMember {
-        actor,
-        member: crate::learning::LearningCatalogue::new(Arc::new(catalogue.build()))
-            .unwrap()
-            .prepare_member(crate::learning::LearningEntry {
-                character: learning_owner(),
-                level: 1,
-                balance: 0,
-                angel_progress: 1,
-                current: current.iter().copied().map(crate::TechniqueId).collect(),
-                counts: counts
-                    .iter()
-                    .map(|&(id, count)| (crate::TechniqueId(id), count))
-                    .collect(),
-            })
-            .unwrap(),
-    }
+    catalogue.member(actor, current, counts).unwrap()
 }
 
 pub(crate) fn companion_positioning() -> resonance_content::battle_profile::CompanionPositioning {

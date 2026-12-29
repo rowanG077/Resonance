@@ -35,7 +35,6 @@ impl Resources<'_> {
         shots: Shots,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
-        let recoil = self.recoil;
         let mut projectile = |member: u16, rule: u8, burst| {
             let mut row = self.projectiles.member(member)?.clone();
             let hit = source
@@ -46,7 +45,7 @@ impl Resources<'_> {
                 row.contact.bypass_guard = false;
                 row.bindings.birth_effect.member = effect;
             }
-            super::projectile::prepare(self, &row, hit, None, recoil)
+            self.martial_projectile(&row, hit, None, None)
         };
         let shot = |definition, launch: &Launch, scatter| {
             (
@@ -149,7 +148,7 @@ impl Resources<'_> {
                 let mut row = self.projectiles.member(member)?.clone();
                 row.contact.bypass_guard = false;
                 row.bindings.birth_effect.member = birth;
-                super::projectile::prepare(self, &row, &burst.hit, None, self.recoil)?
+                self.martial_projectile(&row, &burst.hit, None, None)?
             }
         };
         Ok(AttackEvent::ContactBurst {

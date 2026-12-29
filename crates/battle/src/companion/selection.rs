@@ -6,8 +6,8 @@ use crate::action_selection::BufferedAction;
 use crate::conditions::{Buff, Cure};
 use crate::control::NormalState::{self, Attack};
 use crate::{
-    ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random, RecoveryTargets,
-    SpellOrigin, TechniqueTarget,
+    ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random, SpellOrigin,
+    TechniqueTarget,
 };
 use anyhow::Result;
 
@@ -290,10 +290,13 @@ impl Selection<'_, '_> {
         need: Support,
         prefer_group: bool,
     ) -> Option<ActionRequest> {
-        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck};
+        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck, Restore};
 
         let heals = |benefit: &crate::SpellBenefit| {
-            matches!(benefit, Hp(_) | HpWithoutLuck(_) | HpByDistance { .. })
+            matches!(
+                benefit,
+                Hp(_) | HpWithoutLuck(_) | HpByDistance { .. } | Restore(_)
+            )
         };
         let actors = &self.battle.actors;
         let revival = matches!(need, Support::Revival);
@@ -347,29 +350,19 @@ impl Selection<'_, '_> {
         id: ActorId,
     ) -> bool {
         let actors = &self.battle.actors;
-        if !pulse.accepts(&actors[id.index()]) {
-            return false;
-        }
-        match pulse.targets {
-            RecoveryTargets::Caster => id == request.actor,
-            RecoveryTargets::Target | RecoveryTargets::SceneTarget => id == request.target,
-            RecoveryTargets::Area { radius, inclusive } => {
-                let center = match origin {
-                    SpellOrigin::SceneFixed { position }
-                    | SpellOrigin::FixedAtRelease { position } => position,
-                    SpellOrigin::SceneCasterRoot | SpellOrigin::CasterRoot => {
-                        actors[request.actor.index()].position
-                    }
-                    _ => actors[request.target.index()].position,
-                };
-                crate::release::in_recovery_area(&actors[id.index()], center, radius, inclusive)
+        let center = match origin {
+            SpellOrigin::SceneFixed { position } | SpellOrigin::FixedAtRelease { position } => {
+                position
             }
-            RecoveryTargets::LivingAllies => true,
-            RecoveryTargets::OtherAllies => id != request.actor,
-            RecoveryTargets::OpponentTarget
-            | RecoveryTargets::LivingOpponents
-            | RecoveryTargets::OpponentArea { .. } => false,
-        }
+            SpellOrigin::SceneCasterRoot | SpellOrigin::CasterRoot => {
+                actors[request.actor.index()].position
+            }
+            _ => actors[request.target.index()].position,
+        };
+        let actor = &actors[id.index()];
+        pulse.allied()
+            && pulse.accepts(actor)
+            && pulse.covers(request.actor, request.target, center, id, actor)
     }
 
     fn battle_form(&self) -> bool {

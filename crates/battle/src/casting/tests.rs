@@ -38,7 +38,7 @@ fn casting_technique(action: ActionKey, catalogue: u16) -> crate::PreparedTechni
         ai_range: [0., 1000.],
         capabilities: crate::TechniqueCapabilities {
             target: crate::TechniqueTarget::Enemy,
-            uses_weapon_reach: true,
+            spell: true,
             ..Default::default()
         },
         ..crate::tests::technique(action, catalogue)
@@ -103,22 +103,14 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
         row.required_level = 1;
         row.capabilities.spell = true;
     }
-    let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?;
-    let member = catalogue.prepare_member(crate::learning::LearningEntry {
-        character: crate::tests::learning_owner(),
-        level: 1,
-        balance: 0,
-        angel_progress: 1,
-        current: [TechniqueId(2)].into(),
-        counts: [(TechniqueId(2), 49)].into(),
-    })?;
+    let learner = table.member(ActorId(0), &[2], &[(2, 49)])?;
     let attempt = crate::learning::LearningAttempt {
         mode: crate::learning::LearningMode::Casting,
         current: Some(TechniqueId(2)),
         airborne: false,
     };
     assert_eq!(
-        member.select_after_count(attempt, |_| true, || 0)?,
+        learner.member.select_after_count(attempt, |_| true, || 0)?,
         Some(TechniqueId(1))
     );
     for (available, requires_overlimit) in [(false, false), (true, false), (true, true)] {
@@ -154,10 +146,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
                 auto_zoom: false,
                 yaw_limits: None,
             })?
-            .with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
-                actor: ActorId(0),
-                member: member.clone(),
-            }])?
+            .with_technique_learning_members(vec![learner.clone()])?
             .finish()?;
         battle.actors[1].overlimit = crate::OverLimit::active(1000)?;
         let parent = battle.step(request())?.actions[0].0;
@@ -681,7 +670,8 @@ fn assert_cast_release(
     mut frame: crate::BattleFrame,
     expected: ActionKey,
 ) -> Result<()> {
-    let mut announcements = Vec::new();
+    use CastPhase::{Released, Started};
+    let mut phases = Vec::new();
     let mut releases = 0;
     for tick in 0..=140 {
         if tick > 0 {
@@ -691,15 +681,15 @@ fn assert_cast_release(
             match cue {
                 Cue::Casting {
                     action,
-                    phase: CastPhase::Started,
+                    phase: phase @ (Started | Released),
                     ..
-                } => announcements.push(*action),
+                } => phases.push((*phase, *action)),
                 Cue::Released { .. } => releases += 1,
                 _ => {}
             }
         }
     }
-    assert_eq!(announcements, [expected]);
+    assert_eq!(phases, [(Started, expected), (Released, expected)]);
     assert_eq!(releases, 1);
     Ok(())
 }

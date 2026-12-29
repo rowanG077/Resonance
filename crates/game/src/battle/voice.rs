@@ -1,7 +1,7 @@
 //! Resolve actor voice requests before activation, using named actor sounds.
 use super::{lifecycle::victory_selection::ColetteState, model::ModelSource, party::Character};
 use anyhow::{Context, Result};
-use resonance_content::{battle_profile, battle_voice, prepared::Files};
+use resonance_content::{arte, battle_profile, battle_voice, prepared::Files, sound::Role};
 use std::collections::BTreeMap;
 
 pub use resonance_content::battle_voice::Sound;
@@ -34,7 +34,16 @@ pub(crate) fn entry_lines<A>(
 /// Voice requests use the encounter's selected profiles.
 type Key = resonance_content::sound::Key;
 type Profile = battle_profile::Profile<Key>;
-type Sequence = battle_profile::VoiceSequence<Key>;
+
+/// Chants carry their playback time so battle can schedule the start of each line.
+#[derive(Default)]
+pub struct CastingLines {
+    pub chant: Option<(Sound, u16)>,
+    pub self_chant: Option<(Sound, u16)>,
+    pub fallback: Option<(Sound, u16)>,
+    pub release: Option<Sound>,
+}
+
 pub struct Resolver<'a> {
     transformed: std::collections::BTreeSet<resonance_content::characters::Key>,
     party: &'a battle_profile::Table,
@@ -125,7 +134,7 @@ impl<'a> Resolver<'a> {
             _ => Ok(None),
         }
     }
-    pub fn sound(&self, key: &Key, role: resonance_content::sound::Role) -> Result<Sound> {
+    pub fn sound(&self, key: &Key, role: Role) -> Result<Sound> {
         self.sounds
             .bind_sound(key, role)
             .with_context(|| format!("sound {key}"))
@@ -153,7 +162,7 @@ impl<'a> Resolver<'a> {
             return Ok(None);
         }
         match line {
-            Some(key) => resolve(self.sound(key, resonance_content::sound::Role::ActionVoice)?),
+            Some(key) => resolve(self.sound(key, Role::ActionVoice)?),
             None => Ok(None),
         }
     }
@@ -164,113 +173,70 @@ impl<'a> Resolver<'a> {
         mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
     ) -> Result<Option<Sound>> {
         match self.available_voices(&actor)?.and_then(select) {
-            Some(key) => resolve(self.sound(&key, resonance_content::sound::Role::ActionVoice)?),
+            Some(key) => resolve(self.sound(&key, Role::ActionVoice)?),
             None => Ok(None),
         }
     }
-    pub fn release(
+
+    /// Select one sequence for all casting lines. Enemy actions supply their own voices.
+    pub fn casting_lines(
         &self,
-        actor: ModelSource,
-        technique: &resonance_content::arte::document::Key,
+        actor: &ModelSource,
+        technique: &arte::document::Key,
+        rule: &arte::Definition,
+        explicit_release: Option<Sound>,
         mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
-    ) -> Result<Option<Sound>> {
-        let Some((sequence, _)) = self.sequence(actor, technique)? else {
-            return Ok(None);
+    ) -> Result<CastingLines> {
+        let mut lines = CastingLines::default();
+        let ModelSource::Party(owner) = actor else {
+            return Ok(lines);
         };
-        match &sequence.release {
-            Some(key) => resolve(self.sound(key, resonance_content::sound::Role::ActionVoice)?),
-            None => Ok(None),
+        if self.available_voices(actor)?.is_none() {
+            return Ok(lines);
         }
-    }
-    pub fn chant(
-        &self,
-        actor: ModelSource,
-        technique: &resonance_content::arte::document::Key,
-        mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
-    ) -> Result<Option<(Sound, u16)>> {
-        let Some((sequence, _)) = self.sequence(actor, technique)? else {
-            return Ok(None);
-        };
+        let policy = &self.party.member(owner)?.casting_voices;
+        let default = &policy.default;
+        let sequence = policy.techniques.get(technique).unwrap_or(default);
+        let mut bind = |key| resolve(self.sound(key, Role::ActionVoice)?);
         for (key, ticks) in [
             (&sequence.chant, sequence.chant_ticks),
             (&sequence.fallback, sequence.fallback_ticks),
         ] {
             if let Some(key) = key
-                && let Some(sound) =
-                    resolve(self.sound(key, resonance_content::sound::Role::ActionVoice)?)?
+                && let Some(sound) = bind(key)?
             {
-                return Ok(Some((sound, ticks)));
+                lines.chant = Some((sound, ticks));
+                break;
             }
         }
-        Ok(None)
-    }
-    pub(crate) fn self_chant(
-        &self,
-        actor: ModelSource,
-        technique: &resonance_content::arte::document::Key,
-        mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
-    ) -> Result<Option<(Sound, u16)>> {
-        let Some((sequence, default)) = self.sequence(actor, technique)? else {
-            return Ok(None);
-        };
-        let Some(key) = &sequence.self_chant else {
-            return Ok(None);
-        };
-        // Colette retains the spell's own chant and its usual fallback.
-        if sequence.chant.as_ref() == Some(key) {
-            return Ok(None);
+        // A self-target line identical to the usual chant keeps its ordinary fallback.
+        if rule.capabilities.target == arte::TechniqueTarget::Ally
+            && let Some(key) = &sequence.self_chant
+            && sequence.chant.as_ref() != Some(key)
+        {
+            let ticks = if default.chant.as_ref() == Some(key) {
+                default.chant_ticks
+            } else if sequence.fallback.as_ref() == Some(key) {
+                sequence.fallback_ticks
+            } else {
+                sequence.chant_ticks
+            };
+            lines.self_chant = bind(key)?.map(|sound| (sound, ticks));
         }
-        let ticks = if default.chant.as_ref() == Some(key) {
-            default.chant_ticks
-        } else if sequence.fallback.as_ref() == Some(key) {
-            sequence.fallback_ticks
-        } else {
-            sequence.chant_ticks
-        };
-        Ok(
-            resolve(self.sound(key, resonance_content::sound::Role::ActionVoice)?)?
-                .map(|sound| (sound, ticks)),
-        )
-    }
-
-    pub(crate) fn fallback_chant(
-        &self,
-        actor: ModelSource,
-        technique: &resonance_content::arte::document::Key,
-        chant_ticks: u16,
-        mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
-    ) -> Result<Option<(Sound, u16)>> {
-        let Some((sequence, _)) = self.sequence(actor, technique)? else {
-            return Ok(None);
-        };
-        let Some(key) = &sequence.fallback else {
-            return Ok(None);
-        };
-        if sequence.fallback_ticks >= chant_ticks || sequence.chant.as_ref() == Some(key) {
-            return Ok(None);
+        if rule.casting.fallback_when_idle
+            && let Some((_, ticks)) = lines.chant
+            && let Some(key) = &sequence.fallback
+            && sequence.fallback_ticks < ticks
+            && sequence.chant.as_ref() != Some(key)
+        {
+            lines.fallback = bind(key)?.map(|sound| (sound, sequence.fallback_ticks));
         }
-        Ok(
-            resolve(self.sound(key, resonance_content::sound::Role::ActionVoice)?)?
-                .map(|sound| (sound, sequence.fallback_ticks)),
-        )
-    }
-
-    fn sequence(
-        &self,
-        actor: ModelSource,
-        technique: &resonance_content::arte::document::Key,
-    ) -> Result<Option<(&Sequence, &Sequence)>> {
-        let ModelSource::Party(owner) = &actor else {
-            return Ok(None);
-        };
-        if self.available_voices(&actor)?.is_none() {
-            return Ok(None);
+        if explicit_release.is_none()
+            && let Some(key) = &sequence.release
+        {
+            lines.release = bind(key)?;
         }
-        let policy = &self.party.member(owner)?.casting_voices;
-        Ok(Some((
-            policy.techniques.get(technique).unwrap_or(&policy.default),
-            &policy.default,
-        )))
+        Ok(lines)
     }
 }
 

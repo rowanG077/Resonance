@@ -45,6 +45,10 @@ impl crate::ActorSetup {
         self.techniques.iter().find(|row| row.catalogue == id)
     }
 
+    pub(crate) fn uses_elemental_range(&self, row: &PreparedTechnique) -> bool {
+        row.capabilities.spell || self.battle_form
+    }
+
     // A reassigned guard keeps its own startup and self-targeting on this actor.
     fn guard_in_pair(&self, base: &PreparedTechnique, variant: &PreparedTechnique) -> bool {
         self.special_guard == Some(base.action) || self.special_guard == Some(variant.action)
@@ -262,7 +266,7 @@ impl Battle {
         actor: ActorId,
         row: PreparedTechnique,
     ) -> PreparedTechnique {
-        if (row.capabilities.spell || self.prepared.actor_setup[actor.index()].battle_form)
+        if self.prepared.actor_setup[actor.index()].uses_elemental_range(&row)
             && let Some((variant, _)) = self.elemental_variant(actor, &row)
         {
             return variant;
@@ -581,7 +585,6 @@ impl Battle {
 mod elemental_tests {
     use super::*;
     use crate::{ActionKey, ActionRequest, BattleInput, Element, Side};
-    use resonance_content::arte::elemental;
     use std::sync::Arc;
 
     fn prepared_pair(battle_form: bool, element: Element, minimum: u16) -> Result<PreparedBattle> {
@@ -708,25 +711,12 @@ mod elemental_tests {
     #[test]
     fn elemental_use_learns_at_fifty_and_remains_available_without_equipment() -> Result<()> {
         for (battle_form, enabled) in [(false, false), (false, true), (true, false), (true, true)] {
-            for variant in elemental::VARIANTS {
-                // Runtime catalogue positions deliberately differ from every native selector.
+            for element in Element::ALL {
                 let mut catalogue = crate::tests::learning_catalogue(2, &[0, 1]);
-                catalogue.link_elemental(0, 1, variant.element);
-                let member = crate::learning::LearningCatalogue::new(Arc::new(catalogue.build()))?
-                    .with_elemental_learning(enabled)
-                    .prepare_member(crate::learning::LearningEntry {
-                        character: crate::tests::learning_owner(),
-                        level: 1,
-                        balance: 0,
-                        angel_progress: 1,
-                        current: [TechniqueId(0)].into(),
-                        counts: [(TechniqueId(0), 199), (TechniqueId(1), 49)].into(),
-                    })?;
-                let learner = crate::learning::TechniqueLearningMember {
-                    actor: ActorId(0),
-                    member,
-                };
-                let mut battle = prepared_pair(battle_form, variant.element, 200)?
+                catalogue.link_elemental(0, 1, element);
+                catalogue.elemental_learning = enabled;
+                let learner = catalogue.member(ActorId(0), &[0], &[(0, 199), (1, 49)])?;
+                let mut battle = prepared_pair(battle_form, element, 200)?
                     .with_technique_learning_members(vec![learner])?
                     .finish()?;
                 let request = ActionRequest {

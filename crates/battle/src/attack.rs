@@ -2356,6 +2356,50 @@ mod tests {
             .collect()
     }
 
+    fn blend_pose() -> AttackPose {
+        AttackPose {
+            motion: MotionBinding {
+                model: ResourceId(1),
+                clip: 0,
+            },
+            start: 0.,
+            end: None,
+            repeat: true,
+            rate: 0.5,
+            blend: 3,
+        }
+    }
+
+    fn fixed_melee(hit: crate::HitRule, radius: f32) -> Arc<MeleeDefinition> {
+        Arc::new(MeleeDefinition {
+            hit,
+            trail: None,
+            volume: crate::MeleeVolume::Fixed {
+                offset: [0.; 3],
+                radius,
+                half_height: 5.,
+            },
+        })
+    }
+
+    fn melee_contact(hit: crate::HitRule, duration: u16) -> AttackEvent {
+        AttackEvent::Contact {
+            definition: fixed_melee(hit, 5.),
+            duration,
+        }
+    }
+
+    fn landing_contact(duration: u16) -> AttackEvent {
+        melee_contact(
+            crate::HitRule {
+                arte: true,
+                power: crate::Power::Fixed(1),
+                ..crate::tests::hit()
+            },
+            duration,
+        )
+    }
+
     #[test]
     fn mystic_combo_spans_the_gap_only_for_shots_with_contact() -> Result<()> {
         use resonance_content::battle_martial::{ProjectileCondition, ProjectileVariant};
@@ -2405,18 +2449,10 @@ mod tests {
                     ring: None,
                 })),
             ] {
-                let needs_target = matches!(
-                    launch,
-                    AttackEvent::ContactBurst { .. } | AttackEvent::CycloneContact { .. }
-                );
-                let opening = AttackEvent::Contact {
-                    definition: landing_contact(),
-                    duration: 1,
-                };
                 let mut battle = movement_battle(vec![
                     (0, AttackEvent::MarkCycloneTarget(appearance)),
-                    (0, opening),
-                    (30, launch),
+                    (0, landing_contact(1)),
+                    (30, launch.clone()),
                 ])?;
                 let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
                 caps.family = Some(crate::ArteFamily::Finisher);
@@ -2427,12 +2463,14 @@ mod tests {
                 let first = battle.step(movement_request())?;
                 assert_eq!(battle.actors[1].reaction.combo_hits, 1);
                 assert_eq!(battle.mystic_combo_pending(ActorId(1)), pending);
-                if needs_target {
-                    let sequence = battle.sequence_mut(&first.actions[0].0).unwrap();
-                    sequence.contact_target = None;
-                    sequence.cyclone_target = None;
-                    assert!(!battle.mystic_combo_pending(ActorId(1)));
+                // Leave the other target intact to catch a launch using the wrong one.
+                let sequence = battle.sequence_mut(&first.actions[0].0).unwrap();
+                match launch {
+                    AttackEvent::ContactBurst { .. } => sequence.contact_target = None,
+                    AttackEvent::CycloneContact { .. } => sequence.cyclone_target = None,
+                    _ => continue,
                 }
+                assert!(!battle.mystic_combo_pending(ActorId(1)));
             }
         }
         Ok(())
@@ -3321,7 +3359,7 @@ mod tests {
                     !frame
                         .cues
                         .iter()
-                        .any(|cue| matches!(cue, Cue::Sound { .. } | Cue::Stole { .. }))
+                        .any(|cue| matches!(cue, Cue::Sound { .. }))
                 );
                 assert_eq!(
                     battle.actors[0].secondary_wind.force[1],
@@ -3374,81 +3412,43 @@ mod tests {
             if contact == Contact::Survives {
                 target.hp = 1;
             }
-            target.position[0] = if contact == Contact::PreviousPose {
-                0.
-            } else {
-                1000.
-            };
+            let previous_pose = contact == Contact::PreviousPose;
+            target.position[0] = if previous_pose { 0. } else { 1000. };
             target.body.collider = Some(crate::Collider::sphere(1.));
-            let mut rule = crate::tests::contact_projectile(false, true)
-                .contact
-                .unwrap()
-                .hit;
+            let mut rule = crate::tests::hit();
             rule.power = crate::Power::Fixed(1);
             rule.prevents_defeat = contact == Contact::Survives;
             rule.guard.breaks = contact == Contact::GuardBreak;
             let mut definition = crate::tests::action(8);
             let attack = crate::tests::attack_mut(&mut definition);
             attack.recovery = 2;
+            let wait_at = if previous_pose { 4 } else { 1 };
+            let wait = if effective {
+                AttackEvent::WaitForEffectiveHit { deadline: 6 }
+            } else {
+                AttackEvent::WaitForHit {
+                    deadline: 6,
+                    recovery: None,
+                }
+            };
             attack.events = vec![
-                (
-                    0,
-                    AttackEvent::Contact {
-                        definition: Arc::new(MeleeDefinition {
-                            hit: rule,
-                            trail: None,
-                            volume: crate::MeleeVolume::Fixed {
-                                offset: [0.; 3],
-                                radius: 5.,
-                                half_height: 5.,
-                            },
-                        }),
-                        duration: 6,
-                    },
-                ),
-                (
-                    1,
-                    if effective {
-                        AttackEvent::WaitForEffectiveHit { deadline: 6 }
-                    } else {
-                        AttackEvent::WaitForHit {
-                            deadline: 6,
-                            recovery: None,
-                        }
-                    },
-                ),
-                (1, AttackEvent::sound(Some(Sound::Cue(1)))),
-                (3, AttackEvent::sound(Some(Sound::Cue(2)))),
-                (
+                (0, melee_contact(rule, 6)),
+                (wait_at, wait),
+                (wait_at, AttackEvent::sound(Some(Sound::Cue(1)))),
+                (wait_at + 2, AttackEvent::sound(Some(Sound::Cue(2)))),
+            ];
+            if previous_pose {
+                attack
+                    .events
+                    .insert(1, (1, AttackEvent::Pose(blend_pose())));
+            } else {
+                attack.events.push((
                     7,
                     AttackEvent::Move {
                         forward: Some(10.),
                         vertical: None,
                     },
-                ),
-            ];
-            if contact == Contact::PreviousPose {
-                attack.events.pop();
-                attack.events[1].0 = 4;
-                attack.events[2].0 = 4;
-                attack.events[3].0 = 6;
-                attack.events.insert(
-                    1,
-                    (
-                        1,
-                        AttackEvent::Pose(AttackPose {
-                            motion: MotionBinding {
-                                model: ResourceId(1),
-                                clip: 0,
-                            },
-                            start: 0.,
-                            end: None,
-                            repeat: true,
-                            rate: 0.5,
-                            blend: 3,
-                        }),
-                    ),
-                );
+                ));
             }
             let mut battle =
                 assigned_attack(vec![crate::tests::actor(Side::Party), target], definition)
@@ -3456,7 +3456,7 @@ mod tests {
                     .unwrap();
             let first = battle.step(movement_request()).unwrap();
             let action = first.actions[0].0;
-            if contact == Contact::PreviousPose {
+            if previous_pose {
                 battle.actors[1].position[0] = 1000.;
             }
             for _ in 0..3 {
@@ -3480,7 +3480,7 @@ mod tests {
             }
             let last_contact_position = battle.actors[0].position;
             battle.actors[0].position[0] += 100.;
-            if hit && contact != Contact::PreviousPose {
+            if hit && !previous_pose {
                 // A waiting window keeps its last geometry while the owner moves.
                 battle.actors[1].position = last_contact_position;
             }
@@ -3516,7 +3516,7 @@ mod tests {
             );
             assert_eq!(
                 sounds,
-                if continues && contact == Contact::PreviousPose {
+                if continues && previous_pose {
                     vec![(1, 5), (2, 7)]
                 } else if continues {
                     vec![(1, 6), (2, 8)]
@@ -3712,32 +3712,20 @@ mod tests {
             let mut selected = crate::tests::actor(Side::Enemy);
             selected.control = crate::Control::Manual;
             selected.position[0] = 500.;
-            let mut projectile = crate::tests::contact_projectile(false, true);
-            let mut hit = projectile.contact.take().unwrap().hit;
+            let mut projectile = crate::ProjectileDefinition {
+                lifetime: Some(2),
+                clamp_ground: true,
+                ..Default::default()
+            };
+            let mut hit = crate::tests::hit();
             hit.power = crate::Power::Fixed(1);
-            projectile.lifetime = Some(2);
-            projectile.velocity = [0.; 3];
             let appearance = crate::EffectAppearance {
                 resource: ResourceId(1),
                 member: 7,
             };
             let mut definition = crate::tests::action(4);
             crate::tests::attack_mut(&mut definition).events = vec![
-                (
-                    0,
-                    AttackEvent::Contact {
-                        definition: Arc::new(MeleeDefinition {
-                            hit,
-                            trail: None,
-                            volume: crate::MeleeVolume::Fixed {
-                                offset: [0.; 3],
-                                radius: 5.,
-                                half_height: 5.,
-                            },
-                        }),
-                        duration: 1,
-                    },
-                ),
+                (0, melee_contact(hit, 1)),
                 (
                     2,
                     if with_impact {
@@ -3853,22 +3841,6 @@ mod tests {
         }
     }
 
-    fn landing_contact() -> Arc<MeleeDefinition> {
-        Arc::new(MeleeDefinition {
-            hit: crate::HitRule {
-                arte: true,
-                power: crate::Power::Fixed(1),
-                ..crate::tests::hit()
-            },
-            trail: None,
-            volume: crate::MeleeVolume::Fixed {
-                offset: [0.; 3],
-                radius: 5.,
-                half_height: 5.,
-            },
-        })
-    }
-
     fn start_dive(attack: PreparedAttack, aim: ActorId) -> (Battle, ActionId) {
         let mut owner = crate::tests::actor(Side::Party);
         owner.position[1] = 2000.;
@@ -3876,11 +3848,7 @@ mod tests {
         let mut target = crate::tests::actor(Side::Enemy);
         target.position[0] = 1000.;
         target.body.collider = Some(crate::Collider::sphere(1.));
-        let action = crate::ActionDefinition {
-            normal: None,
-            tp_cost: 8,
-            execution: ActionExecution::Attack(attack),
-        };
+        let action = crate::ActionDefinition::attack(attack, 8);
         let mut prepared = assigned_attack(vec![owner, target], action);
         prepared.resources.actor_setup[0].techniques[0]
             .capabilities
@@ -3905,13 +3873,7 @@ mod tests {
                             recovery_pose: None,
                         },
                     ),
-                    (
-                        0,
-                        AttackEvent::Contact {
-                            definition: landing_contact(),
-                            duration: 3,
-                        },
-                    ),
+                    (0, landing_contact(3)),
                     (u16::MAX, AttackEvent::sound(Some(Sound::Cue(1)))),
                     (
                         u16::MAX,
@@ -4055,13 +4017,7 @@ mod tests {
                             duration: 0,
                         },
                     ),
-                    (
-                        0,
-                        AttackEvent::Contact {
-                            definition: landing_contact(),
-                            duration: 14,
-                        },
-                    ),
+                    (0, landing_contact(14)),
                     (2, AttackEvent::WaitForLandingChain { settle: 4 }),
                     (
                         2,
@@ -4069,17 +4025,7 @@ mod tests {
                             pose: None,
                             effect: Some(landing_effect),
                             settle: Some(4),
-                            recovery_pose: Some(AttackPose {
-                                motion: MotionBinding {
-                                    model: ResourceId(1),
-                                    clip: 0,
-                                },
-                                start: 0.,
-                                end: None,
-                                repeat: true,
-                                rate: 0.5,
-                                blend: 3,
-                            }),
+                            recovery_pose: Some(blend_pose()),
                         },
                     ),
                     (5, AttackEvent::sound(Some(Sound::Cue(1)))),
@@ -4228,78 +4174,30 @@ mod tests {
             }),
             ..crate::tests::hit()
         };
+        let stronger = crate::HitRule {
+            power: crate::Power::Fixed(2),
+            ..hit
+        };
         let attack = PreparedAttack {
             recovery: 2,
             events: vec![
-                (
-                    8,
-                    AttackEvent::Contact {
-                        definition: Arc::new(MeleeDefinition {
-                            hit,
-                            trail: None,
-                            volume: crate::MeleeVolume::Fixed {
-                                offset: [0.; 3],
-                                radius: 5.,
-                                half_height: 5.,
-                            },
-                        }),
-                        duration: 13,
-                    },
-                ),
+                (8, melee_contact(hit, 13)),
                 (
                     20,
                     AttackEvent::ContinueContact {
-                        definition: Arc::new(MeleeDefinition {
-                            hit: crate::HitRule {
-                                power: crate::Power::Fixed(2),
-                                ..hit
-                            },
-                            trail: None,
-                            volume: crate::MeleeVolume::Fixed {
-                                offset: [0.; 3],
-                                radius: 10.,
-                                half_height: 5.,
-                            },
-                        }),
+                        definition: fixed_melee(stronger, 10.),
                         duration: 4,
                     },
                 ),
             ],
             ..PreparedAttack::new(24)
         };
-        let mut battle = crate::PreparedBattle::new(
-            vec![
-                (
-                    owner,
-                    ActorSetup {
-                        techniques: vec![crate::tests::technique(crate::ActionKey(0), 2)],
-                        ..Default::default()
-                    },
-                ),
-                (enemy.clone(), ActorSetup::default()),
-                (enemy, ActorSetup::default()),
-            ],
-            (vec![crate::ActionDefinition {
-                normal: None,
-                tp_cost: 4,
-                execution: ActionExecution::Attack(attack),
-            }])
-            .into(),
-            1,
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
-        battle
-            .step(BattleInput::from(crate::ActionRequest {
-                actor: ActorId(0),
-                target: ActorId(2),
-                action: crate::ActionKey(0),
-            }))
+        let action = crate::ActionDefinition::attack(attack, 4);
+        let mut battle = assigned_attack(vec![owner, enemy.clone(), enemy], action)
+            .finish()
             .unwrap();
-        for _ in 0..17 {
-            battle.step(BattleInput::default()).unwrap();
-        }
+        battle.step(attack_request(ActorId(2)).into()).unwrap();
+        crate::tests::step_idle(&mut battle, 17).unwrap();
         assert!(battle.actors.iter().all(|actor| {
             !actor
                 .conditions

@@ -99,30 +99,3 @@ pub fn techniques(
     );
     Ok(techniques)
 }
-
-#[test]
-fn reassigned_guard_keeps_the_artes_activation_requirements() -> Result<()> {
-    use crate::menu_fixture::{arte, character, library_with, write};
-    let guard = arte(1);
-    let (_root, library) = library_with(|root| {
-        write(
-            root,
-            &guard.entry_path(),
-            &serde_json::json!({
-                "action": "battle/artes/test",
-                "rules": {"capabilities": {
-                    "target": "enemy", "requires_overlimit": true, "hp_below_percent": 30
-                }}
-            }),
-        )
-    })?;
-    let catalogue = resonance_content::arte::Catalogue::from_library(&library)?;
-    let id = u16::try_from(catalogue.entries().resolve(&guard)?)?;
-    let actions = [(id, resonance_battle::ActionKey(0))].into();
-    let rows = techniques(&catalogue, &character(1), Some(&guard), &actions)?;
-    let caps = rows[0].capabilities;
-    assert_eq!(caps.target, resonance_battle::TechniqueTarget::SelfTarget);
-    assert!(caps.requires_overlimit);
-    assert_eq!(caps.hp_below_percent, Some(30));
-    Ok(())
-}

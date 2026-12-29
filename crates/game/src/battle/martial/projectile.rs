@@ -9,57 +9,55 @@ use resonance_content::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-pub(super) fn callback(
-    resources: &mut Resources<'_>,
-    shot: CallbackProjectile,
-    hits: &BTreeMap<u8, ActionHit>,
-) -> Result<Arc<ProjectileDefinition>> {
-    let row = resources.projectiles.member(shot.member)?;
-    prepare(resources, row, shot.hit_rule(hits)?, None, resources.recoil)
-}
-
-pub(super) fn prepare(
-    resources: &mut Resources<'_>,
-    row: &resonance_content::battle_projectile::Projectile,
-    hit: &ActionHit,
-    feedback: Option<ProjectileFeedback>,
-    recoil: &crate::battle::recoil::Parameters,
-) -> Result<Arc<ProjectileDefinition>> {
-    projectile_with_local(resources, row, hit, feedback, recoil, None)
-}
-
-pub(crate) fn projectile_with_local(
-    resources: &mut Resources<'_>,
-    row: &resonance_content::battle_projectile::Projectile,
-    hit: &ActionHit,
-    feedback: Option<ProjectileFeedback>,
-    recoil: &crate::battle::recoil::Parameters,
-    local: Option<&crate::battle::EffectResource>,
-) -> Result<Arc<ProjectileDefinition>> {
-    let rule =
-        resources
-            .prepared
-            .native_hit(hit, recoil, resources.sound, Some(&resources.techniques))?;
-    let mut banks = vec![(0, &resources.common), (1, &resources.techniques)];
-    if let Some(local) = local {
-        banks.push((2, local));
+impl Resources<'_> {
+    pub(super) fn callback_projectile(
+        &mut self,
+        shot: CallbackProjectile,
+        hits: &BTreeMap<u8, ActionHit>,
+    ) -> Result<Arc<ProjectileDefinition>> {
+        let row = self.projectiles.member(shot.member)?;
+        self.martial_projectile(row, shot.hit_rule(hits)?, None, None)
     }
-    let mut projectile =
-        resources
+
+    pub(in crate::battle) fn martial_projectile(
+        &mut self,
+        row: &resonance_content::battle_projectile::Projectile,
+        hit: &ActionHit,
+        feedback: Option<ProjectileFeedback>,
+        local: Option<&crate::battle::EffectResource>,
+    ) -> Result<Arc<ProjectileDefinition>> {
+        let rule =
+            self.prepared
+                .native_hit(hit, self.recoil, self.sound, Some(&self.techniques))?;
+        let mut banks = vec![(0, &self.common), (1, &self.techniques)];
+        if let Some(local) = local {
+            banks.push((2, local));
+        }
+        let projectile = self
             .prepared
-            .projectile(resources.files, row, rule, hit.cooldown, &banks)?;
-    if let Some(feedback) = feedback {
-        Arc::make_mut(&mut projectile).effects.contact = Some(ProjectileContactFeedback {
-            appearance: resources
-                .prepared
-                .effect_member(&resources.techniques, feedback.effect)?,
-            on_guard: feedback.on_guard,
-            sound: if feedback.sound == 0 {
-                None
-            } else {
-                (resources.sound)(Sound::Cue(feedback.sound))?
-            },
-        });
+            .projectile(self.files, row, rule, hit.cooldown, &banks)?;
+        self.with_projectile_feedback(projectile, feedback)
     }
-    Ok(projectile)
+
+    /// Both enemy and party projectiles use the technique bank for contact feedback.
+    pub(in crate::battle) fn with_projectile_feedback(
+        &mut self,
+        mut projectile: Arc<ProjectileDefinition>,
+        feedback: Option<ProjectileFeedback>,
+    ) -> Result<Arc<ProjectileDefinition>> {
+        if let Some(feedback) = feedback {
+            Arc::make_mut(&mut projectile).effects.contact = Some(ProjectileContactFeedback {
+                appearance: self
+                    .prepared
+                    .effect_member(&self.techniques, feedback.effect)?,
+                on_guard: feedback.on_guard,
+                sound: if feedback.sound == 0 {
+                    None
+                } else {
+                    (self.sound)(Sound::Cue(feedback.sound))?
+                },
+            });
+        }
+        Ok(projectile)
+    }
 }

@@ -186,16 +186,21 @@ fn prepared_lines_use_supplied_profiles_and_spell_overrides_without_reloading() 
     }
     let speaker = ModelSource::Party(character(1));
     let technique = source::arte(2);
-    assert_eq!(
-        resolver.chant(speaker.clone(), &technique, resolve)?,
-        Some((selected(&files, 1)?, 75))
-    );
-    assert_eq!(
-        resolver.chant(speaker.clone(), &technique, |sound| Ok((sound
-            == selected(&files, 509)?)
-        .then_some(sound)))?,
-        Some((selected(&files, 509)?, 60))
-    );
+    let mut rule = resonance_content::arte::Definition::default();
+    rule.capabilities.target = resonance_battle::TechniqueTarget::Ally;
+    rule.casting.fallback_when_idle = true;
+    let lines = resolver.casting_lines(&speaker, &technique, &rule, None, resolve)?;
+    assert_eq!(lines.chant, Some((selected(&files, 1)?, 75)));
+    assert_eq!(lines.self_chant, None);
+    assert_eq!(lines.fallback, Some((selected(&files, 509)?, 60)));
+    assert_eq!(lines.release, Some(selected(&files, 2)?));
+    let fallback = resolver.casting_lines(&speaker, &technique, &rule, lines.release, |sound| {
+        assert_ne!(Some(sound), lines.release);
+        Ok((sound == selected(&files, 509)?).then_some(sound))
+    })?;
+    assert_eq!(fallback.chant, lines.fallback);
+    assert_eq!(fallback.fallback, None);
+    assert_eq!(fallback.release, None);
     assert_eq!(resolver.absolute(speaker.clone(), None, resolve)?, None);
     assert_eq!(
         resolver.absolute(
@@ -205,13 +210,13 @@ fn prepared_lines_use_supplied_profiles_and_spell_overrides_without_reloading() 
         )?,
         None
     );
-    assert_eq!(
-        resolver.release(speaker.clone(), &technique, resolve)?,
-        Some(selected(&files, 2)?)
-    );
-    assert_eq!(resolver.release(speaker, &source::arte(12), resolve)?, None);
+    let default = resolver.casting_lines(&speaker, &source::arte(12), &rule, None, resolve)?;
+    assert_eq!(default.release, None);
     for source in [ModelSource::Party(character(2)), ModelSource::Enemy(36)] {
-        assert_eq!(resolver.release(source, &technique, resolve)?, None);
+        let silent = resolver.casting_lines(&source, &technique, &rule, None, |_| {
+            panic!("actor has no casting voice sequence")
+        })?;
+        assert_eq!(silent.release, None);
     }
     assert!(
         resolver
@@ -250,11 +255,15 @@ fn selected_voice_failures_follow_diagnostics_and_leave_other_lines_available() 
                 resolve(request)
             };
             let failed = if fault == "spell" {
-                resolver.release(
-                    ModelSource::Party(character(2)),
-                    &source::arte(2),
-                    &mut sound,
-                )
+                resolver
+                    .casting_lines(
+                        &ModelSource::Party(character(2)),
+                        &source::arte(2),
+                        &Default::default(),
+                        None,
+                        &mut sound,
+                    )
+                    .map(|lines| lines.release)
             } else {
                 resolver.select(
                     ModelSource::Party(character(2)),

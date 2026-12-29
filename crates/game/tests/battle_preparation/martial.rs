@@ -50,13 +50,7 @@ fn start(
     action: ActionKey,
 ) -> Result<resonance_battle::ActionId> {
     let target = battle.target(owner).context("missing target")?;
-    let frame = battle.step(request(owner, action, target))?;
-    frame
-        .actions
-        .into_iter()
-        .find(|(_, actor, _)| *actor == owner)
-        .map(|(handle, _, _)| handle)
-        .with_context(|| format!("{action:?} did not start for {owner:?}"))
+    Ok(common::begin_action(battle, owner, action, target)?.0)
 }
 
 #[test]
@@ -96,7 +90,7 @@ fn check_prepared_artes(fixture: &mut ColdEncounter, character: u8, learned: &[u
 
 #[test]
 #[ignore = "requires cooked Raine recipes from either source library"]
-fn raine_first_aid_prepares_without_admitting_an_unpublished_finisher() -> Result<()> {
+fn raine_first_aid_prepares_from_either_source_library() -> Result<()> {
     check_prepared_artes(&mut ColdEncounter::load()?, 4, &[98])
 }
 

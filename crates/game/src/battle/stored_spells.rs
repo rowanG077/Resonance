@@ -1,7 +1,7 @@
 //! Stored spells share scene preparation and independent release timing.
 use super::{ActionResources, EffectResource, encounter::EncounterScene, recoil};
 use anyhow::{Context, Result};
-use resonance_battle::{PreparedSpell, Sound, SpellOrigin};
+use resonance_battle::{PreparedSpell, Sound, SpellCamera, SpellOrigin, StageTint};
 use resonance_content::{battle_scene, prepared::Files};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -17,27 +17,54 @@ pub(super) fn scene_spell(
     scene: &battle_scene::Scene,
     origin: SpellOrigin,
 ) -> Result<PreparedSpell> {
-    let lifetime = scene.duration;
     Ok(PreparedSpell {
         transition_ticks: TRANSITION_TICKS,
         reservation: scene.spell_reservation,
         caster_protection: scene.caster_protection,
-        stage_tint: stage_tint(scene.stage_color, lifetime)?,
-        camera: scene_camera(scene.camera, lifetime)?,
-        ..PreparedSpell::new(
-            origin,
-            lifetime
-                .checked_add(TRANSITION_TICKS + SCENE_BOUNDARY_TICKS)
-                .context("stored scene duration overflow")?,
-        )
+        ..framed_spell(scene, origin, TRANSITION_TICKS + SCENE_BOUNDARY_TICKS)?
     })
 }
 
-pub(super) struct SpellResources<'a> {
+/// Camera and color return before the active scene ends, independent of transition and cleanup.
+pub(super) fn framed_spell(
+    scene: &battle_scene::Scene,
+    origin: SpellOrigin,
+    extra_ticks: u16,
+) -> Result<PreparedSpell> {
+    let interval = |before_end| {
+        scene
+            .duration
+            .checked_sub(before_end)
+            .filter(|&ticks| ticks > 0)
+    };
+    let tint = StageTint {
+        color: scene.stage_color.context("scene stage color is missing")?,
+        duration: interval(30).context("scene is too short for its color channel")?,
+    };
+    let bounds = scene.camera.context("scene camera bounds are missing")?;
+    bounds.validate()?;
+    let camera = SpellCamera {
+        bounds,
+        duration: interval(45).context("scene is too short for its camera interval")?,
+    };
+    let duration = scene
+        .duration
+        .checked_add(extra_ticks)
+        .context("scene duration overflow")?;
+    Ok(PreparedSpell {
+        stage_tint: Some(tint),
+        camera: Some(camera),
+        ..PreparedSpell::new(origin, duration)
+    })
+}
+
+pub struct SpellResources<'a> {
     pub files: &'a Files,
     pub recoil: &'a recoil::Parameters,
     pub effects: &'a mut ActionResources,
     pub sound: &'a mut dyn FnMut(Sound) -> Result<Option<Sound>>,
+    pub common: &'a EffectResource,
+    pub techniques: &'a EffectResource,
 }
 
 impl SpellResources<'_> {
@@ -105,23 +132,13 @@ impl EncounterScene<EffectResource> {
 }
 
 pub fn prepare(
-    files: &Files,
-    recoil: &recoil::Parameters,
     selected: &EncounterScene<EffectResource>,
-    common: &EffectResource,
-    techniques: &EffectResource,
-    resources: &mut ActionResources,
-    sound: &mut dyn FnMut(Sound) -> Result<Option<Sound>>,
+    bindings: &mut SpellResources<'_>,
 ) -> Result<PreparedSpell> {
     let scene = selected.choreography.as_ref();
     let bank = &selected.bank;
+    let (common, techniques) = (bindings.common, bindings.techniques);
     scene.validate()?;
-    let mut bindings = SpellResources {
-        files,
-        recoil,
-        effects: resources,
-        sound,
-    };
     use battle_scene::SpellRecipe;
     let mut spell = match &scene.spell_recipe {
         Some(SpellRecipe::FixedPattern(pattern)) => {
@@ -130,7 +147,7 @@ pub fn prepare(
             } else {
                 &[(0, bank), (2, bank), (6, bank)][..]
             };
-            super::pattern_spells::prepare(selected, pattern, banks, &mut bindings)?
+            super::pattern_spells::prepare(selected, pattern, banks, bindings)?
         }
         Some(SpellRecipe::Summon(_)) => anyhow::bail!("summon requires its arrival sequence"),
         None => {
@@ -147,46 +164,14 @@ pub fn prepare(
         bank,
         common,
         techniques,
-        resources,
+        bindings.effects,
     )?;
     for path in &scene.effect_paths {
         spell.effect_paths.push(resonance_battle::SpellEffectPath {
             at: TRANSITION_TICKS + 1,
-            appearance: resources.effect_member(bank, path.member)?,
+            appearance: bindings.effects.effect_member(bank, path.member)?,
             positions: path.positions.clone().into(),
         });
     }
     Ok(spell)
-}
-
-/// Active framing begins after the caster close-up and releases before scene cleanup.
-pub(super) fn scene_camera(
-    bounds: Option<battle_scene::CameraBounds>,
-    lifetime: u16,
-) -> Result<Option<resonance_battle::SpellCamera>> {
-    const RESTORE_BEFORE_END: u16 = 45;
-    let bounds = bounds.context("stored scene camera bounds are missing")?;
-    bounds.validate()?;
-    Ok(Some(resonance_battle::SpellCamera {
-        bounds,
-        duration: lifetime
-            .checked_sub(RESTORE_BEFORE_END)
-            .filter(|duration| *duration != 0)
-            .context("stored scene is too short for its camera interval")?,
-    }))
-}
-
-/// Scene color starts at initialization and begins returning before scene cleanup.
-pub(super) fn stage_tint(
-    color: Option<[u8; 3]>,
-    lifetime: u16,
-) -> Result<Option<resonance_battle::StageTint>> {
-    const RESTORE_BEFORE_END: u16 = 30;
-    Ok(Some(resonance_battle::StageTint {
-        color: color.context("stored scene stage color is missing")?,
-        duration: lifetime
-            .checked_sub(RESTORE_BEFORE_END)
-            .filter(|duration| *duration != 0)
-            .context("stored scene is too short for its color channel")?,
-    }))
 }

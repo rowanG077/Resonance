@@ -178,7 +178,7 @@ impl Resources<'_> {
                                 reveal: None,
                             });
                     }
-                    feedback = Some(self.casting_feedback(source.clone(), key, &mut cast)?);
+                    feedback = Some(self.casting_feedback(&source, key, &mut cast)?);
                     battle::ActionDefinition {
                         normal: None,
                         tp_cost: cost,
@@ -262,26 +262,28 @@ impl Resources<'_> {
             return Ok(Arc::clone(spell));
         }
         let (_, arte) = self.catalogue.entries().entry(usize::from(technique))?;
+        let mut bindings = battle::stored_spells::SpellResources {
+            files: self.files,
+            recoil: self.recoil,
+            common: &self.common,
+            techniques: &self.techniques,
+            effects: &mut self.prepared,
+            sound: self.sound,
+        };
         let spell = match release {
             action::Release::Timeline(spell) => {
                 self.timeline_release(spell, arte.rules.capabilities.target)?
             }
-            action::Release::Resident { spell } => battle::resident_spells::prepare(
-                self.files,
-                self.recoil,
-                self.projectiles,
-                spell,
-                [&self.common, &self.techniques],
-                &mut self.prepared,
-                &mut self.sound,
-            )?,
+            action::Release::Resident { spell } => {
+                battle::resident_spells::prepare(self.projectiles, spell, &mut bindings)?
+            }
             action::Release::Support { spell } => battle::support_spells::prepare(
                 spell,
                 &arte.rules,
                 self.tints,
-                &self.techniques,
-                &self.common,
-                &mut self.prepared,
+                bindings.techniques,
+                bindings.common,
+                bindings.effects,
             )?,
             action::Release::Scene { scene } => {
                 let scene = self
@@ -291,33 +293,13 @@ impl Resources<'_> {
                     .map_bank(|bank| bank.clone().context("spell scene needs an effect bank"))?;
                 use resonance_content::battle_scene::SpellRecipe;
                 if let Some(SpellRecipe::Summon(recipe)) = &scene.choreography.spell_recipe {
-                    battle::summons::prepare(
-                        self.files,
-                        self.recoil,
-                        recipe,
-                        &scene,
-                        battle::summons::EffectBanks {
-                            common: &self.common,
-                            techniques: &self.techniques,
-                            voices: self.voices,
-                        },
-                        &mut self.prepared,
-                        &mut self.sound,
-                    )?
+                    battle::summons::prepare(recipe, &scene, self.voices, &mut bindings)?
                 } else {
-                    let mut prepared = battle::stored_spells::prepare(
-                        self.files,
-                        self.recoil,
-                        &scene,
-                        &self.common,
-                        &self.techniques,
-                        &mut self.prepared,
-                        self.sound,
-                    )?;
+                    let mut prepared = battle::stored_spells::prepare(&scene, &mut bindings)?;
                     if let Some(SpellRecipe::FixedPattern(pattern)) =
                         &scene.choreography.spell_recipe
                         && let Some((sound, priority)) = &pattern.contact_sound
-                        && let Some(sound) = (self.sound)(
+                        && let Some(sound) = (bindings.sound)(
                             self.voices
                                 .sound(sound, resonance_content::sound::Role::Effect)?,
                         )?
@@ -335,7 +317,7 @@ impl Resources<'_> {
 
     pub(crate) fn casting_feedback(
         &mut self,
-        source: battle::model::ModelSource,
+        source: &ModelSource,
         key: &resonance_content::arte::document::Key,
         cast: &mut resonance_battle::CastingDefinition,
     ) -> Result<battle::feedback::CastingFeedback> {
@@ -346,32 +328,15 @@ impl Resources<'_> {
             offensive: rule.capabilities.offensive,
             element: rule.element,
         });
-        let chant = self.voices.chant(source.clone(), key, &mut self.sound)?;
-        let self_chant = if rule.capabilities.target == resonance_battle::TechniqueTarget::Ally {
+        let lines =
             self.voices
-                .self_chant(source.clone(), key, &mut self.sound)?
-        } else {
-            None
-        };
-        let fallback = if rule.casting.fallback_when_idle
-            && let Some((_, ticks)) = chant
-        {
-            self.voices
-                .fallback_chant(source.clone(), key, ticks, &mut self.sound)?
-        } else {
-            None
-        };
+                .casting_lines(source, key, rule, cast.release_voice, &mut self.sound)?;
         let lead = |(_, ticks): (Sound, u16)| {
             u32::from(ticks) + u32::from(resonance_content::battle_profile::INCANTATION_TAIL_TICKS)
         };
-        cast.incantation_lead = chant.map(lead);
-        cast.self_incantation_lead = self_chant.map(lead);
-        cast.fallback_incantation_lead = fallback.map(lead);
-        let release_voice = if cast.release_voice.is_some() {
-            None
-        } else {
-            self.voices.release(source, key, &mut self.sound)?
-        };
+        cast.incantation_lead = lines.chant.map(lead);
+        cast.self_incantation_lead = lines.self_chant.map(lead);
+        cast.fallback_incantation_lead = lines.fallback.map(lead);
         let [chant_effect, release] = rule.casting.effects.members();
         let opening = (transition_ticks > 0).then(|| rule.casting.effects.opening_member());
         Ok(battle::feedback::CastingFeedback {
@@ -381,10 +346,10 @@ impl Resources<'_> {
                 .cutin
                 .as_ref()
                 .is_some_and(|portrait| portrait.deferred_notice.is_some()),
-            chant_voice: chant.map(|(sound, _)| sound),
-            self_chant_voice: self_chant.map(|(sound, _)| sound),
-            fallback_voice: fallback.map(|(sound, _)| sound),
-            release_voice,
+            chant_voice: lines.chant.map(|(sound, _)| sound),
+            self_chant_voice: lines.self_chant.map(|(sound, _)| sound),
+            fallback_voice: lines.fallback.map(|(sound, _)| sound),
+            release_voice: lines.release,
             start_sound: (self.sound)(Sound::from(BattleCue::CastingStart))?,
             release_sound: (self.sound)(Sound::Cue(if transition_ticks > 0 {
                 BattleCue::StoredSpellRelease.raw()

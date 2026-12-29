@@ -523,16 +523,7 @@ fn dormant_martial() -> Result<PreparedBattle> {
     prepared.actors[0].movement.direction = [0., 0., 1.];
     let mut table = crate::tests::learning_catalogue(2, &[1]);
     table.rules[1].required_level = 1;
-    let member = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?.prepare_member(
-        crate::learning::LearningEntry {
-            character: crate::tests::learning_owner(),
-            level: 1,
-            balance: 0,
-            angel_progress: 1,
-            current: Default::default(),
-            counts: [(TechniqueId(1), 49)].into_iter().collect(),
-        },
-    )?;
+    let learner = table.member(ActorId(0), &[], &[(1, 49)])?;
     prepared.resources.actor_setup[0].control = Some(Arc::new(crate::ControlDefinition {
         normals,
         walk_speed: 5.,
@@ -540,10 +531,7 @@ fn dormant_martial() -> Result<PreparedBattle> {
         turn_ticks: 1,
         motions: None,
     }));
-    prepared.with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
-        actor: ActorId(0),
-        member,
-    }])
+    prepared.with_technique_learning_members(vec![learner])
 }
 
 #[test]

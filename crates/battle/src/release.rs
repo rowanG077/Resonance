@@ -270,13 +270,37 @@ pub(crate) fn in_recovery_area(
 }
 
 impl SpellRecovery {
-    fn allied(&self) -> bool {
+    pub(crate) fn allied(&self) -> bool {
         !matches!(
             self.targets,
             RecoveryTargets::OpponentTarget
                 | RecoveryTargets::LivingOpponents
                 | RecoveryTargets::OpponentArea { .. }
         )
+    }
+
+    /// Selection predicts the target and origin. Each pulse uses their resolved values.
+    pub(crate) fn covers(
+        &self,
+        caster: ActorId,
+        target: ActorId,
+        origin: [f32; 3],
+        id: ActorId,
+        actor: &crate::Actor,
+    ) -> bool {
+        match self.targets {
+            RecoveryTargets::Caster => id == caster,
+            RecoveryTargets::Target
+            | RecoveryTargets::SceneTarget
+            | RecoveryTargets::OpponentTarget => id == target,
+            RecoveryTargets::LivingAllies | RecoveryTargets::LivingOpponents => true,
+            RecoveryTargets::OtherAllies => id != caster,
+            RecoveryTargets::Area { radius, inclusive }
+            | RecoveryTargets::OpponentArea { radius, inclusive } => {
+                in_recovery_area(actor, origin, radius, inclusive)
+                    && self.accepts_scene_target(actor)
+            }
+        }
     }
 
     fn resurrection(&self) -> Option<u8> {
@@ -1690,11 +1714,15 @@ impl Volley {
         }) {
             let side = battle.actors[self.actor.index()].side;
             let resurrection = recovery.resurrection();
-            let recipient = matches!(recovery.targets, RecoveryTargets::Target).then(|| {
-                resolve_recipient(battle, self.recovery_target, side, |actor| {
-                    recovery.accepts(actor)
-                })
-            });
+            let recipient = match recovery.targets {
+                RecoveryTargets::Target => {
+                    resolve_recipient(battle, self.recovery_target, side, |actor| {
+                        recovery.accepts(actor)
+                    })
+                }
+                RecoveryTargets::OpponentTarget => aim,
+                _ => self.target,
+            };
             let targets: Vec<_> = battle
                 .actors
                 .iter()
@@ -1704,19 +1732,7 @@ impl Volley {
                         return None;
                     }
                     let id = ActorId(index as u8);
-                    let selected = match recovery.targets {
-                        RecoveryTargets::Caster => id == self.actor,
-                        RecoveryTargets::Target => Some(id) == recipient,
-                        RecoveryTargets::SceneTarget => id == self.target,
-                        RecoveryTargets::OpponentTarget => id == aim,
-                        RecoveryTargets::LivingAllies | RecoveryTargets::LivingOpponents => true,
-                        RecoveryTargets::OtherAllies => id != self.actor,
-                        RecoveryTargets::Area { radius, inclusive }
-                        | RecoveryTargets::OpponentArea { radius, inclusive } => {
-                            in_recovery_area(actor, origin, radius, inclusive)
-                                && recovery.accepts_scene_target(actor)
-                        }
-                    };
+                    let selected = recovery.covers(self.actor, recipient, origin, id, actor);
                     // A scene can restore more HP after its chosen ally stands up.
                     let revived = recovery.targets == RecoveryTargets::SceneTarget
                         && resurrection.is_some_and(|percent| percent > 0)

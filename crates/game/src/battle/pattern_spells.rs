@@ -251,6 +251,8 @@ pub(crate) mod tests {
                 recoil,
                 effects: resources,
                 sound: &mut |sound| Ok(Some(sound)),
+                common: bank,
+                techniques: bank,
             },
         )
     }
@@ -325,13 +327,15 @@ pub(crate) mod tests {
             ..PatternContact::new(198, 1, Some(0))
         });
         let spell = stored_spells::prepare(
-            &files,
-            &recoil::Parameters::load(&files)?,
             &selected,
-            &selected.bank,
-            &selected.bank,
-            &mut ActionResources::default(),
-            &mut |sound| Ok(Some(sound)),
+            &mut stored_spells::SpellResources {
+                files: &files,
+                recoil: &recoil::Parameters::load(&files)?,
+                effects: &mut ActionResources::default(),
+                sound: &mut |sound| Ok(Some(sound)),
+                common: &selected.bank,
+                techniques: &selected.bank,
+            },
         )?;
         let resonance_battle::SpellPolicy::CasterPose {
             lift: Some(lift), ..

@@ -466,7 +466,7 @@ fn companion_uses_cleanse_for_either_ailment_category_but_not_for_buffs() -> Res
 
 #[test]
 fn companions_skip_resurrection_heals_and_buffs_for_living_allies() -> Result<()> {
-    use crate::SpellBenefit::{Hp, Resurrect, Revive, Stat};
+    use crate::SpellBenefit::{Hp, Restore, Resurrect, Revive, Stat};
 
     let boost = Stat {
         condition: crate::conditions::Condition::AttackUp,
@@ -481,11 +481,14 @@ fn companions_skip_resurrection_heals_and_buffs_for_living_allies() -> Result<()
         (true, vec![Hp(20)], false),
         (false, vec![boost], true),
         (false, vec![Hp(20)], true),
+        (false, vec![Restore(30)], true),
         (false, vec![Revive { fallen_hp: 75 }], true),
     ] {
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
             revives,
-            healing: benefits.iter().any(|benefit| matches!(benefit, Hp(_))),
+            healing: benefits
+                .iter()
+                .any(|benefit| matches!(benefit, Hp(_) | Restore(_))),
             ..spell_capabilities(true)
         })?;
         support_spell(&mut prepared).recovery[0].benefits = benefits.clone();

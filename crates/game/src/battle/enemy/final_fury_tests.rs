@@ -3,15 +3,12 @@ use super::*;
 #[test]
 #[ignore = "requires current source-cooked enemy226, martial and skill200 owners"]
 fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Result<()> {
-    use crate::battle::encounter::{Assets, PrepareOptions};
+    use crate::battle::encounter::{Assets, PrepareOptions, fixtures::native_formation};
     use crate::battle::results::item_tests::native_handle;
     use resonance_content::{
         diagnostics::Diagnostics, library::Library, preparation::JSON_LIMIT, session::SessionData,
     };
-    use resonance_events::{
-        battle::{DefeatPolicy, Encounter, Setup},
-        party::Party,
-    };
+    use resonance_events::{battle::DefeatPolicy, party::Party};
     let root = std::path::PathBuf::from(
         std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
     );
@@ -98,13 +95,7 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
         menus,
         &session,
         &party,
-        Setup {
-            route: [0; 5],
-            encounter: Encounter::Formation(library.native_key(42)?),
-            arena: library.native_key(13)?,
-            music: None,
-            defeat: DefeatPolicy::ResumeEvent,
-        },
+        native_formation(&library, 42, 13, DefeatPolicy::ResumeEvent)?,
         diagnostics.clone(),
         &|| false,
     )?;
@@ -125,16 +116,10 @@ fn party_spell_and_enemy_finisher_keep_distinct_scenes_for_the_same_arte() -> Re
     let prepared = inputs.prepare(
         menus,
         PrepareOptions {
-            hunting_symbol: None,
-            event_flags: Default::default(),
             random_seed: 1234,
             field: Some(library.native_key(332)?),
-            world_music: 0,
             story: 2500,
-            colette_state: 0,
-            victory_story_flags: [false; 2],
-            devils_arms_unlocked: false,
-            overlimit_boost: false,
+            ..Default::default()
         },
         |request| Ok(Some(request)),
     )?;

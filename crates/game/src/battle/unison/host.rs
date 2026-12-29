@@ -114,7 +114,7 @@ pub(crate) fn prepare_host(
         }
         members.push(UnisonMember {
             actor: actor.actor,
-            opener,
+            opener: actions.insert(ActionDefinition::attack(opener, 0)),
             opener_contact_ticks: settings.contact_ticks,
             windup_motion: model::motion(Some(actor.model), 29)
                 .context("missing Unison windup motion")?,

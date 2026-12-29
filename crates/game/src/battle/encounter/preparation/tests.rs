@@ -1,4 +1,5 @@
 use super::*;
+use crate::battle::encounter::fixtures::native_formation;
 use resonance_battle::TechniqueId;
 
 #[test]
@@ -68,10 +69,7 @@ fn conversations_select_the_first_matching_branch_and_bind_each_enemy_instance()
 fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
     use crate::battle::results::item_tests::{native_handle, native_key};
     use resonance_content::{diagnostics::Diagnostics, session::SessionData};
-    use resonance_events::{
-        battle::{DefeatPolicy, Setup},
-        party::Party,
-    };
+    use resonance_events::{battle::DefeatPolicy, party::Party};
     let root = std::env::var_os("RESONANCE_TEST_ASSETS")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -99,9 +97,8 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
         };
         let files =
             resonance_content::preparation::capture(&library, &[], || false, diagnostics.clone())?;
-        let menus: MenuData = resonance_content::menu_data::MenuData::load(&files)?;
-        let mut session: SessionData = resonance_content::session::SessionData::load(&files)?;
-        session.rules = Some(Arc::new(menus.clone()));
+        let session = SessionData::load(&files)?;
+        let menus = session.rules.as_deref().context("missing menu rules")?;
         let mut party = Party::new(&session, Default::default())?;
         party.battle_rules.modifiers = 0x0150;
         party.battle_rules.attack_adjustment = -50;
@@ -135,26 +132,11 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
         party.members[lloyd].technique_uses = [(first.clone(), 17), (second.clone(), 23)].into();
         party.validate(&session)?;
         let inputs = Assets::capture(
-            &mut files
-                .library()
-                .context("named library is required")?
-                .snapshot(),
-            &menus,
+            &mut library.snapshot(),
+            menus,
             &session,
             &party,
-            Setup {
-                route: [0; 5],
-                encounter: resonance_events::battle::Encounter::Formation(native_key::<
-                    resonance_content::battle_rules::Formation,
-                >(
-                    &session, 2
-                )?),
-                arena: native_key::<resonance_content::battle_stage::document::Definition>(
-                    &session, 13,
-                )?,
-                music: None,
-                defeat: DefeatPolicy::ResumeEvent,
-            },
+            native_formation(&library, 2, 13, DefeatPolicy::ResumeEvent)?,
             files.diagnostics().clone(),
             &(|| false),
         )?;
@@ -190,20 +172,12 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
             Some(technique(70)?)
         );
         let result = inputs.prepare(
-            &menus,
+            menus,
             PrepareOptions {
-                hunting_symbol: None,
-                event_flags: Default::default(),
                 random_seed: 1234,
-                field: Some(
-                    native_key::<resonance_content::field::document::Definition>(&session, 332)?,
-                ),
-                world_music: 0,
+                field: Some(library.native_key(332)?),
                 story: 2500,
-                colette_state: 0,
-                victory_story_flags: [false; 2],
-                devils_arms_unlocked: false,
-                overlimit_boost: false,
+                ..Default::default()
             },
             |request| Ok(Some(request)),
         )?;
@@ -616,7 +590,7 @@ fn optional_body_art_preserves_placement_casting_items_and_results() -> Result<(
 #[cfg(feature = "test-support")]
 struct GhostWolfFixture {
     inputs: Assets,
-    menus: MenuData,
+    menus: Arc<MenuData>,
     diagnostics: resonance_content::diagnostics::Diagnostics,
     authored: resonance_content::action::Definition,
 }
@@ -631,7 +605,6 @@ impl GhostWolfFixture {
         ability_plus: bool,
         extra: &[std::path::PathBuf],
     ) -> Result<Self> {
-        use crate::battle::encounter::fixtures::native_formation;
         use resonance_content::{diagnostics::Diagnostics, library::Library, session::SessionData};
         use resonance_events::{battle::DefeatPolicy, party::Party};
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -669,9 +642,8 @@ impl GhostWolfFixture {
         let diagnostics = Diagnostics::new(true);
         let files =
             resonance_content::preparation::capture(&library, &[], || false, diagnostics.clone())?;
-        let mut session = SessionData::load(&files)?;
-        let menus = MenuData::load(&files)?;
-        session.rules = Some(Arc::new(menus.clone()));
+        let session = SessionData::load(&files)?;
+        let menus = session.rules.clone().context("missing menu rules")?;
         let mut party = Party::new(&session, Default::default())?;
         party.formation = formation
             .iter()
@@ -792,23 +764,6 @@ impl GhostWolfFixture {
                 .resolve(key)?,
         )?))
     }
-    fn technique_track(
-        &mut self,
-        name: &str,
-    ) -> Result<&mut resonance_content::action::TechniqueTrack> {
-        use resonance_content::action::{Execution, Key};
-        let key = Key::new(format!("battle/artes/{name}"))?;
-        let action = self
-            .inputs
-            .actions
-            .get_mut(&key)
-            .context("missing action")?;
-        let Execution::Technique { track, .. } = &mut action.execution else {
-            anyhow::bail!("missing technique track for {name}");
-        };
-        Ok(track)
-    }
-
     fn options(&self, random_seed: u64) -> Result<PrepareOptions> {
         let library = self
             .inputs
@@ -873,47 +828,78 @@ impl GhostWolfFixture {
     }
 }
 
+fn action_inputs(formation: &[u8]) -> Result<(Assets, Arc<MenuData>)> {
+    use crate::battle::results::item_tests::load_fixture;
+    use resonance_content::diagnostics::Diagnostics;
+
+    let fixture = load_fixture(
+        formation,
+        1,
+        &[],
+        Diagnostics::new(true),
+        |_, _, _, _, _| Ok(()),
+    )?;
+    let menus = fixture
+        .session
+        .rules
+        .clone()
+        .context("missing menu rules")?;
+    Ok((fixture.inputs, menus))
+}
+
+fn technique_track<'a>(
+    inputs: &'a mut Assets,
+    name: &str,
+) -> Result<&'a mut resonance_content::action::TechniqueTrack> {
+    use resonance_content::action::{Execution, Key};
+    let key = Key::new(format!("battle/artes/{name}"))?;
+    let action = inputs.actions.get_mut(&key).context("missing action")?;
+    let Execution::Technique { track, .. } = &mut action.execution else {
+        anyhow::bail!("missing technique track for {name}");
+    };
+    Ok(track)
+}
+
 #[test]
-#[cfg(feature = "test-support")]
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn unison_tracks_require_a_scene_bank_only_for_local_effects() -> Result<()> {
     use resonance_content::battle_scene::{SceneAction, document::Key};
-    let mut fixture = GhostWolfFixture::load(&[1, 6], false)?;
+    let (mut inputs, menus) = action_inputs(&[1, 6])?;
+    let prepare = |inputs: &Assets| {
+        inputs.prepare(&menus, PrepareOptions::default(), |sound| Ok(Some(sound)))
+    };
     let key = Key::new("battle/scenes/cross-thrust-0302")?;
-    let scene = fixture
-        .inputs
+    let scene = inputs
         .scenes
         .get_mut(&key)
         .context("missing Cross Thrust")?;
     scene.bank = None;
-    let error = fixture
-        .battle(1234)
+    let error = prepare(&inputs)
         .err()
         .context("missing track effect was accepted")?;
     assert!(format!("{error:#}").contains("Unison track effect"));
 
     // Both participants keep their movement, melee contacts and feedback.
-    let scene = fixture.inputs.scenes.get_mut(&key).unwrap();
+    let scene = inputs.scenes.get_mut(&key).unwrap();
     for action in Arc::make_mut(&mut scene.choreography).actions.values_mut() {
         if let SceneAction::Prepared(track) = action {
             track.effect = None;
         }
     }
-    fixture.battle(1234)?;
+    prepare(&inputs)?;
     Ok(())
 }
 
 #[test]
-#[cfg(feature = "test-support")]
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn stationary_technique_contacts_bind_edited_sounds_and_effects() -> Result<()> {
-    let mut fixture = GhostWolfFixture::load(&[1], false)?;
+    let (mut inputs, menus) = action_inputs(&[1])?;
     let edits = [
         ("fierce-demon-fang-lloyd", 65000, TechniqueEffect::FireBall),
         ("hurricane-thrust-lloyd", 65001, TechniqueEffect::Healing),
     ];
     for (name, cue, effect) in edits {
-        let track = fixture.technique_track(name)?;
+        let track = technique_track(&mut inputs, name)?;
         let hit = if let Some(pulse) = track.shockwaves.first_mut() {
             &mut pulse.hit
         } else {
@@ -924,14 +910,11 @@ fn stationary_technique_contacts_bind_edited_sounds_and_effects() -> Result<()> 
     }
 
     let mut resolved = BTreeSet::new();
-    let prepared = fixture
-        .inputs
-        .prepare(&fixture.menus, PrepareOptions::default(), |sound| {
-            resolved.insert(sound);
-            Ok(Some(sound))
-        })?;
-    let source = fixture
-        .inputs
+    let prepared = inputs.prepare(&menus, PrepareOptions::default(), |sound| {
+        resolved.insert(sound);
+        Ok(Some(sound))
+    })?;
+    let source = inputs
         .technique_effects
         .as_ref()
         .context("missing technique bank")?;
@@ -972,8 +955,7 @@ fn ghost_wolf_contact_and_projectile_sounds_are_captured_before_playback() -> Re
     let audio = battle_audio::document::Catalogue::capture(&mut library.snapshot(), &|| false)?;
     let options = fixture.options(1234)?;
     // Reuse Demon Fang's physical flight/contact settings in an ordinary named projectile.
-    let member = fixture
-        .technique_track("demon-fang-lloyd")?
+    let member = technique_track(&mut fixture.inputs, "demon-fang-lloyd")?
         .events
         .iter()
         .find_map(|(_, event)| match event {

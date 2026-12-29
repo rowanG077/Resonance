@@ -14,7 +14,6 @@ impl Resources<'_> {
         hammer: Hammer,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
-        let recoil = self.recoil;
         let mut row = self.projectiles.member(hammer.member)?.clone();
         let feedback = Some(ProjectileFeedback {
             effect: hammer.impact_effect,
@@ -47,7 +46,7 @@ impl Resources<'_> {
             } => {
                 row.bindings.spawn_offset = *offset;
                 let opening = self.projectiles.member(*opening_member)?;
-                let opening = super::projectile::prepare(self, opening, opening_hit, None, recoil)?;
+                let opening = self.martial_projectile(opening, opening_hit, None, None)?;
                 (
                     Some(HammerRing {
                         count: *count,
@@ -64,7 +63,7 @@ impl Resources<'_> {
         };
         let mut prepare = |shot: HammerShot| {
             row.bindings.birth_effect.member = shot.birth_effect;
-            super::projectile::prepare(self, &row, &shot.hit, feedback, recoil)
+            self.martial_projectile(&row, &shot.hit, feedback, None)
         };
         let shots = Arc::new(HammerProjectile {
             fallback: prepare(hammer.fallback)?,

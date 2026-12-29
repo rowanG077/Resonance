@@ -151,9 +151,6 @@ fn hidden_cast_replacement_can_target_an_ally_without_becoming_a_command() -> Re
     let ally = ActorId(0);
     let mut prepared = support_cast()?;
     let setup = &mut prepared.resources.actor_setup[caster.index()];
-    for row in &mut setup.techniques {
-        row.capabilities.spell = true;
-    }
     setup.techniques[0].capabilities.family = Some(crate::ArteFamily::Finisher);
     setup.cast_replacements.push(CastReplacement {
         input: ALTERNATE,
@@ -299,7 +296,6 @@ fn caster_recovery_does_not_redirect_the_arte() -> Result<()> {
         prepared.actors[ally.index()].position[0] = -50.;
         let row = &mut prepared.resources.actor_setup[0].techniques[0];
         row.capabilities.target = aim;
-        row.capabilities.spell = true;
         row.capabilities.offensive = aim == Enemy;
         let spell = Arc::make_mut(&mut casting_definition(&mut prepared).release);
         spell.origin = crate::SpellOrigin::GroundAtRelease { toward_caster: 0. };

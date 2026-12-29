@@ -282,26 +282,15 @@ impl ModelTrack<'_> {
             } => {
                 let row = resources.projectiles.member(u16::from(*member))?;
                 let hit = hit.as_ref().context("missing martial projectile hit")?;
-                AttackEvent::projectile(super::projectile::prepare(
-                    resources,
-                    row,
-                    hit,
-                    *feedback,
-                    resources.recoil,
-                )?)
+                AttackEvent::projectile(resources.martial_projectile(row, hit, *feedback, None)?)
             }
             Event::EmitProjectile {
                 definition,
                 hit,
                 feedback,
-            } => AttackEvent::projectile(super::projectile_with_local(
-                resources,
-                definition,
-                hit,
-                *feedback,
-                resources.recoil,
-                self.local,
-            )?),
+            } => AttackEvent::projectile(
+                resources.martial_projectile(definition, hit, *feedback, self.local)?,
+            ),
             Event::Effect(member) => resources.martial_effect(
                 self.bank
                     .context("action effect requires an effects bank")?,

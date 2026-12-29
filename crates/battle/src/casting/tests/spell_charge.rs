@@ -152,22 +152,9 @@ fn learnable_charge() -> Battle {
     data.rules[66].learning.technical_successor = Some(crate::tests::arte_key(67));
     data.rules[67].learning.parent = Some(crate::tests::arte_key(66));
     data.rules[67].learning.parent_uses = 50;
-    let member = crate::learning::LearningCatalogue::new(Arc::new(data.build()))
-        .unwrap()
-        .prepare_member(crate::learning::LearningEntry {
-            character: crate::tests::learning_owner(),
-            level: 1,
-            balance: 0,
-            angel_progress: 1,
-            current: [TechniqueId(66)].into(),
-            counts: [(TechniqueId(66), 49)].into(),
-        })
-        .unwrap();
+    let learner = data.member(ActorId(0), &[66], &[(66, 49)]).unwrap();
     prepared
-        .with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
-            actor: ActorId(0),
-            member,
-        }])
+        .with_technique_learning_members(vec![learner])
         .unwrap()
         .finish()
         .unwrap()

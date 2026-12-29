@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, bail};
-use resonance_battle::{
-    ActionKey, ActionRequest, Actor, ActorId, Battle, BattleInput, ResourceId, Side,
-};
+use common::request;
+use resonance_battle::{ActionKey, Actor, ActorId, Battle, BattleInput, ResourceId, Side};
 use resonance_content::{
     arte::document as arte, battle_audio::document::Catalogue as AudioCatalogue,
     menu_data::MenuData, prepared::Files, session::SessionData,
@@ -71,15 +70,6 @@ mod poison;
 
 #[path = "battle_preparation/model.rs"]
 mod model;
-
-fn request(actor: ActorId, action: ActionKey, target: ActorId) -> BattleInput {
-    ActionRequest {
-        actor,
-        action,
-        target,
-    }
-    .into()
-}
 
 fn enter_battle(battle: &mut Battle) -> Result<()> {
     for _ in 0..600 {
@@ -339,8 +329,8 @@ fn single_party_fixture(
     weapon: u16,
     setup: battle::party::Setup,
 ) -> Result<battle::encounter::PreparedPartyMember> {
-    let menus = resonance_content::menu_data::MenuData::load(files)?;
-    let data = resonance_content::session::SessionData::load(files)?;
+    let data = SessionData::load(files)?;
+    let menus = data.rules.as_deref().context("missing session rules")?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
     party.formation = vec![owner.clone()];
     party.field_leader = Some(owner.clone());
@@ -357,7 +347,7 @@ fn single_party_fixture(
         .transpose()?;
     member.ex_skills = Default::default();
     member.compound_ex_skills.clear();
-    Ok(prepare_party_fixture(files, &menus, &party, vec![setup])?.remove(0))
+    Ok(prepare_party_fixture(files, menus, &party, vec![setup])?.remove(0))
 }
 
 fn prepare_enemy_fixture(
@@ -366,8 +356,8 @@ fn prepare_enemy_fixture(
     variant: usize,
     resource: u32,
 ) -> Result<battle::encounter::PreparedEnemyMember> {
-    let menus = resonance_content::menu_data::MenuData::load(files)?;
-    let data = resonance_content::session::SessionData::load(files)?;
+    let data = SessionData::load(files)?;
+    let menus = data.rules.as_deref().context("missing session rules")?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
     party.formation = vec![native_key::<resonance_content::characters::Entry>(
         files, 1,
@@ -394,7 +384,7 @@ fn prepare_enemy_fixture(
         encounter: resonance_events::battle::Encounter::Formation(encounter.clone()),
         ..opening_setup(files, 1, DefeatPolicy::ResumeEvent)?
     };
-    let inputs = capture_fixture(files, &menus, &data, &party, setup)?;
+    let inputs = capture_fixture(files, menus, &data, &party, setup)?;
     inputs.prepare_enemy_member(
         spawn,
         ResourceId(resource),

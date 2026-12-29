@@ -347,7 +347,7 @@ impl super::encounter::resources::Resources<'_> {
             }
         }
         let feedback = if let Some(arte) = arte {
-            let mut feedback = self.casting_feedback(owner, arte, &mut cast)?;
+            let mut feedback = self.casting_feedback(&owner, arte, &mut cast)?;
             if profile_cast {
                 feedback.release_voice = voice.flatten();
             }
@@ -485,12 +485,10 @@ impl super::encounter::resources::Resources<'_> {
                         feedback,
                     } => {
                         let local = skill.map(|key| self.enemy_skill_bank(key)).transpose()?;
-                        Event::projectile(super::martial::projectile_with_local(
-                            self,
+                        Event::projectile(self.martial_projectile(
                             definition,
                             hit,
                             *feedback,
-                            self.recoil,
                             local.as_ref(),
                         )?)
                     }
@@ -724,22 +722,8 @@ impl super::encounter::resources::Resources<'_> {
                     hit,
                     feedback,
                 } => {
-                    let mut projectile = self.enemy_projectile(enemy, model, definition, hit)?;
-                    if let Some(feedback) = feedback {
-                        Arc::make_mut(&mut projectile).effects.contact =
-                            Some(resonance_battle::ProjectileContactFeedback {
-                                appearance: self
-                                    .prepared
-                                    .effect_member(&self.techniques, feedback.effect)?,
-                                on_guard: feedback.on_guard,
-                                sound: if feedback.sound == 0 {
-                                    None
-                                } else {
-                                    (self.sound)(super::voice::Sound::Cue(feedback.sound))?
-                                },
-                            });
-                    }
-                    Event::projectile(projectile)
+                    let projectile = self.enemy_projectile(enemy, model, definition, hit)?;
+                    Event::projectile(self.with_projectile_feedback(projectile, *feedback)?)
                 }
                 EnemyEvent::GroundProjectiles {
                     definitions,

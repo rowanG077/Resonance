@@ -280,13 +280,15 @@ mod tests {
         let (files, selected) = super::super::pattern_spells::tests::cooked_scene(SCENE)?;
         let mut resources = ActionResources::default();
         let spell = stored_spells::prepare(
-            &files,
-            &recoil::Parameters::load(&files)?,
             &selected,
-            &selected.bank,
-            &selected.bank,
-            &mut resources,
-            &mut |sound| Ok(Some(sound)),
+            &mut stored_spells::SpellResources {
+                files: &files,
+                recoil: &recoil::Parameters::load(&files)?,
+                effects: &mut resources,
+                sound: &mut |sound| Ok(Some(sound)),
+                common: &selected.bank,
+                techniques: &selected.bank,
+            },
         )?;
         assert_eq!(spell.effect_paths.len(), 4);
         assert!(

@@ -154,7 +154,7 @@ impl Resources<'_> {
             LandingKind::Dive { .. } => anyhow::bail!("dive requires a starting track"),
         };
         let landing_ring = projectile
-            .map(|shot| super::projectile::callback(self, shot, hits))
+            .map(|shot| self.callback_projectile(shot, hits))
             .transpose()?;
         let landing_effect = self.prepared.effect_member(&self.techniques, effect)?;
         let landing_at = after_contact(attack, 0)?;

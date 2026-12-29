@@ -85,17 +85,20 @@ fn resident_pattern_binds_each_launch_and_preserves_the_shared_template() -> Res
     };
     let prepare = |rule: &ResidentSpell| {
         battle::resident_spells::prepare(
-            &files,
-            &recoil,
             &table,
             rule,
-            [&common, &techniques],
-            &mut ActionResources::default(),
-            &mut |sound| match sound {
-                Sound::Cue(42) => Ok(Some(Sound::Cue(43))),
-                Sound::Cue(44) => Ok(Some(Sound::Named(7))),
-                Sound::Cue(45) => Ok(None),
-                _ => bail!("unexpected spell sound {sound:?}"),
+            &mut battle::stored_spells::SpellResources {
+                files: &files,
+                recoil: &recoil,
+                effects: &mut ActionResources::default(),
+                sound: &mut |sound| match sound {
+                    Sound::Cue(42) => Ok(Some(Sound::Cue(43))),
+                    Sound::Cue(44) => Ok(Some(Sound::Named(7))),
+                    Sound::Cue(45) => Ok(None),
+                    _ => bail!("unexpected spell sound {sound:?}"),
+                },
+                common: &common,
+                techniques: &techniques,
             },
         )
     };
@@ -229,15 +232,17 @@ fn stored_pattern_binds_only_selected_hit_sounds_before_launch() -> Result<()> {
     };
     let mut resolved = Vec::new();
     let spell = battle::stored_spells::prepare(
-        &files,
-        &battle::recoil::Parameters::load(&files)?,
         &selected,
-        &selected.bank,
-        &selected.bank,
-        &mut ActionResources::default(),
-        &mut |cue| {
-            resolved.push(cue);
-            Ok((cue == Sound::Cue(64000)).then_some(Sound::Named(7)))
+        &mut battle::stored_spells::SpellResources {
+            files: &files,
+            recoil: &battle::recoil::Parameters::load(&files)?,
+            effects: &mut ActionResources::default(),
+            sound: &mut |cue| {
+                resolved.push(cue);
+                Ok((cue == Sound::Cue(64000)).then_some(Sound::Named(7)))
+            },
+            common: &selected.bank,
+            techniques: &selected.bank,
         },
     )?;
     assert_eq!(resolved, [Sound::Cue(64000), Sound::Cue(64002)]);
