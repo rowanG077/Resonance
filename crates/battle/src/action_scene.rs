@@ -478,28 +478,32 @@ mod tests {
 
     #[test]
     fn lethal_enemy_scene_finishes_before_defeat_even_if_retreat_comes_due() -> Result<()> {
-        let mut battle = fixture(None)?;
-        let enemy = battle.prepared.actor_setup[2]
-            .enemy_decision
-            .as_mut()
-            .unwrap();
-        enemy.behavior = Some(crate::EnemyBehavior::Retreat {
-            hp_percent: 0,
-            after_ticks: 5,
-        });
-        battle.step(request(2, 0, 0).into())?;
+        let mut initial = fixture(None)?;
+        initial.step(request(2, 0, 0).into())?;
         for victim in [ActorId(0), ActorId(1)] {
-            battle.actors[victim.index()].hp = 0;
-            battle.enter_death(victim, &mut vec![]);
+            initial.actors[victim.index()].hp = 0;
+            initial.enter_death(victim, &mut vec![]);
         }
-        for _ in 0..12 {
-            if battle.scene_owners().next().is_none() {
-                break;
+        let lethal_tick = initial.ledger.elapsed_ticks;
+        for after_ticks in [lethal_tick, lethal_tick + 4] {
+            let mut battle = initial.clone();
+            let enemy = battle.prepared.actor_setup[2]
+                .enemy_decision
+                .as_mut()
+                .unwrap();
+            enemy.behavior = Some(crate::EnemyBehavior::Retreat {
+                hp_percent: 0,
+                after_ticks,
+            });
+            for _ in 0..12 {
+                if battle.scene_owners().next().is_none() {
+                    break;
+                }
+                assert_eq!(battle.recognize_result(), None);
+                battle.step(BattleInput::default())?;
             }
-            assert_eq!(battle.recognize_result(), None);
-            battle.step(BattleInput::default())?;
+            assert_eq!(battle.recognize_result(), Some(crate::BattleResult::Defeat));
         }
-        assert_eq!(battle.recognize_result(), Some(crate::BattleResult::Defeat));
         Ok(())
     }
 

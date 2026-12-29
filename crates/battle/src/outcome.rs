@@ -147,11 +147,15 @@ impl Battle {
             return None;
         }
         let party_unavailable = self.side_unavailable(Side::Party);
-        // A retreat that comes due while a lethal scene finishes cannot
-        // overtake defeat, including on the visit that releases the scene.
-        if !party_unavailable {
-            self.terminal.defeat_deferred = false;
-        }
+        let lethal_scene = party_unavailable
+            && self
+                .action_scenes
+                .iter()
+                .any(|scene| self.actors[scene.owner.index()].side == Side::Enemy);
+        // Suppress automatic retreat from the lethal hit through scene release.
+        // A revival restores the ordinary retreat rules.
+        self.terminal.defeat_deferred =
+            lethal_scene || (party_unavailable && self.terminal.defeat_deferred);
         if !self.terminal.defeat_deferred
             && self.terminal.departure.is_none()
             && self.phase() == BattlePhase::Combat
@@ -179,16 +183,9 @@ impl Battle {
             Some(DepartureReason::ForcedEscape | DepartureReason::EnemyRetreat)
         ) {
             Some(BattleResult::Escaped)
+        } else if lethal_scene {
+            return None;
         } else if party_unavailable {
-            // Let a lethal martial scene finish before playing the victory cues.
-            if self
-                .action_scenes
-                .iter()
-                .any(|scene| self.actors[scene.owner.index()].side == Side::Enemy)
-            {
-                self.terminal.defeat_deferred = true;
-                return None;
-            }
             Some(BattleResult::Defeat)
         } else if self.side_unavailable(Side::Enemy) {
             Some(BattleResult::Victory)
