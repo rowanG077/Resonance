@@ -24,6 +24,10 @@ fn run(cancel_before: bool, cancel_after: bool, miss: bool) -> Result<Trace> {
     let index = party
         .member_index(&party.formation[0])
         .map_err(anyhow::Error::msg)?;
+    // Learn First Aid up front so the first cast cannot turn into a free learning cast.
+    party
+        .raise_level(&fixture.session, index, 1, None, || 0)
+        .map_err(anyhow::Error::msg)?;
     party.members[index].base_stats[1] = 999;
     party.members[index].tp = 999;
     let (assets, prepared) = fixture.prepare(&party)?;

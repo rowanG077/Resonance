@@ -483,7 +483,7 @@ fn published_late_pickups_preserve_reaction_poses_and_enemy_model_parts() -> Res
         (Control::SemiAuto, 9, 1, false, false),
         (Control::Manual, 9, 1, true, false),
         (Control::Manual, 9, 87, false, false),
-        (Control::SemiAuto, 9, 462, false, false),
+        (Control::Manual, 9, 462, false, false),
     ] {
         let owner = native_key::<resonance_content::characters::Entry>(&fixture.files, 1)?;
         let skill = fixture.session.rules.as_ref().unwrap().ex_skills.characters[&owner]
@@ -499,7 +499,11 @@ fn published_late_pickups_preserve_reaction_poses_and_enemy_model_parts() -> Res
             .clone();
         let skills = [follow_up.then_some(skill), None, None, None];
         let mut battle =
-            fixture.battle_with_loadout(1, &[arte, 1], mode, formation, skills, |_| {})?;
+            fixture.battle_with_loadout(1, &[arte, 1], mode, formation, skills, |actor| {
+                // The recorded targets flinch on the opening slash. Start with the
+                // Steam Dragon Knight's one hit of armor already spent.
+                actor.reaction.armor.received = actor.reaction.armor.threshold;
+            })?;
         assert_eq!(
             battle.actors()[0].equipment.reaction_ex.follow_up,
             follow_up
