@@ -18,11 +18,7 @@ fn prepare_martial(
     learned: &[u16],
     overlimit: bool,
 ) -> Result<(Battle, resonance_battle::ActorId)> {
-    let mut party = resonance_events::party::Party::new(&fixture.session, Default::default())?;
-    let owner =
-        native_key::<resonance_content::characters::Entry>(&fixture.files, u32::from(character))?;
-    party.formation = vec![owner.clone()];
-    party.field_leader = Some(owner.clone());
+    let mut party = fixture.party(&[character])?;
     party.settings.battle_controls = [0; 4];
     party.settings.preferences.battle_rank = 2;
     for member in &mut party.members {
@@ -31,14 +27,11 @@ fn prepare_martial(
         member.disabled_techniques.clear();
         member.arte_bindings.clear();
     }
-    let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+    let index = party
+        .member_index(&party.formation[0])
+        .map_err(anyhow::Error::msg)?;
     let member = &mut party.members[index];
-    let learned = learned
-        .iter()
-        .map(|&id| {
-            native_key::<resonance_content::arte::document::Entry>(&fixture.files, u32::from(id))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let learned = native_artes(&fixture.files, learned)?;
     member.techniques.extend(learned.iter().cloned());
     member.base_stats[0] = 4096;
     member.hp = 4096;
@@ -49,6 +42,15 @@ fn prepare_martial(
     battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::new(true));
     enter_battle(&mut battle)?;
     Ok((battle, owner))
+}
+
+fn start(
+    battle: &mut Battle,
+    owner: ActorId,
+    action: ActionKey,
+) -> Result<resonance_battle::ActionId> {
+    let target = battle.target(owner).context("missing target")?;
+    Ok(common::begin_action(battle, owner, action, target)?.0)
 }
 
 #[test]
@@ -88,13 +90,13 @@ fn check_prepared_artes(fixture: &mut ColdEncounter, character: u8, learned: &[u
 
 #[test]
 #[ignore = "requires cooked Raine recipes from either source library"]
-fn raine_first_aid_prepares_without_admitting_an_unpublished_finisher() -> Result<()> {
+fn raine_first_aid_prepares_from_either_source_library() -> Result<()> {
     check_prepared_artes(&mut ColdEncounter::load()?, 4, &[98])
 }
 
 #[test]
 #[ignore = "requires cooked Steam party arte recipes"]
-fn steam_party_artes_prepare_from_native_recipes() -> Result<()> {
+fn steam_party_artes_prepare_from_action_documents() -> Result<()> {
     let mut fixture = ColdEncounter::load()?;
     for (character, learned) in [
         (

@@ -117,8 +117,13 @@ impl Candidate {
         let action = prepared.action;
         Ok(match (prepared.capabilities.target, target) {
             (TargetKind::Enemy, None) if battle.technique_queue_admitted(actor, action) => {
-                let selected = battle.select_target_step(issuer, battle.target(issuer), 0);
-                battle.project_command_target(selected.map(|target| (issuer, target)))?;
+                let selected = battle.select_command_target(
+                    issuer,
+                    actor,
+                    technique,
+                    battle.target(issuer),
+                    0,
+                )?;
                 Some(Cast::Enemy(crate::battle::command::TechTarget {
                     actor,
                     issuer,

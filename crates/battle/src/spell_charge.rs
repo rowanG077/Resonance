@@ -1,4 +1,4 @@
-use crate::{ActionId, ActorId, Battle, Cue, SpellSlot};
+use crate::{ActionId, ActorId, Battle, Cue, SpellSlot, TechniqueTarget};
 use anyhow::{Context, Result};
 
 #[derive(Debug, Clone)]
@@ -8,13 +8,39 @@ pub struct SpellChargeDefinition {
 }
 
 impl Battle {
-    pub(crate) fn spell_target(&self, actor: ActorId, release: &crate::PreparedSpell) -> ActorId {
-        let runtime = &self.runtime[actor.index()];
-        if release.uses_support_target() {
-            runtime.support_target
-        } else {
-            runtime.target
+    pub(crate) fn spell_target(&self, actor: ActorId, action: crate::ActionKey) -> ActorId {
+        self.aimed_target(
+            actor,
+            self.spell_aim(actor, action),
+            self.runtime[actor.index()].target,
+        )
+    }
+
+    pub(crate) fn aimed_target(
+        &self,
+        actor: ActorId,
+        aim: TechniqueTarget,
+        target: ActorId,
+    ) -> ActorId {
+        match aim {
+            TechniqueTarget::Ally => self.runtime[actor.index()].support_target,
+            TechniqueTarget::SelfTarget => actor,
+            // An allied action can still release a spell at its owner's opponent.
+            _ if self.actors[target.index()].side == self.actors[actor.index()].side => {
+                self.runtime[actor.index()].target
+            }
+            _ => target,
         }
+    }
+
+    pub(crate) fn spell_aim(&self, actor: ActorId, action: crate::ActionKey) -> TechniqueTarget {
+        // The arte owns the aim even when its release also heals the caster or party.
+        if let Some(arte) = self.prepared.technique(actor, action) {
+            return arte.capabilities.target;
+        }
+        self.prepared
+            .casting(action)
+            .map_or(TechniqueTarget::Enemy, |cast| cast.aim)
     }
 
     pub(crate) fn store_cast_requested(
@@ -79,6 +105,7 @@ impl Battle {
         }
     }
 
+    /// Spell Charge already admitted and paid for the cast before storage.
     pub(crate) fn discharge_stored_spell(
         &mut self,
         parent: ActionId,
@@ -89,17 +116,27 @@ impl Battle {
         let Some(action) = self.actors[index].stored_spell else {
             return Ok(());
         };
-        if self.phase() != crate::BattlePhase::Combat
-            || self.spell_active(actor, SpellSlot::Primary)
+        if self.phase() == crate::BattlePhase::Combat
+            && !self.spell_active(actor, SpellSlot::Primary)
+            && self.dispatch_spell(actor, action, SpellSlot::Primary, Some(parent), cues)?
         {
-            return Ok(());
+            self.actors[index].casting_state.power_percent = 100;
+            self.actors[index].stored_spell = None;
         }
-        if !self.dispatch_spell(actor, action, SpellSlot::Primary, Some(parent), cues)? {
-            return Ok(());
-        }
-        self.actors[index].casting_state.power_percent = 100;
-        self.actors[index].stored_spell = None;
         Ok(())
+    }
+
+    /// Aerial Spell and Spell Revenge skip the chant and admit a new cast here.
+    /// Spirit entry needs the primary slot, even for a basic spell.
+    pub(crate) fn secondary_spell_ready(&self, actor: ActorId, action: crate::ActionKey) -> bool {
+        !self.spell_active(actor, SpellSlot::Secondary)
+            && !self.prepared.is_spirit_summon(action)
+            && self
+                .learned_technique(actor, action)
+                .is_some_and(|command| {
+                    self.prepared
+                        .meets_activation_requirements(&self.actors[actor.index()], command)
+                })
     }
 
     /// Starts a resident in the requested independent slot. Failed admission has no side effects.
@@ -123,24 +160,19 @@ impl Battle {
         };
         let release_pose = casting.release_pose;
         let release_voice = casting.release_voice;
-        let target = self.spell_target(actor, &release);
-        let started = if let Some(summon) = &release.summon {
-            slot == SpellSlot::Primary
-                && self.begin_summon_entry(summon.entry, release, actor, target, parent, cues)?
-        } else {
-            let resident = self.release_volley(release, actor, target, slot, parent, cues)?;
-            if let Some(resident) = resident
-                && phase == crate::CastPhase::SceneOpening
+        let target = self.spell_target(actor, action);
+        if let Some(summon) = &release.summon {
+            if slot != SpellSlot::Primary
+                || !self.begin_summon_entry(summon.entry, release, actor, target, parent, cues)?
             {
-                self.volleys.get_mut(&resident).unwrap().scene_action =
-                    Some(crate::release::SceneAction {
-                        key: action,
-                        emit_release: !(parent.is_some()
-                            && matches!(release_pose, crate::CastReleasePose::Scene { .. })),
-                    });
+                return Ok(false);
             }
+        } else {
+            let Some(id) = self.release_volley(release, actor, target, slot, parent, cues)? else {
+                return Ok(false);
+            };
+            let volley = self.volleys.get_mut(&id).unwrap();
             if let (
-                Some(resident),
                 Some(parent),
                 crate::CastReleasePose::Scene {
                     opening,
@@ -148,32 +180,26 @@ impl Battle {
                     release_loop_start,
                     at,
                 },
-            ) = (resident, parent, release_pose)
+            ) = (parent, release_pose)
             {
-                self.volleys.get_mut(&resident).unwrap().cast_pose =
-                    Some(crate::release::CastPoseTransition {
-                        parent,
-                        action,
-                        opening: opening.map(|pose| pose.motion),
-                        release,
-                        release_loop_start,
-                        at,
-                    });
+                volley.cast_pose = Some(crate::release::CastPoseTransition {
+                    parent,
+                    action,
+                    opening: opening.map(|pose| pose.motion),
+                    release,
+                    release_loop_start,
+                    at,
+                });
             }
-            resident.is_some()
-        };
-        if !started {
-            return Ok(false);
+            if phase == crate::CastPhase::SceneOpening {
+                volley.scene_action = Some(crate::release::SceneAction {
+                    key: action,
+                    emit_release: volley.cast_pose.is_none(),
+                });
+            }
         }
-        if self.prepared.actor_setup[actor.index()]
-            .cast_replacements
-            .iter()
-            .any(|rule| {
-                rule.output == action
-                    && matches!(rule.trigger, crate::CastReplacementTrigger::SpendOverlimit)
-            })
-        {
-            self.end_overlimit(actor)?;
+        if slot == SpellSlot::Secondary {
+            self.spend_cast_overlimit(actor, action)?;
         }
         cues.push(Cue::Casting {
             source: parent,
@@ -206,23 +232,21 @@ impl Battle {
         if !self.actors[index].equipment.spell_revenge
             || reaction.spell_revenge_used
             || reaction.recoil.kind == crate::RecoilKind::Normal
-            || self.spell_active(actor, SpellSlot::Secondary)
         {
             return Ok(());
         }
-        let Some(action) = inputs
+        let Some(command) = inputs
             .iter()
             .find(|input| input.actor == actor)
             .and_then(|input| input.assigned_arte)
-            .and_then(|id| self.assigned_action(actor, id))
+            .and_then(|id| self.prepared_technique(actor, id))
         else {
             return Ok(());
         };
-        let Some(command) = self.prepared.technique(actor, action) else {
-            return Ok(());
-        };
+        let action = command.action;
         if !command.capabilities.spell
             || command.capabilities.family != Some(crate::ArteFamily::Basic)
+            || !self.secondary_spell_ready(actor, action)
         {
             return Ok(());
         }

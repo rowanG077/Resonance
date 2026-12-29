@@ -1,4 +1,5 @@
 //! Stored-scene benefits may accompany an attack or stand alone.
+use super::PatternOrigin;
 use crate::battle_conditions::Condition;
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,10 @@ pub enum RecoveryTargets {
     LivingAllies,
     OtherAllies,
     LivingOpponents,
+    OpponentArea {
+        radius: f32,
+        inclusive: bool,
+    },
     Area {
         radius: f32,
         inclusive: bool,
@@ -46,7 +51,11 @@ pub struct Recovery {
     pub duration: u16,
     pub origin: RecoveryOrigin,
     pub targets: RecoveryTargets,
-    pub benefit: RecoveryBenefit,
+    /// Apply in order to each recipient, sharing one flash and effect.
+    pub benefits: Vec<RecoveryBenefit>,
+    /// Pay the caster's life once before resolving recipients.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub defeat_caster: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient: Option<RecipientEffect>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -61,28 +70,60 @@ pub struct Recovery {
     pub flash: Option<[u8; 3]>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryBenefit {
     Hp {
         percent: u8,
+        #[serde(default = "crate::defaults::enabled")]
         lucky: bool,
     },
+    HpByDistance {
+        percent: u8,
+        distance_step: u16,
+        penalty_per_step: u8,
+        maximum_penalty: u8,
+    },
+    Tp {
+        amount: u16,
+    },
+    Stop {
+        duration: u16,
+    },
+    Haste {
+        percent: u8,
+        updates: u16,
+    },
+    /// Prevent enemy hit contacts without changing the recipient's action clock.
+    Invulnerable {
+        duration: u16,
+    },
+    CureAll,
     Resurrect {
+        percent: u8,
+    },
+    /// Heal living recipients and bring fallen recipients back with the same percentage.
+    Restore {
         percent: u8,
     },
     /// Grant one-use protection to a living ally, revive a fallen ally immediately.
     Revive {
         fallen_hp: u8,
     },
-    HolySong {
+    /// Multiplies physical attack and defense after ordinary stat changes.
+    PhysicalBoost {
+        percent: u8,
         duration: u16,
     },
-    Sacrifice(SacrificeRecovery),
+    ReviveByDistance(DistanceRecovery),
+    /// Clear ailments and temporary item boosts while preserving blessings.
+    Cleanse,
     Cure {
         magical: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        barrier_ticks: Option<u16>,
+    },
+    Barrier {
+        magical: bool,
+        duration: u16,
     },
     Stat {
         condition: Condition,
@@ -99,25 +140,74 @@ pub enum RecoveryBenefit {
         duration: Option<u16>,
         tint: [u8; 3],
     },
-    /// Recovery, cure and three boosts share one feedback event.
-    FairyCircle {
-        percent: u8,
-        stats: [(Condition, u8, u16); 3],
-    },
+}
+
+impl RecoveryBenefit {
+    /// Prepared battle spells and authored releases share these limits.
+    pub fn invalid_reason(self) -> Option<&'static str> {
+        use Condition::{AttackUp, DefenseUp, LongChant, MagicAttackUp, ShortChant};
+        Some(match self {
+            Self::Stop { duration: 0 }
+            | Self::Invulnerable { duration: 0 }
+            | Self::PhysicalBoost { duration: 0, .. }
+            | Self::DefenseDown {
+                duration: Some(0), ..
+            }
+            | Self::Stat {
+                duration: Some(0), ..
+            } => "benefit duration must be positive",
+            Self::PhysicalBoost { percent: 0, .. }
+            | Self::HpByDistance { percent: 0, .. }
+            | Self::Stat { percent: 0, .. } => "benefit percent must be positive",
+            Self::ReviveByDistance(DistanceRecovery {
+                distance_step: 0, ..
+            })
+            | Self::HpByDistance {
+                distance_step: 0, ..
+            } => "distance_step must be positive",
+            Self::HpByDistance {
+                penalty_per_step: 0,
+                ..
+            }
+            | Self::HpByDistance {
+                maximum_penalty: 0, ..
+            } => "distance penalties must be positive",
+            Self::Resurrect { percent: 101.. } | Self::Revive { fallen_hp: 101.. } => {
+                "revival percentage cannot exceed 100"
+            }
+            Self::Restore { percent: 0 | 101.. } => "restore percent must be in 1..=100",
+            Self::Stat { condition, .. }
+                if !matches!(
+                    condition,
+                    AttackUp | DefenseUp | MagicAttackUp | ShortChant | LongChant
+                ) =>
+            {
+                "unsupported stat condition"
+            }
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn validate_at(self, path: impl Into<String>) -> anyhow::Result<()> {
+        if let Some(reason) = self.invalid_reason() {
+            return crate::resources::property(path, Err(anyhow::anyhow!("{reason} ({self:?})")));
+        }
+        Ok(())
+    }
 }
 
 /// Subtract one point per full horizontal step. Below the threshold the
 /// callback replaces the result with a fixed percentage, even if higher.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SacrificeRecovery {
+pub struct DistanceRecovery {
     pub percent: u8,
     pub distance_step: u16,
     pub threshold: u8,
     pub far_percent: u8,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "bank", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecipientEffect {
     Scene { member: u16 },
@@ -125,7 +215,7 @@ pub enum RecipientEffect {
     Common { member: u16 },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryRing {
     pub first_member: u16,
@@ -133,11 +223,29 @@ pub struct RecoveryRing {
     pub heading_step: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryOrigin {
     Center,
     CasterRoot,
     Ground,
     RecipientCenter,
+}
+
+impl Recovery {
+    pub fn scene_origin(&self) -> PatternOrigin {
+        use RecoveryTargets::{Area, OpponentArea};
+        match (self.origin, self.targets) {
+            (RecoveryOrigin::Center, _) => PatternOrigin::SceneFixed { position: [0.; 3] },
+            (RecoveryOrigin::CasterRoot, _) => PatternOrigin::SceneCasterRoot,
+            // Purify places artwork at body height but tests the radius from the feet.
+            (RecoveryOrigin::Ground, _)
+            | (RecoveryOrigin::RecipientCenter, Area { .. } | OpponentArea { .. }) => {
+                PatternOrigin::SceneGround { toward_caster: 0. }
+            }
+            (RecoveryOrigin::RecipientCenter, _) => {
+                PatternOrigin::SceneTarget { minimum_height: 0. }
+            }
+        }
+    }
 }

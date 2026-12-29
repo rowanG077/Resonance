@@ -6,7 +6,7 @@ the authored action, animation, contact and command streams. A recording is
 evidence to review, never an automatic claim of gameplay or visual parity.
 """
 import resolved_content
-from named_content import Snapshot
+from named_content import Snapshot, enemy_events
 from resolved_content import read_json as read
 import argparse
 import gc
@@ -86,10 +86,7 @@ def distinct_ground_targets(executions):
     """Supply every distinct recipient needed by an authored ground release."""
     minimum = 1
     for execution in executions:
-        if not isinstance(execution, dict):
-            continue
-        attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
-        for _, event in attack.get("events", []):
+        for _, event in enemy_events(execution):
             if isinstance(event, dict) and "ground_projectiles" in event:
                 minimum = max(minimum, len(event["ground_projectiles"]["definitions"]))
     return minimum

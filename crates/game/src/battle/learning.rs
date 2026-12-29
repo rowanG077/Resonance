@@ -19,13 +19,6 @@ pub fn read_inputs(
     angel_progress: u32,
 ) -> Result<Vec<TechniqueLearningMember>> {
     let policy = LearningCatalogue::new(catalogue)?
-        .with_elemental_artes(
-            menus
-                .techniques
-                .iter()
-                .filter(|(_, entry)| entry.elemental)
-                .map(|(key, _)| key.clone()),
-        )?
         .with_elemental_learning(party.settings.preferences.learn_elemental_artes)
         .with_both_arte_paths(party.settings.preferences.learn_both_arte_paths);
     ensure!(
@@ -155,7 +148,9 @@ mod tests {
             .iter()
             .map(|owner| {
                 let member = party.member(owner).unwrap();
-                let loadout = crate::battle::party::loadout(&menus, member, None).unwrap();
+                let loadout =
+                    crate::battle::party::profile_loadout(&menus, member, Default::default())
+                        .unwrap();
                 crate::battle::party::actor(
                     &loadout,
                     member,

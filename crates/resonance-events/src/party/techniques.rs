@@ -19,6 +19,13 @@ impl Member {
         self.form_in(&self.rules.as_ref()?.items)
     }
 
+    pub fn special_guard(&self) -> Option<&ArteKey> {
+        match self.battle_form() {
+            Some(form) => Some(&form.guard),
+            None => self.rules.as_ref()?.special_guards.get(&self.character),
+        }
+    }
+
     pub(super) fn form_in<'a>(
         &self,
         items: &'a resonance_content::menu_data::MenuItems,
@@ -32,15 +39,12 @@ impl Member {
 
     /// A variant becomes independently selectable only after permanent learning.
     pub fn active_arte(&self, id: &ArteKey) -> bool {
-        if let Some(rules) = &self.rules
-            && let Some(form) = self.form_in(&rules.items)
-        {
-            form.artes.contains(id)
-                && (!rules.techniques[id].elemental
-                    || self
-                        .doll_progress
-                        .as_ref()
-                        .is_some_and(|d| d.learned.contains(id)))
+        if let Some(form) = self.battle_form() {
+            form.starts_with(id)
+                || self
+                    .doll_progress
+                    .as_ref()
+                    .is_some_and(|d| d.learned.contains(id))
         } else {
             self.techniques.contains(id)
         }
@@ -50,6 +54,7 @@ impl Member {
         self.doll_progress
             .as_ref()
             .map_or(self.unison_arte.as_ref(), |d| d.unison_arte.as_ref())
+            .filter(|id| Some(*id) != self.special_guard())
     }
 
     /// The wearer's choice stays dormant while a doll is equipped.
@@ -66,7 +71,8 @@ impl Member {
     }
 
     pub fn can_assign_unison(&self, id: &ArteKey) -> bool {
-        self.active_arte(id)
+        self.special_guard() != Some(id)
+            && self.active_arte(id)
             && self
                 .battle_form()
                 .is_none_or(|f| f.unison_artes.contains(id))
@@ -116,23 +122,16 @@ impl Member {
         at_save_point: bool,
     ) -> Option<(TechniqueUse, u16)> {
         let action = tech.field_use?;
-        if !self.can_lead_field() || self.ailments.curse || !self.techniques.contains(id) {
+        if !self.can_lead_field() || self.ailments.curse || !self.active_arte(id) {
             return None;
         }
-        let cost = self.technique_cost_for(data, tech, at_save_point);
+        let cost = self.technique_cost(data, id, at_save_point);
         (self.tp >= cost).then_some((action, cost))
     }
 
     pub fn technique_cost(&self, data: &MenuData, id: &ArteKey, at_save_point: bool) -> u16 {
-        self.technique_cost_for(data, &data.techniques[id], at_save_point)
-    }
-
-    pub fn technique_cost_for(
-        &self,
-        data: &MenuData,
-        tech: &Technique,
-        at_save_point: bool,
-    ) -> u16 {
+        let technique = &data.techniques[id];
+        let raw = u16::from(technique.tp);
         if at_save_point
             && let Some(cost) = self
                 .equipped_ex(&data.ex_skills)
@@ -142,21 +141,21 @@ impl Member {
             return u16::from(cost);
         }
         let discount = self.tp_discount(data);
-        if self.battle_form().is_some() {
+        let guard = self.special_guard() == Some(id) && self.active_arte(id);
+        if guard || self.battle_form().is_some() {
             use resonance_content::menu_data::ex_effect as ex;
+            let technical = self.has_ex_effect(ex::TP_COST_REDUCTION);
+            if !guard && technique.spell {
+                return discount.spell_cost(u32::from(raw), technical) as u16;
+            }
             return discount.martial_cost(
-                u16::from(tech.tp),
-                tech.tp_percent.then(|| self.maximum_vitals()[1]),
-                self.has_ex_effect(ex::TP_COST_REDUCTION),
+                raw,
+                guard.then(|| self.maximum_vitals()[1]),
+                technical,
                 self.has_ex_effect(ex::PHYSICAL_ARTE_BOOST),
             ) as u16;
         }
-        let cost = if tech.tp_percent {
-            self.maximum_vitals()[1] / 10
-        } else {
-            u16::from(tech.tp)
-        };
-        discount.apply(u32::from(cost)) as u16
+        discount.apply(u32::from(raw)) as u16
     }
 }
 
@@ -180,23 +179,23 @@ impl Party {
     /// reserve members and shortcuts assigned by other characters.
     pub fn forget_elemental_artes(&mut self) {
         self.forget_matching_artes(|_, rules, key| rules.techniques[key].elemental);
+        let Some(rules) = self.members.iter().find_map(|m| m.rules.clone()) else {
+            return;
+        };
+        let elemental = |id: &ArteKey| rules.techniques.get(id).is_some_and(|t| t.elemental);
         let mut forgotten = BTreeSet::new();
         for progress in self.stored_dolls.values_mut().chain(
             self.members
                 .iter_mut()
                 .filter_map(|m| m.doll_progress.as_mut()),
         ) {
-            if progress
-                .unison_arte
-                .as_ref()
-                .is_some_and(|id| progress.learned.contains(id))
-            {
+            if progress.unison_arte.as_ref().is_some_and(elemental) {
                 progress.unison_arte = None;
             }
             progress
                 .arte_bindings
-                .retain(|binding| !progress.learned.contains(&binding.technique));
-            forgotten.append(&mut progress.learned);
+                .retain(|binding| !elemental(&binding.technique));
+            forgotten.extend(progress.learned.extract_if(.., elemental));
         }
         for index in 0..self.members.len() {
             for id in &forgotten {

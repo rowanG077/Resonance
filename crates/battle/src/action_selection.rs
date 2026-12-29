@@ -143,12 +143,28 @@ impl Combo {
 }
 
 impl crate::Actor {
-    /// Subtract 40 from the range, with a minimum of 25.
-    pub(crate) fn weapon_reach(&self, maximum: f32) -> f32 {
-        if self.equipment.dagger_reach {
-            (maximum - 40.).max(25.)
+    pub(crate) fn weapon_range(&self, [minimum, maximum]: [f32; 2]) -> [f32; 2] {
+        if !self.equipment.dagger_reach {
+            return [minimum, maximum];
+        }
+        let reach = (maximum - 40.).max(25.);
+        // Keep the preferred minimum unless it would leave no room to attack.
+        // In that case shift the original interval inward, stopping at zero.
+        let minimum = if minimum >= reach {
+            (reach - (maximum - minimum)).max(0.)
         } else {
-            maximum
+            minimum
+        };
+        [minimum, reach]
+    }
+}
+
+impl PreparedTechnique {
+    pub(crate) fn adjusted_range(&self, owner: &crate::Actor, range: [f32; 2]) -> [f32; 2] {
+        if self.capabilities.uses_weapon_reach {
+            owner.weapon_range(range)
+        } else {
+            range
         }
     }
 }
@@ -186,6 +202,14 @@ impl Battle {
         let Some(row) = self.prepared.technique(actor, action) else {
             return true;
         };
+        self.technique_family_available(actor, self.combo_descriptor(actor, *row, self.random))
+    }
+
+    pub(crate) fn technique_family_available(
+        &self,
+        actor: ActorId,
+        row: PreparedTechnique,
+    ) -> bool {
         let owner = &self.actors[actor.index()];
         let selection = self.runtime[actor.index()].combo;
         let history = selection.history;
@@ -198,8 +222,7 @@ impl Battle {
         } else {
             match row.capabilities.family {
                 Some(ArteFamily::Basic) => {
-                    let next = self.selection_technique(actor, *row);
-                    selection.basic_family_available(next.action, owner.equipment.combo_traits)
+                    selection.basic_family_available(row.action, owner.equipment.combo_traits)
                 }
                 Some(ArteFamily::Advanced) => {
                     !history.advanced
@@ -254,11 +277,21 @@ impl Battle {
         actor: ActorId,
         action: crate::ActionKey,
     ) -> bool {
+        self.chain_descriptor_available_at(actor, action, self.random)
+    }
+
+    pub(crate) fn chain_descriptor_available_at(
+        &self,
+        actor: ActorId,
+        action: crate::ActionKey,
+        random: crate::Random,
+    ) -> bool {
         let Some(next) = self.prepared.technique(actor, action) else {
             return true;
         };
+        let next = self.combo_descriptor(actor, *next, random);
         if !self.aerial_arte_available(actor, next.capabilities)
-            || !self.action_family_available(actor, action)
+            || !self.technique_family_available(actor, next)
         {
             return false;
         }
@@ -323,48 +356,46 @@ impl Battle {
             .actions
             .get(action)
             .ok_or(Rejection::Unavailable)?;
-        let mut technique = self
-            .prepared
-            .technique(actor, action)
-            .map(|row| row.capabilities);
         let normal = definition.normal;
-        if let Some(capabilities) = technique {
-            if (!jump_before_attack && !self.aerial_arte_available(actor, capabilities))
-                || !self.action_family_available(actor, action)
+        if let Some(command) = self.prepared.technique(actor, action) {
+            let effective = self.selection_technique(actor, *command);
+            if (!jump_before_attack && !self.aerial_arte_available(actor, command.capabilities))
+                || !self.technique_family_available(
+                    actor,
+                    self.combo_descriptor(actor, *command, self.random),
+                )
                 || self.prepared.special_guard(actor).is_some_and(|row| {
                     row == action && !self.special_guard_admission_allowed(actor, action)
                 })
             {
                 return Err(Rejection::Unavailable);
             }
-        } else if (normal == Some(crate::NormalAttack::Rising)
-            && owner.conditions.effective().contains(Condition::Heavy))
-            || (!owner.overlimit.is_active() && self.prepared.is_spirit_summon(action))
-        {
-            return Err(Rejection::Unavailable);
-        }
-        if technique.is_some() {
             let selected = self.technique_readiness(actor, action)?;
-            if selected != action {
+            range = if selected == action {
+                effective.adjusted_range(owner, range)
+            } else {
                 // Keep the learned command for combo and queue checks. Approach
                 // using the same finisher that supplied the TP quote.
                 let finisher = self
                     .prepared
                     .technique(actor, selected)
                     .ok_or(Rejection::Unavailable)?;
-                range = finisher.player_range;
-                technique = Some(finisher.capabilities);
-            }
-        } else if u32::from(owner.tp) < self.action_quote(actor, action) {
-            return Err(Rejection::InsufficientTp);
-        }
-        let range = if normal.is_some()
-            || technique.is_some_and(|capabilities| capabilities.uses_weapon_reach)
-        {
-            [range[0], owner.weapon_reach(range[1])]
+                finisher.adjusted_range(owner, finisher.player_range)
+            };
         } else {
-            range
-        };
+            if (normal == Some(crate::NormalAttack::Rising)
+                && owner.conditions.effective().contains(Condition::Heavy))
+                || (!owner.overlimit.is_active() && self.prepared.is_spirit_summon(action))
+            {
+                return Err(Rejection::Unavailable);
+            }
+            if u32::from(owner.tp) < self.action_quote(actor, action) {
+                return Err(Rejection::InsufficientTp);
+            }
+            if normal.is_some() {
+                range = owner.weapon_range(range);
+            }
+        }
         Ok(ActionCandidate { action, range })
     }
 }

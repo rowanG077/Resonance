@@ -71,13 +71,18 @@ pub fn cook_category(
             "category updates require a full multilingual Steam import first"
         );
         let source = source::Source::open(installation)?;
+        let audio = resonance_importer::battle_audio::sound_keys(inputs)?;
         let selected = (!ids.is_empty()).then_some(ids);
         let field = ids.first().copied().map(u32::from);
         let mut retired = Vec::new();
         match category {
-            Category::Tables => {
-                cook_tables(&source, output, &mut crate::pass_logger(TABLE_PASSES)).map(drop)
-            }
+            Category::Tables => cook_tables(
+                &source,
+                output,
+                &audio,
+                &mut crate::pass_logger(TABLE_PASSES),
+            )
+            .map(drop),
             Category::MenuArt => {
                 dialogue::cook(&source, output)?;
                 menu_art::cook(&source, output, menu_art::sprites(&source)?)
@@ -93,20 +98,19 @@ pub fn cook_category(
                 battle_party_mappings::cook(&source, output)?;
                 battle_party_model::cook(&source, inputs, output)
             }
-            Category::MartialAttacks => {
-                battle_martial::cook(&source, output)?;
-                techniques::cook(&source, output).map(drop)
-            }
+            Category::MartialAttacks => techniques::cook(&source, output, &audio).map(drop),
             Category::EnemyModels => monsters::models_selected(&source, output, selected),
             Category::EnemyEffects => {
                 battle_effects::cook_enemies(&source, inputs, output, selected)
             }
             Category::EnemyRules => {
-                retired = battle_enemies::cook(&source, inputs, output, selected)?;
+                let martial = battle_martial::read(&source)?;
+                retired = battle_enemies::cook(&source, inputs, output, selected, martial, &audio)?;
                 Ok(())
             }
             Category::ResidentEffects => {
                 battle_projectiles::cook(&source, output)?;
+                techniques::casts(&source, output, None)?;
                 battle_effects::cook_resident(&source, output)
             }
         }?;

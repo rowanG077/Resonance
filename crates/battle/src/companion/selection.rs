@@ -1,12 +1,13 @@
 //! Autonomous selection. This module cannot mutate a Battle: its only mutable
 //! input is the explicitly supplied gameplay random stream.
-use super::{NORMAL_OPENING_MIN_HP_PERCENT, PositionStrategy, ResolvedPolicy};
-use crate::Character::{Colette, Kratos, Lloyd, Sheena, Zelos};
+use super::{PositionStrategy, ResolvedPolicy};
 use crate::NormalAttack::{Finisher, Low, Neutral, Rising, Thrust};
 use crate::action_selection::BufferedAction;
 use crate::conditions::{Buff, Cure};
 use crate::control::NormalState::{self, Attack};
-use crate::{ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random};
+use crate::{
+    ActionRequest, Actor, ActorId, NormalAttack, PreparedTechnique, Random, TechniqueTarget,
+};
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +23,12 @@ pub(super) enum OpeningAction {
 pub(super) struct OpeningDecision {
     pub target_visits: [Option<ActorId>; 2],
     pub action: OpeningAction,
+}
+
+enum Support {
+    Revival,
+    Healing,
+    Condition(Option<Cure>),
 }
 
 pub(super) struct Selection<'a, 'r> {
@@ -40,7 +47,7 @@ impl Selection<'_, '_> {
         }
     }
 
-    fn allies(&self) -> impl Iterator<Item = (ActorId, &Actor)> + Clone {
+    fn allies(&self) -> impl Iterator<Item = (ActorId, &Actor)> {
         let side = self.battle.actors[self.owner.index()].side;
         self.battle
             .actors
@@ -48,6 +55,11 @@ impl Selection<'_, '_> {
             .enumerate()
             .filter(move |(_, actor)| actor.side == side)
             .map(|(index, actor)| (ActorId(index as u8), actor))
+    }
+
+    fn summons_only(&self) -> bool {
+        self.policy.tactics.overlimit_summons_only
+            && self.battle.actors[self.owner.index()].overlimit.is_active()
     }
 
     pub(super) fn techniques(&self) -> impl Iterator<Item = &PreparedTechnique> {
@@ -59,10 +71,14 @@ impl Selection<'_, '_> {
                 self.battle.prepared.special_guard(self.owner) != Some(row.action)
                     && self.battle.technique_ready(self.owner, row.action)
                     && self.battle.technique_enabled(self.owner, row.action)
-                    && (self.policy.character != Some(Sheena)
-                        || !self.battle.actors[self.owner.index()].overlimit.is_active()
-                        || row.capabilities.summon)
+                    && (!self.summons_only() || row.capabilities.summon)
             })
+    }
+
+    fn can_open(&self, row: &PreparedTechnique) -> bool {
+        self.battle
+            .action_candidate(self.owner, row.action, row.ai_range)
+            .is_ok()
     }
 
     pub(super) fn opening(&mut self) -> Result<OpeningDecision> {
@@ -150,24 +166,17 @@ impl Selection<'_, '_> {
         let battle = self.battle;
         let owner = self.owner;
         let target = battle.runtime[owner.index()].target;
+        let combo = battle.runtime[owner.index()].combo;
         if let Some(action) = self.offensive_combo_choice(target, normal)
             && matches!(
-                self.battle.prepared.actions[action.action].execution,
+                battle.prepared.actions[action].execution,
                 crate::ActionExecution::Attack(_)
             )
-            && battle.chain_technique_available(owner, action.action)
-            && battle
-                .action_candidate(
-                    owner,
-                    action.action,
-                    battle.selection_range(owner, action.action),
-                )
-                .is_ok()
+            && battle.chain_count_available(owner, combo.normal_links)
         {
-            return Some(BufferedAction::Technique(action.action));
+            return Some(BufferedAction::Technique(action));
         }
         let normal = normal?;
-        let combo = battle.runtime[owner.index()].combo;
         let control = battle.prepared.actor_setup[owner.index()]
             .control
             .as_deref()
@@ -180,6 +189,7 @@ impl Selection<'_, '_> {
         }
         let continuation = normal.continuations(control, equipment.combo_traits.jump_combo);
         let neutral = matches!(normal, Attack(Neutral));
+        let tactics = self.policy.tactics;
         let mut selected = loop {
             let choice = NormalAttack::ALL[usize::from(self.random.next_u16()) % 5];
             if choice != Rising
@@ -189,15 +199,15 @@ impl Selection<'_, '_> {
                 break choice;
             }
         };
-        if self.policy.character == Some(Colette) && selected != Rising && neutral {
-            selected = Finisher;
+        if neutral && selected != Rising {
+            selected = tactics.neutral_followup.unwrap_or(selected);
         }
         let next = if continuation.directions & (1 << selected as u8) != 0 {
             selected
         } else {
             let fallback = continuation.fallback?;
-            if self.policy.character == Some(Lloyd) && neutral && fallback == Finisher {
-                Low
+            if neutral && fallback == Finisher {
+                tactics.neutral_finisher_fallback.unwrap_or(fallback)
             } else {
                 fallback
             }
@@ -214,84 +224,57 @@ impl Selection<'_, '_> {
         .then_some(BufferedAction::Normal(next))
     }
 
-    fn revival(&mut self) -> Option<ActionRequest> {
-        let fallen: Vec<_> = self
+    pub(super) fn revival(&mut self) -> Option<ActionRequest> {
+        let mut fallen: Vec<_> = self
             .allies()
             .filter(|(_, actor)| actor.availability == crate::ActorAvailability::Dead)
             .map(|(id, _)| id)
             .collect();
+        // Retail draws a fallen target even when the leader wins or no spell is ready.
         let sampled = sample(&fallen, self.random)?;
-        let target = self
-            .battle
-            .preferred_party_leader()
-            .filter(|leader| fallen.contains(leader))
-            .unwrap_or(sampled);
-        let choices: Vec<_> = self
-            .techniques()
-            .filter(|row| row.capabilities.revives && row.capabilities.ai_target_scope.single())
-            .map(|row| self.request(row.action, target))
-            .collect();
-        sample(&choices, self.random)
+        let leader = self.battle.preferred_party_leader();
+        fallen.sort_unstable_by_key(|&id| (Some(id) != leader, id != sampled));
+        let group = fallen.len() >= 2;
+        fallen
+            .into_iter()
+            .find_map(|target| self.support_spell(target, Support::Revival, group))
     }
 
     fn healing(&mut self, threshold: u8) -> Option<ActionRequest> {
-        use crate::SpellBenefit::{Hp, HpByDistance, HpWithoutLuck};
-        let wounded = self
+        let actors = &self.battle.actors;
+        let mut wounded: Vec<_> = self
             .allies()
-            .filter(|(_, actor)| actor.available() && actor.hp_percent() <= i16::from(threshold));
-        // A self-heal can only help its owner.
-        if wounded
-            .clone()
-            .any(|(id, actor)| id == self.owner && actor.hp < actor.hp_recovery_cap())
+            .filter(|(_, actor)| {
+                actor.available()
+                    && actor.hp < actor.hp_recovery_cap()
+                    && actor.hp_percent() <= i16::from(threshold)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        // Prefer a martial self-heal.
+        if wounded.contains(&self.owner)
             && let Some(row) = self.techniques().copied().find(|row| {
-                row.capabilities.target == crate::TechniqueTarget::SelfTarget
+                row.capabilities.target == TechniqueTarget::SelfTarget
+                    && !row.capabilities.revives
                     && !row.capabilities.spell
-                    && row.capabilities.healing
-                    && self.battle.autonomous_technique(self.owner, *row).is_some()
+                    && self
+                        .battle
+                        .autonomous_technique(self.owner, *row)
+                        .is_some_and(|effective| effective.capabilities.healing)
+                    && self.can_open(row)
             })
         {
             return Some(self.request(row.action, self.owner));
         }
-        let needs_group = wounded.clone().count() >= 2;
-        let target = wounded
-            .min_by_key(|(index, actor)| (actor.hp_percent(), std::cmp::Reverse(index.index())))
-            .map(|(id, _)| id)?;
-        let mut choices: Vec<_> = self
-            .techniques()
-            .filter(|row| {
-                row.capabilities.healing
-                    && self
-                        .battle
-                        .prepared
-                        .casting(row.action)
-                        .is_some_and(|cast| {
-                            cast.release.recovery.iter().any(|pulse| {
-                                matches!(
-                                    pulse.benefit,
-                                    Hp(_) | HpWithoutLuck(_) | HpByDistance { .. }
-                                )
-                            })
-                        })
-            })
-            .copied()
-            .collect();
-        let group = needs_group
-            && choices
-                .iter()
-                .any(|row| row.capabilities.ai_target_scope.group());
-        choices.retain(|row| {
-            let scope = row.capabilities.ai_target_scope;
-            if group { scope.group() } else { scope.single() }
-        });
-        let choice = sample(&choices, self.random)?;
-        Some(self.request(choice.action, target))
+        let group = wounded.len() >= 2;
+        wounded
+            .sort_unstable_by_key(|&id| (actors[id.index()].hp_percent(), std::cmp::Reverse(id)));
+        wounded
+            .into_iter()
+            .find_map(|target| self.support_spell(target, Support::Healing, group))
     }
 
     fn condition_category(&mut self, category: Option<Cure>) -> Option<ActionRequest> {
-        let battle = self.battle;
-        use crate::TechniqueTarget;
-        let owner = self.owner;
-        let side = self.battle.actors[self.owner.index()].side;
         let targets: Vec<_> = self
             .allies()
             .filter(|(_, actor)| match category {
@@ -301,65 +284,78 @@ impl Selection<'_, '_> {
             .map(|(id, _)| id)
             .collect();
         let target = sample(&targets, self.random)?;
-        let living = self.allies().filter(|(_, actor)| actor.available()).count();
-        for group in [true, false] {
-            if group && (category.is_some() || living < 2) {
+        self.support_spell(target, Support::Condition(category), targets.len() >= 2)
+    }
+
+    fn support_spell(
+        &mut self,
+        target: ActorId,
+        need: Support,
+        prefer_group: bool,
+    ) -> Option<ActionRequest> {
+        use crate::RecoveryBenefit::{Hp, HpByDistance, Restore, ReviveByDistance};
+        let heals = |benefit: &crate::SpellBenefit| {
+            matches!(
+                benefit,
+                crate::SpellBenefit::Recovery(
+                    Hp { .. } | HpByDistance { .. } | Restore { .. } | ReviveByDistance(_)
+                )
+            )
+        };
+        let actors = &self.battle.actors;
+        let mut choices = Vec::new();
+        for row in self.techniques() {
+            // Check the actual spell's coverage but issue the affordable base command.
+            let Some(effective) = self.battle.autonomous_technique(self.owner, *row) else {
+                continue;
+            };
+            let caps = effective.capabilities;
+            if (matches!(need, Support::Healing) && !caps.healing) || !self.can_open(row) {
                 continue;
             }
-            let choices: Vec<_> = self
-                .techniques()
-                .filter(|row| {
-                    matches!(
-                        row.capabilities.target,
-                        TechniqueTarget::Ally | TechniqueTarget::SelfTarget
-                    ) && if group {
-                        row.capabilities.ai_target_scope.group()
-                    } else {
-                        row.capabilities.ai_target_scope.single()
-                    }
-                })
-                .filter(|row| {
-                    let Some(cast) = self.battle.prepared.casting(row.action) else {
-                        return false;
-                    };
-                    cast.release.recovery.iter().any(|pulse| {
-                        if let crate::SpellBenefit::Buff(
-                            Buff::Enchant { element, .. } | Buff::Quartz(element),
-                        ) = pulse.benefit
-                            && !battle.actors.iter().any(|foe| {
-                                foe.side != side
-                                    && foe.weakness_known
-                                    && foe.affinity(Some(element)) == crate::Affinity::Weak
-                            })
-                        {
-                            return false;
-                        }
-                        let needs = |actor: &crate::Actor| {
-                            condition_benefit_needed(actor, side, category, pulse.benefit)
-                        };
-                        if row.capabilities.target == TechniqueTarget::SelfTarget
-                            || pulse.targets == crate::RecoveryTargets::Caster
-                        {
-                            needs(&battle.actors[owner.index()])
-                        } else if group {
-                            battle.actors.iter().any(needs)
-                        } else {
-                            needs(&battle.actors[target.index()])
-                        }
-                    })
-                })
-                .copied()
-                .collect();
-            if let Some(row) = sample(&choices, self.random) {
-                let recipient = if row.capabilities.target == TechniqueTarget::SelfTarget {
-                    owner
-                } else {
-                    target
+            let selected = match caps.target {
+                TechniqueTarget::Ally => target,
+                TechniqueTarget::SelfTarget => self.owner,
+                _ => continue,
+            };
+            if !self
+                .battle
+                .prepared_target_eligible(self.owner, &effective, selected)
+            {
+                continue;
+            }
+            let Some(cast) = self.battle.prepared.casting(effective.action) else {
+                continue;
+            };
+            let request = self.request(row.action, selected);
+            let center = cast
+                .release
+                .recovery_center(&actors[self.owner.index()], &actors[selected.index()]);
+            let useful = cast.release.recovery.iter().any(|pulse| {
+                let reaches = |id: ActorId| {
+                    let actor = &actors[id.index()];
+                    pulse.allied()
+                        && pulse.accepts(actor)
+                        && pulse.covers(self.owner, selected, center, id, actor)
                 };
-                return Some(self.request(row.action, recipient));
+                match need {
+                    Support::Revival => reaches(target),
+                    Support::Healing => reaches(target) && pulse.benefits.iter().any(heals),
+                    Support::Condition(category) => self.allies().any(|(id, actor)| {
+                        reaches(id)
+                            && pulse.benefits.iter().any(|&benefit| {
+                                condition_benefit_needed(actor, actors, category, benefit)
+                            })
+                    }),
+                }
+            });
+            if useful {
+                choices.push((caps.ai_target_scope, request));
             }
         }
-        None
+        let group = prefer_group && choices.iter().any(|(scope, _)| scope.group());
+        choices.retain(|(scope, _)| if group { scope.group() } else { scope.single() });
+        sample(&choices, self.random).map(|(_, request)| request)
     }
 
     fn battle_form(&self) -> bool {
@@ -383,10 +379,7 @@ impl Selection<'_, '_> {
                     .policy
                     .opening_spell
                     .is_none_or(|v| v == row.capabilities.spell)
-                && self
-                    .battle
-                    .action_candidate(self.owner, row.action, row.ai_range)
-                    .is_ok()
+                && self.can_open(row)
         })
     }
 
@@ -414,9 +407,8 @@ impl Selection<'_, '_> {
         let choice = sample(&choices, self.random)?;
         // Moderation, healing and support policies reduce offensive use below
         // their reserve instead of refusing every affordable technique.
-        let sheena_overlimit = self.policy.character == Some(Sheena)
-            && battle.actors[owner.index()].overlimit.is_active();
-        if reserve_reached && !sheena_overlimit && self.random.next_u16() % 100 >= 25 {
+        let summons_only = self.summons_only();
+        if reserve_reached && !summons_only && self.random.next_u16() % 100 >= 25 {
             return None;
         }
         let capabilities = choice.capabilities;
@@ -425,8 +417,8 @@ impl Selection<'_, '_> {
         let allowed = !capabilities.uses_weapon_reach
             || capabilities.spell
             || strategy.position == PositionStrategy::SkillsAndMagic
-            || matches!(strategy.character, Some(Kratos | Zelos))
-            || sheena_overlimit;
+            || strategy.tactics.allow_melee_openers
+            || summons_only;
         allowed.then(|| self.request(choice.action, target))
     }
 
@@ -441,16 +433,23 @@ impl Selection<'_, '_> {
             .then(|| crate::damage::resolve_element(crate::HitElement::Inherited, owner))
             .flatten();
         self.techniques()
-            .filter(|row| row.capabilities.offensive && row.capabilities.ai_target_scope.single())
             .filter_map(move |row| {
                 // Score the altered arte, but submit the original command.
                 let effective = self.battle.autonomous_technique(self.owner, *row)?;
+                if effective.capabilities.target == TechniqueTarget::Enemy
+                    && !self
+                        .battle
+                        .prepared_target_eligible(self.owner, &effective, target)
+                {
+                    return None;
+                }
                 Some(PreparedTechnique {
                     action: row.action,
                     element: effective.element.or(inherited),
                     ..effective
                 })
             })
+            .filter(|row| row.capabilities.offensive && row.capabilities.ai_target_scope.single())
             .filter(move |row| {
                 !opponent.resistance_known
                     || !matches!(
@@ -469,12 +468,12 @@ impl Selection<'_, '_> {
         if !unrestricted && !strategy.reduced_offense && low_tp {
             return false;
         }
-        let overlimit = strategy.character == Some(Sheena) && actor.overlimit.is_active();
-        if unrestricted || overlimit {
+        if unrestricted || self.summons_only() {
             return true;
         }
-        let throwing =
-            strategy.character == Some(Colette) && matches!(normal, Some(Attack(Thrust | Low)));
+        let throwing = strategy.tactics.throws.is_some_and(|throws| {
+            matches!(normal, Some(Attack(role)) if role == throws.ground || role == throws.flying)
+        });
         // Preserve the two throw visits around the ordinary gate: each draw
         // happens only if all earlier paths have rejected the continuation.
         if throwing && (!low_tp || self.random.next_u16() % 100 < 50) {
@@ -495,11 +494,11 @@ impl Selection<'_, '_> {
         ordinary || throwing && (!low_tp || self.random.next_u16() % 100 < 50)
     }
 
-    pub(super) fn offensive_combo_choice(
+    fn offensive_combo_choice(
         &mut self,
         target: ActorId,
         normal: Option<NormalState>,
-    ) -> Option<ActionRequest> {
+    ) -> Option<crate::ActionKey> {
         let form = self.battle_form();
         if form {
             // Explicit orders have already been handled. Do Not Use also
@@ -508,7 +507,10 @@ impl Selection<'_, '_> {
                 return None;
             }
             if let Some(action) = self.battle.overlimit_finisher(self.owner) {
-                return Some(self.request(action, target));
+                return self
+                    .battle
+                    .chain_descriptor_available_at(self.owner, action, *self.random)
+                    .then_some(action);
             }
         }
         if !self.offensive_combo_admitted(normal) {
@@ -517,22 +519,34 @@ impl Selection<'_, '_> {
         // A form's basic arte can chain on a miss, but its finishers require a hit.
         let combo = &self.battle.runtime[self.owner.index()].combo;
         let allow_finisher = !form || combo.confirmed_contact;
-        let choices: Vec<_> = self
+        let candidates: Vec<_> = self
             .offensive_candidates(target)
             .filter(|row| {
                 allow_finisher || row.capabilities.family != Some(crate::ArteFamily::Finisher)
             })
-            .filter(|row| {
-                self.battle
-                    .chain_descriptor_available(self.owner, row.action)
-            })
             .collect();
-        // Combo selection has bounded retries for candidates that are spells.
-        // The ordinary attack remains committed if all retries reject.
+        let can_change = candidates.iter().any(|row| {
+            matches!(
+                &self.battle.prepared.actions[row.action].execution,
+                crate::ActionExecution::Attack(attack) if attack.entry.is_some()
+            )
+        });
+        let mut choices: Vec<&PreparedTechnique> = Vec::with_capacity(candidates.len());
         for _ in 0..(100 * 9) {
+            // Admission rolls luck after the sample. A spell retry shifts that
+            // roll again, while an empty candidate set must spend no draw.
+            if choices.is_empty() || can_change {
+                let mut after_sample = *self.random;
+                after_sample.next_u16();
+                choices.clear();
+                choices.extend(candidates.iter().filter(|row| {
+                    self.battle
+                        .chain_descriptor_available_at(self.owner, row.action, after_sample)
+                }));
+            }
             let choice = sample(&choices, self.random)?;
             if !choice.capabilities.spell {
-                return Some(self.request(choice.action, target));
+                return Some(choice.action);
             }
         }
         None
@@ -546,62 +560,73 @@ impl Selection<'_, '_> {
             .unwrap();
         let roll = usize::from(self.random.next_u16()) % 4;
         let selection = [Neutral, Rising, Thrust, Low][roll];
-        let selection = if self.policy.character == Some(Colette) {
-            colette_normal(
-                &battle.actors[self.owner.index()],
-                &battle.actors[target.index()],
-                self.policy,
-                selection,
-                || battle.body_gap(self.owner, target),
-            )
-        } else {
-            selection
-        };
+        let selection = select_normal(
+            &battle.actors[self.owner.index()],
+            &battle.actors[target.index()],
+            self.policy,
+            selection,
+            || battle.body_gap(self.owner, target),
+        );
         self.request(definition.normals[selection as usize].action, target)
     }
 
     pub(super) fn prefers_normal_opening(&self) -> bool {
         let owner = self.owner;
         let strategy = self.policy;
-        matches!(self.policy.character, Some(Kratos | Zelos))
-            && !strategy.position.is_ranged()
+        !strategy.position.is_ranged()
             && strategy.position != PositionStrategy::SkillsAndMagic
-            && self.battle.actors[owner.index()].hp_percent() >= NORMAL_OPENING_MIN_HP_PERCENT
+            && strategy
+                .tactics
+                .normal_opening_min_hp_percent
+                .is_some_and(|hp| self.battle.actors[owner.index()].hp_percent() >= i16::from(hp))
     }
 }
 
 fn condition_benefit_needed(
-    actor: &crate::Actor,
-    side: crate::Side,
+    actor: &Actor,
+    actors: &[Actor],
     category: Option<Cure>,
     benefit: crate::SpellBenefit,
 ) -> bool {
-    use crate::{SpellBenefit, conditions::Cure};
-    actor.side == side
-        && benefit.accepts(actor)
-        && match (category, benefit) {
-            (Some(category), SpellBenefit::Cure(cure)) => {
-                (cure == category || cure == Cure::All)
-                    && actor.conditions.needs_cure(category)
-                    && actor.conditions.needs_cure(cure)
-            }
-            (None, SpellBenefit::Stat { condition, .. }) => {
-                !actor.conditions.rejects(condition)
-                    && !actor.conditions.effective().contains(condition)
-            }
-            (None, SpellBenefit::Revive { .. }) => {
-                actor.available() && actor.conditions.needs_buff(crate::conditions::Buff::Revive)
-            }
-            (None, SpellBenefit::Buff(buff)) => actor.conditions.needs_buff(buff),
-            (None, SpellBenefit::Haste { percent, .. }) => {
-                percent > 0 && actor.haste.remaining() == 0
-            }
-            _ => false,
+    use crate::{RecoveryBenefit as Benefit, SpellBenefit::Recovery};
+    if !benefit.accepts(actor) {
+        return false;
+    }
+    if let Some(category) = category {
+        let eligible = actor
+            .conditions
+            .base()
+            .intersection(category.eligible_conditions());
+        return benefit
+            .cure()
+            .is_some_and(|cure| cure.eligible_base(eligible));
+    }
+    match benefit {
+        Recovery(Benefit::Stat { condition, .. }) => {
+            !crate::conditions::MAGICAL_AILMENTS.contains(condition)
+                && !actor.conditions.rejects(condition)
+                && !actor.conditions.effective().contains(condition)
         }
+        Recovery(Benefit::Revive { .. }) => {
+            actor.available() && actor.conditions.needs_buff(Buff::Revive)
+        }
+        Recovery(Benefit::Haste { percent, .. }) => percent > 0 && actor.haste.remaining() == 0,
+        _ => benefit.buff().is_some_and(|buff| {
+            actor.conditions.needs_buff(buff)
+                && match buff {
+                    Buff::Enchant { element, .. } => actors.iter().any(|foe| {
+                        foe.side != actor.side
+                            && foe.weakness_known
+                            && foe.affinity(Some(element)) == crate::Affinity::Weak
+                    }),
+                    _ => true,
+                }
+        }),
+    }
 }
 
-/// Approach ticks inspect height first; geometry is evaluated only by Colette's
-/// close-range rule after a grounded Rising normal needs reselection.
+/// Approach ticks inspect height first. Only the close-range throw rule needs
+/// geometry after a grounded Rising normal needs reselection.
 pub(super) fn approach(
     owner: &Actor,
     target: &Actor,
@@ -623,37 +648,35 @@ pub(super) fn approach(
             break next;
         }
     };
-    Some(if policy.character == Some(Colette) {
-        colette_normal(owner, target, policy, next, body_gap)
-    } else {
-        next
-    })
+    Some(select_normal(owner, target, policy, next, body_gap))
 }
 
-fn colette_normal(
+fn select_normal(
     owner: &Actor,
     target: &Actor,
     policy: ResolvedPolicy,
     requested: NormalAttack,
     body_gap: impl FnOnce() -> f32,
 ) -> NormalAttack {
-    use NormalAttack::*;
+    let Some(throws) = policy.tactics.throws else {
+        return requested;
+    };
     let selected = match policy.position {
         PositionStrategy::Frontlines => Neutral,
         PositionStrategy::DontPursue
         | PositionStrategy::LongRangeSkills
         | PositionStrategy::LongRangeMagic => {
             if target.movement.flying {
-                Low
+                throws.flying
             } else {
-                Thrust
+                throws.ground
             }
         }
         _ => requested,
     };
     if target.position[1] < policy.normal_selection.airborne_target_height
-        && owner.hp_percent() >= 75
-        && body_gap() < policy.normal_selection.colette_melee_gap
+        && owner.hp_percent() >= i16::from(throws.melee_min_hp_percent)
+        && body_gap() < throws.melee_gap
     {
         Neutral
     } else {

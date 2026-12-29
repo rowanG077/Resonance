@@ -1,5 +1,5 @@
 //! Enemy action and on-contact scripts share a halfword-indexed command stream.
-use super::{byte, elapsed, float, section, signed};
+use super::{ArteKeys, byte, elapsed, float, section, signed};
 use crate::{
     battle_voices,
     pe::{half, word},
@@ -55,6 +55,7 @@ pub(super) fn commands(
     mut deadline: u16,
     holds: &[(u16, u8)],
     opening_hold: u16,
+    artes: &ArteKeys,
 ) -> Result<(Vec<(u16, EnemyEvent)>, u16)> {
     use EnemyEvent::*;
     let mut source = stream(data, start)?;
@@ -231,7 +232,7 @@ pub(super) fn commands(
                     "enemy spell release modifier needs a decoder"
                 );
                 ReleaseSpell {
-                    technique: half(row, 4)?,
+                    technique: artes.target(u32::from(half(row, 4)?))?.clone(),
                     slot: if opcode == 38 {
                         SpellSlot::Primary
                     } else {
@@ -243,7 +244,7 @@ pub(super) fn commands(
             43 | 44 => {
                 ensure!(half(row, 6)? == 0, "enemy item modifier needs a decoder");
                 UseItem {
-                    item: half(row, 4)?,
+                    item: crate::items::source_key(u32::from(half(row, 4)?))?,
                     party: opcode == 44,
                 }
             }
@@ -339,7 +340,7 @@ mod tests {
     #[test]
     fn operand_free_activation_emits_the_native_burst() -> Result<()> {
         let data = package(&[0, 0, 22, 0, 255, 255]);
-        let (events, deadline) = commands(&data, 0, 20, &[], 0)?;
+        let (events, deadline) = commands(&data, 0, 20, &[], 0, &Default::default())?;
         assert_eq!(deadline, 20);
         assert_eq!(
             events,
@@ -349,6 +350,36 @@ mod tests {
                 (0, EnemyEvent::BattlePause(60)),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn spell_releases_resolve_to_named_artes() -> Result<()> {
+        let technique = resonance_content::arte::document::Key::new("battle/artes/fire-ball")?;
+        let keys = ArteKeys::new([(204, technique.clone())])?;
+        for (opcode, slot) in [(38, SpellSlot::Primary), (39, SpellSlot::Secondary)] {
+            let data = package(&[5, 0, opcode, 0, 204, 0, 0, 0, 255, 255]);
+            let (events, _) = commands(&data, 0, 20, &[], 0, &keys)?;
+            let release = EnemyEvent::ReleaseSpell {
+                technique: technique.clone(),
+                slot,
+            };
+            assert_eq!(events, [(5, release)]);
+            assert!(commands(&data, 0, 20, &[], 0, &Default::default()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn item_commands_resolve_named_items_and_preserve_scope() -> Result<()> {
+        let data = package(&[5, 0, 43, 0, 1, 0, 0, 0, 8, 0, 44, 0, 39, 0, 0, 0, 255, 255]);
+        let (events, _) = commands(&data, 0, 20, &[], 0, &Default::default())?;
+        let expected = [(5, "items/apple-gel", false), (8, "items/hourglass", true)];
+        assert_eq!(events.len(), expected.len());
+        for ((at, event), (tick, name, party)) in events.into_iter().zip(expected) {
+            let item = resonance_content::items::Key::new(name)?;
+            assert_eq!((at, event), (tick, EnemyEvent::UseItem { item, party }));
+        }
         Ok(())
     }
 
@@ -365,7 +396,7 @@ mod tests {
         source[24..26].copy_from_slice(&0x9999u16.to_le_bytes());
         source[26..28].copy_from_slice(&1u16.to_le_bytes());
         source[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
-        let (events, _) = commands(&package(&source), 0, 20, &[], 4)?;
+        let (events, _) = commands(&package(&source), 0, 20, &[], 4, &Default::default())?;
         assert_eq!(
             events,
             [

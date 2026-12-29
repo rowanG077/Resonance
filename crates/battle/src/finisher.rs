@@ -49,6 +49,15 @@ impl MartialFinisher {
 }
 
 impl Battle {
+    // Hidden outputs need not be learned. Check their requirements when selected,
+    // before an approach can latch the selection or a chance rule can roll.
+    pub(crate) fn finisher_output_allowed(&self, actor: ActorId, output: ActionKey) -> bool {
+        self.prepared.technique(actor, output).is_none_or(|row| {
+            self.prepared
+                .meets_activation_requirements(&self.actors[actor.index()], *row)
+        })
+    }
+
     // An opposing stored scene locks party techniques. The button command
     // additionally checks for the party's own stored spell scene below.
     pub(crate) fn martial_finisher_blocked(&self) -> bool {
@@ -108,7 +117,7 @@ impl Battle {
                         && owner.tp >= self.prepared.actions[rule.output].tp_cost
                 }
             };
-            if eligible {
+            if eligible && self.finisher_output_allowed(actor, rule.output) {
                 return (!self.used_finishers.contains(&(actor, rule.output)))
                     .then_some(rule.output);
             }
@@ -158,6 +167,7 @@ impl Battle {
                     self.actors[other.index()].equipment.weapon.as_ref() == Some(key)
                 })
                 || self.used_finishers.contains(&(actor, rule.output))
+                || !self.finisher_output_allowed(actor, rule.output)
             {
                 continue;
             }

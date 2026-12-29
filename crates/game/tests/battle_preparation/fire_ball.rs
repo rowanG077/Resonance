@@ -1,47 +1,30 @@
 use super::*;
 use resonance_battle::{ContactSource, Cue};
-use resonance_events::party::Party;
 
 #[test]
 #[ignore = "requires current party, encounter and audio publications; CPU only"]
 fn prepared_genis_cast_pays_once_and_releases_a_damaging_volley() -> Result<()> {
     let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
-    let mut party = Party::new(&fixture.session, Default::default())?;
-    party.formation = [1, 3, 2]
-        .map(|id| native_key::<resonance_content::characters::Entry>(&fixture.files, id))
-        .into_iter()
-        .collect::<Result<_>>()?;
+    let mut party = fixture.party(&[1, 3, 2])?;
     party.settings.battle_controls = [1, 1, 1, 0];
     let (_, prepared) = fixture.prepare(&party)?;
     let owner = prepared.results.actors[1].0;
     let mut battle = prepared.core;
     enter_battle(&mut battle)?;
-    const FIRE_BALL: u16 = 66;
-    let action =
-        battle.record_technique_acquisition(owner, technique_id(&fixture.files, FIRE_BALL)?)?;
+    let fire_ball = technique_id(&fixture.files, 66)?;
+    let action = battle.record_technique_acquisition(owner, fire_ball)?;
     let target = battle.target(owner).context("Fire Ball has no target")?;
     let cost = battle
         .technique_tp_cost(owner, action)
         .context("missing prepared spell cost")?;
     let tp = battle.actors()[owner.index()].tp;
-    let uses = battle
-        .technique_uses(owner, technique_id(&fixture.files, FIRE_BALL)?)
-        .unwrap_or(0);
+    let uses = battle.technique_uses(owner, fire_ball).unwrap_or(0);
     let mut released = None;
     let mut projectiles = std::collections::BTreeSet::new();
     let mut hit = false;
-    for tick in 0..600 {
-        let frame = battle.step(BattleInput {
-            actions: (tick == 0)
-                .then_some(ActionRequest {
-                    actor: owner,
-                    target,
-                    action,
-                })
-                .into_iter()
-                .collect(),
-            ..Default::default()
-        })?;
+    let mut input = request(owner, action, target);
+    for _ in 0..600 {
+        let frame = battle.step(std::mem::take(&mut input))?;
         for cue in &frame.cues {
             match *cue {
                 Cue::Released {
@@ -77,9 +60,6 @@ fn prepared_genis_cast_pays_once_and_releases_a_damaging_volley() -> Result<()> 
         u32::from(battle.actors()[owner.index()].tp),
         u32::from(tp) - cost
     );
-    assert_eq!(
-        battle.technique_uses(owner, technique_id(&fixture.files, FIRE_BALL)?),
-        Some(uses + 1)
-    );
+    assert_eq!(battle.technique_uses(owner, fire_ball), Some(uses + 1));
     Ok(())
 }

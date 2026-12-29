@@ -16,7 +16,6 @@ const MIN_SUCCESSOR_CHANCE_PERCENT: u32 = 5;
 #[derive(Debug, Clone)]
 pub struct LearningCatalogue {
     data: Arc<LearningData>,
-    elemental: BTreeSet<TechniqueId>,
     learn_elemental_artes: bool,
     learn_both_arte_paths: bool,
 }
@@ -29,7 +28,8 @@ struct LearningData {
 #[derive(Debug)]
 struct LearningRow {
     learning: LearningRules<TechniqueId>,
-    required_level: u16,
+    elemental: bool,
+    learning_level: Option<u8>,
     capabilities: resonance_content::arte::TechniqueCapabilities,
 }
 
@@ -52,7 +52,8 @@ impl LearningCatalogue {
                 let source = &entry.rules;
                 let rule = &source.learning;
                 Ok(LearningRow {
-                    required_level: source.required_level,
+                    elemental: entry.menu.elemental_base.is_some(),
+                    learning_level: entry.learning_level(),
                     capabilities: source.capabilities,
                     learning: LearningRules {
                         route: rule.route,
@@ -92,7 +93,6 @@ impl LearningCatalogue {
                 definitions,
                 learning,
             }),
-            elemental: BTreeSet::new(),
             learn_elemental_artes: false,
             learn_both_arte_paths: false,
         })
@@ -104,13 +104,6 @@ impl LearningCatalogue {
                 .resolve(key)
                 .with_context(|| format!("unknown learning arte {key}"))?,
         )?))
-    }
-    pub fn with_elemental_artes(mut self, keys: impl IntoIterator<Item = Key>) -> Result<Self> {
-        self.elemental = keys
-            .into_iter()
-            .map(|key| self.technique_id(&key))
-            .collect::<Result<_>>()?;
-        Ok(self)
     }
 
     pub fn with_elemental_learning(mut self, enabled: bool) -> Self {
@@ -234,8 +227,9 @@ impl LearningMember {
         self.allowed.contains(&id)
             && !self.entry.current.contains(&id)
             && self.entry.angel_progress >= row.learning.minimum_angel_progress
-            && row.required_level != 0
-            && u16::from(self.entry.level) >= row.required_level
+            && row
+                .learning_level
+                .is_some_and(|level| self.entry.level >= level)
             && capabilities.spell == (attempt.mode == LearningMode::Casting)
             && (capabilities.regal_family == Some(crate::RegalArteFamily::Aerial))
                 == attempt.airborne
@@ -256,7 +250,7 @@ impl LearningMember {
                 return Ok(None);
             }
             if self.catalogue.learn_elemental_artes
-                && self.catalogue.elemental.contains(&current)
+                && row.elemental
                 && !self.learned(current)
                 && self.count(current) >= resonance_content::arte::elemental::LEARNING_USES
                 && available(current)
@@ -432,12 +426,7 @@ impl crate::Battle {
             .prepared
             .actor_setup
             .get(actor.index())
-            .and_then(|setup| {
-                setup
-                    .techniques
-                    .iter()
-                    .find(|row| row.catalogue == catalogue)
-            })
+            .and_then(|setup| setup.technique_by_id(catalogue))
             .map(|row| row.action)
             .with_context(|| {
                 format!(

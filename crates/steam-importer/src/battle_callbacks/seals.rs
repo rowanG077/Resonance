@@ -1,10 +1,10 @@
 //! Shared melee and Pinion handlers dispatch by action member, independent of
 //! the catalogue row or the character executing the attack.
 use super::{Attack, Callback, pe, projectile_hit, schedule};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_content::{
     battle_conditions::{Duration, RecoveryKind},
-    battle_martial::{CycloneCapture, Launch, Seal, SealChance, SealProjectile},
+    battle_martial::{CallbackProjectile, CycloneCapture, Launch, Seal, SealChance},
     battle_profile::Size,
 };
 
@@ -23,7 +23,7 @@ pub(super) fn attach(
     let mut release = |age| {
         attack.launches.push(Launch {
             at: age,
-            secondary: !attack.launches.is_empty(),
+            secondary: false,
             heading: 0.,
             offset: [0.; 3],
         });
@@ -42,7 +42,7 @@ pub(super) fn attach(
             .callback_hits
             .insert(shot.hit, projectile_hit(rules, shot.hit, row)?);
         release(shot.age);
-        Ok(SealProjectile {
+        Ok(CallbackProjectile {
             hit: shot.hit,
             member: u16::try_from(shot.offset / 400)?,
         })
@@ -88,7 +88,11 @@ pub(super) fn attach(
     Ok(())
 }
 
-fn stat(image: &pe::Image, script: &Callback<'_>, pinion: Option<SealProjectile>) -> Result<Seal> {
+fn stat(
+    image: &pe::Image,
+    script: &Callback<'_>,
+    pinion: Option<CallbackProjectile>,
+) -> Result<Seal> {
     let code = script.code;
     // Melee and projectile contacts share the final status effect.
     // Read its stat, magnitude and timers from that shared definition.
@@ -112,13 +116,9 @@ fn stat(image: &pe::Image, script: &Callback<'_>, pinion: Option<SealProjectile>
         } else {
             code[0xfd]
         };
-        let multiplier = u64::from(pe::word(code, 0xce)?);
-        let shift = code[0xd6];
-        ensure!(multiplier > 0 && shift < 32, "invalid seal luck division");
         Some(SealChance {
             base_percent: u16::from(100 - threshold),
-            // Only the upper 32 bits of the product enter the final right shift.
-            luck_divisor: (1u64 << (32 + shift)).div_ceil(multiplier).try_into()?,
+            luck_divisor: super::luck_divisor(pe::word(code, 0xce)?, code[0xd6])?,
         })
     };
     Ok(Seal::Stat {

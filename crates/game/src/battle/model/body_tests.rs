@@ -308,6 +308,62 @@ fn body_spacing_uses_scaled_body_markers_without_hurt_only_bones() -> Result<()>
 }
 
 #[test]
+fn pose_start_must_fit_the_bound_clip_even_with_an_extended_end() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &rules(&files)?, 0, setup(7))?;
+    let duration = model.motions[&0].duration_frames;
+    let mut pose = resonance_content::battle_action::ActionPose {
+        clip: 0,
+        start: duration,
+        end: Some(duration * 2.),
+        rate: 0.5,
+        blend: 0,
+        repeat: false,
+    };
+    let bound = action_pose_or_hold(&model, pose, false)?.unwrap();
+    assert_eq!(bound.motion.model, model.resource);
+    assert_eq!(bound.motion.clip, pose.clip);
+    assert_eq!(bound.end, pose.end);
+    assert!(action_pose_or_hold(&model, pose, true).is_err());
+    pose.start += 1.;
+    assert!(action_pose_or_hold(&model, pose, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &rules(&files)?, 0, setup(7))?;
+    let track = serde_json::from_value(serde_json::json!({
+        "duration": 12, "recovery": 3,
+        "events": [[0, {"pose": {"clip": "slot-46"}}]],
+        "recovery_pose": {"clip": "slot-47"}
+    }))?;
+    let recoil = battle::recoil::Parameters::load(&files)?;
+    let prepare = |null_motions| {
+        battle::normal::prepare(
+            &battle::normal::Resources {
+                voices_enabled: false,
+                model: Some(&model),
+                null_motions: &null_motions,
+                common: &battle::EffectResource::empty(10),
+                tints: None,
+                recoil: &recoil,
+            },
+            &track,
+            &mut battle::ActionResources::default(),
+            &mut |_| Ok(None),
+        )
+    };
+    assert!(prepare([46].into()).is_err());
+    assert!(prepare([47].into()).is_err());
+    let attack = prepare([46, 47].into())?;
+    assert!(attack.events.is_empty());
+    assert!(attack.recovery_pose.is_none());
+    Ok(())
+}
+
+#[test]
 fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Result<()> {
     let (files, monster, enemy) = snapshot()?;
     let mut source = rules(&files)?;

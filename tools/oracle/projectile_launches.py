@@ -15,7 +15,7 @@ import subprocess
 
 import arte_equivalence as capture
 from battle_fixture import enemy_package
-from named_content import Snapshot as ContentSnapshot, same_evidence
+from named_content import Snapshot as ContentSnapshot, enemy_events, same_evidence
 
 
 
@@ -61,7 +61,7 @@ def supported(definition):
             and any(abs(value) >= 1 for value in velocity_jitter(motion))
             and not any(motion.get(key) for key in (
                 "bone_direction", "departure", "velocity_reset",
-                "aim_at_target", "stop_on_ground", "aqua_edge", "contact_path",
+                "aim_at_target", "stop_on_ground", "turn", "contact_path",
                 "speed", "steering"))
             and (ricochet or deflect_only or not response))
 
@@ -131,7 +131,7 @@ def derive(reference, assets, usual, packages=None):
         package = package_path.read_bytes()
         base = None if state is None else enemy_package(state, package)[0]
         content = ContentSnapshot(assets, evidence_directory)
-        entry, definition, _ = content.enemy(enemy)
+        entry = content.enemy_inputs(enemy)["entry"]
         path = assets / entry
         package_proofs = setup.get("detached_contacts", {}).get("enemy_packages", [])
         require(any(proof["enemy"] == enemy
@@ -139,10 +139,9 @@ def derive(reference, assets, usual, packages=None):
                     for proof in package_proofs),
                 "enemy package differs from independently captured evidence")
         action_index = int(trace["case"].split(":")[2])
-        execution = content.enemy_execution(enemy, action_index, package_path) or {}
+        execution = content.enemy_execution(enemy, action_index, package_path)
         action_projectiles = [(clock, event["projectile"])
-                             for clock, event in execution.get("attack", {}).get("events", [])
-                             if "projectile" in event]
+                              for clock, event in enemy_events(execution) if "projectile" in event]
         pointers = struct.unpack_from(">116I", package, 0x18)
         member = lambda start: package[start:min([p for p in pointers if p > start] + [len(package)])]
         start = struct.unpack_from(">I", package, 0x1c8)[0]
@@ -179,15 +178,14 @@ def derive(reference, assets, usual, packages=None):
             seen.add(shot["id"])
             clock = frame["combat_tick"] - trace["frames"][0]["combat_tick"]
             emissions = [emission for at, emission in action_projectiles if at == clock]
-            authored = (emissions[0]["definition"] if shot["owner"] == setup["owner"]
-                        and len(emissions) == 1 else None)
+            emission = emissions[0] if shot["owner"] == setup["owner"] and len(emissions) == 1 else None
+            emitted = emission["definition"] if emission else None
             attached = [program for program in frame["programs"]
                         if program["attachment"] == dict(kind="projectile", projectile=shot["id"])
                         and program["owner"] == shot["owner"]]
             if len(attached) > 1 or not attached and not action_projectiles:
                 continue
             program = attached[0] if attached else None
-            clock = frame["combat_tick"] - trace["frames"][0]["combat_tick"]
             births = [event for event in trace["events"]
                       if event["kind"] == "projectile_started" and event.get("projectile") == shot["id"]]
             require(len(births) == 1 and births[0]["clock"] == clock
@@ -217,7 +215,7 @@ def derive(reference, assets, usual, packages=None):
             for data, path, definitions, base, bank_map in tables:
                 for index, definition in enumerate(definitions):
                     raw = data[index * 400:(index + 1) * 400]
-                    effect = (authored or definition)["birth_effect"]
+                    effect = (emitted or definition)["birth_effect"]
                     if ((row is None or struct.unpack_from(">I", raw, 8)[0] == row[prefix + "30"])
                             and (effect["member"] == 0 if program is None else
                                  bank_map.get(effect["bank"]) == program["bank"]
@@ -225,57 +223,36 @@ def derive(reference, assets, usual, packages=None):
                         choices.append((index, definition, raw, path, base))
             action_binding = None
             contact = None
-            emitted = None
-            if shot["owner"] == setup["owner"] and action_projectiles:
-                clock = frame["combat_tick"] - trace["frames"][0]["combat_tick"]
-                emissions = [emission for at, emission in action_projectiles if at == clock]
-                if len(emissions) == 1:
-                    emission = emissions[0]
-                    emitted = emission["definition"]
-                    if not supported(emitted):
-                        continue
-                    bound = []
-                    for choice in choices:
-                        declaration = copy.deepcopy(choice[1])
-                        declaration["motion"]["origin"] = emitted["motion"]["origin"]
-                        # These fields are the authored modifier operations
-                        # prepared by battle_projectile::with_modifier. Bind
-                        # their final values to the pinned action declaration.
-                        for field in ("velocity", "acceleration", "spawn_offset"):
-                            declaration[field] = emitted[field]
-                        declaration["motion"].pop("velocity_jitter", None)
-                        if "velocity_jitter" in emitted["motion"]:
-                            declaration["motion"]["velocity_jitter"] = emitted["motion"]["velocity_jitter"]
-                        declaration["birth_effect"]["member"] = emitted["birth_effect"]["member"]
-                        if declaration == emitted:
-                            bound.append(choice)
-                    # Prefer a declaration needing only the emission's origin
-                    # binding. Otherwise modifier fields can make two distinct
-                    # base rows appear identical after replacing their values.
-                    direct = []
-                    for choice in bound:
-                        declaration = copy.deepcopy(choice[1])
-                        declaration["motion"]["origin"] = emitted["motion"]["origin"]
-                        if declaration == emitted:
-                            direct.append(choice)
-                    bound = direct or bound
-                    require(len(bound) == 1, "owned action emission does not uniquely bind a projectile template")
-                    choices = bound
-                    action_binding = dict(clock=clock, origin=emitted["motion"]["origin"])
-                    contact = dict(cooldown=emission["hit"]["cooldown"],
-                                   repeat_limit=emitted["contact"]["repeat_limit"],
-                                   active=emitted.get("active"))
-            if retained:
-                require(action_binding is not None,
-                        "retained launch lacks a unique owned action emission")
-            eligible = supported(emitted) if emitted is not None else any(supported(choice[1]) for choice in choices)
-            if not eligible:
-                continue
-            require(len(choices) == 1, "projectile template identity is ambiguous")
-            index, definition, raw, metadata_path, base = choices[0]
             if emitted is not None:
-                definition = emitted
-            require(supported(definition), "unsupported randomized projectile motion")
+                if not supported(emitted):
+                    continue
+                direct, modified = [], []
+                for choice in choices:
+                    declaration = copy.deepcopy(choice[1])
+                    declaration["motion"]["origin"] = emitted["motion"]["origin"]
+                    # Prefer an origin-only match. Modifiers can make distinct base rows identical.
+                    if declaration == emitted:
+                        direct.append(choice)
+                        continue
+                    for field in ("velocity", "acceleration", "spawn_offset"):
+                        declaration[field] = emitted[field]
+                    declaration["motion"]["velocity_jitter"] = emitted["motion"]["velocity_jitter"]
+                    declaration["birth_effect"]["member"] = emitted["birth_effect"]["member"]
+                    if declaration == emitted:
+                        modified.append(choice)
+                choices = direct or modified
+                require(len(choices) == 1, "owned action emission does not uniquely bind a projectile template")
+                action_binding = dict(clock=clock, origin=emitted["motion"]["origin"])
+                contact = dict(cooldown=emission["hit"]["cooldown"],
+                               repeat_limit=emitted["contact"]["repeat_limit"],
+                               active=emitted.get("active"))
+            else:
+                require(not retained, "retained launch lacks a unique owned action emission")
+                if not any(supported(choice[1]) for choice in choices):
+                    continue
+                require(len(choices) == 1, "projectile template identity is ambiguous")
+            index, table_definition, raw, metadata_path, base = choices[0]
+            definition = emitted or table_definition
             if (definition["motion"].get("response") or {}).get("ricochet"):
                 flags = struct.unpack_from(">I", raw, 8)[0]
                 # Contact ricochets survive contact; facing is an independent
@@ -287,10 +264,8 @@ def derive(reference, assets, usual, packages=None):
                              [struct.unpack_from(">HH", raw, 0x84)[0],
                               sum(struct.unpack_from(">HH", raw, 0x84))]) == definition.get("active"),
                         "ricochet response or active window differs from loaded template bytes")
-                clock = frame["combat_tick"] - trace["frames"][0]["combat_tick"]
                 require(action_binding is not None,
                         "ricochet launch lacks a unique owned action emission")
-            table_definition = choices[0][1]
             for field, offset in (("velocity", 0x24), ("acceleration", 0x30),
                                   ("spawn_offset", 0x60)):
                 # Cooked JSON uses shortest float32 decimals; authenticate the

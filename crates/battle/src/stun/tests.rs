@@ -65,6 +65,105 @@ fn contact(battle: &mut Battle, rule: MeleeDefinition) -> Vec<Cue> {
     cues
 }
 
+fn sleep_hit() -> MeleeDefinition {
+    let mut rule = melee();
+    rule.hit.kind = crate::DamageKind::Magic;
+    rule.hit.reaction.stun_chance = 0;
+    rule.hit.condition = Some(crate::HitCondition {
+        condition: Condition::Sleep,
+        chance: 100,
+        value: 0,
+    });
+    rule
+}
+
+#[test]
+fn sleep_interrupts_commands_until_the_condition_expires_or_is_cured() {
+    let id = ActorId(1);
+    let request = ActionRequest {
+        actor: id,
+        target: id,
+        action: crate::ActionKey(0),
+    };
+    for cure in [false, true] {
+        let mut battle = battle();
+        let action = battle.step(request.into()).unwrap().actions[0].0;
+        battle.actors[1].reaction.stun.resistance = 50;
+        let cues = contact(&mut battle, sleep_hit());
+        assert!(cues.contains(&Cue::Interrupted { action }));
+        assert_eq!(battle.activity(id), Activity::Sleeping);
+        assert_eq!(
+            battle.action_rejection(request).unwrap(),
+            Some(crate::Rejection::Busy)
+        );
+        let victim = &battle.actors[1];
+        assert_eq!(victim.conditions.remaining(Condition::Sleep), Some(90));
+        assert_eq!(battle.frame(vec![], None).actors[1].stun_remaining, 0);
+        if cure {
+            battle.apply_cure(id, crate::conditions::Cure::Physical, &mut vec![]);
+        } else {
+            step_idle(&mut battle, 90).unwrap();
+            assert_eq!(battle.activity(id), Activity::Sleeping);
+            step_idle(&mut battle, 1).unwrap();
+        }
+        assert!(!battle.actors[1].conditions.sleeping());
+        step_idle(&mut battle, 1).unwrap();
+        assert!(battle.actor_command_ready(id));
+    }
+}
+
+#[test]
+fn repeated_hits_can_refresh_sleep_but_only_damaging_hits_wake() -> anyhow::Result<()> {
+    let mut battle = battle();
+    let remaining = |b: &Battle| b.actors[1].conditions.remaining(Condition::Sleep);
+    let mut shot = crate::tests::contact_projectile(false, true);
+    shot.lifetime = Some(32);
+    let rule = shot.contact.as_mut().unwrap();
+    rule.hit = sleep_hit().hit;
+    rule.cooldown = 10;
+    rule.repeat_limit = 3;
+    battle.emit(shot.into(), ActionId(1), ActorId(0), ActorId(1), [0.; 3])?;
+    step_idle(&mut battle, 2)?;
+    for hp in [42, 34, 26] {
+        assert_eq!(battle.actors[1].hp, hp);
+        assert_eq!(remaining(&battle), Some(180));
+        step_idle(&mut battle, 10)?;
+    }
+    assert_eq!(remaining(&battle), Some(170));
+    battle.actors[1].equipment.affinities[0] = crate::Affinity::Immune;
+    contact(&mut battle, melee());
+    assert_eq!(remaining(&battle), Some(170));
+    battle.actors[1].equipment.affinities[0] = crate::Affinity::Normal;
+    let mut ordinary = melee();
+    ordinary.hit.reaction.stun_chance = 0;
+    contact(&mut battle, ordinary);
+    assert_eq!(battle.activity(ActorId(1)), Activity::Hurt);
+    assert!(!battle.actors[1].conditions.sleeping());
+    Ok(())
+}
+
+#[test]
+fn stun_immunity_and_physical_protection_block_sleep() {
+    use crate::conditions::{Conditions, Layers};
+    for (immunity, base, resistance) in [
+        (Condition::Sleep.into(), ConditionSet::EMPTY, 0),
+        (Condition::Stun.into(), ConditionSet::EMPTY, 0),
+        (ConditionSet::EMPTY, Condition::PhysicalBarrier.into(), 0),
+        (ConditionSet::EMPTY, ConditionSet::EMPTY, 100),
+    ] {
+        let mut battle = battle();
+        battle.actors[1].conditions = Conditions::new(Layers {
+            immunity,
+            base,
+            ..Default::default()
+        });
+        battle.actors[1].reaction.stun.resistance = resistance;
+        contact(&mut battle, sleep_hit());
+        assert_eq!(battle.activity(ActorId(1)), Activity::Hurt);
+        assert!(!battle.actors[1].conditions.sleeping());
+    }
+}
+
 fn present(
     battle: &mut Battle,
     effects: &mut crate::Effects,

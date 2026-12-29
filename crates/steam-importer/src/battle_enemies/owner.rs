@@ -2,11 +2,12 @@
 use super::*;
 use crate::{monsters, package::Package, source::Source};
 use resonance_content::{
-    AtlasChannel, action,
+    AtlasChannel,
     animation::{Skeleton, Transform, euler_rotation},
     battle_enemy::{
         EntryRow,
         document::{self as enemy, Entry, Rules},
+        rules::Execution,
     },
     battle_model::{
         AttachedModel, AttachmentPlacement,
@@ -160,90 +161,25 @@ fn artwork(
     })
 }
 
-/// Keep spell references shared. Each remaining execution gets a private entry
-/// and a named action document pointing into that entry.
-fn publish_actions(
-    library: &Path,
-    id: u16,
-    native_actions: EnemyActions,
-    spell_actions: &BTreeMap<u16, action::Key>,
-    mut audio: impl FnMut(Sound) -> Result<resonance_content::sound::Key>,
-) -> Result<EnemyActions<action::Key, resonance_content::sound::Key, enemy::Key>> {
-    let name = monsters::symbol(id);
-    let action_root = format!("battle/artes/enemies/{name}");
-    let mut private = BTreeMap::new();
-    let mut rows = Vec::new();
-    for (index, row) in native_actions.rows.into_iter().enumerate() {
-        rows.push(row.try_map(
-            |execution| {
-                if let EnemyExecution::Spell(magic) = execution {
-                    return spell_actions.get(&magic).cloned().with_context(|| {
-                        format!("enemy {name} native spell {magic} has no actual arte action")
-                    });
-                }
-                let attack = format!("action-{}", index + 1);
-                let key = action::Key::new(format!("{action_root}/{attack}"))?;
-                private.insert(attack.clone(), std::sync::Arc::new(execution));
-                output::resource(
-                    library,
-                    &key,
-                    &action::Definition {
-                        motions: BTreeMap::new(),
-                        execution: action::Execution::NativeEnemy {
-                            original_enemy: id,
-                            attack,
-                        },
-                    },
-                )?;
-                Ok(key)
-            },
-            &mut audio,
-            monsters::enemy_key,
-        )?);
-    }
-
-    output::resource(
-        library,
-        &monsters::native_actions_key(id)?,
-        &enemy::NativeActions(private),
-    )?;
-    Ok(EnemyActions {
-        rows,
-        policy: native_actions.policy,
-    })
-}
-
-/// A focused update installs individual files from staging. Retire only this
-/// owner's generated actions that disappeared or became references to spells.
+/// A focused update merges staged documents into the enemy's collection.
+/// Retire only generated actions that vanished or became references to spells.
 fn retired_actions(inputs: &Path, stage: &Path, id: u16, retired: &mut Vec<String>) -> Result<()> {
     let path = monsters::enemy_key(id)?.entry_path();
     let Some(previous) = authoring::optional_json::<Entry>(inputs, &path)? else {
         return Ok(());
     };
-    let prefix = format!("battle/artes/enemies/{}/", monsters::symbol(id));
-    for key in previous
-        .rules
-        .actions
-        .rows
-        .into_iter()
-        .filter_map(|row| row.execution)
-    {
-        let Some(name) = key.as_str().strip_prefix(&prefix) else {
+    let name = monsters::symbol(id);
+    for (index, row) in previous.rules.actions.rows.into_iter().enumerate() {
+        let Some(Execution::Action(key)) = row.execution else {
             continue;
         };
         let path = key.entry_path();
-        if !name
-            .strip_prefix("action-")
-            .is_some_and(|slot| slot.parse::<u8>().is_ok())
-            || stage.join(&path).try_exists()?
-        {
+        if key != action_key(&name, index)? || stage.join(&path).try_exists()? {
             continue;
         }
         // An authored replacement may still use the generated key.
         let old: action::Definition = authoring::read_json(inputs, &path)?;
-        if matches!(old.execution, action::Execution::NativeEnemy { original_enemy, attack }
-            if original_enemy == id && attack == name)
-        {
+        if old.enemy().is_some() {
             retired.push(path);
         }
     }
@@ -256,6 +192,8 @@ pub(crate) fn cook(
     inputs: &Path,
     library: &Path,
     selected: Option<&[u16]>,
+    martial: Catalogue,
+    audio: &crate::battle_audio::Audio<'_>,
 ) -> Result<Vec<String>> {
     let image = source.executable.as_ref();
     presentation::verify(image)?;
@@ -267,7 +205,14 @@ pub(crate) fn cook(
     let usual = source.require("btlusual.pac")?;
     let package = Package::parse(&usual)?;
     let common = Package::parse(package.member(8)?.context("missing common enemy actions")?)?;
-    let martial = crate::battle_martial::read(source)?;
+    let bindings = ActionBindings {
+        martial,
+        keys: crate::techniques::primary_artes(image)?,
+        spells: crate::techniques::spell_actions(image)?,
+        audio,
+        inputs,
+        output: library,
+    };
     let durations = package
         .member(12)?
         .context("missing enemy presentation durations")?;
@@ -284,8 +229,6 @@ pub(crate) fn cook(
     }
     let defaults = crate::recoil::strategy_defaults(image)?;
     let guard_recovery = crate::recoil::guard_recovery(image)?;
-    let spells = crate::techniques::spell_actions(image)?;
-    let mut audio = resonance_importer::battle_audio::sound_keys(inputs)?;
     let mut retired = Vec::new();
     let mut failures = Vec::new();
     let mut prepared = 0;
@@ -321,7 +264,7 @@ pub(crate) fn cook(
             let rules::Decoded {
                 mut actions,
                 weapon_visibility,
-            } = rules::decode(&bytes, &common, inputs, id, source, &martial, callbacks)?;
+            } = rules::decode(&bytes, &common, id, source, &bindings, callbacks)?;
             rig_names::bind(&mut actions.policy, &nodes)?;
             let strategy = section(&bytes, 6)?
                 .get(..3)
@@ -385,9 +328,9 @@ pub(crate) fn cook(
             let presentation = presentation
                 .map(|value| {
                     value.try_map(
-                        &mut |id| resonance_importer::characters::source_key(u32::from(id)),
-                        &mut audio,
-                        &mut |program| {
+                        |id| resonance_importer::characters::source_key(u32::from(id)),
+                        bindings.audio,
+                        |program| {
                             Ok(enemy::Effect {
                                 bank: bank.clone(),
                                 program,
@@ -412,13 +355,13 @@ pub(crate) fn cook(
                     Vec::new()
                 },
                 periodic_spell: (callbacks.update == 0x401610)
-                    .then(|| stage::periodic_spell(image, &spells))
+                    .then(|| stage::periodic_spell(image, &bindings.spells))
                     .transpose()?,
                 body_collider: StandingCollider { radius, height },
                 null_motions,
-                profile: profile.try_map(&mut audio)?,
+                profile: profile.try_map(bindings.audio)?,
                 weapon_visibility,
-                actions: publish_actions(library, id, actions, &spells, &audio)?,
+                actions,
                 target_strategy: Some(crate::battle_party_rules::target_policy(
                     image,
                     strategy[0],

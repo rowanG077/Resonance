@@ -30,6 +30,7 @@ pub enum Activity {
     Hurt,
     KnockedDown,
     GettingUp,
+    Sleeping,
     Stunned,
     Jumping,
     /// Includes the landing/recovery controller, which excludes party auto-guard.

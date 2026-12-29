@@ -17,7 +17,7 @@ pub(crate) fn stage(
     publish(language, output, work.path())
 }
 
-fn files(root: &Path) -> Result<Vec<String>> {
+pub(crate) fn files(root: &Path) -> Result<Vec<String>> {
     let mut names = Vec::new();
     output::inspect_files(root, &mut |path| names.push(path.to_owned()))?;
     names
@@ -42,29 +42,41 @@ fn publish(language: Language, root: &Path, stage: &Path) -> Result<()> {
         if translated == base {
             continue;
         }
-        let destination = root.join(localization::path(language, &path));
         if path.ends_with(".jsonc") {
-            let changes =
-                localization::difference(&library::decode(&base)?, &library::decode(&translated)?);
-            if changes.is_empty() {
-                continue;
-            }
-            ensure!(
-                changes.get("").is_none_or(Value::is_string)
-                    && (!path.starts_with("bindings/")
-                        || path == resonance_content::battle_rules::MARTIAL_ATTACKS),
-                "localized resource identities changed in {path}"
-            );
-            output::json(&destination, &changes)?;
+            publish_json(
+                language,
+                root,
+                &path,
+                &library::decode(&base)?,
+                &library::decode(&translated)?,
+            )?;
         } else {
             ensure!(
                 !path.ends_with(".sym"),
                 "unexpected translated script {path}"
             );
-            output::write(&destination, &translated)?;
+            output::write(&root.join(localization::path(language, &path)), &translated)?;
         }
     }
     Ok(())
+}
+
+pub(crate) fn publish_json(
+    language: Language,
+    root: &Path,
+    path: &str,
+    base: &Value,
+    translated: &Value,
+) -> Result<()> {
+    let changes = localization::difference(base, translated);
+    if changes.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        changes.get("").is_none_or(Value::is_string) && !path.starts_with("bindings/"),
+        "localized resource identities changed in {path}"
+    );
+    output::json(&root.join(localization::path(language, path)), &changes)
 }
 
 /// When a changed value becomes identical to English, remove its old override.

@@ -2,7 +2,6 @@
 #![cfg(feature = "test-support")]
 use super::*;
 use resonance_battle::{ActorId, ContactSource, Cue};
-use resonance_events::party::Party;
 
 #[derive(Debug, PartialEq)]
 struct Trace {
@@ -14,15 +13,14 @@ struct Trace {
 
 fn run(cancel_before: bool, cancel_after: bool, miss: bool) -> Result<Trace> {
     let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
-    let mut party = Party::new(&fixture.session, Default::default())?;
-    party.formation = [4, 1]
-        .map(|id| native_key::<resonance_content::characters::Entry>(&fixture.files, id))
-        .into_iter()
-        .collect::<Result<_>>()?;
-    party.field_leader = Some(party.formation[0].clone());
+    let mut party = fixture.party(&[4, 1])?;
     party.settings.battle_controls = [1; 4];
     let index = party
         .member_index(&party.formation[0])
+        .map_err(anyhow::Error::msg)?;
+    // Learn First Aid up front so the first cast cannot turn into a free learning cast.
+    party
+        .raise_level(&fixture.session, index, 1, None, || 0)
         .map_err(anyhow::Error::msg)?;
     party.members[index].base_stats[1] = 999;
     party.members[index].tp = 999;
@@ -50,43 +48,22 @@ fn run(cancel_before: bool, cancel_after: bool, miss: bool) -> Result<Trace> {
     let mut projectiles = std::collections::BTreeSet::new();
     let mut completed = None;
     let mut hits = 0;
+    let mut input = request(owner, action, target);
     for tick in 0..1800 {
         if miss && release_tick.is_some_and(|at| tick == at + 70) {
             // Ray can hit any enemy in its fixed pattern, not only the selected target.
-            let enemies: Vec<_> = battle
-                .actors()
-                .iter()
-                .enumerate()
-                .filter_map(|(index, actor)| {
-                    (actor.side == resonance_battle::Side::Enemy).then_some(index)
-                })
-                .collect();
-            for index in enemies {
-                battle.restore_fixture_placement(
-                    ActorId::from_index(index)?,
-                    [10000., 0., 10000.],
-                    None,
-                )?;
+            for id in battle.actor_ids().collect::<Vec<_>>() {
+                if battle.actors()[id.index()].side == Side::Enemy {
+                    battle.restore_fixture_placement(id, [10000., 0., 10000.], None)?;
+                }
             }
         }
         let interrupt = (cancel_before && tick == 1)
             || (cancel_after && release_tick.is_some_and(|at| tick == at + 1));
-        let frame = battle.step(BattleInput {
-            actions: (tick == 0)
-                .then_some(ActionRequest {
-                    actor: owner,
-                    target,
-                    action,
-                })
-                .into_iter()
-                .collect(),
-            interrupt: if interrupt {
-                parent.into_iter().collect()
-            } else {
-                vec![]
-            },
-            ..Default::default()
-        })?;
+        if interrupt {
+            input.interrupt.extend(parent);
+        }
+        let frame = battle.step(std::mem::take(&mut input))?;
         for cue in &frame.cues {
             match *cue {
                 Cue::Started {

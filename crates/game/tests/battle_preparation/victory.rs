@@ -1,6 +1,6 @@
 use super::*;
 use battle::party::Character;
-use resonance_battle::{ActorAvailability, BattleResult, Playback};
+use resonance_battle::{ActorAvailability, BattleResult};
 
 #[test]
 #[ignore = "requires current party models and victory packages; no devices"]
@@ -52,20 +52,7 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
             &owner,
             costume.clone(),
             0,
-            battle::party::Setup {
-                position: [0.; 3],
-                heading: 0.,
-                model: Some(battle::model::ModelSetup {
-                    resource: resonance_battle::ResourceId(character as u32),
-                    initial: Playback {
-                        clip: 0,
-                        frame: 0.,
-                        rate: 0.5,
-                        repeat: true,
-                    },
-                    suppress_root_translation: [true; 3],
-                }),
-            },
+            party_setup(character as u32),
         )?;
         let (model, performances) = battle::victory::prepare(
             &files,

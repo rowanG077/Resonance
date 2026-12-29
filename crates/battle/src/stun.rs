@@ -4,6 +4,14 @@ use crate::{Actor, ActorId, Battle, Control, Cue, HitResult};
 
 const DURATION: u32 = 180;
 
+pub(crate) fn duration(conditions: &crate::conditions::Conditions) -> u32 {
+    if conditions.immunity().contains(Condition::ShortStun) {
+        DURATION / 2
+    } else {
+        DURATION
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stun {
     pub chance_bonus: u8,
@@ -64,11 +72,7 @@ impl Battle {
 
         actor.reaction.protection = Default::default();
         actor.reaction.armor.threshold = 0;
-        let remaining = if actor.conditions.immunity().contains(Condition::ShortStun) {
-            DURATION / 2
-        } else {
-            DURATION
-        };
+        let remaining = duration(&actor.conditions);
         self.set_task(
             index,
             ActorTask::Stunned {
@@ -76,6 +80,25 @@ impl Battle {
                 struggle_ticks: 0,
             },
         );
+    }
+
+    pub(crate) fn enter_sleep(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
+        let index = id.index();
+        match self.runtime[index].task() {
+            ActorTask::Sleeping => return,
+            ActorTask::Hurt { .. } => {}
+            _ => self.begin_hurt(id, 0, cues),
+        }
+        self.set_task(index, ActorTask::Sleeping);
+    }
+
+    pub(crate) fn advance_sleep(&mut self, id: ActorId) -> bool {
+        if self.actors[id.index()].conditions.sleeping() {
+            self.advance_incapacitated_body(id);
+        } else {
+            self.enter_idle(id);
+        }
+        true
     }
 
     pub(crate) fn advance_stun(
@@ -89,12 +112,6 @@ impl Battle {
         let index = id.index();
         let actor = &mut self.actors[index];
         let grounded = !actor.airborne();
-        if grounded {
-            self.model_requests.push(crate::ModelRequest::Common {
-                actor: id,
-                pose: crate::CommonPose::Stunned,
-            });
-        }
         // A fresh direction accelerates this update and the next one.
         let struggle_ticks =
             if grounded && struggle && matches!(actor.control, Control::Manual | Control::SemiAuto)
@@ -136,7 +153,18 @@ impl Battle {
                 priority: 1,
             });
         }
-        let actor = &mut self.actors[index];
+        self.advance_incapacitated_body(id);
+        true
+    }
+
+    fn advance_incapacitated_body(&mut self, id: ActorId) {
+        let actor = &mut self.actors[id.index()];
+        if !actor.airborne() {
+            self.model_requests.push(crate::ModelRequest::Common {
+                actor: id,
+                pose: crate::CommonPose::Stunned,
+            });
+        }
         actor
             .movement
             .integrate_along(&mut actor.position, actor.reaction.direction);
@@ -144,7 +172,6 @@ impl Battle {
             .movement
             .brake(actor.position[1], crate::Activity::Stunned);
         crate::movement::floor(actor);
-        true
     }
 }
 

@@ -13,36 +13,133 @@ mod schedule;
 mod seals;
 use schedule::Callback;
 
+/// Steam takes the upper 32 bits of the product before the final right shift.
+pub(crate) fn luck_divisor(multiplier: u32, shift: u8) -> Result<u16> {
+    ensure!(multiplier > 0 && shift < 32, "invalid luck division");
+    Ok((1u64 << (32 + shift))
+        .div_ceil(u64::from(multiplier))
+        .try_into()?)
+}
+
+pub(crate) fn toss_hammer(menu: &crate::text::Menu<'_>) -> Result<String> {
+    let title = menu.word(0x86bdcc + (menu.slot - 1) * 12)?;
+    menu.bank.plain(title, encoding_rs::WINDOWS_1252)
+}
+
+/// Publish the already timed track once. Translating just its notice slots
+/// keeps enemy blend holds, filtered callbacks and alternate tracks intact.
+pub(crate) fn publish_action(
+    source: &Source,
+    library: &std::path::Path,
+    key: &resonance_content::action::Key,
+    member: u16,
+    execution: resonance_content::action::Execution,
+) -> Result<()> {
+    use resonance_content::{
+        action::{Definition, Execution},
+        battle_action::{EnemyEvent, EnemyExecution},
+    };
+    use resonance_importer::output;
+
+    fn notices(execution: &mut Execution) -> Vec<&mut String> {
+        match execution {
+            Execution::Technique {
+                track, alternates, ..
+            } => std::iter::once(track.as_mut())
+                .chain(alternates.values_mut())
+                .flat_map(|row| row.presentation.iter_mut().flatten())
+                .filter_map(|(_, event)| match event {
+                    Presentation::Notice { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect(),
+            Execution::Enemy { track } => {
+                let EnemyExecution::Physical { attack, .. } = track.as_mut() else {
+                    return Vec::new();
+                };
+                attack
+                    .events
+                    .iter_mut()
+                    .filter_map(|(_, event)| match event {
+                        EnemyEvent::SkillPresentation {
+                            event: Presentation::Notice { text, .. },
+                            ..
+                        } => Some(text),
+                        _ => None,
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    let mut action = Definition {
+        motions: Default::default(),
+        execution,
+    };
+    output::resource(library, key, &action)?;
+    let count = notices(&mut action.execution).len();
+    if count == 0 {
+        return Ok(());
+    }
+
+    // Only Toss Hammer uses the lucky alternate's independent title table.
+    let mut titles = Vec::new();
+    if let Execution::Technique { track, .. } = &action.execution
+        && track.lucky_alternate.is_some()
+    {
+        titles.push(None);
+    } else {
+        let callback = Callback::read(&source.executable, member)?;
+        let enemy = matches!(action.execution, Execution::Enemy { .. });
+        for (index, notice) in callback.notices()?.iter().enumerate() {
+            if !enemy || !notice.party_only {
+                titles.push(Some((callback.descriptor, index.try_into()?)));
+            }
+        }
+    }
+    ensure!(titles.len() == count, "unexpected notice count for {key}");
+    let base = serde_json::to_value(&action)?;
+    for language in crate::Language::ALL.into_iter().skip(1) {
+        let translated = source.localized(language);
+        let menu = translated.menu()?;
+        for (text, title) in notices(&mut action.execution).into_iter().zip(&titles) {
+            *text = match *title {
+                Some((descriptor, index)) => menu.handler_caption(descriptor, index)?,
+                None => toss_hammer(&menu)?,
+            };
+        }
+        crate::translations::publish_json(
+            language,
+            library,
+            &key.entry_path(),
+            &base,
+            &serde_json::to_value(&action)?,
+        )?;
+    }
+    Ok(())
+}
+
 /// The same callbacks run on enemies with their own pose tracks. Keep raw
 /// callback ages here so the enemy compiler applies those blend holds once.
 pub(crate) fn enemy_finisher(
     image: &pe::Image,
-    catalogue: &resonance_content::battle_martial::Catalogue,
+    catalogue: &crate::battle_martial::Catalogue,
     member: u16,
     enemy: u16,
 ) -> Result<Vec<(u16, resonance_content::battle_action::EnemyEvent)>> {
-    use resonance_content::{battle_action::EnemyEvent, battle_martial::Binding};
+    use crate::battle_martial::Binding;
+    use resonance_content::battle_action::EnemyEvent;
     if !matches!(member, 140 | 148 | 151 | 152) {
         return Ok(Vec::new());
     }
     let script = Callback::read(image, member)?;
     let (portrait, image, line) = script.portrait(Some(enemy))?;
-    let binding = Binding::enemy(member);
-    let attack = catalogue.variant(binding)?;
-    let skill = catalogue
-        .bindings
-        .iter()
-        .find(|(_, roles)| {
-            roles
-                .values()
-                .any(|row| row.member == member && row.variant == binding.variant)
-        })
-        .map(|(&skill, _)| skill)
-        .context("enemy finisher has no stored skill")?;
+    let attack = catalogue.variant(Binding::enemy(member))?;
     let mut events = Vec::new();
     let mut ages = script.launches()?.into_iter();
     let callback = |event| EnemyEvent::AuthoredCallback {
-        skill,
+        skill: None,
         event: Box::new(event),
     };
     for (_, event) in &attack.events {
@@ -92,14 +189,13 @@ pub(crate) fn enemy_finisher(
             _ if *at == 0 => (0, event.clone()),
             _ => continue,
         };
-        events.push((at, EnemyEvent::SkillPresentation { skill, event }));
+        events.push((at, EnemyEvent::SkillPresentation { skill: None, event }));
     }
     Ok(events)
 }
 
 pub(crate) fn attach(
     source: &Source,
-    text: &crate::text::Bank,
     member: u16,
     bytes: &[u8],
     projectiles: &[u8],
@@ -112,15 +208,13 @@ pub(crate) fn attach(
         51 => grand_fall(source, image, bytes, attack)?,
         63..=73 | 77 | 80 => seals::attach(image, member, bytes, projectiles, attack)?,
         150 => guardian_field::attach(image, bytes, attack)?,
-        140 | 146..=148 | 151 | 152 => {
-            finishers::attach(source, image, text, member, bytes, attack)?
-        }
+        140 | 146..=148 | 151 | 152 => finishers::attach(source, image, member, bytes, attack)?,
         _ => return Ok(()),
     }
     // A model-dependent sequence (Falcon's Crest) keeps its raw clocks
     // until playback. Otherwise apply blend holds once to every callback
     // event. The initial scene setup runs before the first pose blend.
-    if attack.pose_sequence.is_none() {
+    if !attack.blend_timing {
         let holds = pose_holds(bytes)?;
         let events = attack.events[first_event..].iter_mut().map(|(age, _)| age);
         let presentation = attack.presentation.iter_mut().flatten().map(|(age, _)| age);

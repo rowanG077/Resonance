@@ -1,15 +1,15 @@
 //! Innocent Edge's two native participant callbacks, without a family controller.
-use super::{double, effect, execution, projectile, role, scalar, voice};
+use super::{effect, execution, projectile, role, voice};
 use crate::pe;
 use anyhow::Result;
 use resonance_content::battle_unison::{Execution, Origin};
 
 pub(super) fn read(image: &pe::Image) -> Result<Execution> {
-    let distance = scalar(image, 0x8830a0)?;
-    let minimum_height = double(image, 0x882d68)?;
+    let distance = image.float(0x8830a0)?;
+    let minimum_height = image.double_as_float(0x882d68)?;
     let mut roles = [
         role(&[("presea", 0)], 0., distance),
-        role(&[("lloyd", 1)], double(image, 0x884078)?, distance),
+        role(&[("lloyd", 1)], image.double_as_float(0x884078)?, distance),
     ];
     roles[0].events.extend([
         (0, voice(image, 0x4202b9)?),

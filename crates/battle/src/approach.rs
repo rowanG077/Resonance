@@ -38,6 +38,8 @@ pub(crate) struct Approach {
     finisher: Option<crate::ActionKey>,
     target: ActorId,
     action_target: Option<ActorId>,
+    /// A companion chose its ally and checked coverage for this specific move.
+    support_action: Option<crate::ActionKey>,
     parameters: ApproachParameters,
     range_required: bool,
     /// An enemy completes its retreat independently of the forward threshold.
@@ -295,6 +297,9 @@ impl Battle {
                 finisher,
                 target,
                 action_target,
+                support_action: action_target
+                    .and_then(|_| self.prepared.technique(actor, action))
+                    .map(|row| self.selection_technique(actor, *row).action),
                 parameters,
                 range_required,
                 retreating,
@@ -462,16 +467,17 @@ impl Battle {
             self.cancel_approach(index);
             return Ok(false);
         }
-        let movement_target = explicit_target
-            .filter(|_| support_command.is_none())
-            .or_else(|| {
-                self.target(actor)
-                    .filter(|target| self.target_available(actor, *target))
-            });
-        if let Some(target) = movement_target {
+        // A validated explicit spell target can be fallen or petrified.
+        // Ordinary movement still follows a live opponent.
+        if let Some(target) = explicit_target.filter(|_| support_command.is_none()) {
             approach.target = target;
-        }
-        if !self.actors[approach.target.index()].available() {
+            self.runtime[index].set_target(target);
+        } else if let Some(target) = self
+            .target(actor)
+            .filter(|target| self.target_available(actor, *target))
+        {
+            approach.target = target;
+        } else if !self.actors[approach.target.index()].available() {
             self.cancel_approach(index);
             return Ok(false);
         }
@@ -484,7 +490,7 @@ impl Battle {
         let gap = self.approach_body_gap(actor, approach.target);
         // A weapon swap or enchantment can change the arte even during the final turn.
         // Explicit orders keep player reach, even on an Auto companion.
-        if self.prepared.actor_setup[index].battle_form
+        if approach.finisher.is_none()
             && !matches!(approach.origin, Origin::Jump)
             && matches!(
                 self.actors[index].control,
@@ -492,19 +498,28 @@ impl Battle {
             )
             && let Some(row) = self.prepared.technique(actor, approach.action)
         {
-            let range = if matches!(approach.origin, Origin::TargetRequest)
+            let autonomous = matches!(approach.origin, Origin::TargetRequest)
                 && self.actors[index].control == crate::Control::Auto
-                && command.is_none()
-            {
-                let Some(effective) = self.autonomous_technique(actor, *row) else {
-                    self.cancel_approach(index);
-                    return Ok(false);
-                };
+                && command.is_none();
+            let effective = if autonomous {
+                self.autonomous_technique(actor, *row)
+                    // A different support move needs a fresh target and coverage decision.
+                    .filter(|next| approach.support_action.is_none_or(|key| next.action == key))
+            } else {
+                Some(self.selection_technique(actor, *row))
+            };
+            let Some(effective) = effective else {
+                self.cancel_approach(index);
+                return Ok(false);
+            };
+            let reach = if autonomous {
                 effective.ai_range
             } else {
-                self.selection_technique(actor, *row).player_range
+                effective.player_range
             };
+            let range = effective.adjusted_range(&self.actors[index], reach);
             if row.capabilities.target == crate::TechniqueTarget::Enemy
+                && self.prepared.actor_setup[index].uses_elemental_range(row)
                 && range != [approach.parameters.minimum, approach.parameters.maximum]
             {
                 [approach.parameters.minimum, approach.parameters.maximum] = range;
@@ -942,17 +957,18 @@ impl Battle {
             .as_ref()
             .context("approach needs controls")?
             .normals[selector as usize];
-        let maximum = self.actors[index].weapon_reach(normal.reach);
         let Some(mut approach) = self.runtime[index].task().approach() else {
             anyhow::bail!("missing approach");
         };
-        approach.action = normal.action;
-        approach.parameters.maximum = maximum;
-        approach.parameters.minimum = if self.actors[index].control == crate::Control::Auto {
+        let owner = &self.actors[index];
+        let minimum = if owner.control == crate::Control::Auto {
             normal.minimum_reach
         } else {
             0.
         };
+        approach.action = normal.action;
+        [approach.parameters.minimum, approach.parameters.maximum] =
+            owner.weapon_range([minimum, normal.reach]);
         self.set_task(index, ActorTask::Approach(approach));
         Ok(())
     }

@@ -1,54 +1,54 @@
 //! Native Wyrm Wrath through Purgatory Seal, expressed as shared choreography.
-use super::{double, effect, execution, projectile, role, scalar, voice};
+use super::{effect, execution, pair_voice, projectile, role, voice};
 use crate::{battle_scenes, battle_voices, pe};
 use anyhow::{Context, Result};
-use resonance_content::battle_unison::{Callback, Execution, Origin, PairVoice};
+use resonance_content::battle_unison::{Callback, Execution, Origin};
 
 pub(super) fn read(image: &pe::Image, native: u16) -> Result<Execution> {
     let mut roles = match native {
         323 => [
-            role(&[("lloyd", 0)], 0., scalar(image, 0x884080)?),
-            role(&[("regal", 1)], 0., scalar(image, 0x8835c0)?),
+            role(&[("lloyd", 0)], 0., image.float(0x884080)?),
+            role(&[("regal", 1)], 0., image.float(0x8835c0)?),
         ],
         324 => [
             role(
                 &[("colette", 1), ("zelos", 1), ("kratos", 1)],
-                double(image, 0x884070)?,
-                scalar(image, 0x882d94)?,
+                image.double_as_float(0x884070)?,
+                image.float(0x882d94)?,
             ),
-            role(&[("raine", 0)], 0., scalar(image, 0x882d94)?),
+            role(&[("raine", 0)], 0., image.float(0x882d94)?),
         ],
         325 => [
             role(
                 &[("lloyd", 0), ("zelos", 1), ("kratos", 2)],
                 0.,
-                scalar(image, 0x882d94)?,
+                image.float(0x882d94)?,
             ),
             role(
                 &[("raine", 3)],
-                double(image, 0x884078)?,
-                scalar(image, 0x882d94)?,
+                image.double_as_float(0x884078)?,
+                image.float(0x882d94)?,
             ),
         ],
         326 => [
             role(
                 &[("sheena", 0)],
-                double(image, 0x884070)?,
-                scalar(image, 0x7a36d4)?,
+                image.double_as_float(0x884070)?,
+                image.float(0x7a36d4)?,
             ),
-            role(&[("raine", 1)], 0., scalar(image, 0x7a36d4)?),
+            role(&[("raine", 1)], 0., image.float(0x7a36d4)?),
         ],
         _ => unreachable!(),
     };
     let mut voices = Vec::new();
-    match native {
+    let (color_at, feedback) = match native {
         323 => {
             roles[0].events.push((0, voice(image, 0x423c19)?));
             roles[1].events.push((
                 0,
                 Callback::PositionFromTarget {
-                    height: scalar(image, 0x8838a4)?,
-                    retreat: scalar(image, 0x8835c0)?,
+                    height: image.float(0x8838a4)?,
+                    retreat: image.float(0x8835c0)?,
                 },
             ));
             roles[0]
@@ -57,6 +57,7 @@ pub(super) fn read(image: &pe::Image, native: u16) -> Result<Execution> {
             roles[1]
                 .events
                 .push((24, projectile(1, 0, Origin::TargetRoot)));
+            (0x423b58, (90, 120, 12))
         }
         324 => {
             roles[0]
@@ -86,6 +87,7 @@ pub(super) fn read(image: &pe::Image, native: u16) -> Result<Execution> {
                 (170, effect(3, Origin::TargetAim, false)),
                 (170, projectile(1, 1, Origin::TargetAim)),
             ]);
+            (0x423eb6, (160, 50, 12))
         }
         325 => {
             roles[0].events.extend([
@@ -98,13 +100,11 @@ pub(super) fn read(image: &pe::Image, native: u16) -> Result<Execution> {
                 ("zelos", 0x42486e),
                 ("kratos", 0x424894),
             ] {
-                voices.push(PairVoice {
-                    characters: [character.to_owned(), "raine".to_owned()],
-                    speaker: 1,
-                    sound: battle_voices::sound(pe::word(image.slice(address, 4)?, 0)?)?
-                        .context("Gungnir pair voice is disabled")?,
-                });
+                let sound = battle_voices::sound(pe::word(image.slice(address, 4)?, 0)?)?
+                    .context("Gungnir pair voice is disabled")?;
+                voices.push(pair_voice(character, "raine", 1, sound));
             }
+            (0x424677, (96, 70, 8))
         }
         326 => {
             roles[0].events.extend([
@@ -141,21 +141,8 @@ pub(super) fn read(image: &pe::Image, native: u16) -> Result<Execution> {
                 (150, voice(image, 0x425205)?),
                 (220, projectile(3, 3, Origin::TargetRoot)),
             ]);
+            (0x424a96, (210, 60, 12))
         }
-        _ => unreachable!(),
-    }
-    let feedback = match native {
-        323 => (90, 120, 12),
-        324 => (160, 50, 12),
-        325 => (96, 70, 8),
-        326 => (210, 60, 12),
-        _ => unreachable!(),
-    };
-    let color_at = match native {
-        323 => 0x423b58,
-        324 => 0x423eb6,
-        325 => 0x424677,
-        326 => 0x424a96,
         _ => unreachable!(),
     };
     Ok(execution(

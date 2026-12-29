@@ -1,12 +1,15 @@
 //! Speculative player audio uses the same source owners and codecs as selected battles.
 use super::*;
 use resonance_content::{
-    battle_audio::Selection,
-    battle_effect::EffectOperation,
-    battle_martial::{Attack, HammerPattern, LandingKind},
-    battle_voice::Sound,
-    sound::Role,
+    action::TechniqueTrack, battle_audio::Selection, battle_effect::EffectOperation,
+    battle_voice::Sound, sound::Role,
 };
+
+fn event_sounds(
+    events: &[(u16, resonance_content::battle_normal::Event)],
+) -> impl Iterator<Item = Sound> + '_ {
+    events.iter().flat_map(|(_, event)| event.sounds())
+}
 
 impl Common {
     /// Classify common native and authored sounds once before warming either decoder.
@@ -67,49 +70,56 @@ impl Common {
         for key in elements.iter().chain(party.weapon_contact_sounds.values()) {
             self.audio.select_key(&mut selected, key, Role::Effect)?;
         }
-        sounds.extend(
-            party
-                .native_normals
-                .values()
-                .flat_map(|tracks| tracks.values())
-                .flat_map(|attack| &attack.events)
-                .flat_map(|(_, event)| event.sounds()),
-        );
-        let catalogue = &party.martial_attacks;
-        let mut variants = BTreeSet::new();
-        for &binding in catalogue.bindings.values().flat_map(|rows| rows.values()) {
-            variants.insert(binding);
-            let Ok(track) = catalogue.variant(binding) else {
-                continue;
-            };
-            if let Some(HammerPattern::Single { ice, toss, .. }) =
-                track.hammer.as_ref().map(|hammer| &hammer.pattern)
-            {
-                variants.extend([*ice, *toss]);
-            }
-            if let Some(LandingKind::Dive {
-                airborne,
-                elemental,
-                ..
-            }) = track.landing.map(|landing| landing.kind)
-            {
-                variants.insert(airborne);
-                variants.extend(elemental);
+        let actions = self
+            .files
+            .catalogue::<resonance_content::action::Definition>()?;
+        for key in &self.actions {
+            use resonance_content::action::Execution;
+            match &actions.get(key)?.execution {
+                Execution::Normal { track } => sounds.extend(event_sounds(&track.events)),
+                Execution::Opener { track } => sounds.extend(event_sounds(&track.events)),
+                Execution::Technique {
+                    track,
+                    variants,
+                    alternates,
+                    ..
+                } => {
+                    sounds.extend(
+                        std::iter::once(track.as_ref())
+                            .chain(variants.values())
+                            .chain(alternates.values())
+                            .flat_map(TechniqueTrack::sounds),
+                    );
+                }
+                Execution::Cast { release } => {
+                    if let resonance_content::action::Release::Resident { spell } = release.as_ref()
+                    {
+                        sounds.extend(spell.sound);
+                        sounds.extend(
+                            spell
+                                .hits
+                                .iter()
+                                .filter_map(|hit| hit.sound.map(Sound::Cue)),
+                        );
+                    }
+                }
+                _ => {}
             }
         }
-        sounds.extend(
-            variants
-                .into_iter()
-                .filter_map(|binding| catalogue.variant(binding).ok())
-                .flat_map(Attack::sounds),
-        );
-        sounds.extend(
-            self.scenes
-                .values()
-                .flat_map(|scene| scene.choreography.actions.values())
-                .filter_map(|action| action.prepared().ok())
-                .flat_map(Attack::sounds),
-        );
+        for track in self
+            .scenes
+            .values()
+            .flat_map(|scene| scene.choreography.actions.values())
+            .filter_map(|action| action.prepared().ok())
+        {
+            sounds.extend(event_sounds(&track.events));
+            sounds.extend(
+                track
+                    .shockwaves
+                    .iter()
+                    .filter_map(|pulse| pulse.hit.sound.map(Sound::Cue)),
+            );
+        }
         sounds.remove(&Sound::Cue(0));
         for sound in sounds {
             self.audio

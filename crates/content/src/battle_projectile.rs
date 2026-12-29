@@ -1,25 +1,16 @@
 //! Projectile motion and contact settings. Encounters supply actor and resource bindings.
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 pub const PATH: &str = "battle/projectiles.jsonc";
-pub const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
-    pub version: u32,
     pub records: Vec<Projectile>,
-    pub resident_spells: BTreeMap<u16, ResidentSpell>,
-    pub support_spells: BTreeMap<u16, SupportSpell>,
 }
 
 impl Table {
-    pub fn resident(&self, id: symphonia_constants::ResidentProjectile) -> Result<&Projectile> {
-        self.member(id.raw())
-    }
-
     pub fn member(&self, member: u16) -> Result<&Projectile> {
         self.records
             .get(usize::from(member))
@@ -27,62 +18,105 @@ impl Table {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-pub struct FireBall {
-    pub effect: u16,
-    pub launches: [u16; 3],
-    pub velocities: [[f32; 3]; 3],
-    pub center_height_scale: f32,
-    pub height_offset: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+/// A short spell uses release ticks directly, without a stored scene's opening transition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ResidentSpell {
     /// Occupied spell-slot ticks, including release.
     pub duration: u16,
-    pub release: ResidentRelease,
-    pub hit: crate::battle_action::ActionHit,
+    pub origin: crate::battle_scene::PatternOrigin,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub heading_offset: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub followup_hit: Option<crate::battle_action::ActionHit>,
+    pub startup: Option<ResidentStartup>,
+    /// Effect cue played once per launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<crate::battle_voice::Sound>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<crate::battle_scene::PatternEffect>,
+    /// Projectile numbers select shared table records. Omitted hit variants use hits[0].
+    pub contacts: Vec<crate::battle_scene::PatternContact>,
+    pub hits: Vec<crate::battle_action::ActionHit>,
+    /// Optional per-spell overrides leave the shared projectile templates unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<ResidentVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifetime: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<ProjectileTurn>,
 }
 
-/// Callback parameters in release ticks, including the first projectile visit.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ResidentRelease {
-    AquaEdge {
-        blades: u8,
-        lifetime: u16,
-    },
-    FireBall(FireBall),
-    WindBlade {
-        effect: u16,
-        startup_at: u16,
-        launches: [u16; 3],
-        size: f32,
-    },
-    StoneBlast {
-        effect: u16,
-        launches: [u16; 3],
-        radius: f32,
-        height: f32,
-    },
-    Lightning {
-        at: u16,
-    },
-    Icicle {
-        effect: u16,
-        launches: [u16; 2],
-        radius: f32,
-        height: f32,
-    },
+impl ResidentSpell {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.sound, None | Some(crate::battle_voice::Sound::Cue(_))),
+            "resident spell launch sound must be an effect cue"
+        );
+        let delayed_origin = self.origin.waits_for_scene() || self.origin.waits_for_target();
+        let ready = |tick| tick <= self.duration && (tick > 0 || !delayed_origin);
+        ensure!(
+            self.duration > 0
+                && (!self.contacts.is_empty()
+                    || self.startup.is_some()
+                    || !self.effects.is_empty())
+                && self.startup.is_none_or(|event| ready(event.tick))
+                && self
+                    .effects
+                    .iter()
+                    .all(|effect| effect.tick.is_some_and(ready))
+                && self
+                    .contacts
+                    .windows(2)
+                    .all(|pair| pair[0].tick <= pair[1].tick),
+            "invalid resident spell timeline"
+        );
+        for contact in &self.contacts {
+            contact.validate_aim()?;
+            // Contact artwork plays at the callback, then the projectile visits one tick later.
+            ensure!(
+                contact.tick < self.duration
+                    && (contact.effect_members.is_empty() || ready(contact.tick)),
+                "invalid resident spell contact tick {}",
+                contact.tick
+            );
+            let hit = contact.hit_variant.unwrap_or(0);
+            ensure!(
+                usize::from(hit) < self.hits.len(),
+                "missing resident spell hit {hit}"
+            );
+        }
+        ensure!(
+            self.turn.is_none_or(|turn| turn.ticks > 0),
+            "invalid resident spell turn"
+        );
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentStartup {
+    pub tick: u16,
+    pub member: u16,
+    pub deferred: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentVolume {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<HitShape>,
+    pub radius: f32,
+    pub height: f32,
+    pub recoil_direction: RecoilDirection,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SupportSpell {
     /// Occupied spell-slot ticks, including release.
     pub duration: u16,
-    pub effect: u16,
+    pub effect: crate::battle_scene::RecipientEffect,
     pub at: u16,
     pub benefit: SupportBenefit,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -93,42 +127,22 @@ pub struct SupportSpell {
     pub aid_response: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SupportBenefit {
     Inspect {
         scan_effect: u16,
-    },
-    Cure {
-        magical: bool,
-    },
-    Stat {
-        condition: crate::battle_conditions::Condition,
-        percent: u8,
-        /// Omit for a boost that lasts until removed or battle ends.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        duration: Option<u16>,
     },
     Charge {
         amount: u16,
         apex: f32,
         speed: f32,
     },
-    Resurrect {
-        percent: u8,
-    },
     Enchant {
         duration: crate::battle_conditions::Duration,
     },
-    Hp {
-        percent: u8,
-    },
-    HpByDistance {
-        percent: u8,
-        distance_step: u16,
-        penalty_per_step: u8,
-        maximum_penalty: u8,
-    },
+    #[serde(untagged)]
+    Recovery(crate::battle_scene::RecoveryBenefit),
 }
 
 #[derive(
@@ -179,6 +193,18 @@ pub enum RecoilDirection {
     AwayFromContact,
     TowardContact,
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectileTurn {
+    /// Brake during the outward leg, then turn once toward the live target on the ground plane.
+    pub ticks: u32,
+    pub braking: f32,
+    pub acceleration: f32,
+    /// Apply the launch heading twice to a local spread, as in Aqua Edge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rotate_spread: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -285,9 +311,9 @@ pub struct ProjectileMotion {
     /// This flight may travel beyond the ordinary arena retirement radius.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unlimited_range: bool,
-    /// Three-phase water-blade motion, prepared by the Aqua Edge binding.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub aqua_edge: bool,
+    /// Brake, turn and accelerate toward the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<ProjectileTurn>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub velocity_jitter: [f32; 3],
     /// Direction-times-speed integration; None uses ballistic velocity.

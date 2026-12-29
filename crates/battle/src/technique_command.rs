@@ -1,5 +1,6 @@
 use crate::{ActorId, Battle, Control, PreparedBattle};
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeSet;
 
 pub use resonance_content::arte::{
     ArteFamily, RegalArteFamily, TechniqueCapabilities, TechniqueTarget,
@@ -39,6 +40,21 @@ pub struct PreparedTechnique {
     pub element: Option<crate::Element>,
 }
 
+impl crate::ActorSetup {
+    pub(crate) fn technique_by_id(&self, id: TechniqueId) -> Option<&PreparedTechnique> {
+        self.techniques.iter().find(|row| row.catalogue == id)
+    }
+
+    pub(crate) fn uses_elemental_range(&self, row: &PreparedTechnique) -> bool {
+        row.capabilities.spell || self.battle_form
+    }
+
+    // A reassigned guard keeps its own startup and self-targeting on this actor.
+    fn guard_in_pair(&self, base: &PreparedTechnique, variant: &PreparedTechnique) -> bool {
+        self.special_guard == Some(base.action) || self.special_guard == Some(variant.action)
+    }
+}
+
 impl crate::prepare::BattleResources {
     pub(crate) fn is_spirit_summon(&self, action: crate::ActionKey) -> bool {
         self.casting(action)
@@ -62,8 +78,8 @@ impl crate::prepare::BattleResources {
 
     pub(crate) fn elemental_base(&self, variant: TechniqueId) -> Option<TechniqueId> {
         self.elemental_variants
-            .iter()
-            .find_map(|(&(base, _), &(id, _))| (id == variant).then_some(base))
+            .get(&variant)
+            .map(|&(base, _, _)| base)
     }
 
     pub(crate) fn technique(
@@ -84,32 +100,64 @@ impl PreparedBattle {
         mut self,
         variants: impl IntoIterator<Item = (TechniqueId, crate::Element, TechniqueId, u16)>,
     ) -> Result<Self> {
+        let links = &mut self.resources.elemental_variants;
         for (base, element, variant, minimum) in variants {
             ensure!(
-                base != variant
-                    && self.resources.elemental_base(variant).is_none()
-                    && self
-                        .resources
-                        .elemental_variants
-                        .insert((base, element), (variant, minimum))
-                        .is_none(),
+                base != variant && links.insert(variant, (base, element, minimum)).is_none(),
                 "ambiguous elemental arte relationship"
             );
         }
         Ok(self)
     }
+
     pub(crate) fn validate_actor_techniques(&self) -> Result<()> {
-        for (&(base, element), &(variant, _)) in &self.resources.elemental_variants {
+        let mut substitutions = BTreeSet::new();
+        for (&variant, &(base, element, _)) in &self.resources.elemental_variants {
+            ensure!(
+                self.resources.elemental_base(base).is_none(),
+                "an elemental variant cannot itself be a base"
+            );
             let mut admitted = false;
-            for setup in &self.resources.actor_setup {
-                if let Some(row) = setup.techniques.iter().find(|row| row.catalogue == variant) {
-                    ensure!(
-                        row.element == Some(element)
-                            && setup.techniques.iter().any(|row| row.catalogue == base),
-                        "elemental variant has no prepared base or matching element"
-                    );
-                    admitted = true;
+            for (index, setup) in self.resources.actor_setup.iter().enumerate() {
+                let Some(row) = setup.technique_by_id(variant) else {
+                    continue;
+                };
+                let source = setup
+                    .technique_by_id(base)
+                    .context("elemental variant has no prepared base")?;
+                ensure!(
+                    substitutions.insert((index, base, element)),
+                    "ambiguous elemental arte relationship for actor {index}, base {base}, element {element:?}"
+                );
+                ensure!(
+                    row.element == Some(element),
+                    "elemental variant has no matching element"
+                );
+                admitted = true;
+                if setup.guard_in_pair(source, row) {
+                    continue;
                 }
+                row.capabilities
+                    .validate_elemental_variant(source.capabilities)?;
+                if row.capabilities.spell {
+                    ensure!(
+                        [source, row].iter().all(|arte| self
+                            .resources
+                            .casting(arte.action)
+                            .is_some_and(|cast| cast.release.summon.is_none())),
+                        "elemental substitution needs two prepared non-summon casts"
+                    );
+                    continue;
+                }
+                let attack = |key| {
+                    self.resources.actions.get(key).is_some_and(|action| {
+                        matches!(action.execution, crate::ActionExecution::Attack(_))
+                    })
+                };
+                ensure!(
+                    attack(source.action) && attack(row.action),
+                    "elemental substitution needs two prepared attacks"
+                );
             }
             ensure!(admitted, "elemental variant is not prepared");
         }
@@ -131,7 +179,7 @@ impl PreparedBattle {
                                 && setup.techniques.iter().any(|row| row.action == action)
                         })
                         && rule.required_uses.iter().all(|&(arte, minimum)| {
-                            minimum > 0 && setup.techniques.iter().any(|row| row.catalogue == arte)
+                            minimum > 0 && setup.technique_by_id(arte).is_some()
                         }),
                     "invalid prepared cast replacement"
                 );
@@ -139,8 +187,8 @@ impl PreparedBattle {
             for rule in &setup.martial_finishers {
                 rule.validate(setup, self.actors.len())?;
             }
-            let mut actions = std::collections::BTreeSet::new();
-            let mut catalogues = std::collections::BTreeSet::new();
+            let mut actions = BTreeSet::new();
+            let mut catalogues = BTreeSet::new();
             for row in &setup.techniques {
                 ensure!(
                     row.capabilities.target != TechniqueTarget::Unavailable,
@@ -182,47 +230,85 @@ impl Battle {
         action: crate::ActionKey,
     ) -> Option<PreparedTechnique> {
         let row = self.prepared.technique(actor, action)?;
-        if self
-            .learning_members
-            .iter()
-            .find(|member| member.actor == actor)
-            .is_some_and(|member| !member.member.current().contains(&row.catalogue))
-        {
-            return None;
-        }
-        Some(*row)
+        self.technique_is_current(actor, row.catalogue)
+            .unwrap_or(true)
+            .then_some(*row)
     }
 
     /// Project the next use without spending TP, incrementing counts or rolling luck.
-    fn elemental_variant(&self, actor: ActorId, base: TechniqueId) -> Option<PreparedTechnique> {
-        let uses = self
-            .technique_uses(actor, base)
-            .unwrap_or(0)
-            .saturating_add(1);
+    fn elemental_variant(
+        &self,
+        actor: ActorId,
+        base: &PreparedTechnique,
+    ) -> Option<(PreparedTechnique, u16)> {
         let element = crate::damage::resolve_element(
             crate::HitElement::Inherited,
             &self.actors[actor.index()],
         )?;
-        let &(variant, minimum) = self.prepared.elemental_variants.get(&(base, element))?;
-        if uses < minimum {
-            return None;
-        }
-        self.prepared_technique(actor, variant).copied()
+        let setup = &self.prepared.actor_setup[actor.index()];
+        let links = &self.prepared.elemental_variants;
+        let (variant, minimum) = setup.techniques.iter().find_map(|row| {
+            let &(source, required, minimum) = links.get(&row.catalogue)?;
+            (source == base.catalogue && required == element).then_some((row, minimum))
+        })?;
+        let uses = self
+            .technique_uses(actor, base.catalogue)
+            .unwrap_or(0)
+            .saturating_add(1)
+            .min(resonance_content::arte::MAX_USES);
+        (uses >= minimum && !setup.guard_in_pair(base, variant)).then_some((*variant, uses))
     }
 
-    /// A form's deterministic substitution sets reach and combo identity.
-    /// The command still names the requested arte for admission and payment.
+    /// Spells and battle forms use the variant's reach. Other martial commands
+    /// keep the original reach even when the attack changes at admission.
     pub(crate) fn selection_technique(
         &self,
         actor: ActorId,
         row: PreparedTechnique,
     ) -> PreparedTechnique {
-        if self.prepared.actor_setup[actor.index()].battle_form
-            && let Some(variant) = self.elemental_variant(actor, row.catalogue)
-        {
-            return variant;
+        let Some((mut variant, _)) = self.elemental_variant(actor, &row) else {
+            return row;
+        };
+        if !self.prepared.actor_setup[actor.index()].uses_elemental_range(&row) {
+            variant.ai_range = row.ai_range;
+            variant.player_range = row.player_range;
+            variant.capabilities.uses_weapon_reach = row.capabilities.uses_weapon_reach;
         }
-        row
+        variant
+    }
+
+    /// Combo checks preview the same attack that admission will record. Only
+    /// admission advances the gameplay stream for a lucky alternate.
+    pub(crate) fn combo_descriptor(
+        &self,
+        actor: ActorId,
+        command: PreparedTechnique,
+        mut random: crate::Random,
+    ) -> PreparedTechnique {
+        self.resolve_elemental(actor, command, &mut random).0
+    }
+
+    fn resolve_elemental(
+        &self,
+        actor: ActorId,
+        command: PreparedTechnique,
+        random: &mut crate::Random,
+    ) -> (
+        PreparedTechnique,
+        Option<&std::sync::Arc<crate::ActionDefinition>>,
+    ) {
+        let Some((variant, uses)) = self.elemental_variant(actor, &command) else {
+            return (command, None);
+        };
+        // A lucky alternate takes precedence over the weapon element.
+        if let crate::ActionExecution::Attack(attack) =
+            &self.prepared.actions[command.action].execution
+            && let Some(entry) = &attack.entry
+            && entry.roll_lucky(uses, self.actors[actor.index()].equipment.luck, random)
+        {
+            return (command, Some(&entry.alternate));
+        }
+        (variant, None)
     }
 
     /// Elemental weapon bonuses select a complete arte before its use is counted.
@@ -230,38 +316,18 @@ impl Battle {
         &mut self,
         actor: ActorId,
         action: crate::ActionKey,
-        cues: &mut Vec<crate::Cue>,
     ) -> (
         crate::ActionKey,
         Option<std::sync::Arc<crate::ActionDefinition>>,
     ) {
-        let Some(variant) = self
-            .technique_catalogue_for_action(actor, action)
-            .and_then(|base| self.elemental_variant(actor, base))
-        else {
+        let Some(&command) = self.prepared.technique(actor, action) else {
             return (action, None);
         };
-        // Pow Hammer's lucky Toss Hammer takes precedence over its ice variant.
-        // Select its existing inline track here so the luck roll happens once.
-        if let crate::ActionExecution::Attack(attack) = &self.prepared.actions[action].execution
-            && let Some((
-                0,
-                crate::AttackEvent::ChooseHammer {
-                    variants,
-                    toss_luck_divisor,
-                },
-            )) = attack.events.first()
-            && crate::attack::toss_hammer(
-                actor,
-                self.actors[actor.index()].equipment.luck,
-                *toss_luck_divisor,
-                &mut self.random,
-                cues,
-            )
-        {
-            return (action, Some(std::sync::Arc::clone(&variants[1])));
-        }
-        (variant.action, None)
+        let mut random = self.random;
+        let (selected, alternate) = self.resolve_elemental(actor, command, &mut random);
+        let alternate = alternate.cloned();
+        self.random = random;
+        (selected.action, alternate)
     }
 
     pub fn prepared_techniques(&self, actor: ActorId) -> &[PreparedTechnique] {
@@ -276,46 +342,59 @@ impl Battle {
         actor: ActorId,
         catalogue: TechniqueId,
     ) -> Option<&PreparedTechnique> {
-        self.prepared_techniques(actor)
-            .iter()
-            .find(|row| row.catalogue == catalogue)
+        self.prepared
+            .actor_setup
+            .get(actor.index())?
+            .technique_by_id(catalogue)
     }
 
     /// Shared by menu confirmation and command admission. Revival selects a
-    /// fallen ally; other techniques require an available recipient.
+    /// fallen actor. Other casts may select an unavailable actor only when
+    /// their targeted recovery can help that actor.
     pub fn technique_target_eligible(
         &self,
         actor: ActorId,
         action: crate::ActionKey,
         target: ActorId,
     ) -> bool {
-        let Some(row) = self.learned_technique(actor, action) else {
-            return false;
-        };
+        self.learned_technique(actor, action).is_some_and(|row| {
+            self.prepared_target_eligible(actor, &self.selection_technique(actor, row), target)
+        })
+    }
+
+    /// An admitted cast can become a hidden finisher the actor hasn't learned.
+    pub(crate) fn prepared_target_eligible(
+        &self,
+        actor: ActorId,
+        row: &PreparedTechnique,
+        target: ActorId,
+    ) -> bool {
         let Some(owner) = self.actors.get(actor.index()) else {
             return false;
         };
         let Some(recipient) = self.actors.get(target.index()) else {
             return false;
         };
+        let allied = recipient.side == owner.side;
         let side_matches = match row.capabilities.target {
             TechniqueTarget::Unavailable => false,
-            TechniqueTarget::Enemy => recipient.side != owner.side && !self.target_excluded(target),
-            TechniqueTarget::Ally => recipient.side == owner.side,
+            TechniqueTarget::Enemy => !allied && !self.target_excluded(target),
+            TechniqueTarget::Ally => allied,
             TechniqueTarget::SelfTarget => target == actor,
         };
-        side_matches
-            && if row.capabilities.revives {
-                recipient.availability == crate::ActorAvailability::Dead
-            } else {
-                recipient.available()
-                    || self.prepared.casting(action).is_some_and(|cast| {
-                        cast.release
-                            .recovery
-                            .iter()
-                            .any(|pulse| pulse.benefit.accepts(recipient))
-                    })
-            }
+        let revival = row.capabilities.revives;
+        if !side_matches || (revival && recipient.availability != crate::ActorAvailability::Dead) {
+            return false;
+        }
+        if recipient.available() {
+            return true;
+        }
+        let Some(cast) = self.prepared.casting(row.action) else {
+            return revival;
+        };
+        cast.release
+            .targeted_recovery(&self.actors, actor, target)
+            .any(|pulse| pulse.accepts(recipient))
     }
 
     pub(crate) fn queued_technique(
@@ -532,65 +611,149 @@ impl Battle {
 #[cfg(test)]
 mod elemental_tests {
     use super::*;
-    use crate::{ActionKey, ActionRequest, BattleInput, Side};
-    use resonance_content::arte::elemental;
+    use crate::{ActionKey, ActionRequest, BattleInput, Element, Side};
     use std::sync::Arc;
+
+    fn prepared_pair(battle_form: bool, element: Element, minimum: u16) -> Result<PreparedBattle> {
+        let base = crate::tests::technique(ActionKey(0), 0);
+        let mut variant = crate::tests::technique(ActionKey(1), 1);
+        variant.element = Some(element);
+        let mut owner = crate::tests::actor(Side::Party);
+        owner.control = Control::Auto;
+        owner.equipment.base_element = Some(element);
+        owner.tp = 8;
+        let mut target = crate::tests::actor(Side::Enemy);
+        target.position[0] = 100.;
+        let setup = crate::ActorSetup {
+            techniques: vec![base, variant],
+            battle_form,
+            ..Default::default()
+        };
+        // Enough TP for automatic substitution, too little to use the variant directly.
+        let attack = |cost| crate::ActionDefinition::attack(crate::tests::attack(1), cost);
+        PreparedBattle::new(
+            vec![(owner, setup), (target, Default::default())],
+            vec![attack(7), attack(12)].into(),
+            1,
+        )?
+        .with_elemental_variants([(base.catalogue, element, variant.catalogue, minimum)])
+    }
+
+    #[test]
+    fn elemental_links_are_checked_before_party_or_unison_admission() -> Result<()> {
+        for battle_form in [false, true] {
+            let pair = || prepared_pair(battle_form, Element::Ice, 1);
+            pair()?.finish()?;
+            for (requires_overlimit, hp_below_percent, target) in [
+                (true, None, TechniqueTarget::Enemy),
+                (false, Some(50), TechniqueTarget::Enemy),
+                (false, None, TechniqueTarget::Ally),
+            ] {
+                let mut prepared = pair()?;
+                let caps = &mut prepared.resources.actor_setup[0].techniques[1].capabilities;
+                caps.requires_overlimit = requires_overlimit;
+                caps.hp_below_percent = hp_below_percent;
+                caps.target = target;
+                assert!(prepared.finish().is_err());
+            }
+            let mut prepared = pair()?;
+            prepared.resources.actor_setup[0].techniques[0]
+                .capabilities
+                .spell = true;
+            prepared.resources.actions.entries[0] = Arc::new(crate::tests::cast(1, 7));
+            let error = prepared.finish().err().expect("attack replacing a spell");
+            assert!(format!("{error:#}").contains("two martial artes or two spells"));
+
+            // Even a cast missing its spell and summon flags cannot replace an attack.
+            let mut prepared = pair()?;
+            prepared.resources.actions.entries[1] = Arc::new(crate::tests::cast(1, 0));
+            assert!(prepared.finish().is_err());
+        }
+        Ok(())
+    }
+
+    fn assert_selection(battle: &mut Battle, actor: ActorId, expected: PreparedTechnique) {
+        let base = battle.prepared_techniques(actor)[0];
+        assert_eq!(battle.selection_technique(actor, base), expected);
+        assert_eq!(
+            battle.elemental_action(actor, base.action).0,
+            expected.action
+        );
+    }
+
+    #[test]
+    fn elemental_variants_are_unique_per_fighter() -> Result<()> {
+        let ice = Element::Ice;
+        let base = crate::tests::technique(ActionKey(0), 0);
+        let [first, second] = [1, 2].map(|id| PreparedTechnique {
+            element: Some(ice),
+            ..crate::tests::technique(ActionKey(id as usize), id)
+        });
+        let fighter = |techniques| {
+            let mut actor = crate::tests::actor(Side::Party);
+            actor.equipment.base_element = Some(ice);
+            let setup = crate::ActorSetup {
+                techniques,
+                battle_form: true,
+                ..Default::default()
+            };
+            (actor, setup)
+        };
+        let prepare = |techniques| {
+            PreparedBattle::new(
+                vec![
+                    fighter(techniques),
+                    fighter(vec![base, second]),
+                    fighter(vec![base, first]),
+                    fighter(vec![base]),
+                    (crate::tests::actor(Side::Enemy), Default::default()),
+                ],
+                vec![crate::tests::action(1); 3].into(),
+                1,
+            )?
+            .with_elemental_variants([
+                (base.catalogue, ice, first.catalogue, 1),
+                (base.catalogue, ice, second.catalogue, 1),
+            ])?
+            .finish()
+        };
+        let mut battle = prepare(vec![base, first])?;
+        for (index, expected) in [first, second, first, base].into_iter().enumerate() {
+            assert_selection(&mut battle, ActorId(index as u8), expected);
+        }
+        let error = prepare(vec![base, first, second])
+            .err()
+            .expect("ambiguous variants");
+        assert!(error.to_string().contains("ambiguous elemental arte"));
+        Ok(())
+    }
+
+    #[test]
+    fn elemental_substitution_cannot_replace_or_select_a_guard() -> Result<()> {
+        for (guard, expected) in [(None, 1usize), (Some(0usize), 0), (Some(1), 0)] {
+            let mut prepared = prepared_pair(true, Element::Ice, 1)?;
+            let setup = &mut prepared.resources.actor_setup[0];
+            if let Some(index) = guard {
+                setup.special_guard = Some(setup.techniques[index].action);
+                setup.techniques[index].capabilities.target = TechniqueTarget::SelfTarget;
+            }
+            let expected = setup.techniques[expected];
+            assert_selection(&mut prepared.finish()?, ActorId(0), expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn elemental_use_learns_at_fifty_and_remains_available_without_equipment() -> Result<()> {
-        for enabled in [false, true] {
-            for variant in elemental::VARIANTS {
-                let mut owner = crate::tests::actor(Side::Party);
-                owner.control = crate::Control::Auto;
-                owner.equipment.base_element = Some(variant.element);
-                owner.tp = 8;
-                let mut target = crate::tests::actor(Side::Enemy);
-                target.position[0] = 100.;
-                let definition = |tp_cost| crate::ActionDefinition {
-                    normal: None,
-                    tp_cost,
-                    execution: crate::ActionExecution::Attack(crate::tests::attack(1)),
-                };
-                // Runtime catalogue positions deliberately differ from every native selector.
-                let catalogue = crate::tests::learning_catalogue(2, &[0, 1]);
-                let member = crate::learning::LearningCatalogue::new(Arc::new(catalogue.build()))?
-                    .with_elemental_artes([crate::tests::arte_key(1)])?
-                    .with_elemental_learning(enabled)
-                    .prepare_member(crate::learning::LearningEntry {
-                        character: crate::tests::learning_owner(),
-                        level: 1,
-                        balance: 0,
-                        angel_progress: 1,
-                        current: [TechniqueId(0)].into_iter().collect(),
-                        counts: [(TechniqueId(0), 199), (TechniqueId(1), 49)]
-                            .into_iter()
-                            .collect(),
-                    })?;
-                let mut promoted = crate::tests::technique(ActionKey(1), 1);
-                promoted.element = Some(variant.element);
-                let mut battle = PreparedBattle::new(
-                    vec![
-                        (
-                            owner,
-                            crate::ActorSetup {
-                                techniques: vec![
-                                    crate::tests::technique(ActionKey(0), 0),
-                                    promoted,
-                                ],
-                                ..Default::default()
-                            },
-                        ),
-                        (target, Default::default()),
-                    ],
-                    vec![definition(7), definition(12)].into(),
-                    1,
-                )?
-                .with_elemental_variants([(TechniqueId(0), variant.element, TechniqueId(1), 200)])?
-                .with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
-                    actor: ActorId(0),
-                    member,
-                }])?
-                .finish()?;
+        for (battle_form, enabled) in [(false, false), (false, true), (true, false), (true, true)] {
+            for element in Element::ALL {
+                let mut catalogue = crate::tests::learning_catalogue(2, &[0, 1]);
+                catalogue.link_elemental(0, 1, element);
+                catalogue.elemental_learning = enabled;
+                let learner = catalogue.member(ActorId(0), &[0], &[(0, 199), (1, 49)])?;
+                let mut battle = prepared_pair(battle_form, element, 200)?
+                    .with_technique_learning_members(vec![learner])?
+                    .finish()?;
                 let request = ActionRequest {
                     actor: ActorId(0),
                     target: ActorId(1),

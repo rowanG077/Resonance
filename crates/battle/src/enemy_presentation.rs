@@ -368,7 +368,7 @@ impl crate::PreparedBattle {
             for &(tick, cue) in &entrance.cues {
                 if let EntranceCue::AnimationRate(rate) = cue {
                     ensure!(
-                        crate::model::valid_animation_rate(rate),
+                        resonance_content::battle_action::valid_animation_rate(rate),
                         "invalid entrance animation rate {rate} at update {tick}"
                     );
                 }
@@ -1138,15 +1138,11 @@ mod tests {
                 at,
             );
             spell.transition_ticks = 1;
-            spell.recovery.push(crate::SpellRecovery {
+            spell.recovery.push(crate::tests::recovery(
                 at,
-                duration: 1,
-                benefit: crate::SpellBenefit::Resurrect(30),
-                targets: crate::RecoveryTargets::SceneTarget,
-                effect: None,
-                effect_placement: Default::default(),
-                flash: None,
-            });
+                crate::RecoveryTargets::SceneTarget,
+                crate::RecoveryBenefit::Resurrect { percent: 30 },
+            ));
             battle.release_volley(
                 spell.into(),
                 caster,

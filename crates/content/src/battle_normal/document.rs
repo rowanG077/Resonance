@@ -1,8 +1,6 @@
-//! Named normal-attack roles and character-local hit recipes.
-use super::{Attack, Continuation};
-use anyhow::{Context, Result, ensure};
+//! Named normal-attack roles and directional combo choices.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[derive(
     Debug,
@@ -84,53 +82,6 @@ impl Choices {
             .iter()
             .fold(0, |bits, role| bits | (1 << *role as u8))
     }
-}
-
-impl TryFrom<Continuation> for Choices {
-    type Error = anyhow::Error;
-    fn try_from(value: Continuation) -> Result<Self> {
-        ensure!(
-            value.directions & 0x80 == 0,
-            "invalid normal-attack continuation mask"
-        );
-        Ok(Self {
-            directions: Role::ALL
-                .into_iter()
-                .filter(|role| value.directions & (1 << *role as u8) != 0)
-                .collect(),
-            fallback: value
-                .fallback
-                .map(|index| {
-                    Role::ALL
-                        .get(usize::from(index))
-                        .copied()
-                        .context("invalid normal-attack fallback")
-                })
-                .transpose()?,
-        })
-    }
-}
-
-impl From<Choices> for Continuation {
-    fn from(value: Choices) -> Self {
-        Self {
-            directions: value.mask(),
-            fallback: value.fallback.map(|role| role as u8),
-        }
-    }
-}
-
-/// Explicit native input uses the real directional attack data, without alias extraction.
-pub type NativeAttacks = BTreeMap<Role, Attack>;
-pub fn validate_native(attacks: &NativeAttacks) -> Result<()> {
-    ensure!(
-        Role::ALL.iter().all(|role| attacks.contains_key(role)),
-        "native normal input is missing a directional role"
-    );
-    for attack in attacks.values() {
-        Choices::try_from(attack.continuation)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

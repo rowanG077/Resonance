@@ -7,6 +7,7 @@ use resonance_battle::{
 use resonance_content::{
     ScenePart,
     battle_model::{AttachmentAnimation, AttachmentTextureAnimation, ModelPart},
+    battle_profile::WeaponAttachment,
     prepared::Files,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -193,23 +194,75 @@ fn layer_texture_animation(
     Ok(Some(prepared))
 }
 
-/// Weapon playback starts at its idle clip, independently of the body entry phase.
-pub fn owner_linked() -> WeaponPlayback {
-    WeaponPlayback::Owner {
-        offset: 60,
-        fallback: 60,
+/// Shield parts always use their own slots and animations.
+pub(super) fn equipment_attachment(attachment: WeaponAttachment, shield: bool) -> WeaponAttachment {
+    if shield {
+        WeaponAttachment::ByPart
+    } else {
+        attachment
+    }
+}
+
+pub(super) fn slots(
+    attachment: WeaponAttachment,
+    parts: impl IntoIterator<Item = u8>,
+) -> Vec<(u8, u8)> {
+    if attachment == WeaponAttachment::PairedCards {
+        (0..4).map(|slot| (slot, slot / 2)).collect()
+    } else {
+        parts.into_iter().map(|part| (part, part)).collect()
+    }
+}
+
+/// A linked weapon starts at its idle clip, independently of the body entry phase.
+pub(super) fn playback(attachment: WeaponAttachment) -> Option<WeaponPlayback> {
+    let WeaponAttachment::LinkedString { motion_offset } = attachment else {
+        return None;
+    };
+    Some(WeaponPlayback::Owner {
+        offset: motion_offset,
+        fallback: motion_offset,
         initial: Playback {
-            clip: 60,
+            clip: motion_offset,
             frame: 0.,
             rate: 1.,
             repeat: true,
         },
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_cards_duplicate_parts_only_for_weapons_and_linked_strings_follow_the_owner() {
+        use WeaponAttachment::{ByPart, LinkedString, PairedCards};
+        assert_eq!(slots(PairedCards, [0, 1]), [(0, 0), (1, 0), (2, 1), (3, 1)]);
+        assert_eq!(
+            slots(equipment_attachment(PairedCards, true), [0]),
+            [(0, 0)]
+        );
+        assert_eq!(slots(ByPart, [0, 2]), [(0, 0), (2, 2)]);
+        assert!(playback(PairedCards).is_none());
+        assert!(playback(ByPart).is_none());
+        let linked = LinkedString { motion_offset: 37 };
+        assert!(playback(equipment_attachment(linked, true)).is_none());
+        assert_eq!(slots(linked, [0]), [(0, 0)]);
+        let Some(WeaponPlayback::Owner {
+            offset,
+            fallback,
+            initial,
+        }) = playback(linked)
+        else {
+            panic!("missing owner-linked playback");
+        };
+        assert_eq!((offset, fallback, initial.clip), (37, 37, 37));
+        assert_eq!(
+            (initial.frame, initial.rate, initial.repeat),
+            (0., 1., true)
+        );
+    }
 
     #[test]
     #[ignore = "requires current stored battle scenes; metadata only"]

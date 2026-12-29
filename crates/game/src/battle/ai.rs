@@ -273,7 +273,7 @@ fn behavior(
 
 fn choice(
     row: &resonance_content::battle_action::EnemyAction<
-        resonance_content::action::Key,
+        battle_enemy::rules::Execution,
         resonance_content::sound::Key,
         battle_enemy::document::Key,
     >,

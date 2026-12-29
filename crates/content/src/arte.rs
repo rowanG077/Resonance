@@ -235,6 +235,44 @@ pub struct TechniqueCapabilities {
     pub hp_below_percent: Option<u8>,
 }
 
+impl TechniqueCapabilities {
+    /// Unison ends Over Limit and bypasses ordinary activation checks.
+    pub fn unison_eligible(self) -> bool {
+        self.target == TechniqueTarget::Enemy
+            && self.offensive
+            && !self.summon
+            && !self.has_activation_gate()
+    }
+
+    fn has_activation_gate(self) -> bool {
+        self.requires_overlimit || self.hp_below_percent.is_some()
+    }
+
+    /// Keep the command's target and posture compatible with its replacement.
+    /// The variant can change combo family, effect area and AI target scope.
+    pub fn validate_elemental_variant(self, base: Self) -> Result<()> {
+        ensure!(
+            self.spell == base.spell && !self.summon && !base.summon,
+            "elemental substitution requires two martial artes or two spells without summons"
+        );
+        ensure!(
+            !self.has_activation_gate() && !base.has_activation_gate(),
+            "elemental substitution cannot require Over Limit or low HP"
+        );
+        ensure!(
+            self.target == base.target
+                && self.revives == base.revives
+                && self.offensive == base.offensive,
+            "elemental substitution requires matching targets, revival and offensive flags"
+        );
+        ensure!(
+            self.regal_family == base.regal_family && self.aerial == base.aerial,
+            "elemental substitution requires matching Regal and aerial availability"
+        );
+        Ok(())
+    }
+}
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
 )]
@@ -250,17 +288,12 @@ pub enum AdmissionFlash {
 )]
 #[serde(default, deny_unknown_fields)]
 pub struct Casting {
-    /// Native spell selector shared by artes that use the same release.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub action: Option<u16>,
     /// Preserve the authored cast duration despite equipment or Over Limit.
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub fixed_timing: bool,
     /// Allow a shorter chant at its own lead time if the caster is silent.
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub fallback_when_idle: bool,
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub support_target: bool,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub effects: CastingEffects,
 }
@@ -326,16 +359,6 @@ impl Catalogue {
             .with_context(|| format!("missing arte {key}"))?
             .rules)
     }
-    /// Native sequence to reuse for an elemental alternative.
-    pub fn elemental_base(&self, entry: &document::Entry) -> Option<u16> {
-        u16::try_from(
-            *self
-                .native_priority
-                .get(entry.menu.elemental_base.as_ref()?)?,
-        )
-        .ok()
-    }
-
     /// Override a single combatant's repertoire in an encounter-local catalogue.
     pub fn set_repertoire(
         &mut self,

@@ -1,65 +1,63 @@
 //! Resolve projectile contacts and artwork against the selected skill's effect bank.
 use super::Sound;
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use resonance_battle::{ProjectileContactFeedback, ProjectileDefinition};
-use resonance_content::{battle_action::ActionHit, battle_martial::ProjectileFeedback};
-use std::sync::Arc;
+use resonance_content::{
+    battle_action::ActionHit,
+    battle_martial::{CallbackProjectile, ProjectileFeedback},
+};
+use std::{collections::BTreeMap, sync::Arc};
 
-pub(super) fn prepare(
-    resources: &mut Resources<'_>,
-    row: &resonance_content::battle_projectile::Projectile,
-    hit: &ActionHit,
-    feedback: Option<ProjectileFeedback>,
-    recoil: &crate::battle::recoil::Parameters,
-) -> Result<Arc<ProjectileDefinition>> {
-    projectile_with_local(resources, row, hit, feedback, recoil, None)
-}
+impl Resources<'_> {
+    pub(super) fn callback_projectile(
+        &mut self,
+        shot: CallbackProjectile,
+        hits: &BTreeMap<u8, ActionHit>,
+    ) -> Result<Arc<ProjectileDefinition>> {
+        let row = self.projectiles.member(shot.member)?;
+        self.martial_projectile(row, shot.hit_rule(hits)?, None, None)
+    }
 
-pub(crate) fn projectile_with_local(
-    resources: &mut Resources<'_>,
-    row: &resonance_content::battle_projectile::Projectile,
-    hit: &ActionHit,
-    feedback: Option<ProjectileFeedback>,
-    recoil: &crate::battle::recoil::Parameters,
-    local: Option<&crate::battle::EffectResource>,
-) -> Result<Arc<ProjectileDefinition>> {
-    let mut rule = crate::battle::hit::authored(hit, recoil)?;
-    if let Some(sound) = rule.sound {
-        rule.sound = (resources.sound)(sound)?;
+    pub(in crate::battle) fn martial_projectile(
+        &mut self,
+        row: &resonance_content::battle_projectile::Projectile,
+        hit: &ActionHit,
+        feedback: Option<ProjectileFeedback>,
+        local: Option<&crate::battle::EffectResource>,
+    ) -> Result<Arc<ProjectileDefinition>> {
+        let rule =
+            self.prepared
+                .native_hit(hit, self.recoil, self.sound, Some(&self.techniques))?;
+        let mut banks = vec![(0, &self.common), (1, &self.techniques)];
+        if let Some(local) = local {
+            banks.push((2, local));
+        }
+        let projectile = self
+            .prepared
+            .projectile(self.files, row, rule, hit.cooldown, &banks)?;
+        self.with_projectile_feedback(projectile, feedback)
     }
-    if let Some(member) = hit.effect {
-        rule.effect = Some(
-            resources
-                .prepared
-                .effect_member(&resources.techniques, member)?,
-        );
+
+    /// Both enemy and party projectiles use the technique bank for contact feedback.
+    pub(in crate::battle) fn with_projectile_feedback(
+        &mut self,
+        mut projectile: Arc<ProjectileDefinition>,
+        feedback: Option<ProjectileFeedback>,
+    ) -> Result<Arc<ProjectileDefinition>> {
+        if let Some(feedback) = feedback {
+            Arc::make_mut(&mut projectile).effects.contact = Some(ProjectileContactFeedback {
+                appearance: self
+                    .prepared
+                    .effect_member(&self.techniques, feedback.effect)?,
+                on_guard: feedback.on_guard,
+                sound: if feedback.sound == 0 {
+                    None
+                } else {
+                    (self.sound)(Sound::Cue(feedback.sound))?
+                },
+            });
+        }
+        Ok(projectile)
     }
-    let mut banks = vec![(0, &resources.common), (1, &resources.techniques)];
-    if let Some(local) = local {
-        banks.push((2, local));
-    }
-    let mut projectile = resources
-        .prepared
-        .projectile(resources.files, row, rule, &banks)?;
-    let projectile_mut = Arc::make_mut(&mut projectile);
-    projectile_mut
-        .contact
-        .as_mut()
-        .context("martial projectile has no contact")?
-        .cooldown = hit.cooldown;
-    if let Some(feedback) = feedback {
-        projectile_mut.effects.contact = Some(ProjectileContactFeedback {
-            appearance: resources
-                .prepared
-                .effect_member(&resources.techniques, feedback.effect)?,
-            on_guard: feedback.on_guard,
-            sound: if feedback.sound == 0 {
-                None
-            } else {
-                (resources.sound)(Sound::Cue(feedback.sound))?
-            },
-        });
-    }
-    Ok(projectile)
 }

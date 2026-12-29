@@ -24,7 +24,7 @@ impl EffectDefinition {
         }
         let mut previous = 0;
         let mut draws = 0_u32;
-        let mut spawned = Vec::new();
+        let mut spawned: Vec<&crate::ParticleDefinition> = Vec::new();
         let mut model_births = Vec::new();
         let mut model_selections = Vec::new();
         for event in self.events.iter() {
@@ -51,6 +51,7 @@ impl EffectDefinition {
                         velocity,
                         velocity_add,
                         acceleration,
+                        local_jerk,
                         angles,
                         angles_add,
                         angular_velocity,
@@ -70,9 +71,13 @@ impl EffectDefinition {
                             .context("unprepared animated model")?
                             .validate_clip(animation.clip)?;
                     }
-                    let geometry = spawned
+                    let definition = spawned
                         .get(*spawn)
-                        .context("size edit has no earlier birth")?;
+                        .context("motion edit has no earlier birth")?;
+                    ensure!(
+                        local_jerk.is_none() || definition.integrates_jerk(),
+                        "particle motion does not integrate jerk"
+                    );
                     ensure!(
                         (size
                             .iter()
@@ -80,7 +85,7 @@ impl EffectDefinition {
                             .chain(size_acceleration)
                             .all(Option::is_none))
                             || matches!(
-                                geometry,
+                                definition.data.state.geometry,
                                 ParticleGeometry::Size { .. } | ParticleGeometry::Spiral { .. }
                             ),
                         "size edit requires size geometry"
@@ -96,6 +101,7 @@ impl EffectDefinition {
                             .chain(size_velocity)
                             .chain(size_acceleration)
                             .flatten()
+                            .chain(local_jerk.iter().flatten())
                             .chain(velocity_scale.iter().flatten())
                             .chain(velocity_add.iter().flatten())
                             .chain(angles_add.iter().flatten())
@@ -201,7 +207,7 @@ impl EffectDefinition {
                         "model appearance override is unsupported"
                     );
                     let geometry = &definition.data.state.geometry;
-                    spawned.push(geometry.clone());
+                    spawned.push(definition);
                     ensure!(
                         birth
                             .vertices
@@ -405,6 +411,7 @@ impl Active {
                     velocity,
                     velocity_add,
                     acceleration,
+                    local_jerk,
                     angles,
                     angles_add,
                     angular_velocity,
@@ -426,6 +433,9 @@ impl Active {
                             .play(*animation)?;
                     }
                     assign(&mut particle.frame.state.acceleration, acceleration);
+                    if let Some(jerk) = local_jerk {
+                        particle.jerk = crate::geometry::rotate(*jerk, particle.frame.heading);
+                    }
                     assign(&mut particle.frame.state.angles, angles);
                     if let Some(add) = angles_add {
                         for (current, add) in particle.frame.state.angles.iter_mut().zip(add) {
@@ -537,9 +547,9 @@ impl Active {
                 // Preserve timeline indices and random draws for invisible equipment.
                 if let Some(binding) = definition.model
                     && birth.model.is_none()
-                    && !effects.banks[&self.appearance.resource]
-                        .models
-                        .contains_key(&binding.slot)
+                    && effects.banks[&self.appearance.resource]
+                        .model(self.actor, binding.slot)
+                        .is_none()
                 {
                     self.spawned.push(None);
                     return Ok(());
@@ -762,6 +772,7 @@ fn apply_birth(
                 *width = samples.sample(range);
             }
         }
+        ParticleGeometry::MotionTrail { .. } => {}
         ParticleGeometry::Quad { vertices, velocity } => {
             for (vertex, settings) in vertices.iter_mut().zip(&birth.vertices) {
                 floats(vertex, settings, &mut samples);

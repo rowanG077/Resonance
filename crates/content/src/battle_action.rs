@@ -2,6 +2,11 @@
 use crate::menu_data::Element;
 use serde::{Deserialize, Serialize};
 
+/// Zero holds a pose. These limits let the playback clock advance in either direction.
+pub fn valid_animation_rate(rate: f32) -> bool {
+    rate == 0. || (0.005..=4.).contains(&rate.abs())
+}
+
 /// A carried weapon binding within one actor's model.
 #[derive(
     Debug,
@@ -384,11 +389,14 @@ impl TryFrom<u8> for TargetPolicy {
 
 /// Decoded action data, independent of an enemy's catalogue identity.
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum EnemyExecution<A = EnemyAttack> {
     Attack(A),
-    Physical { technique: u16, attack: A },
-    Spell(u16),
+    Physical {
+        attack: A,
+        #[serde(rename = "callbacks")]
+        physical: Box<crate::battle_enemy::Physical>,
+    },
     LeaveArena,
 }
 
@@ -402,7 +410,7 @@ pub enum SpellSlot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(bound(deserialize = "E: Deserialize<'de>"))]
+#[serde(bound(deserialize = "E: Deserialize<'de>"), deny_unknown_fields)]
 pub struct EnemyAttack<E = EnemyEvent> {
     /// Elapsed gameplay ticks, including animation blend holds.
     pub duration: u16,
@@ -488,14 +496,18 @@ pub struct MeleeContact<H = ActionHit> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EnemyEvent {
-    /// A callback command uses the ordinary authored action contract and this skill's artwork.
+    /// A callback command uses the ordinary authored action contract.
     AuthoredCallback {
-        skill: u16,
+        /// Override the physical arte's artwork for this projectile only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<crate::arte::document::Key>,
         event: Box<crate::battle_normal::Event>,
     },
     /// A stored skill presentation command on this enemy's own action clock.
     SkillPresentation {
-        skill: u16,
+        /// Override the physical arte's artwork for this command only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<crate::arte::document::Key>,
         event: crate::battle_martial::Presentation,
     },
     Effect(u16),
@@ -560,11 +572,11 @@ pub enum EnemyEvent {
     },
     /// Release a prepared spell from the attack timeline without chanting.
     ReleaseSpell {
-        technique: u16,
+        technique: crate::arte::document::Key,
         slot: SpellSlot,
     },
     UseItem {
-        item: u16,
+        item: crate::items::Key,
         party: bool,
     },
     Forward(f32),
@@ -628,16 +640,105 @@ pub enum EnemyEvent {
 }
 
 impl EnemyExecution {
+    /// The attack's own opening and melee artwork is independent of its event list.
+    pub fn effect_skill(&self) -> Option<&crate::arte::document::Key> {
+        match self {
+            Self::Physical { physical, .. } if physical.skill_effects => Some(&physical.arte),
+            _ => None,
+        }
+    }
+
+    /// Resolve artwork only for a portrait, a skill effect or an active
+    /// projectile effect from the skill bank.
+    pub fn event_skill<'a>(
+        &'a self,
+        event: &'a EnemyEvent,
+    ) -> anyhow::Result<Option<&'a crate::arte::document::Key>> {
+        use crate::battle_martial::Presentation;
+        let skill = match event {
+            EnemyEvent::AuthoredCallback { skill, event }
+                if event.uses_skill_projectile_effect() =>
+            {
+                skill
+            }
+            EnemyEvent::SkillPresentation {
+                skill,
+                event: Presentation::SkillEffect { .. } | Presentation::Cutin { .. },
+            } => skill,
+            _ => return Ok(None),
+        };
+        match (skill, self) {
+            (Some(skill), _) => Ok(Some(skill)),
+            (None, Self::Physical { physical, .. }) => Ok(Some(&physical.arte)),
+            _ => anyhow::bail!("enemy event requires an explicit skill outside a physical arte"),
+        }
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let attack = match self {
+            Self::LeaveArena => return Ok(()),
+            Self::Attack(attack) => attack,
+            Self::Physical { attack, physical } => {
+                ensure!(
+                    physical.landing.is_none_or(|landing| matches!(
+                        landing.kind,
+                        crate::battle_martial::LandingKind::Chain { .. }
+                    )),
+                    "enemy landing must open a chain window"
+                );
+                crate::battle_martial::validate_launches(
+                    "execution.track.physical.callbacks",
+                    &physical.launches,
+                    None,
+                    None,
+                    physical.seal,
+                    physical.contact_burst.is_some(),
+                )?;
+                for tick in physical
+                    .launches
+                    .iter()
+                    .map(|launch| launch.at)
+                    .chain(physical.shockwaves.iter().map(|wave| wave.at))
+                {
+                    ensure!(
+                        tick <= attack.duration,
+                        "enemy release at tick {tick} exceeds final tick {}",
+                        attack.duration
+                    );
+                }
+                attack
+            }
+        };
+        if let Some((tick, _)) = attack.events.last() {
+            ensure!(
+                *tick <= attack.duration,
+                "enemy event at tick {tick} exceeds final tick {}",
+                attack.duration
+            );
+        }
+        ensure!(
+            attack.duration > 0
+                && attack.chain_at.is_none_or(|at| at <= attack.duration)
+                && attack.events.windows(2).all(|p| p[0].0 <= p[1].0),
+            "invalid enemy attack timeline"
+        );
+        Ok(())
+    }
+
     pub fn events(&self) -> &[(u16, EnemyEvent)] {
         match self {
             Self::Attack(attack) | Self::Physical { attack, .. } => &attack.events,
-            Self::Spell(_) | Self::LeaveArena => &[],
+            Self::LeaveArena => &[],
         }
     }
     /// Native dependencies remain explicit until the selected audio catalogue binds them.
     pub fn sounds(&self) -> std::collections::BTreeSet<crate::battle_voice::Sound> {
         use crate::battle_voice::Sound;
         let mut sounds = std::collections::BTreeSet::new();
+        if let Self::Physical { physical, .. } = self {
+            sounds.extend(physical.sounds());
+        }
         if let Self::Attack(attack) | Self::Physical { attack, .. } = self {
             sounds.extend(
                 attack
@@ -833,15 +934,6 @@ pub struct EnemyAction<E = EnemyExecution, A = crate::battle_voice::Sound, I = u
     pub execution: Option<E>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
-}
-
-impl<E, A, I> EnemyAction<E, A, I> {
-    pub fn try_map_execution<T, Error>(
-        self,
-        f: impl FnOnce(E) -> Result<T, Error>,
-    ) -> Result<EnemyAction<T, A, I>, Error> {
-        self.try_map(f, Ok, Ok)
-    }
 }
 
 #[derive(

@@ -31,13 +31,12 @@ pub fn party(
 
 /// Technique metadata shared by player control, companion policy, learning and commands.
 pub fn techniques(
-    files: &resonance_content::prepared::Files,
     catalogue: &resonance_content::arte::Catalogue,
     character: &CharacterKey,
     guard: Option<&resonance_content::arte::document::Key>,
     actions: &std::collections::BTreeMap<u16, resonance_battle::ActionKey>,
 ) -> Result<Vec<resonance_battle::PreparedTechnique>> {
-    let entries = files.catalogue::<resonance_content::arte::document::Entry>()?;
+    let entries = catalogue.entries();
     let mut techniques = Vec::with_capacity(actions.len());
     for key in catalogue.battle_candidates(character)? {
         let id = u16::try_from(entries.resolve(key)?)?;
@@ -58,6 +57,8 @@ pub fn techniques(
                 capabilities: resonance_battle::TechniqueCapabilities {
                     family: Some(resonance_battle::ArteFamily::Arcane),
                     target: resonance_battle::TechniqueTarget::SelfTarget,
+                    requires_overlimit: descriptor.capabilities.requires_overlimit,
+                    hp_below_percent: descriptor.capabilities.hp_below_percent,
                     ..Default::default()
                 },
                 element: descriptor.element,

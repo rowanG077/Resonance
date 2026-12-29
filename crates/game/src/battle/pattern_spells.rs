@@ -1,26 +1,22 @@
-//! Bind fixed spatial patterns to the existing native released-spell lifecycle.
+//! Bind stored and resident spell patterns to the release clock.
 use super::{
     ActionResources, EffectResource,
     encounter::EncounterScene,
-    recoil,
     stored_spells::{self, CONTACT_INITIALIZATION_TICKS, TRANSITION_TICKS},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     PreparedSpell, SpellEffect, SpellEffectPlacement, SpellLaunch, SpellOrigin,
 };
-use resonance_content::{
-    battle_scene::{PatternAim, PatternPolicy, PatternSpell},
-    prepared::Files,
+use resonance_content::battle_scene::{
+    PatternAim, PatternContact, PatternEffect, PatternPolicy, PatternSpell,
 };
 
 pub(super) fn prepare(
-    files: &Files,
-    recoil: &recoil::Parameters,
     selected: &EncounterScene<EffectResource>,
     pattern: &PatternSpell,
     banks: &[(u8, &EffectResource)],
-    resources: &mut ActionResources,
+    resources: &mut stored_spells::SpellResources<'_>,
 ) -> Result<PreparedSpell> {
     let scene = &selected.choreography;
     let bank = &selected.bank;
@@ -29,6 +25,15 @@ pub(super) fn prepare(
     use resonance_battle::{SpellPolicy, SpellStartup};
     spell.policy = match pattern.policy {
         PatternPolicy::Static => SpellPolicy::Static,
+        PatternPolicy::CasterPose { tick, lift, .. } => SpellPolicy::CasterPose {
+            at: active + tick,
+            pose: None,
+            lift: lift.map(|lift| resonance_battle::SpellLift {
+                height: lift.lift_height(tick),
+                rise_until: active + lift.rise_until,
+                fall_at: active + lift.fall_tick,
+            }),
+        },
         PatternPolicy::TrackGround { start, end, speed } => SpellPolicy::TrackGround {
             start: active + start,
             end: active + end,
@@ -39,25 +44,16 @@ pub(super) fn prepare(
             radius,
         },
     };
-    if pattern.opponent_stop_ticks != 0 {
-        spell.recovery.push(resonance_battle::SpellRecovery {
-            at: TRANSITION_TICKS + stored_spells::ACTIVE_START_TICKS + pattern.opponent_stop_at,
-            duration: 1,
-            benefit: resonance_battle::SpellBenefit::Stop(pattern.opponent_stop_ticks),
-            targets: resonance_battle::RecoveryTargets::LivingOpponents,
-            effect: None,
-            effect_placement: Default::default(),
-            flash: None,
-        });
-    }
     if pattern.startup_member != 0 {
-        let appearance = resources.effect_member(bank, pattern.startup_member)?;
+        let appearance = resources
+            .effects
+            .effect_member(bank, pattern.startup_member)?;
         let at = TRANSITION_TICKS + 1;
         // A tracking emitter stays attached to the moving scene or recipient.
         if pattern.origin == SpellOrigin::FollowingTarget
             || !matches!(pattern.policy, PatternPolicy::Static)
         {
-            spell.startup = Some((
+            spell.startup.push((
                 at,
                 if pattern.startup_deferred {
                     SpellStartup::DeferredEffect(appearance)
@@ -75,21 +71,43 @@ pub(super) fn prepare(
             });
         }
     }
-    spell.projectiles = selected.scheduled_projectiles(
-        files,
-        recoil,
-        resources,
-        pattern.contacts.iter().map(|contact| {
-            (
-                contact.tick,
-                usize::from(contact.projectile),
-                contact.hit_variant.map(usize::from),
-            )
-        }),
-        banks,
+    spell.projectiles =
+        selected.scheduled_projectiles(resources, active, launches(&pattern.contacts), banks)?;
+    place(
+        &mut spell,
+        active,
+        pattern.heading_offset,
+        &pattern.contacts,
+        &pattern.effects,
+        bank,
+        resources.effects,
     )?;
-    let (sin, cos) = pattern.heading_offset.to_radians().sin_cos();
-    for (shot, contact) in spell.projectiles.iter_mut().zip(&pattern.contacts) {
+    Ok(spell)
+}
+
+pub(super) fn launches(
+    contacts: &[PatternContact],
+) -> impl Iterator<Item = (u16, usize, Option<usize>)> {
+    contacts.iter().map(|contact| {
+        (
+            contact.tick,
+            usize::from(contact.projectile),
+            contact.hit_variant.map(usize::from),
+        )
+    })
+}
+
+pub(super) fn place(
+    spell: &mut PreparedSpell,
+    active: u16,
+    heading_offset: f32,
+    contacts: &[PatternContact],
+    effects: &[PatternEffect],
+    bank: &EffectResource,
+    resources: &mut ActionResources,
+) -> Result<()> {
+    let (sin, cos) = heading_offset.to_radians().sin_cos();
+    for (shot, contact) in spell.projectiles.iter_mut().zip(contacts) {
         let [x, y, z] = contact.offset;
         let offset = [x * cos + z * sin, y, z * cos - x * sin];
         shot.origin_offset = offset;
@@ -101,7 +119,7 @@ pub(super) fn prepare(
                 center_height_scale,
                 height_offset,
             },
-            PatternAim::Captured => SpellLaunch::Captured(pattern.heading_offset),
+            PatternAim::Captured => SpellLaunch::Captured(heading_offset),
             PatternAim::Live => SpellLaunch::Live,
             PatternAim::AtHeight(height) => SpellLaunch::AtHeight(height),
             PatternAim::ForwardCone {
@@ -118,12 +136,19 @@ pub(super) fn prepare(
         {
             let projectile = std::sync::Arc::make_mut(&mut shot.definition);
             if let Some(velocity) = contact.velocity {
+                ensure!(
+                    !projectile.motion.aim_at_target && projectile.motion.bone_direction.is_none(),
+                    "spell contact at tick {} cannot set velocity for projectile {} with aim_at_target or bone_direction",
+                    contact.tick,
+                    contact.projectile
+                );
                 projectile.velocity = velocity;
             }
             projectile.offset[1] += contact.height_offset;
             if let Some(animation) = contact.departure_animation {
                 projectile.effects.departure_animation = Some(animation);
             }
+            projectile.validate()?;
         }
         for &member in &contact.effect_members {
             spell.effects.push(SpellEffect {
@@ -131,13 +156,20 @@ pub(super) fn prepare(
                 appearance: resources.effect_member(bank, member)?,
                 placement: SpellEffectPlacement::Scene(offset),
                 deferred: true,
-                captured_heading_offset: Some(pattern.heading_offset),
+                captured_heading_offset: Some(heading_offset),
             });
         }
     }
-    for event in &pattern.effects {
+    for event in effects {
         spell.effects.push(SpellEffect {
-            at: active + event.tick,
+            at: match event.tick {
+                Some(tick) => active
+                    .checked_add(tick)
+                    .context("spell effect tick overflow")?,
+                None => active
+                    .checked_sub(1)
+                    .context("missing effect initialization tick")?,
+            },
             appearance: resources.effect_member(bank, event.member)?,
             placement: event.placement,
             deferred: event.deferred,
@@ -145,12 +177,57 @@ pub(super) fn prepare(
         });
     }
     spell.effects.sort_by_key(|effect| effect.at);
-    Ok(spell)
+    Ok(())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::battle::recoil;
+    use resonance_battle::ResourceId;
+    use resonance_content::{battle_scene::SpellRecipe, prepared::Files};
+    use std::{path::PathBuf, sync::Arc};
+
+    #[test]
+    fn contact_velocity_requires_a_projectile_that_uses_it() -> Result<()> {
+        use resonance_battle::{ProjectileBoneDirection, ProjectileDefinition, SpellProjectile};
+
+        let launch = |aim_at_target, bone_direction, velocity| -> Result<_> {
+            let mut projectile = ProjectileDefinition::default();
+            projectile.motion.aim_at_target = aim_at_target;
+            projectile.motion.bone_direction = bone_direction;
+            let mut spell = PreparedSpell::new(SpellOrigin::Caster, 10);
+            spell
+                .projectiles
+                .push(SpellProjectile::new(5, Arc::new(projectile)));
+            let mut contact = PatternContact::new(4, 2, None);
+            contact.velocity = velocity;
+            place(
+                &mut spell,
+                0,
+                0.,
+                &[contact],
+                &[],
+                &EffectResource::empty(1),
+                &mut ActionResources::default(),
+            )?;
+            Ok(spell.projectiles[0].definition.velocity)
+        };
+        let velocity = [1., 2., 3.];
+        assert_eq!(launch(false, None, Some(velocity))?, velocity);
+        let bones = ProjectileBoneDirection { from: 1, to: 2 };
+        for (target, direction) in [(true, None), (false, Some(bones))] {
+            launch(target, direction, None)?;
+            let error = launch(target, direction, Some(velocity)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("tick 4 cannot set velocity for projectile 2")
+            );
+        }
+        Ok(())
+    }
+
     fn prepare(
         files: &Files,
         recoil: &recoil::Parameters,
@@ -161,20 +238,22 @@ pub(crate) mod tests {
         pattern.validate_scene(&selected.choreography)?;
         let bank = &selected.bank;
         super::prepare(
-            files,
-            recoil,
             selected,
             pattern,
             &[(0, bank), (2, bank), (6, bank)],
-            resources,
+            &mut stored_spells::SpellResources {
+                files,
+                recoil,
+                effects: resources,
+                sound: &mut |sound| Ok(Some(sound)),
+                common: bank,
+                techniques: bank,
+            },
         )
     }
-    use anyhow::Context;
-    use resonance_battle::ResourceId;
-    use resonance_content::battle_scene::SpellRecipe;
-    use std::{path::PathBuf, sync::Arc};
 
     pub(crate) fn cooked_scene(id: u16) -> Result<(Files, EncounterScene<EffectResource>)> {
+        use resonance_content::{battle_scene::document, resources::NativeBindings};
         let root = PathBuf::from(
             std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
         );
@@ -185,13 +264,11 @@ pub(crate) mod tests {
             resonance_content::preparation::JSON_LIMIT,
         )?;
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-        let (scene, source_bank) = resonance_content::battle_scene::document::capture(
-            &mut snapshot,
-            resonance_content::battle_scene::document::Kind::Technique,
-            id,
-            &diagnostics,
-            &|| false,
-        )?;
+        let key = library
+            .document::<NativeBindings<document::Definition>>(document::TECHNIQUES)?
+            .target(id.into())?;
+        let (scene, source_bank) = document::capture(&mut snapshot, key, &diagnostics, &|| false)?;
+        let source_bank = source_bank.with_context(|| format!("missing effects for {key}"))?;
         let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
         let bank = EffectResource {
             resource: ResourceId(1),
@@ -221,6 +298,74 @@ pub(crate) mod tests {
                 bank,
             },
         ))
+    }
+
+    pub(in crate::battle) fn prepare_cooked(
+        files: &Files,
+        selected: &EncounterScene<EffectResource>,
+        effects: &mut ActionResources,
+    ) -> Result<PreparedSpell> {
+        stored_spells::prepare(
+            selected,
+            &mut stored_spells::SpellResources {
+                files,
+                recoil: &recoil::Parameters::load(files)?,
+                effects,
+                sound: &mut |sound| Ok(Some(sound)),
+                common: &selected.bank,
+                techniques: &selected.bank,
+            },
+        )
+    }
+
+    #[test]
+    #[ignore = "requires cooked Sacrifice at RESONANCE_TEST_ASSETS"]
+    fn sacrifice_uses_custom_speed_and_repeated_contact_rows() -> Result<()> {
+        let (files, mut selected) = cooked_scene(270)?;
+        let scene = Arc::make_mut(&mut selected.choreography);
+        let Some(SpellRecipe::FixedPattern(pattern)) = &mut scene.spell_recipe else {
+            anyhow::bail!("missing Sacrifice recipe")
+        };
+        let PatternPolicy::CasterPose {
+            lift: Some(lift), ..
+        } = &mut pattern.policy
+        else {
+            anyhow::bail!("missing Sacrifice lift")
+        };
+        lift.rise_speed = 1.5;
+        let burst = lift.rise_until;
+        pattern.effects[2].tick = Some(burst + 1);
+        pattern.contacts.push(PatternContact {
+            offset: [0., 20., 0.],
+            ..PatternContact::new(198, 1, Some(0))
+        });
+        let spell = prepare_cooked(&files, &selected, &mut ActionResources::default())?;
+        let resonance_battle::SpellPolicy::CasterPose {
+            lift: Some(lift), ..
+        } = spell.policy
+        else {
+            anyhow::bail!("missing prepared lift")
+        };
+        assert_eq!(lift.height, 180.);
+        assert_eq!(
+            spell
+                .effects
+                .iter()
+                .map(|effect| effect.at)
+                .collect::<Vec<_>>(),
+            [61, 61, lift.rise_until, lift.rise_until + 1]
+        );
+        let [first, second, third] = spell.projectiles.as_slice() else {
+            anyhow::bail!("expected three Sacrifice contacts")
+        };
+        assert!(Arc::ptr_eq(&first.definition, &third.definition));
+        assert_eq!(third.at, second.at);
+        assert_eq!(
+            third.at,
+            TRANSITION_TICKS + stored_spells::ACTIVE_START_TICKS + 198 + 1
+        );
+        assert_eq!(third.origin_offset, [0., 20., 0.]);
+        Ok(())
     }
 
     #[test]

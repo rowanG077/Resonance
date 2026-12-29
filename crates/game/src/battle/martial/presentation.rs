@@ -7,7 +7,8 @@ use resonance_content::battle_martial::Presentation;
 impl Resources<'_> {
     pub(in crate::battle) fn skill_presentation(
         &mut self,
-        skill: u16,
+        owner: Option<&resonance_content::characters::Key>,
+        skill: Option<u16>,
         model: Option<&ModelDefinition>,
         event: Presentation,
     ) -> Result<AttackEvent> {
@@ -17,11 +18,12 @@ impl Resources<'_> {
                 AttackEvent::EffectNotice { text, duration }
             }
             Presentation::SkillEffect { member, bone } => {
-                let bank = &self
-                    .skill_scenes
-                    .get(&skill)
-                    .context("authored presentation has no stored skill artwork")?
-                    .bank;
+                let skill = skill.context("skill effect requires an arte")?;
+                let bank = self
+                    .arte_scenes
+                    .get(&resonance_battle::ArteScene::Skill(skill))
+                    .and_then(|scene| scene.bank.as_ref())
+                    .context("authored presentation has no stored skill artwork")?;
                 let appearance = self.prepared.effect_member(bank, member)?;
                 if let Some(name) = bone {
                     let model = model.context("skill presentation requires an actor model")?;
@@ -64,8 +66,9 @@ impl Resources<'_> {
                 duration,
                 hold_ticks,
             } => {
-                let image = match &self.current_source {
-                    Some(crate::battle::model::ModelSource::Party(owner)) => self
+                let skill = skill.context("cut-in requires an arte")?;
+                let image = match owner {
+                    Some(owner) => self
                         .costumes
                         .get(owner)
                         .and_then(|costume| costume_images.get(*costume))
@@ -74,8 +77,8 @@ impl Resources<'_> {
                     _ => image,
                 };
                 ensure!(
-                    self.skill_scenes
-                        .get(&skill)
+                    self.arte_scenes
+                        .get(&resonance_battle::ArteScene::Skill(skill))
                         .and_then(|scene| scene.choreography.cutin.as_ref())
                         .and_then(|cutin| cutin.images.get(usize::from(image)))
                         .is_some(),
@@ -83,7 +86,7 @@ impl Resources<'_> {
                 );
                 ensure!(duration > 0, "empty authored cut-in");
                 AttackEvent::Cutin {
-                    catalogue: resonance_battle::TechniqueId(skill),
+                    scene: resonance_battle::ArteScene::Skill(skill),
                     image,
                     hold_ticks,
                     duration,
@@ -91,7 +94,12 @@ impl Resources<'_> {
             }
             Presentation::EquipSkillWeapon => AttackEvent::TemporaryWeapons(
                 self.skill_weapons
-                    .get(&(self.party_owner()?.clone(), skill))
+                    .get(&(
+                        owner
+                            .context("skill weapon requires a party owner")?
+                            .clone(),
+                        skill.context("skill weapon requires an arte")?,
+                    ))
                     .context("authored presentation has no stored skill weapon")?
                     .clone(),
             ),

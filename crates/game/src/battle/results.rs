@@ -870,8 +870,7 @@ impl Candidate {
             .map(|&(id, ref character)| {
                 let index = party.member_index(character).map_err(anyhow::Error::msg)?;
                 let member = &mut party.members[index];
-                let loadout =
-                    super::party::loadout(&self.menus, member, self.native_role(character)?)?;
+                let loadout = super::party::loadout(&self.menus, member, &self.session)?;
                 let max_hp = u16::try_from(loadout.attributes.max_hp)?;
                 let max_tp = loadout.attributes.max_tp;
                 ensure!(
@@ -1063,7 +1062,7 @@ impl Candidate {
                 .map_err(anyhow::Error::msg)?;
             let member = &self.party.members[index];
             // Committed gear contributes even when its admitted owner is knocked out.
-            let loadout = super::party::loadout(&self.menus, member, self.native_role(character)?)?;
+            let loadout = super::party::loadout(&self.menus, member, &self.session)?;
             let gear = &loadout.gear;
             if loadout.happiness {
                 modifiers.happiness_recipients.insert(character.clone());

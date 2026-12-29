@@ -3,6 +3,22 @@ use crate::{ActionDefinition, ActionExecution, ActionId, ActorId, Battle, Cue};
 use anyhow::Result;
 use std::sync::Arc;
 
+impl ActionDefinition {
+    fn combo_window(&self) -> Option<crate::control::ComboWindow> {
+        let ActionExecution::Attack(attack) = &self.execution else {
+            return None;
+        };
+        Some(crate::control::ComboWindow {
+            opens_at: u32::from(attack.chain_at?),
+            retry_at: attack.chain_retry_at.map(u32::from),
+            ends_at: u32::from(attack.end_at),
+            closed_input_ticks: attack
+                .combo_input_until
+                .map_or(0, |until| u32::from(attack.end_at - until)),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Execution {
     Attack(crate::attack::AttackRun),
@@ -113,19 +129,7 @@ impl Sequence {
             actor,
             target,
             age: 0,
-            combo: match &action.execution {
-                ActionExecution::Attack(attack) => {
-                    attack.chain_at.map(|at| crate::control::ComboWindow {
-                        opens_at: u32::from(at),
-                        retry_at: attack.chain_retry_at.map(u32::from),
-                        ends_at: u32::from(attack.end_at),
-                        closed_input_ticks: attack
-                            .combo_input_until
-                            .map_or(0, |until| u32::from(attack.end_at - until)),
-                    })
-                }
-                _ => None,
-            },
+            combo: action.combo_window(),
             started_at,
             normal: None,
             melee: None,
@@ -141,6 +145,14 @@ impl Sequence {
             traversal: None,
             execution,
         }
+    }
+
+    /// A selected entry track owns the entire timeline. Unison owns its own links.
+    pub(crate) fn select_attack_track(&mut self, definition: Arc<ActionDefinition>) {
+        if !self.unison {
+            self.combo = definition.combo_window();
+        }
+        self.definition = definition;
     }
 
     pub(crate) fn activity(&self) -> crate::Activity {
@@ -190,7 +202,9 @@ impl Sequence {
             actor.reaction.armor.received = 0;
         }
         if self.unison {
-            battle.restore_combination_weapons(id, self.actor);
+            if let Some(models) = &mut battle.models {
+                models.restore_action_weapons(self.actor, id);
+            }
             Ok(())
         } else {
             battle.discharge_stored_spell(id, self.actor, cues)

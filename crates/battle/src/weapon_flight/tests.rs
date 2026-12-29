@@ -20,6 +20,10 @@ fn definition(slot: u8, outbound_ticks: u32, direction_y: f32) -> Arc<WeaponFlig
 }
 
 fn battle(launch_at: u16, definition: Arc<WeaponFlightDefinition>) -> Battle {
+    battle_until(launch_at, 200, definition)
+}
+
+fn battle_until(launch_at: u16, end_at: u16, definition: Arc<WeaponFlightDefinition>) -> Battle {
     let mut owner = crate::tests::actor(Side::Party);
     owner.movement.direction = [0., 0., 1.];
     owner.facing_direction = owner.movement.direction;
@@ -27,7 +31,7 @@ fn battle(launch_at: u16, definition: Arc<WeaponFlightDefinition>) -> Battle {
     target.position = [0., 0., 500.];
 
     let mut prepared = crate::tests::prepare_actors(vec![owner, target], 17);
-    let mut action = crate::tests::action(200);
+    let mut action = crate::tests::action(end_at);
     let attack = crate::tests::attack_mut(&mut action);
     attack.events = vec![(launch_at, crate::AttackEvent::Throw(definition))];
     attack.recovery = 1;
@@ -42,6 +46,70 @@ fn start() -> BattleInput {
         target: ActorId(1),
         action: crate::ActionKey(0),
     })
+}
+
+fn mystic_throw(end_at: u16) -> Result<Battle> {
+    let mut battle = battle_until(2, end_at, definition(0, 8, 0.));
+    let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+    caps.family = Some(crate::ArteFamily::Finisher);
+    caps.requires_overlimit = true;
+    battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+    battle.step(start())?;
+    battle.actors[1].reaction.combo_hits = 1;
+    battle.actors[1].reaction.contributor_hits[0] = 1;
+    Ok(battle)
+}
+
+#[test]
+fn final_tick_throw_holds_the_combo_only_during_recovery() -> Result<()> {
+    let mut battle = mystic_throw(2)?;
+    let victim = ActorId(1);
+    let key = (ActorId(0), WeaponSlot(0));
+    crate::tests::step_idle(&mut battle, 2)?;
+    let action = battle.weapon_flights[&key].action;
+    assert_eq!(battle.action_recovery_remaining(action), Some(1));
+    assert!(battle.mystic_combo_pending(victim));
+
+    let mut interrupted = battle.clone();
+    interrupted.interrupt_actor(key.0, &mut vec![]);
+    assert!(interrupted.weapon_flights[&key].can_hit(victim));
+    assert!(!interrupted.mystic_combo_pending(victim));
+
+    crate::tests::step_idle(&mut battle, 2)?;
+    assert!(battle.sequence(&action).is_none());
+    assert!(battle.weapon_flights[&key].can_hit(victim));
+    assert!(!battle.mystic_combo_pending(victim));
+    Ok(())
+}
+
+#[test]
+fn mystic_combo_waits_for_a_throw_until_it_hits_or_is_caught() -> Result<()> {
+    let mut battle = mystic_throw(200)?;
+    let victim = ActorId(1);
+    let key = (ActorId(0), WeaponSlot(0));
+    assert!(battle.weapon_flights.is_empty());
+    assert!(battle.mystic_combo_pending(victim));
+
+    crate::tests::step_idle(&mut battle, 2)?;
+    assert!(battle.weapon_flights.contains_key(&key));
+    assert!(battle.mystic_combo_pending(victim));
+    let mut hit = battle.clone();
+    hit.weapon_flights.get_mut(&key).unwrap().hit(victim);
+    assert!(!hit.mystic_combo_pending(victim));
+
+    // An unstruck target can still be hit on the return trip.
+    crate::tests::step_idle(&mut battle, 8)?;
+    assert!(battle.weapon_flights[&key].age > 8);
+    assert!(battle.mystic_combo_pending(victim));
+    for _ in 0..100 {
+        battle.step(Default::default())?;
+        if battle.weapon_flights[&key].caught {
+            break;
+        }
+    }
+    assert!(battle.weapon_flights[&key].caught);
+    assert!(!battle.mystic_combo_pending(victim));
+    Ok(())
 }
 
 #[test]
@@ -470,7 +538,7 @@ fn a_chained_swing_only_hits_with_markers_still_carried() -> Result<()> {
         if !frozen {
             sequence.melee = Some(crate::melee::Window {
                 definition: Arc::new(swing.clone()),
-                remaining: 5,
+                end_at: sequence.age + 5,
                 origins: vec![],
                 struck: vec![],
             });

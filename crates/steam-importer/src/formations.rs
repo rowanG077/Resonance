@@ -113,15 +113,13 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let image = source.executable.as_ref();
     let count = monsters::count(image)?;
     let enemies = monsters::bindings(count, monsters::enemy_key)?;
-    let actions = monsters::bindings(count, monsters::native_actions_key)?;
     let usual = source.require("btlusual.pac")?;
     let table = read(&usual, enemies.clone())?;
     // Byte 7 masks the package's fallback name. The HUD first looks
     // up the name in the localized monster table, which
     // supplies every monster we import, including the tutorial encounters.
     table.publish(library)?;
-    output::json(&library.join(enemy::MAPPINGS), &enemies)?;
-    output::json(&library.join(enemy::NATIVE_ACTIONS), &actions)
+    output::json(&library.join(enemy::MAPPINGS), &enemies)
 }
 
 impl Tables<'_> {

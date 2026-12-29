@@ -2,6 +2,9 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
+/// Steam scales magic damage by 12/10 regardless of the stat callback argument.
+pub const MAGIC_ATTACK_UP_PERCENT: u8 = 20;
+
 /// Durations supplied by an arte for casters without and with Prolong.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
@@ -58,6 +61,7 @@ pub enum Condition {
     Guard,
     Heavy,
     HolySong,
+    Invulnerable,
     KillHpRecovery,
     KillTpRecovery,
     MagicalBarrier,
@@ -81,6 +85,9 @@ pub enum Condition {
     RegenerateTp,
     Revive,
     ShortStun,
+    ShortChant,
+    LongChant,
+    Sleep,
     Stun,
     TpHalf,
     TpThird,
@@ -105,6 +112,7 @@ const ALL: &[Condition] = &[
     Condition::Guard,
     Condition::Heavy,
     Condition::HolySong,
+    Condition::Invulnerable,
     Condition::KillHpRecovery,
     Condition::KillTpRecovery,
     Condition::MagicalBarrier,
@@ -128,6 +136,9 @@ const ALL: &[Condition] = &[
     Condition::RegenerateTp,
     Condition::Revive,
     Condition::ShortStun,
+    Condition::ShortChant,
+    Condition::LongChant,
+    Condition::Sleep,
     Condition::Stun,
     Condition::TpHalf,
     Condition::TpThird,

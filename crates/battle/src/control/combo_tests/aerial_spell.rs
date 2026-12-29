@@ -4,9 +4,6 @@ use crate::TechniqueId;
 fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
     let mut prepared = shared_prepared(mode);
 
-    let cast = &mut prepared.resources.actions.entries[8];
-    let cast = Arc::make_mut(cast);
-    cast.tp_cost = 7;
     let command = prepared.resources.actor_setup[0]
         .techniques
         .iter_mut()
@@ -27,24 +24,14 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
             &[(1, 49), (213, 49), (34, 49)],
         )])
         .unwrap();
-    let cast = &mut prepared.resources.actions.entries[8];
-    let cast = Arc::make_mut(cast);
+    let cast = Arc::make_mut(&mut prepared.resources.actions.entries[8]);
+    cast.tp_cost = 7;
     cast.execution = crate::ActionExecution::Casting(Arc::new(crate::CastingDefinition {
         release_voice: Some(crate::Sound::Cue(0)),
-        armor: None,
-        incantation_lead: None,
-        self_incantation_lead: None,
-        fallback_incantation_lead: None,
-        chant: vec![],
-        release_pose: Default::default(),
-        hide_primary_weapons: false,
-        duration_override: None,
-        profile_ticks: 0,
-        spell_ticks: 0,
-        fixed_timing: false,
-        recovery: 0,
-        release: Arc::new(crate::tests::volley()),
-        threat: None,
+        ..crate::CastingDefinition::new(
+            crate::TechniqueTarget::Enemy,
+            Arc::new(crate::tests::volley()),
+        )
     }));
     prepared.resources.actor_setup[0].spell_charge = None;
     prepared.resources.actor_setup[0].aerial_spells = enabled;
@@ -120,6 +107,40 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
             Cue::Completed { action } if *action == parent)));
         assert!(!battle.spell_active(ActorId(0), crate::SpellSlot::Primary));
         assert!(battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
+    }
+    Ok(())
+}
+
+#[test]
+fn aerial_spell_checks_activation_at_the_link_before_payment() -> Result<()> {
+    let actor = ActorId(0);
+    for (hp, active, released) in [(49, false, false), (50, true, false), (49, true, true)] {
+        let mut battle = fixture(Control::Manual, true);
+        let spell = battle.prepared.actor_setup[0]
+            .techniques
+            .iter_mut()
+            .find(|row| row.catalogue == TechniqueId(213))
+            .unwrap();
+        spell.capabilities.requires_overlimit = true;
+        spell.capabilities.hp_below_percent = Some(50);
+        aerial_normal(&mut battle)?;
+        queue_spell(&mut battle)?;
+        let tp = battle.actors[0].tp;
+        battle.actors[0].hp = hp;
+        if active {
+            battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+        }
+        battle.step(BattleInput::default())?;
+        assert_eq!(
+            battle.spell_active(actor, crate::SpellSlot::Secondary),
+            released
+        );
+        assert_eq!(battle.actors[0].tp, tp - if released { 7 } else { 0 });
+        assert_eq!(
+            battle.technique_uses(actor, TechniqueId(213)),
+            Some(if released { 50 } else { 49 })
+        );
+        assert_eq!(battle.actors[0].overlimit.is_active(), active && !released);
     }
     Ok(())
 }

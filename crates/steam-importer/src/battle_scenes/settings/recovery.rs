@@ -22,26 +22,25 @@ fn hp(image: &pe::Image, at: u32) -> Result<RecoveryBenefit> {
     Ok(RecoveryBenefit::Hp { percent, lucky })
 }
 
-fn cure(image: &pe::Image, at: u32, barrier: Option<u32>) -> Result<RecoveryBenefit> {
+fn cure(image: &pe::Image, at: u32, barrier: Option<u32>) -> Result<Vec<RecoveryBenefit>> {
     ensure!(
         call(image, at)? == 0x440110,
         "missing Steam cure application"
     );
     let magical = image.byte(at - 3)? != 0;
-    let barrier_ticks = if let Some(at) = barrier {
+    let mut benefits = vec![RecoveryBenefit::Cure { magical }];
+    if let Some(at) = barrier {
         let timer = match (magical, image.byte(at - 5)?) {
             (false, 2) => 0x43db88,
             (true, 4) => 0x43dbea,
             _ => bail!("unknown Steam cure barrier"),
         };
-        Some(word(image, timer)?.try_into()?)
-    } else {
-        None
-    };
-    Ok(RecoveryBenefit::Cure {
-        magical,
-        barrier_ticks,
-    })
+        benefits.push(RecoveryBenefit::Barrier {
+            magical,
+            duration: word(image, timer)?.try_into()?,
+        });
+    }
+    Ok(benefits)
 }
 
 pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Result<()> {
@@ -77,7 +76,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             inclusive: true,
         })
     };
-    let (benefit, recipient, flash) = match init {
+    let (benefits, recipient, flash) = match init {
         // Nurse creates the first layer, then one consecutive model per ally.
         // The initial heading and angular step around the ring are in degrees.
         0x413c30 => {
@@ -92,12 +91,12 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             });
             placement = RecipientCenter;
             aid = Some(0x2b8);
-            (hp(image, init + 0x250)?, scene(0x22f)?, Some(0x28c))
+            (vec![hp(image, init + 0x250)?], scene(0x22f)?, Some(0x28c))
         }
         // Heal / Cure.
         0x413f80 | 0x416b40 => {
             aid = Some(0x142);
-            (hp(image, init + 0xd4)?, scene(0xb6)?, Some(0x118))
+            (vec![hp(image, init + 0xd4)?], scene(0xb6)?, Some(0x118))
         }
         // Healing Stream / Wind / Circle. The repeating test is
         // (age - first) % interval == 0, with an exclusive upper bound.
@@ -112,7 +111,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             startup = Some(member(0x93)?);
             placement = RecipientCenter;
             let at = if byte(0x196)? == 0x6a { 0x198 } else { 0x19b };
-            (hp(image, init + at)?, None, Some(0x1e4))
+            (vec![hp(image, init + at)?], None, Some(0x1e4))
         }
         // Purify retests affected allies on every update through the upper bound.
         0x414260 => {
@@ -132,54 +131,39 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
                 Some(0x209),
             )
         }
-        // Restore / Anti-Magic combine a cure and timed immunity.
-        0x4144b0 => (
-            cure(image, init + 0x151, Some(init + 0x167))?,
-            scene(0x12c)?,
-            Some(0x170),
-        ),
-        0x414970 => {
-            placement = RecipientFacingCenterUnscaled;
-            (
-                cure(image, init + 0xce, Some(init + 0xe4))?,
-                scene(0xab)?,
-                Some(0xf0),
-            )
+        // Restore / Anti-Magic follow the cure with timed immunity.
+        0x4144b0 | 0x414970 => {
+            let (at, barrier, recipient, color) = if init == 0x4144b0 {
+                (0x151, 0x167, 0x12c, 0x170)
+            } else {
+                placement = RecipientFacingCenterUnscaled;
+                (0xce, 0xe4, 0xab, 0xf0)
+            };
+            let benefits = cure(image, init + at, Some(init + barrier))?;
+            (benefits, scene(recipient)?, Some(color))
         }
-        // Nullify.
-        0x4147a0 => {
+        // Nullify, Acuteness and Field Barrier share the group cast.
+        0x4147a0 | 0x414d30 | 0x4154f0 => {
             origin = RecoveryOrigin::CasterRoot;
             targets = LivingAllies;
             startup = Some(member(0x81)?);
             ticks[0] = member(0xcb)? + 1;
-            (
-                cure(image, init + 0x181, None)?,
-                techniques(0x15d)?,
-                Some(0x18a),
-            )
-        }
-        // Acuteness / Field Barrier and their single-target counterparts.
-        0x414d30 | 0x4154f0 | 0x415060 | 0x415820 => {
-            let (at, recipient, color) = if matches!(init, 0x414d30 | 0x4154f0) {
-                origin = RecoveryOrigin::CasterRoot;
-                targets = LivingAllies;
-                startup = Some(member(0x81)?);
-                ticks[0] = member(0xcb)? + 1;
-                (0x198, techniques(0x167)?, 0x262)
+            if init == 0x4147a0 {
+                (
+                    cure(image, init + 0x181, None)?,
+                    techniques(0x15d)?,
+                    Some(0x18a),
+                )
             } else {
-                (0xd5, scene(0xa5)?, 0x1b2)
-            };
-            let (condition, percent, duration) = stat(image, init + at)?;
-            (
-                RecoveryBenefit::Stat {
-                    condition,
-                    percent,
-                    duration,
-                },
-                recipient,
-                Some(color),
-            )
+                (
+                    vec![stat(image, init + 0x198)?],
+                    techniques(0x167)?,
+                    Some(0x262),
+                )
+            }
         }
+        // Their single-target stat boosts.
+        0x415060 | 0x415820 => (vec![stat(image, init + 0xd5)?], scene(0xa5)?, Some(0x1b2)),
         // Resurrection binds a fallen ally at scene initialization.
         0x416f20 => {
             origin = RecoveryOrigin::Ground;
@@ -187,9 +171,9 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             startup = Some(member(0x124)?);
             ticks[0] = member(0x17b)? + 1;
             (
-                RecoveryBenefit::Resurrect {
+                vec![RecoveryBenefit::Resurrect {
                     percent: byte(0x1fb)?,
-                },
+                }],
                 Some(RecipientEffect::Common {
                     member: member(0x1da)?,
                 }),
@@ -204,7 +188,7 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             ticks[0] = member(0xcb)? + 1;
             placement = RecipientCenter;
             aid = Some(0x1f8);
-            (hp(image, init + 0x190)?, scene(0x16f)?, Some(0x1cc))
+            (vec![hp(image, init + 0x190)?], scene(0x16f)?, Some(0x1cc))
         }
         // Revive branches to the same revival helper when the target has fallen.
         0x417470 => {
@@ -214,9 +198,9 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
                 "unknown Steam revival callback"
             );
             (
-                RecoveryBenefit::Revive {
+                vec![RecoveryBenefit::Revive {
                     fallen_hp: byte(0xcd)?,
-                },
+                }],
                 scene(0x9d)?,
                 Some(0x14b),
             )
@@ -233,16 +217,39 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
                 "unknown Steam defense reduction"
             );
             (
-                RecoveryBenefit::DefenseDown {
+                vec![RecoveryBenefit::DefenseDown {
                     chance: byte(0x131)?,
                     amount: i16::from(byte(0x14a)?),
                     // This path passes the successful roll's zero result as the override.
                     duration: stat_duration(image, byte(0x146)?, 0, 0x43d892)?,
                     tint: image.slice(init + 0x15c, 3)?.try_into()?,
-                },
+                }],
                 None,
                 None,
             )
+        }
+        // Time Stop starts the clock at initialization. The late callback
+        // freezes opponents using the same timer as Hourglass.
+        0x417be0 => {
+            let descriptor = word(image, 0x8e9b08 + 266 * 4)?;
+            ensure!(
+                word(image, descriptor + 8)? == 0x417d40
+                    && word(image, 0x417cc0)? == 0x417ce0
+                    && image.byte(0x417d0f)? == 0xba
+                    && image.slice(0x417d14, 5)? == [0x66, 0x39, 0x56, 0x36, 0x75]
+                    && image.slice(0x417d23, 5)? == [0xf6, 0xd1, 0x80, 0xe1, 1]
+                    && call(image, 0x417d2c)? == 0x462610
+                    && image.byte(0x462621)? == 0xb8
+                    && image.slice(0x462626, 7)? == [0x66, 0x89, 0x81, 0xf8, 0x90, 0, 0],
+                "unknown Steam time stop callback"
+            );
+            origin = RecoveryOrigin::Center;
+            targets = LivingOpponents;
+            startup = Some(member(0x94)?);
+            placement = RecipientCenter;
+            ticks[0] = (word(image, 0x417d10)? + 1).try_into()?;
+            let duration = word(image, 0x462622)?.try_into()?;
+            (vec![RecoveryBenefit::Stop { duration }], None, None)
         }
         // Fairy Circle heals first, clears ailments, then invokes the ordinary
         // stat helper three times.
@@ -251,26 +258,25 @@ pub(super) fn bind(image: &pe::Image, init: u32, rules: &mut Definition) -> Resu
             targets = LivingAllies;
             ticks[0] = (word(image, init + 0x500)? + 1).try_into()?;
             placement = RecipientCenter;
-            let boost = |offset| -> Result<_> {
-                let (condition, percent, duration) = stat(image, init + offset)?;
-                Ok((
-                    condition,
-                    percent,
-                    duration.context("untimed Fairy Circle stat")?,
-                ))
-            };
-            let benefit = RecoveryBenefit::FairyCircle {
-                percent: byte(0x5c9)?,
-                stats: [boost(0x6b2)?, boost(0x6c8)?, boost(0x6de)?],
-            };
-            (benefit, scene(0x5a9)?, Some(0x668))
+            let benefits = vec![
+                RecoveryBenefit::Hp {
+                    percent: byte(0x5c9)?,
+                    lucky: true,
+                },
+                RecoveryBenefit::Cleanse,
+                stat(image, init + 0x6b2)?,
+                stat(image, init + 0x6c8)?,
+                stat(image, init + 0x6de)?,
+            ];
+            (benefits, scene(0x5a9)?, Some(0x668))
         }
         _ => return Ok(()),
     };
-    rules.recovery = Some(Recovery {
+    rules.recovery.push(Recovery {
         ticks,
         duration,
-        benefit,
+        benefits,
+        defeat_caster: false,
         targets,
         origin,
         recipient,

@@ -255,8 +255,7 @@ def enemy_debuffs(case, previous, row, setup, events, common, admission):
 
 def spell_debuffs(case, rows, setup, frames, events):
     """Attribute non-damaging status changes to an owned, released spell scene."""
-    execution = case.get("native_execution", {})
-    native = case.get("native", execution.get("spell") if isinstance(execution, dict) else None)
+    native = case.get("native")
     if native != 265:
         return []
     owner = setup["owner"]
@@ -310,10 +309,6 @@ def spell_debuffs(case, rows, setup, frames, events):
 def seal_branches(case, rows, setup, frames, events, banks):
     """Register witnessed conditional seal emissions without forcing their rolls."""
     native = case.get("native")
-    if native is None:
-        execution = case.get("native_execution")
-        physical = execution.get("physical") if isinstance(execution, dict) else None
-        native = (physical or {}).get("technique")
     supported = {
         technique: binding
         for techniques, binding in (

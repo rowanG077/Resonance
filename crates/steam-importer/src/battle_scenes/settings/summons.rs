@@ -2,6 +2,7 @@
 //! Tick zero initializes the scene. The first active callback has age zero.
 use super::*;
 use resonance_content::{
+    battle_conditions::MAGIC_ATTACK_UP_PERCENT,
     battle_scene::{
         SpellRecipe, SummonBlessing, SummonEmission, SummonHeading, SummonOrigin, SummonPoint,
         SummonSpell, SummonStrike,
@@ -32,10 +33,8 @@ pub(super) fn bind(
             crate::audio_effects::selector(image, at)?,
         )?))
     };
-    let entry = word(0x8e9b08 + 4 * u32::from(id))?;
+    let entry = crate::techniques::spell_handler(image, id)?;
     let init = word(entry)?;
-    let index = word(word(entry - 24 + source.language.slot() * 4)?)?;
-    let title = source.text()?.menu(index, encoding_rs::WINDOWS_1252)?;
 
     let direction = |at| -> Result<_> {
         Ok(SummonOrigin::TargetDirection {
@@ -267,7 +266,7 @@ pub(super) fn bind(
                 )?;
                 (
                     SummonOrigin::World,
-                    SummonBlessing::Magic(image.byte(0x41d45c)?),
+                    SummonBlessing::Magic(MAGIC_ATTACK_UP_PERCENT),
                     0x41d169,
                     0x41d1b6,
                     0x41d3b9,
@@ -284,7 +283,7 @@ pub(super) fn bind(
                 )?;
                 (
                     SummonOrigin::World,
-                    SummonBlessing::Magic(image.byte(0x41dfbc)?),
+                    SummonBlessing::Magic(MAGIC_ATTACK_UP_PERCENT),
                     0x41dd39,
                     0x41dd86,
                     0x41df10,
@@ -330,7 +329,7 @@ pub(super) fn bind(
         row.projectile.bindings.trail_effect.bank = 6;
     }
     rules.spell_recipe = Some(SpellRecipe::Summon(SummonSpell {
-        title,
+        title: title(source, entry)?,
         origin,
         effects,
         contacts,

@@ -4,8 +4,6 @@ pub const PARTY_CAPACITY: usize = 4;
 mod action_scene;
 mod finisher;
 pub use finisher::{MartialFinisher, MartialTrigger};
-mod character;
-pub use character::Character;
 mod difficulty;
 pub use difficulty::Difficulty;
 mod action_rate;
@@ -82,8 +80,8 @@ mod body_push;
 mod melee;
 mod model;
 pub use attack::{
-    AttackEvent, AttackOrigin, AttackPose, HammerProjectile, HammerRing, PreparedAttack,
-    ProjectileScatter, ProjectileShot, StealDefinition,
+    AttackEntry, AttackEvent, AttackOrigin, AttackPose, EntryCondition, HammerProjectile,
+    HammerRing, PreparedAttack, ProjectileScatter, ProjectileShot, StealDefinition,
 };
 mod movement;
 mod outcome;
@@ -98,9 +96,9 @@ mod prepare;
 mod projectile;
 mod release;
 pub use release::{
-    PreparedSpell, RecoveryEffectPlacement, RecoveryTargets, SpellBenefit, SpellCamera, SpellCutin,
-    SpellEffect, SpellEffectPath, SpellEffectPlacement, SpellLaunch, SpellLift, SpellOrigin,
-    SpellPolicy, SpellProjectile, SpellRecovery, SpellStartup, StageTint,
+    PreparedSpell, RecoveryBenefit, RecoveryEffectPlacement, RecoveryTargets, SpellBenefit,
+    SpellCamera, SpellCutin, SpellEffect, SpellEffectPath, SpellEffectPlacement, SpellLaunch,
+    SpellLift, SpellOrigin, SpellPolicy, SpellProjectile, SpellRecovery, SpellStartup, StageTint,
 };
 mod action;
 #[cfg(any(test, feature = "test-support"))]
@@ -122,9 +120,9 @@ mod target;
 mod taunt;
 mod unison;
 pub use unison::{
-    UnisonArte, UnisonArteEdit, UnisonArteId, UnisonCombination, UnisonCombinationFrame,
-    UnisonCompletion, UnisonDefinition, UnisonFeedback, UnisonFrame, UnisonInput, UnisonMember,
-    UnisonPhase, UnisonPlacement, UnisonPrelude, UnisonRecipe, UnisonRecipeId, UnisonRole,
+    UnisonArte, UnisonArteEdit, UnisonCombination, UnisonCombinationFrame, UnisonCompletion,
+    UnisonDefinition, UnisonFeedback, UnisonFrame, UnisonInput, UnisonMember, UnisonPhase,
+    UnisonPlacement, UnisonPrelude, UnisonRecipe, UnisonRecipeId, UnisonRole,
 };
 mod tp;
 pub use taunt::MAX_UNISON_GAUGE;

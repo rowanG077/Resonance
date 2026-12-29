@@ -1,30 +1,27 @@
-//! Pow, Ice and Toss Hammer each use their own motion and launch track.
-use super::{PreparedAttack, Technique};
+//! Roll a separate projectile for each repeated hammer.
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use resonance_battle::{AttackEvent, HammerProjectile, HammerRing};
-use resonance_content::battle_martial::{Attack, Hammer, HammerPattern, ProjectileFeedback};
+use resonance_content::battle_martial::{
+    Hammer, HammerPattern, HammerShot, Launch, ProjectileFeedback,
+};
 use std::sync::Arc;
 
-impl Technique {
-    pub(super) fn prepare_hammer(
-        self,
-        resources: &mut Resources<'_>,
-        model: Option<&resonance_battle::ModelDefinition>,
-        tp_cost: u16,
-        mut source: Attack,
+impl Resources<'_> {
+    pub(super) fn hammer_events(
+        &mut self,
+        launches: &[Launch],
         hammer: Hammer,
-    ) -> Result<PreparedAttack> {
-        let recoil = resources.recoil;
-        let mut row = resources.projectiles.member(hammer.member)?.clone();
+        events: &mut Vec<(u16, AttackEvent)>,
+    ) -> Result<()> {
+        let mut row = self.projectiles.member(hammer.member)?.clone();
         let feedback = Some(ProjectileFeedback {
             effect: hammer.impact_effect,
             sound: hammer.impact_sound,
             on_guard: true,
         });
-        let (odds, ring, opening) = match &hammer.pattern {
+        let (ring, opening) = match &hammer.pattern {
             HammerPattern::Volley {
-                odds,
                 offset,
                 forward,
                 jitter,
@@ -32,10 +29,9 @@ impl Technique {
                 row.bindings.spawn_offset = *offset;
                 row.velocity[2] = *forward;
                 row.motion.velocity_jitter = [*jitter; 3];
-                (*odds, None, None)
+                (None, None)
             }
             HammerPattern::Ring {
-                odds,
                 count,
                 jitter_range,
                 offset,
@@ -49,11 +45,9 @@ impl Technique {
                 opening_hit,
             } => {
                 row.bindings.spawn_offset = *offset;
-                let opening = resources.projectiles.member(*opening_member)?;
-                let opening =
-                    super::projectile::prepare(resources, opening, opening_hit, None, recoil)?;
+                let opening = self.projectiles.member(*opening_member)?;
+                let opening = self.martial_projectile(opening, opening_hit, None, None)?;
                 (
-                    *odds,
                     Some(HammerRing {
                         count: *count,
                         angle_step: step * radians,
@@ -66,90 +60,35 @@ impl Technique {
                     Some(opening),
                 )
             }
-            HammerPattern::Single {
-                ice,
-                toss,
-                toss_luck_divisor,
-            } => {
-                let alternate = resources
-                    .voices
-                    .party_table()
-                    .martial_attacks
-                    .variant(if self.elemental { *ice } else { *toss })?
-                    .clone();
-                let mut prepare = |timeline: Attack, index: usize| -> Result<PreparedAttack> {
-                    let release = timeline
-                        .launches
-                        .first()
-                        .context("missing Pow Hammer launch")?
-                        .at;
-                    let mut definition =
-                        self.prepare_authored_attack(resources, model, timeline)?;
-                    row.bindings.birth_effect.member = hammer.birth_effects[index];
-                    let projectile = super::projectile::prepare(
-                        resources,
-                        &row,
-                        &hammer.hits[index],
-                        feedback,
-                        recoil,
-                    )?;
-                    definition
-                        .events
-                        .push((release, AttackEvent::Projectile(projectile)));
-                    definition.events.sort_by_key(|(at, _)| *at);
-                    Ok(definition)
-                };
-                if self.elemental {
-                    return prepare(alternate, 1);
-                }
-                let plain = prepare(source, 0)?;
-                let mut toss = prepare(alternate, 2)?;
-                toss.events
-                    .retain(|(_, event)| !matches!(event, AttackEvent::Notice { .. }));
-                let mut definition = plain.clone();
-                definition.events = vec![(
-                    0,
-                    AttackEvent::ChooseHammer {
-                        variants: [plain, toss]
-                            .map(|attack| Arc::new(super::attack_definition(attack, tp_cost))),
-                        toss_luck_divisor: *toss_luck_divisor,
-                    },
-                )];
-                return Ok(definition);
-            }
         };
-        let mut choices = Vec::with_capacity(3);
-        for (hit, birth) in hammer.hits.iter().zip(hammer.birth_effects) {
-            row.bindings.birth_effect.member = birth;
-            choices.push(super::projectile::prepare(
-                resources, &row, hit, feedback, recoil,
-            )?);
-        }
+        let mut prepare = |shot: HammerShot| {
+            row.bindings.birth_effect.member = shot.birth_effect;
+            self.martial_projectile(&row, &shot.hit, feedback, None)
+        };
         let shots = Arc::new(HammerProjectile {
-            odds,
-            choices: choices
-                .try_into()
-                .map_err(|_| anyhow::anyhow!("missing hammer variant"))?,
+            fallback: prepare(hammer.fallback)?,
+            variants: hammer
+                .variants
+                .into_iter()
+                .map(|variant| variant.try_map(&mut prepare))
+                .collect::<Result<_>>()?,
             ring,
         });
-        let launches = std::mem::take(&mut source.launches);
-        let mut definition = self.prepare_authored_attack(resources, model, source)?;
         if let Some(opening) = opening {
-            let [start, rain] = launches.as_slice() else {
-                anyhow::bail!("missing Hammer Rain launches");
+            let [start, rain] = launches else {
+                anyhow::bail!("missing opening or ring launch");
             };
-            definition.events.extend([
-                (start.at, AttackEvent::Projectile(opening)),
+            events.extend([
+                (start.at, AttackEvent::projectile(opening)),
                 (rain.at, AttackEvent::HammerProjectile(shots)),
             ]);
         } else {
-            definition.events.extend(
+            events.extend(
                 launches
-                    .into_iter()
+                    .iter()
                     .map(|launch| (launch.at, AttackEvent::HammerProjectile(Arc::clone(&shots)))),
             );
         }
-        definition.events.sort_by_key(|(at, _)| *at);
-        Ok(definition)
+        Ok(())
     }
 }

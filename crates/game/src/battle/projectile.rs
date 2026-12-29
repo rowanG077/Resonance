@@ -15,6 +15,7 @@ impl ActionResources {
         files: &Files,
         row: &battle_projectile::Projectile,
         hit: resonance_battle::HitRule,
+        cooldown: u8,
         banks: &[(u8, &EffectResource)],
     ) -> Result<Arc<ProjectileDefinition>> {
         if let Some(reason) = &row.bindings.unsupported_reason {
@@ -69,7 +70,7 @@ impl ActionResources {
             row,
             bindings.spawn_offset,
             hit,
-            12,
+            cooldown,
             birth,
             effects,
         );
@@ -80,8 +81,8 @@ impl ActionResources {
 
 /// A stationary hit volume; each callback supplies its placement and visuals.
 pub(super) fn stationary_contact(
+    resources: &mut super::encounter::resources::Resources<'_>,
     hit: &resonance_content::battle_action::ActionHit,
-    recoil: &crate::battle::recoil::Parameters,
     lifetime: u32,
     shape: HitShape,
     [radius, height]: [f32; 2],
@@ -89,7 +90,12 @@ pub(super) fn stationary_contact(
     Ok(ProjectileDefinition {
         lifetime: Some(lifetime),
         contact: Some(ProjectileContact {
-            hit: crate::battle::hit::authored(hit, recoil)?,
+            hit: resources.prepared.native_hit(
+                hit,
+                resources.recoil,
+                resources.sound,
+                Some(&resources.techniques),
+            )?,
             cooldown: hit.cooldown,
             repeat_limit: 0,
             radius,

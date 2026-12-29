@@ -1,11 +1,13 @@
 //! Actor templates. Session statistics and equipment are applied on loading.
-use crate::{battle_conditions::ConditionSet, battle_voice::Sound};
+use crate::{battle_conditions::ConditionSet, battle_normal::document::Role, battle_voice::Sound};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 mod casting;
 pub use casting::Casting;
+mod combat;
+pub use combat::{Combat, WeaponAttachment};
 mod category;
 pub use category::{RecoilWeight, Size, Species};
 mod expression;
@@ -18,9 +20,6 @@ pub use shadow::Shadow;
 pub struct Table {
     pub members: BTreeMap<crate::characters::Key, crate::battle_rules::Character>,
     pub common: crate::battle_rules::Party,
-    pub martial_attacks: Arc<crate::battle_martial::Catalogue>,
-    pub native_openers: Arc<crate::battle_rules::NativeOpeners>,
-    pub native_normals: Arc<crate::battle_rules::NativeNormals>,
 }
 impl std::ops::Deref for Table {
     type Target = crate::battle_rules::Party;
@@ -60,48 +59,77 @@ impl Table {
             .copied()
             .ok_or_else(|| anyhow::anyhow!("invalid target strategy {choice}"))
     }
-    pub fn martial_attack(
-        &self,
-        catalogue: u16,
-        original_character: u8,
-    ) -> Result<&crate::battle_martial::Attack> {
-        self.martial_attacks.attack(catalogue, original_character)
-    }
-    pub fn native_opener(
-        &self,
-        owner: crate::overworld::PartyCharacter,
-    ) -> Result<&crate::battle_unison::Opener> {
-        self.native_openers
-            .get(&owner)
-            .ok_or_else(|| anyhow::anyhow!("missing original Unison opener for {owner:?}"))
-    }
-    pub fn native_normal(
-        &self,
-        owner: crate::overworld::PartyCharacter,
-        role: crate::battle_normal::document::Role,
-    ) -> Result<&crate::battle_normal::Attack> {
-        self.native_normals
-            .get(&owner)
-            .and_then(|tracks| tracks.get(&role))
-            .ok_or_else(|| anyhow::anyhow!("missing original normal recipe for {owner:?}/{role:?}"))
+}
+
+/// Choices made by an automatic fighter in addition to the player's strategy.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionTactics {
+    /// Prefer a normal opening at or above this HP percentage in melee positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_opening_min_hp_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_melee_openers: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlimit_summons_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throws: Option<CompanionThrows>,
+    /// Preferred continuation after a neutral attack, except on a rising roll.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_followup: Option<Role>,
+    /// Replace a neutral attack's finisher fallback for automatic control only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutral_finisher_fallback: Option<Role>,
+}
+
+/// Throws used at range and eligible for extra attempts to chain an arte.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionThrows {
+    pub ground: Role,
+    pub flying: Role,
+    pub melee_gap: f32,
+    pub melee_min_hp_percent: u8,
+}
+
+impl CompanionTactics {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.normal_opening_min_hp_percent
+                .is_none_or(|hp| hp <= 100)
+                && self.neutral_followup.is_none_or(|role| !role.airborne())
+                && self
+                    .neutral_finisher_fallback
+                    .is_none_or(|role| !role.airborne()),
+            "invalid companion opening or continuation"
+        );
+        if let Some(throws) = self.throws {
+            ensure!(
+                !throws.ground.airborne()
+                    && !throws.flying.airborne()
+                    && throws.melee_gap.is_finite()
+                    && throws.melee_gap > 0.
+                    && throws.melee_min_hp_percent <= 100,
+                "invalid companion throw selection"
+            );
+        }
+        Ok(())
     }
 }
 
-/// Shared target-height and close-range normal selection limits.
+/// Shared target-height limit for normal selection.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompanionNormalSelection {
     pub airborne_target_height: f32,
-    pub colette_melee_gap: f32,
 }
 
 impl CompanionNormalSelection {
     pub fn validate(self) -> Result<()> {
         ensure!(
-            self.airborne_target_height.is_finite()
-                && self.airborne_target_height > 0.
-                && self.colette_melee_gap.is_finite()
-                && self.colette_melee_gap > 0.,
+            self.airborne_target_height.is_finite() && self.airborne_target_height > 0.,
             "invalid companion normal selection limits"
         );
         Ok(())
@@ -322,19 +350,6 @@ impl VoicePolicy {
             default: self.default.try_map(&mut *audio)?,
             techniques: overrides,
         })
-    }
-}
-impl VoiceSequence {
-    pub fn sounds(self) -> impl Iterator<Item = Sound> {
-        let Self {
-            chant,
-            chant_ticks: _,
-            self_chant,
-            release,
-            fallback,
-            fallback_ticks: _,
-        } = self;
-        [chant, self_chant, release, fallback].into_iter().flatten()
     }
 }
 

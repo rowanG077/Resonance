@@ -87,15 +87,30 @@ pub fn motion(
 pub(super) fn action_pose(
     model: Option<&ModelDefinition>,
     pose: resonance_content::battle_action::ActionPose,
-) -> Option<resonance_battle::AttackPose> {
-    Some(resonance_battle::AttackPose {
-        motion: motion(model, pose.clip)?,
-        start: pose.start,
-        end: pose.end,
-        repeat: pose.repeat,
-        rate: pose.rate,
-        blend: pose.blend,
-    })
+) -> Result<resonance_battle::AttackPose> {
+    model
+        .context("action pose has no owner model")?
+        .action_pose(pose)
+}
+
+/// Only an explicitly empty slot can keep the current animation running.
+pub(super) fn action_pose_or_hold(
+    model: &ModelDefinition,
+    pose: resonance_content::battle_action::ActionPose,
+    empty: bool,
+) -> Result<Option<resonance_battle::AttackPose>> {
+    if empty {
+        ensure!(
+            !model.motions.contains_key(&pose.clip),
+            "motion {} is both present and authored empty",
+            pose.clip
+        );
+        return Ok(None);
+    }
+    model
+        .action_pose(pose)
+        .map(Some)
+        .with_context(|| format!("invalid action motion {}", pose.clip))
 }
 
 /// Admit clips independently; the initial pose is required when the model is constructed.
@@ -248,6 +263,7 @@ pub(super) fn body(
                 scale: shadow.scale,
                 color: shadow.color,
             }),
+        weapon_motion_slots: Default::default(),
         weapon_fallbacks: Default::default(),
         weapons: vec![],
         skeleton: rig.skeleton.clone(),

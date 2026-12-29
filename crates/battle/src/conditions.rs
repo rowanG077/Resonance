@@ -3,10 +3,13 @@
 use crate::{Actor, Element};
 
 use Condition::*;
+use resonance_content::battle_conditions::MAGIC_ATTACK_UP_PERCENT;
 pub use resonance_content::battle_conditions::{Condition, ConditionSet};
 
 pub const POISON: ConditionSet = ConditionSet::of(&[PoisonMild, PoisonSevere]);
 pub const STAT_CONDITIONS: ConditionSet = ConditionSet::of(&[
+    ShortChant,
+    LongChant,
     AttackUp,
     DefenseUp,
     AccuracyUp,
@@ -23,11 +26,13 @@ pub const PHYSICAL_AILMENTS: ConditionSet = ConditionSet::of(&[
     PoisonMild,
     PoisonSevere,
     Paralysis,
+    Sleep,
     Petrified,
     Curse,
     PhysicalAffliction,
 ]);
 pub const MAGICAL_AILMENTS: ConditionSet = ConditionSet::of(&[
+    LongChant,
     Weak,
     ReduceItemEffect,
     Heavy,
@@ -114,6 +119,7 @@ const POISON_CYCLE: u32 = 300;
 const PERSISTENT_POISON_CYCLE: u32 = 360;
 const REGENERATION_INTERVAL: u32 = 361;
 const DEFAULT_STAT_CONDITION_DURATION: u32 = 1800;
+const DEFAULT_STAT_PERCENT: i16 = 10;
 const ACCURACY_CONDITIONS: ConditionSet = ConditionSet::of(&[AccuracyUp, AccuracyDown]);
 /// Check paralysis before admitting grounded controls.
 ///
@@ -206,7 +212,11 @@ pub enum Buff {
         duration: resonance_content::battle_conditions::Duration,
     },
     Revive,
-    HolySong {
+    Invulnerable {
+        duration: u16,
+    },
+    PhysicalBoost {
+        percent: u8,
         duration: u16,
     },
 }
@@ -232,12 +242,16 @@ impl Cure {
     }
 
     pub(crate) fn eligible_base(self, base: ConditionSet) -> bool {
-        base.intersects(match self {
+        base.intersects(self.eligible_conditions())
+    }
+
+    pub(crate) fn eligible_conditions(self) -> ConditionSet {
+        match self {
             Self::Physical => PHYSICAL_AILMENTS,
             Self::AntiMagic => MAGICAL_AILMENTS,
             Self::All => PHYSICAL_AILMENTS.union(MAGICAL_AILMENTS),
             Self::Ailments => PHYSICAL_AILMENTS.union(ANTI_MAGIC_REMOVALS),
-        })
+        }
     }
 }
 
@@ -248,9 +262,9 @@ pub(crate) struct PreparedBuff {
 
 fn stat_sign(condition: Condition) -> Option<i16> {
     match condition {
-        AttackUp | DefenseUp | AccuracyUp | MagicAttackUp | MagicDefenseUp => Some(1),
+        ShortChant | AttackUp | DefenseUp | AccuracyUp | MagicAttackUp | MagicDefenseUp => Some(1),
         AttackDown | DefenseDown | AccuracyDown | MagicAttackDown | MagicDefenseDown
-        | EvasionDown => Some(-1),
+        | EvasionDown | LongChant => Some(-1),
         _ => None,
     }
 }
@@ -261,6 +275,8 @@ fn opposing_stat_condition(condition: Condition) -> Option<Condition> {
         AttackDown => AttackUp,
         DefenseUp => DefenseDown,
         DefenseDown => DefenseUp,
+        ShortChant => LongChant,
+        LongChant => ShortChant,
         _ => return None,
     })
 }
@@ -268,6 +284,7 @@ fn opposing_stat_condition(condition: Condition) -> Option<Condition> {
 impl Conditions {
     fn initial_effect(&self, condition: Condition) -> ActiveEffect {
         let remaining = match condition {
+            Sleep => Some(crate::stun::duration(self)),
             Paralysis | Heavy => Some(600),
             Flare | Guard | Acuity | Quartz => Some(1200),
             PhysicalBarrier | MagicalBarrier | RecoveryDown => Some(900),
@@ -280,7 +297,11 @@ impl Conditions {
         ActiveEffect {
             condition,
             remaining: remaining.map(|ticks| self.duration(ticks)),
-            magnitude: stat_sign(condition).unwrap_or(0) * 10,
+            magnitude: match condition {
+                HolySong => DEFAULT_STAT_PERCENT,
+                MagicAttackUp => i16::from(MAGIC_ATTACK_UP_PERCENT),
+                _ => stat_sign(condition).unwrap_or(0) * DEFAULT_STAT_PERCENT,
+            },
         }
     }
     pub fn new(layers: Layers) -> Self {
@@ -433,6 +454,14 @@ impl Conditions {
     pub(crate) fn clear_stat_changes(&mut self) {
         self.remove(STAT_CONDITIONS);
     }
+    pub(crate) fn sleeping(&self) -> bool {
+        self.effective().contains(Sleep)
+    }
+    pub(crate) fn wake(&mut self) {
+        if self.base().contains(Sleep) {
+            self.remove(Sleep.into());
+        }
+    }
     pub(crate) fn clear_base(&mut self) -> bool {
         self.persistent_poison = ConditionSet::EMPTY;
         self.remove(self.base())
@@ -454,6 +483,7 @@ impl Conditions {
     pub(crate) fn rejects(&self, condition: Condition) -> bool {
         let active = self.effective();
         self.immunity().contains(condition)
+            || (condition == Sleep && self.immunity().contains(Stun))
             || ((active.contains(PhysicalProtection) || active.contains(PhysicalBarrier))
                 && PHYSICAL_AILMENTS.contains(condition))
             || ((active.contains(MagicalProtection)
@@ -468,16 +498,9 @@ impl Conditions {
             ticks
         }
     }
-    pub fn apply_hit(&mut self, hit: crate::HitCondition) -> Option<ConditionLabel> {
+    #[cfg(test)]
+    pub(crate) fn apply_hit(&mut self, hit: crate::HitCondition) -> Option<ConditionLabel> {
         self.apply_ailment(hit.condition, hit.value, false)
-    }
-
-    pub(crate) fn apply_persistent_ailment(
-        &mut self,
-        condition: Condition,
-        value: i8,
-    ) -> Option<ConditionLabel> {
-        self.apply_ailment(condition, value, true)
     }
 
     fn apply_ailment(
@@ -620,8 +643,13 @@ impl Conditions {
         let value = if matches!(positive, Some(AttackUp | DefenseUp))
             && self.effective().contains(HolySong)
         {
-            // Holy Song's ten-percent physical bonus compounds with ordinary modifiers.
-            value + value / 10
+            // Equipment and intrinsic status bits have no timed effect carrying a magnitude.
+            let percent = self
+                .effects
+                .iter()
+                .find(|e| e.condition == HolySong)
+                .map_or(DEFAULT_STAT_PERCENT, |effect| effect.magnitude);
+            value + value * i64::from(percent) / 100
         } else {
             value
         };
@@ -663,24 +691,27 @@ impl Conditions {
                 (Quartz, Some(duration.for_caster(prolong)), Some(element))
             }
             Buff::Revive => (Revive, None, None),
-            Buff::HolySong { duration } => (HolySong, Some(u32::from(duration)), None),
+            Buff::Invulnerable { duration } => (Invulnerable, Some(u32::from(duration)), None),
+            Buff::PhysicalBoost { duration, .. } => (HolySong, Some(u32::from(duration)), None),
         };
         PreparedBuff {
             effect: (!self.immunity().contains(condition)).then(|| ActiveEffect {
                 condition,
                 remaining: duration.map(|ticks| self.duration(ticks)),
-                magnitude: 0,
+                magnitude: match buff {
+                    Buff::PhysicalBoost { percent, .. } => i16::from(percent),
+                    _ => 0,
+                },
             }),
             element,
         }
     }
-    /// Remove curable mutable effects. Return whether their enchantment also needs clearing.
-    pub(crate) fn cure(&mut self, cure: Cure) -> bool {
-        self.remove(match cure {
-            Cure::Physical => PHYSICAL_AILMENTS,
-            Cure::Ailments => PHYSICAL_AILMENTS.union(ANTI_MAGIC_REMOVALS),
-            Cure::AntiMagic => ANTI_MAGIC_REMOVALS,
-            Cure::All => self.base().without(ConditionSet::of(&[
+    /// A spell can remove bonuses that would not justify spending a cure item.
+    pub(crate) fn cure_targets(&self, cure: Cure) -> ConditionSet {
+        let base = self.base();
+        match cure {
+            Cure::AntiMagic => base.intersection(ANTI_MAGIC_REMOVALS),
+            Cure::All => base.without(ConditionSet::of(&[
                 ShortStun,
                 AilmentResistance,
                 KillHpRecovery,
@@ -690,7 +721,13 @@ impl Conditions {
                 CastingSpeed,
                 MovementBoost,
             ])),
-        })
+            Cure::Physical | Cure::Ailments => base.intersection(cure.eligible_conditions()),
+        }
+    }
+
+    /// Remove curable mutable effects. Return whether their enchantment also needs clearing.
+    pub(crate) fn cure(&mut self, cure: Cure) -> bool {
+        self.remove(self.cure_targets(cure))
     }
 
     fn sync_periodic(&mut self) {
@@ -803,6 +840,28 @@ impl PreparedBuff {
 }
 
 impl Actor {
+    pub(crate) fn apply_rolled_ailment(
+        &mut self,
+        condition: Condition,
+        value: i8,
+        persistent: bool,
+    ) -> Option<ConditionLabel> {
+        if condition != Sleep {
+            return self.conditions.apply_ailment(condition, value, persistent);
+        }
+        // Sleep always uses the stun clock, even on otherwise persistent afflictions.
+        let resistance = self.reaction.stun.resistance;
+        if resistance >= 100 || self.conditions.rejects(Sleep) {
+            return None;
+        }
+        let mut effect = self.conditions.initial_effect(Sleep);
+        effect.remaining = effect
+            .remaining
+            .map(|ticks| ticks - ticks * u32::from(resistance) / 100);
+        self.conditions.set_effect(effect);
+        Some(ConditionLabel::Applied)
+    }
+
     pub(crate) fn resist_ailment(&self, roll: impl FnOnce() -> u16) -> Option<ConditionLabel> {
         let label = if self.equipment.damage.ailment_resistance {
             ConditionLabel::ExSkillEffect

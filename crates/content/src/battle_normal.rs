@@ -8,30 +8,26 @@ use serde::{Deserialize, Serialize};
 pub mod document;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(
-    deny_unknown_fields,
-    bound(
-        serialize = "E: Serialize, C: Serialize + Default + PartialEq",
-        deserialize = "E: Deserialize<'de>, C: Deserialize<'de> + Default"
-    )
-)]
-pub struct Attack<E = Event, C = Continuation> {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub continuation: C,
+#[serde(deny_unknown_fields)]
+pub struct Attack {
     pub duration: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
-    /// A second combo decision on the same attack timeline.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub chain_retry_at: Option<u16>,
     /// Inclusive input deadline for this attack when earlier than its end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub combo_input_until: Option<u16>,
     pub recovery: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_pose: Option<ActionPose>,
-    pub reach: [u16; 2],
-    pub events: Vec<(u16, E)>,
+    pub events: Vec<(u16, Event)>,
+}
+
+/// A resident member uses the timeline's hit. A named projectile owns its hit and rebounds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(untagged)]
+pub enum ProjectileRef {
+    Resident(u8),
+    Named(crate::action::ProjectileKey),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -48,7 +44,7 @@ pub enum Event<
     E = u16,
     S = u16,
     V = Sound,
-    P = u8,
+    P = ProjectileRef,
     F = crate::battle_martial::ProjectileFeedback,
     M = u16,
 > {
@@ -56,7 +52,7 @@ pub enum Event<
     Pose(ActionPose<M>),
     AnimationRate(f32),
     Contact(MeleeContact<H>),
-    /// Release a shared projectile. A missing hit retains the technique's recipe.
+    /// Release a shared projectile.
     Projectile {
         member: P,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,9 +162,7 @@ impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
     ) -> Result<Event<H, E, S, V, P, F, N>, Error> {
         self.try_map(Ok, Ok, Ok, Ok, Ok, Ok, bind)
     }
-}
 
-impl<H> Event<H> {
     pub(crate) fn hit(&self) -> Option<&H> {
         match self {
             Self::Contact(contact) => Some(&contact.hit),
@@ -180,14 +174,18 @@ impl<H> Event<H> {
     }
 }
 
-impl Event {
-    /// Timeline audio and explicit contact/projectile feedback share one owner.
-    pub fn sounds(&self) -> impl Iterator<Item = Sound> {
-        let direct = match self {
-            Self::Sound { cue: id, .. } => Some(Sound::Cue(*id)),
-            Self::Voice(sound) => *sound,
-            _ => None,
+impl<S, V> Event<ActionHit, u16, S, V> {
+    pub(crate) fn uses_skill_projectile_effect(&self) -> bool {
+        let Self::EmitProjectile { definition, .. } = self else {
+            return false;
         };
+        let row = &definition.bindings;
+        [row.birth_effect, row.trail_effect, row.ground_effect]
+            .iter()
+            .any(|effect| effect.bank == 2 && effect.member != 0)
+    }
+
+    pub(crate) fn feedback_sounds(&self) -> impl Iterator<Item = Sound> {
         let contact = self.hit().and_then(|hit| hit.sound).map(Sound::Cue);
         let projectile = match self {
             Self::Projectile {
@@ -198,6 +196,18 @@ impl Event {
                 feedback: Some(feedback),
                 ..
             } if feedback.sound != 0 => Some(Sound::Cue(feedback.sound)),
+            _ => None,
+        };
+        contact.into_iter().chain(projectile)
+    }
+}
+
+impl Event {
+    /// Timeline audio and explicit contact/projectile feedback share one owner.
+    pub fn sounds(&self) -> impl Iterator<Item = Sound> {
+        let direct = match self {
+            Self::Sound { cue: id, .. } => Some(Sound::Cue(*id)),
+            Self::Voice(sound) => *sound,
             _ => None,
         };
         let (choices, short): (&[Sound], _) = match self {
@@ -212,30 +222,13 @@ impl Event {
             Self::WeightedVoice(choice) => choice.sounds,
             _ => [None; 2],
         };
-        [direct, contact, projectile]
+        direct
             .into_iter()
-            .chain(weighted)
-            .flatten()
+            .chain(self.feedback_sounds())
+            .chain(weighted.into_iter().flatten())
             .chain(choices.iter().copied())
             .chain(short)
     }
-}
-
-/// Directional successors and the selection used for any other input.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-pub struct Continuation {
-    pub directions: u8,
-    pub fallback: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]

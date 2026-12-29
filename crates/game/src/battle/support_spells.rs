@@ -2,9 +2,8 @@
 use super::{ActionResources, EffectResource};
 use anyhow::{Context, Result};
 use resonance_battle::{
-    Element, PreparedSpell, RecoveryTargets, SpellBenefit, SpellEffect, SpellEffectPlacement,
-    SpellOrigin, SpellPolicy, SpellRecovery,
-    conditions::{Buff, Cure},
+    PreparedSpell, RecoveryBenefit, SpellBenefit, SpellEffect, SpellEffectPlacement, SpellOrigin,
+    SpellPolicy, SpellRecovery,
 };
 use resonance_content::{
     battle_effect::Tints,
@@ -13,17 +12,13 @@ use resonance_content::{
 
 pub fn prepare(
     rule: &SupportSpell,
-    element: Option<Element>,
+    arte: &resonance_content::arte::Definition,
     tints: Option<&Tints>,
     bank: &EffectResource,
     common: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
-    let effect_bank = match rule.benefit {
-        SupportBenefit::Resurrect { .. } => common,
-        _ => bank,
-    };
-    let effect = resources.effect_member(effect_bank, rule.effect)?;
+    let effect = resources.recipient_effect(rule.effect, bank, common, None)?;
     // Immediate pulses select the recipient directly and need no retained point.
     let origin = if rule.at == 0 {
         SpellOrigin::Caster
@@ -32,7 +27,7 @@ pub fn prepare(
     };
     let mut prepared = PreparedSpell::new(origin, rule.duration);
     let mut tint = Default::default();
-    let mut targets = RecoveryTargets::Target;
+    let targets = super::stored_recovery::recipient(arte.capabilities.target);
     let benefit = match rule.benefit {
         SupportBenefit::Inspect { scan_effect } => {
             // The lens helper and the scan each attach an effect.
@@ -43,23 +38,8 @@ pub fn prepare(
                 deferred: true,
                 captured_heading_offset: None,
             });
-            targets = RecoveryTargets::OpponentTarget;
             SpellBenefit::Scan { location: true }
         }
-        SupportBenefit::Cure { magical } => SpellBenefit::Cure(if magical {
-            Cure::AntiMagic
-        } else {
-            Cure::Physical
-        }),
-        SupportBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        } => SpellBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        },
         SupportBenefit::Charge {
             amount,
             apex,
@@ -69,40 +49,72 @@ pub fn prepare(
                 appearance: effect,
                 apex,
                 speed,
-                benefit: SpellBenefit::Tp(amount),
+                benefit: RecoveryBenefit::Tp { amount }.into(),
             };
             return Ok(prepared);
         }
-        SupportBenefit::Resurrect { percent } => SpellBenefit::Resurrect(percent),
         SupportBenefit::Enchant { duration } => {
-            let element = element.context("missing enchantment element")?;
+            let element = arte.element.context("missing enchantment element")?;
             tint = tints
                 .and_then(|tints| tints.effect(element as usize + 1))
                 .context("missing enchantment colors")?;
-            SpellBenefit::Buff(Buff::Enchant { element, duration })
+            SpellBenefit::Enchant { element, duration }
         }
-        SupportBenefit::Hp { percent } => SpellBenefit::Hp(percent),
-        SupportBenefit::HpByDistance {
-            percent,
-            distance_step,
-            penalty_per_step,
-            maximum_penalty,
-        } => SpellBenefit::HpByDistance {
-            percent,
-            distance_step,
-            penalty_per_step,
-            maximum_penalty,
-        },
+        SupportBenefit::Recovery(benefit) => benefit.into(),
     };
     prepared.aid_response = rule.aid_response;
     prepared.recovery.push(SpellRecovery {
         duration: 1,
         flash: rule.flash,
         at: rule.at,
-        benefit,
+        benefits: vec![benefit],
         targets,
         effect_placement: rule.placement,
         effect: Some((effect, tint)),
     });
     Ok(prepared)
+}
+
+#[test]
+fn changing_a_benefit_keeps_its_effect_and_aim() -> Result<()> {
+    use resonance_battle::{RecoveryTargets, ResourceId};
+    use resonance_content::arte::TechniqueTarget;
+    let mut arte = resonance_content::arte::Definition::default();
+    arte.capabilities.target = TechniqueTarget::Enemy;
+    for benefit in [
+        serde_json::json!({"kind":"resurrect","percent":30}),
+        serde_json::json!({"kind":"revive","fallen_hp":5}),
+    ] {
+        let spell = serde_json::from_value(serde_json::json!({
+            "at":0, "duration":1, "benefit":benefit,
+            "effect":{"bank":"common","member":42}
+        }))?;
+        let prepared = prepare(
+            &spell,
+            &arte,
+            None,
+            &EffectResource::empty(1),
+            &EffectResource::empty(2),
+            &mut ActionResources::default(),
+        )?;
+        assert_eq!(prepared.recovery.len(), 1);
+        let pulse = &prepared.recovery[0];
+        assert!(matches!(
+            (benefit["kind"].as_str(), pulse.benefits.as_slice()),
+            (
+                Some("resurrect"),
+                [SpellBenefit::Recovery(RecoveryBenefit::Resurrect {
+                    percent: 30
+                })]
+            ) | (
+                Some("revive"),
+                [SpellBenefit::Recovery(RecoveryBenefit::Revive {
+                    fallen_hp: 5
+                })]
+            )
+        ));
+        assert_eq!(pulse.targets, RecoveryTargets::OpponentTarget);
+        assert_eq!(pulse.effect.unwrap().0.resource, ResourceId(2));
+    }
+    Ok(())
 }

@@ -164,7 +164,7 @@ pub struct Common {
     // One captured public path per layer-qualified sheet, for this language.
     sprite_paths: BTreeMap<StorageKey, String>,
     pub scenes: BTreeMap<scenes::Key, super::EncounterScene<Option<Arc<SourceBank>>>>,
-    pub rules: resonance_content::battle_rules::Captured<resonance_content::arte::Catalogue>,
+    pub rules: resonance_content::battle_rules::Captured,
     pub audio: Arc<resonance_content::battle_audio::document::Catalogue>,
     pub actions: BTreeSet<resonance_content::action::Key>,
     extra_sounds: Selection,
@@ -421,29 +421,20 @@ impl Common {
         let learned = assets::learned_actions(
             snapshot.library(),
             &rules.techniques,
-            &rules.party,
             owners.iter().map(|(key, _)| key),
         )?;
-        let mut native_scenes: BTreeSet<_> =
-            assets::choreography_keys(snapshot, learned.spells, learned.skills, &BTreeMap::new())?
-                .into_iter()
-                .flat_map(BTreeMap::into_values)
-                .collect();
-        let mut scene_keys = native_scenes.clone();
-        for row in &rules.unison.combinations {
-            scene_keys.insert(row.scene.clone());
-            if row.native.is_some() {
-                native_scenes.insert(row.scene.clone());
-            }
-        }
-        let scenes = capture_scenes(
-            snapshot,
-            scene_keys,
-            &native_scenes,
-            &mut banks,
-            diagnostics,
-            cancelled,
-        )?;
+        let scene_keys = learned
+            .scenes
+            .into_values()
+            .chain(
+                rules
+                    .unison
+                    .combinations
+                    .iter()
+                    .map(|row| row.scene.clone()),
+            )
+            .collect();
+        let scenes = capture_scenes(snapshot, scene_keys, &mut banks, diagnostics, cancelled)?;
         let victory = resonance_content::battle_victory::document::capture(
             snapshot,
             inputs.iter().map(|body| {
@@ -655,20 +646,15 @@ fn capture_actions(
             .values()
             .map(|member| member.opener.clone()),
     );
-    for scene in snapshot.catalogue::<scenes::Definition>()?.values() {
-        if let Some(unison) = &scene.unison {
-            keys.extend(
-                unison
-                    .roles
-                    .iter()
-                    .flatten()
-                    .map(|role| role.action.clone()),
-            );
-        }
-    }
+    keys.extend(rules.unison.combinations.iter().flat_map(|row| {
+        row.execution
+            .roles
+            .iter()
+            .filter_map(|role| role.source.action().cloned())
+    }));
     let mut actions = BTreeSet::new();
     let mut sounds = Selection::default();
-    for key in assets::native_action_closure(snapshot.library(), keys)? {
+    for key in keys {
         if let Some(captured) =
             diagnostics.preload(&format!("common action {key}"), cancelled, || {
                 resonance_content::action::capture_additional(snapshot, &key, cancelled, |effect| {
@@ -692,7 +678,6 @@ fn capture_actions(
 fn capture_scenes(
     snapshot: &mut Snapshot,
     keys: BTreeSet<scenes::Key>,
-    native: &BTreeSet<scenes::Key>,
     banks: &mut BTreeMap<String, Arc<SourceBank>>,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
@@ -706,9 +691,7 @@ fn capture_scenes(
             })?
         {
             if let Some(bank) = &mut scene.bank {
-                if native.contains(&key) {
-                    inherit_textures(bank, common.as_deref());
-                }
+                inherit_textures(bank, common.as_deref());
                 if let Some(path) = &bank.document {
                     banks.entry(path.clone()).or_insert_with(|| bank.clone());
                 }
@@ -736,7 +719,6 @@ pub(super) fn inherit_textures(bank: &mut Arc<SourceBank>, common: Option<&Sourc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::battle_scene::document::Kind;
 
     fn library() -> Result<(tempfile::TempDir, resonance_content::library::Library)> {
         let root = tempfile::tempdir()?;
@@ -749,6 +731,50 @@ mod tests {
         )?;
         let library = resonance_content::library::Library::open(root.path(), &[])?;
         Ok((root, library))
+    }
+
+    #[test]
+    fn skill_artwork_does_not_redirect_shared_weapon_models() -> Result<()> {
+        use resonance_content::{arte, library::Library};
+        use serde_json::json;
+
+        let (root, _) = library()?;
+        let key = arte::document::Key::new("battle/artes/test")?;
+        let scene = scenes::Key::new("battle/scenes/test")?;
+        let publish = |path: &str, value| -> Result<()> {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, serde_json::to_vec(&value)?)?;
+            Ok(())
+        };
+        publish(&scene.entry_path(), json!({"duration":1}))?;
+        publish(
+            &key.entry_path(),
+            json!({"action":key, "skill":scene, "rules":{}}),
+        )?;
+        for (binding, expected) in [
+            (json!({"techniques":0}), BTreeSet::from([(None, 0)])),
+            (json!({"skill":0}), BTreeSet::new()),
+        ] {
+            publish(
+                "battle/artes/test/action.jsonc",
+                json!({"execution":{"kind":"technique", "weapon_model":binding,
+                    "track":{"duration":10,"recovery":2,"events":[]}}}),
+            )?;
+            let library = Library::open(root.path(), &[])?;
+            let catalogue = arte::Catalogue::from_library(&library)?;
+            let mut selected = assets::SelectedArtes::default();
+            selected.select(&library, &catalogue, &key)?;
+            assert_eq!(
+                selected.scenes[&resonance_battle::ArteScene::Skill(0)],
+                scene
+            );
+            assert_eq!(selected.weapon_models, expected);
+        }
+        publish(&key.entry_path(), json!({"action":key, "rules":{}}))?;
+        let error = format!("{:#}", Library::open(root.path(), &[]).unwrap_err());
+        assert!(error.contains("weapon_model.skill"), "{error}");
+        Ok(())
     }
 
     // `Diagnostics::preload` owns the tolerant/strict/cancelled policy and its
@@ -776,7 +802,6 @@ mod tests {
         let warmed = capture_scenes(
             &mut library.snapshot(),
             selections()?,
-            &BTreeSet::new(),
             &mut BTreeMap::new(),
             &diagnostics,
             &|| false,
@@ -790,7 +815,6 @@ mod tests {
             capture_scenes(
                 &mut library.snapshot(),
                 selections()?,
-                &BTreeSet::new(),
                 &mut BTreeMap::new(),
                 &strict,
                 &|| false
@@ -906,9 +930,9 @@ mod tests {
         >>("bindings/costumes.jsonc")?;
         let default_costume = costumes[&lloyd].target(0)?.clone();
         let alternate_costume = costumes[&lloyd].target(1)?.clone();
-        let formation_key = library.native_key::<resonance_content::battle_rules::Formation>(1)?;
-        let arena =
-            library.native_key::<resonance_content::battle_stage::document::Definition>(13)?;
+        use crate::battle::encounter::fixtures::native_formation;
+        use resonance_events::battle::DefeatPolicy;
+        let mut setup = native_formation(&library, 1, 13, DefeatPolicy::GameOver)?;
         let alternate = common.prepare_costume(&lloyd, &alternate_costume, &|| false)?;
         assert!(!alternate.inputs.is_empty());
         let alternate_owner = Arc::downgrade(&alternate);
@@ -922,13 +946,6 @@ mod tests {
             party.members[lloyd_index].costume = costumes[&lloyd].target(costume)?.clone();
             party.formation = formation.into_iter().map(owner).collect::<Result<_>>()?;
             party.field_leader = party.formation.first().cloned();
-            let setup = resonance_events::battle::Setup {
-                encounter: resonance_events::battle::Encounter::Formation(formation_key.clone()),
-                arena: arena.clone(),
-                route: [0; 5],
-                music: None,
-                defeat: resonance_events::battle::DefeatPolicy::GameOver,
-            };
             let fresh = Assets::capture(
                 &mut library.snapshot_with(&common.files)?,
                 menus,
@@ -943,7 +960,7 @@ mod tests {
                 menus,
                 &data,
                 &party,
-                setup,
+                setup.clone(),
                 diagnostics.clone(),
                 &|| false,
                 &common,
@@ -971,24 +988,28 @@ mod tests {
                 serde_json::to_value(&fresh.stage)?,
                 serde_json::to_value(&cached.stage)?
             );
-            for (kind, fresh, cached) in [
-                (Kind::Technique, &fresh.spell_scenes, &cached.spell_scenes),
-                (Kind::Skill, &fresh.skill_scenes, &cached.skill_scenes),
-            ] {
-                for (&id, bank) in cached {
-                    let key = common.files.document::<resonance_content::resources::NativeBindings<scenes::Definition>>(kind.mapping())?.target(u32::from(id))?;
-                    if let Some(warmed) = common.scenes.get(key)
-                        && let Some(shared) = &warmed.bank
-                    {
-                        assert!(Arc::ptr_eq(&bank.choreography, &warmed.choreography));
-                        assert!(Arc::ptr_eq(&bank.bank, shared));
-                    }
-                    assert_eq!(
-                        serde_json::to_value(fresh[&id].bank.as_ref())?,
-                        serde_json::to_value(bank.bank.as_ref())?
-                    );
+            assert!(fresh.arte_scenes.keys().eq(cached.arte_scenes.keys()));
+            let mut shared_banks = 0;
+            for (&id, bank) in &cached.arte_scenes {
+                let (key, _) = cached.catalogue.entries().entry(usize::from(id.arte()))?;
+                let mut selected = assets::SelectedArtes::default();
+                selected.select(&library, &cached.catalogue, key)?;
+                if let Some(warmed) = common.scenes.get(&selected.scenes[&id])
+                    && let Some(shared) = &warmed.bank
+                {
+                    assert!(Arc::ptr_eq(&bank.choreography, &warmed.choreography));
+                    assert!(Arc::ptr_eq(bank.bank.as_ref().unwrap(), shared));
+                    shared_banks += 1;
                 }
+                assert_eq!(
+                    serde_json::to_value(fresh.arte_scenes[&id].bank.as_deref())?,
+                    serde_json::to_value(bank.bank.as_deref())?
+                );
             }
+            assert!(
+                shared_banks > 0,
+                "formation did not exercise a warmed scene"
+            );
             for (path, bytes) in fresh.files.iter() {
                 assert_eq!(
                     bytes.as_ref(),
@@ -1027,6 +1048,31 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap())?;
             Ok(std::fs::write(path, bytes)?)
         };
+        let arte = common
+            .rules
+            .techniques
+            .learned_by(&lloyd)?
+            .first()
+            .context("party technique missing")?;
+        let action = &library
+            .catalogue::<resonance_content::arte::document::Entry>()?
+            .get(arte)?
+            .action;
+        let effect = resonance_content::action::EffectKey::new("battle/effects/test")?;
+        write(
+            &effect.entry_path(),
+            br#"{
+            "templates":{"fire":{"kind":"unsupported","reason":"prototype"}},
+            "programs":{"launch":[{"kind":"spawn","particle":"fire"}]}
+        }"#,
+        )?;
+        write(
+            &action.entry_path(),
+            br#"{
+            "execution":{"kind":"martial","duration":12,"recovery":2,
+                "events":[[0,{"effect":"battle/effects/test#launch"}]]}
+        }"#,
+        )?;
         write(&broken, b"invalid unused party")?;
         let different = reopen()?;
         let tolerant = Diagnostics::default();
@@ -1037,13 +1083,7 @@ mod tests {
         let menus = data.rules.as_ref().context("overlay menu rules missing")?;
         assert_eq!(warmed.bodies.len(), 8);
         assert!(warmed.body(&last_owner, last_costume).is_none());
-        let setup = resonance_events::battle::Setup {
-            encounter: resonance_events::battle::Encounter::Formation(formation_key.clone()),
-            arena: arena.clone(),
-            route: [0; 5],
-            music: None,
-            defeat: resonance_events::battle::DefeatPolicy::ResumeEvent,
-        };
+        setup.defeat = DefeatPolicy::ResumeEvent;
         let mismatch = Assets::capture_with_common(
             &mut different.snapshot(),
             menus,
@@ -1064,7 +1104,7 @@ mod tests {
         party.members[lloyd_index].costume = default_costume.clone();
         party.formation = (1..=4).map(owner).collect::<Result<_>>()?;
         party.field_leader = party.formation.first().cloned();
-        Assets::capture_with_common(
+        let cached = Assets::capture_with_common(
             &mut different.snapshot_with(&warmed.files)?,
             menus,
             &data,
@@ -1074,6 +1114,10 @@ mod tests {
             &|| false,
             &warmed,
         )?;
+        assert!(Arc::ptr_eq(
+            &cached.authored_effects[&effect],
+            &warmed.banks[&effect.entry_path()]
+        ));
         party.formation = vec![last_owner.clone()];
         party.field_leader = Some(last_owner.clone());
         let error = Assets::capture_with_common(
@@ -1095,16 +1139,6 @@ mod tests {
 
         // Action-local media is selected independently of immutable body inputs.
         std::fs::remove_file(overlay.path().join(&broken))?;
-        let arte = common
-            .rules
-            .techniques
-            .learned_by(&lloyd)?
-            .first()
-            .context("party technique missing")?;
-        let action = &library
-            .catalogue::<resonance_content::arte::document::Entry>()?
-            .get(arte)?
-            .action;
         let missing = "battle/artes/broken-test/missing.glb";
         write(
             &action.entry_path(),

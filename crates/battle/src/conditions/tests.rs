@@ -126,6 +126,27 @@ fn stat_effects_expire_independently() {
 }
 
 #[test]
+fn physical_boost_uses_the_authored_amount_and_compounds_after_stat_changes() {
+    let mut owner = actor(Side::Party);
+    owner
+        .conditions
+        .apply_stat_condition(AttackUp, 20, 7, false);
+    owner
+        .conditions
+        .prepare_buff(
+            Buff::PhysicalBoost {
+                percent: 25,
+                duration: 7,
+            },
+            false,
+        )
+        .commit(&mut owner);
+    assert_eq!(owner.conditions.attack_with_conditions(100), 150);
+    assert_eq!(owner.conditions.defense_with_conditions(100), 125);
+    assert_eq!(owner.conditions.magnitude(HolySong), 25);
+}
+
+#[test]
 fn holy_song_compounds_with_stat_buffs_and_survives_dispel_until_expiry() {
     let mut owner = actor(Side::Party);
     owner.conditions = Conditions::new(Layers {
@@ -134,7 +155,13 @@ fn holy_song_compounds_with_stat_buffs_and_survives_dispel_until_expiry() {
     });
     owner
         .conditions
-        .prepare_buff(Buff::HolySong { duration: 7 }, false)
+        .prepare_buff(
+            Buff::PhysicalBoost {
+                percent: 10,
+                duration: 7,
+            },
+            false,
+        )
         .commit(&mut owner);
     owner
         .conditions

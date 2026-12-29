@@ -1,7 +1,7 @@
 //! Stored Steam spell, skill and combination packages into shared scene owners.
 use crate::{
-    battle_effects, battle_projectiles::scene_hit, effect_atlas, pe, preview_model, source::Source,
-    ui_images,
+    battle_audio::Audio, battle_effects, battle_projectiles::scene_hit, effect_atlas, pe,
+    preview_model, source::Source, ui_images,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
@@ -141,24 +141,11 @@ fn projectiles(
                 let member = actions.get(offset..).context("missing Grand Fall action")?;
                 hits.push(Some(crate::battle_callbacks::grand_fall_hit(member, row)?));
             }
-            let hit = hits.get(selected).copied().flatten();
-            let unsupported_reason = if hit.is_none() && !hits.is_empty() {
-                Some(format!(
-                    "scene contact {selected}: {}",
-                    hit_errors
-                        .get(&selected)
-                        .map(String::as_str)
-                        .unwrap_or("absent rule")
-                ))
-            } else {
-                None
-            };
             Ok(SceneProjectile {
                 projectile,
-                hit,
+                default_hit: (!hits.is_empty()).then_some(selected),
                 hits,
                 hit_errors,
-                unsupported_reason,
             })
         })
         .collect()
@@ -189,8 +176,6 @@ fn crimson_equipped_axe(image: &pe::Image, bank: &[u8]) -> Result<()> {
     Ok(())
 }
 
-type Audio<'a> =
-    dyn Fn(resonance_content::battle_voice::Sound) -> Result<resonance_content::sound::Key> + 'a;
 type Voice<'a> = dyn Fn(u32) -> Result<resonance_content::sound::Key> + 'a;
 
 // Several independent scenes ship identical portraits under different names.
@@ -324,7 +309,6 @@ fn cook_one(
     let parameters = member(&bytes, 0x190)?;
     let mut scene = Definition {
         effects: Some(path),
-        unison: None,
         cutin: portraits.read(source, library, &bytes, owner)?,
         weapon: None,
         projectiles: projectiles(source, &bytes, image, id)?,
@@ -337,12 +321,12 @@ fn cook_one(
         stage_color: None,
         camera: None,
         caster_protection: None,
-        recovery: None,
+        recovery: Vec::new(),
         spell_recipe: None,
         spell_reservation: None,
         effect_paths: Vec::new(),
     };
-    settings::bind(source, image, id, &mut scene, audio)?;
+    settings::bind(source, id, &mut scene, audio)?;
     if id >= 300 {
         match parameters.map(actions::read).transpose() {
             Ok(Some(actions)) => scene.actions = actions,
@@ -387,27 +371,25 @@ fn cook_one(
 
 /// Summon announcements and Holy Judgment reveal localized captions.
 pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
-    let audio = resonance_importer::battle_audio::sound_keys(english)?;
+    let scenes: NativeBindings<Definition> = authoring::read_json(english, document::TECHNIQUES)?;
     for id in (284..=293u16).chain([296]) {
-        let key: Key = authoring::native_key(english, document::TECHNIQUES, u32::from(id))?;
+        let key = scenes.target(id.into())?;
         let mut scene: Definition = authoring::read_json(english, &key.entry_path())?;
-        settings::bind(source, image, id, &mut scene, &audio)?;
-        output::resource(stage, &key, &scene)?;
+        settings::localize_caption(source, id, &mut scene)?;
+        output::resource(stage, key, &scene)?;
     }
     Ok(())
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
-    let atlases = effect_atlas::Directory::read(image)?;
-    let residents = effect_atlas::residents(source, image)?;
-    let scenes: NativeBindings<Definition> = authoring::read_json(library, document::TECHNIQUES)?;
-    let mut work = scenes
-        .iter()
-        .map(|(id, key)| Ok((u16::try_from(id)?, key.clone())))
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut skills = BTreeMap::new();
+#[derive(Default)]
+pub(crate) struct Skills {
+    pub(crate) by_arte: BTreeMap<u32, Key>,
+    packages: BTreeMap<u16, Key>,
+}
+
+/// Artes sharing a physical package use its first owner's stable scene key.
+pub(crate) fn skills(image: &pe::Image) -> Result<Skills> {
+    let mut skills = Skills::default();
     for (id, row) in crate::techniques::technique_rows(image)? {
         let slot = pe::word(row, 0x58)?;
         if slot == 0 {
@@ -420,14 +402,27 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             .as_str()
             .rsplit_once('/')
             .context("missing skill arte name")?;
-        ensure!(
-            scenes.find(u32::from(physical)).is_none(),
-            "skill owner crosses category"
-        );
-        let owner = work
+        let owner = skills
+            .packages
             .entry(physical)
             .or_insert(Key::new(format!("battle/skills/{name}-{logical:04}"))?);
-        skills.insert(logical, owner.clone());
+        skills.by_arte.insert(logical, owner.clone());
+    }
+    Ok(skills)
+}
+
+pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result<()> {
+    let image = source.executable.as_ref();
+    let atlases = effect_atlas::Directory::read(image)?;
+    let residents = effect_atlas::residents(source, image)?;
+    let scenes: NativeBindings<Definition> = authoring::read_json(library, document::TECHNIQUES)?;
+    let skills = skills(image)?;
+    let mut work = skills.packages;
+    for (id, key) in scenes.iter() {
+        ensure!(
+            work.insert(id.try_into()?, key.clone()).is_none(),
+            "skill owner crosses category"
+        );
     }
     // Some native callbacks load a package directly rather than through an
     // inventory arte row (including the last stored skill package).
@@ -438,7 +433,6 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             ))?);
         }
     }
-    let audio = resonance_importer::battle_audio::sound_keys(library)?;
     let palette = Palette::read(library)?;
     let mut portraits = Portraits::default();
     let mut failures = Vec::new();
@@ -450,7 +444,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             (&atlases, &residents),
             &mut portraits,
             (id, &owner, &palette),
-            &audio,
+            audio,
         );
         if let Err(error) = result {
             eprintln!("  Stored scene {id} ({owner}): {error:#}");
@@ -459,7 +453,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     }
     output::json(
         &library.join(document::SKILLS),
-        &NativeBindings::new(skills)?,
+        &NativeBindings::new(skills.by_arte)?,
     )?;
     ensure!(
         failures.is_empty(),
@@ -481,10 +475,9 @@ mod tests {
         let [first, falling] = rows.as_slice() else {
             anyhow::bail!("unexpected Grand Fall projectiles")
         };
-        assert!(first.hit.is_some() && falling.hit.is_some());
-        assert_ne!(first.hit, falling.hit);
-        assert_eq!(falling.hit, falling.hits[1]);
-        assert!(falling.unsupported_reason.is_none());
+        assert_eq!(falling.default_hit, Some(1));
+        assert_ne!(first.hit(None)?, falling.hit(None)?);
+        assert_eq!(falling.hit(None)?, falling.hit(Some(1))?);
         Ok(())
     }
 
@@ -493,15 +486,13 @@ mod tests {
     fn cooked_ordinary_and_combination_scenes_prepare_shared_artwork() -> Result<()> {
         let library = crate::tests::cooked_library()?;
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
+        let bindings = library.document::<NativeBindings<Definition>>(document::TECHNIQUES)?;
         for id in [201, 213, 251, 301, 321] {
-            let (scene, bank) = document::capture(
-                &mut library.snapshot(),
-                document::Kind::Technique,
-                id,
-                &diagnostics,
-                &|| false,
-            )
-            .with_context(|| format!("prepare stored scene {id}"))?;
+            let key = bindings.target(id)?;
+            let (scene, bank) =
+                document::capture(&mut library.snapshot(), key, &diagnostics, &|| false)
+                    .with_context(|| format!("prepare stored scene {key}"))?;
+            let bank = bank.with_context(|| format!("missing effects for {key}"))?;
             ensure!(
                 !bank.programs.is_empty(),
                 "stored scene lost its effect programs"

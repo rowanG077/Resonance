@@ -106,6 +106,28 @@ pub(crate) fn validate_bindings<T: crate::resources::Resource>(
     Ok(())
 }
 
+fn validate_finishers(
+    library: &crate::library::Library,
+    owner: &Key,
+    key: &crate::battle_rules::ProfileKey,
+) -> Result<()> {
+    let profile = library
+        .catalogue::<crate::battle_rules::Character>()?
+        .get(key)?;
+    let sheet = crate::resources::Key::<Learning>::new(owner.as_str())?;
+    let learning = library.catalogue::<Learning>()?.get(&sheet).ok();
+    for (index, rule) in profile.finishers.iter().enumerate() {
+        for arte in rule.required_artes() {
+            ensure!(
+                learning.is_some_and(|list| list.contains_key(arte)),
+                "{key} finishers[{index}] requires {arte} in {}",
+                sheet.entry_path()
+            );
+        }
+    }
+    Ok(())
+}
+
 impl crate::resources::Resource for Entry {
     const FAMILY: &'static str = "character";
     const ROOT: &'static str = "characters";
@@ -126,6 +148,12 @@ impl crate::resources::Resource for Entry {
                 r#"$["initial"]["costume"]"#,
                 require_owner(library, owner, &initial.costume, |row| &row.character),
             )?;
+            if let Some(key) = &self.battle {
+                crate::resources::property(
+                    r#"$["battle"]"#,
+                    validate_finishers(library, owner, key),
+                )?;
+            }
         }
         if let Some(costume) = &self.title_carry_reset_costume {
             crate::resources::property(
@@ -172,9 +200,12 @@ impl crate::resources::Resource for Learning {
         library: &crate::library::Library,
     ) -> Result<()> {
         // A character may exist before it becomes playable.
-        library
+        let character = library
             .catalogue::<Entry>()?
             .get(&Key::new(sheet.as_str())?)?;
+        if let Some(profile) = &character.battle {
+            crate::arte::document::validate_profile_skills(library, profile, self.keys())?;
+        }
         Ok(())
     }
 }
@@ -303,15 +334,14 @@ pub(crate) fn prepare(
         character.allowed_techniques = allowed_techniques;
         for key in &character.allowed_techniques {
             let arte = artes.get(key)?;
-            if (1..=250).contains(&arte.rules.required_level)
+            if let Some(level) = arte.learning_level()
                 && arte.rules.learning.route.is_none()
-                && !arte.menu.event_only
                 && arte.rules.learning.parent.is_none()
                 && arte.rules.learning.prerequisites.is_empty()
             {
                 character
                     .level_techniques
-                    .entry(arte.rules.required_level as u8)
+                    .entry(level)
                     .or_default()
                     .push(key.clone());
             }

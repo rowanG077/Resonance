@@ -33,13 +33,21 @@ pub struct Prelude {
 }
 
 impl Host {
+    /// Both entry and combination placements face the target in the arena plane.
+    pub fn valid_direction(&[x, y, z]: &[f32; 3]) -> bool {
+        x.is_finite() && y == 0. && z.is_finite() && x.hypot(z) > 0.
+    }
+
     pub fn validate(&self) -> Result<()> {
         let prelude = &self.prelude;
         ensure!(
-            self.placement
+            self.placement.iter().all(Self::valid_direction),
+            "invalid Unison host placement"
+        );
+        ensure!(
+            prelude
+                .camera_eye
                 .iter()
-                .flatten()
-                .chain(&prelude.camera_eye)
                 .chain(&prelude.camera_target)
                 .chain([
                     &self.minimum_distance,

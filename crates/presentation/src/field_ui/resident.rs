@@ -255,7 +255,7 @@ impl Warm {
             )?;
             for (id, texture) in common.cutins.iter().enumerate() {
                 hud.add_cutin(
-                    (resonance_battle::TechniqueId(u16::try_from(id)?), 0),
+                    (resonance_battle::ArteScene::Skill(u16::try_from(id)?), 0),
                     texture,
                     &mut materials,
                     &server,

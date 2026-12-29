@@ -3,7 +3,6 @@
 pub mod ai;
 pub mod audio;
 pub mod authored;
-mod colette_spells;
 pub mod command;
 pub mod companion;
 mod conditions;
@@ -20,7 +19,6 @@ pub mod entry;
 pub mod escape;
 pub mod event;
 pub mod feedback;
-pub mod fire_ball;
 mod hit;
 pub mod items;
 pub mod learning;
@@ -58,6 +56,18 @@ pub struct EffectResource {
     pub members: Vec<u16>,
     /// Verified model templates. Each particle owns its playback.
     pub models: std::collections::BTreeMap<u8, resonance_battle::PreparedEffectModel>,
+}
+
+#[cfg(test)]
+impl EffectResource {
+    fn empty(id: u32) -> Self {
+        Self {
+            bank: None,
+            resource: resonance_battle::ResourceId(id),
+            members: Vec::new(),
+            models: Default::default(),
+        }
+    }
 }
 
 /// Effect banks collected while resolving native action resources.

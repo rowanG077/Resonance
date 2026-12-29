@@ -4,6 +4,36 @@ use crate::{BattleInput, Control, Side};
 const UPDATE_BUDGET: usize = 300;
 
 #[test]
+fn auto_normal_keeps_a_usable_range_after_reselection_and_weapon_swaps() -> Result<()> {
+    let owner = ActorId(2);
+    let mut prepared = crate::companion::tests::prepared()?;
+    prepared.actors[2].equipment.dagger_reach = true;
+    let control =
+        std::sync::Arc::make_mut(prepared.resources.actor_setup[2].control.as_mut().unwrap());
+    for normal in &mut control.normals {
+        normal.minimum_reach = 40.;
+        normal.reach = 70.;
+    }
+    control.normals[crate::NormalAttack::Rising as usize].minimum_reach = 50.;
+    let mut battle = prepared.finish()?;
+    battle.advance_companion_ai(owner, &mut vec![])?;
+    let target = battle.target(owner).unwrap();
+    for (dagger, height, expected) in [
+        (true, 0., [0., 30.]),
+        (false, 120., [50., 70.]),
+        (true, 0., [0., 30.]),
+        (true, 120., [10., 30.]),
+    ] {
+        battle.actors[2].equipment.dagger_reach = dagger;
+        battle.actors[target.index()].position[1] = height;
+        battle.advance_ai_approach(owner)?;
+        let parameters = battle.runtime[2].task().approach().unwrap().parameters;
+        assert_eq!([parameters.minimum, parameters.maximum], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn companion_approach_expires_after_the_maximum_configured_timeout() -> Result<()> {
     let mut prepared = crate::companion::tests::prepared()?;
     prepared.resources.actor_setup[2]

@@ -11,6 +11,7 @@ pub struct ContactObservation {
     pub target: Actor,
     pub activity: Activity,
     pub rule: HitRule,
+    /// Effective strength for this hit, including live charge on spell contacts.
     pub attack_power: u16,
     pub all_divide: bool,
     pub ordinary_mode: bool,

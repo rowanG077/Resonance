@@ -2,7 +2,9 @@
 #[cfg(all(test, feature = "test-support"))]
 use super::party::Character;
 use super::{ActionDefinition, projectile::stationary_contact, voice::Sound};
-use resonance_battle::{AttackEvent, AttackPose, PreparedAttack};
+use resonance_battle::{AttackEvent, PreparedAttack};
+use resonance_content::action::TechniqueTrack;
+
 /// An explicit notice schedule replaces the ordinary arte name at startup.
 pub(super) fn default_notice(events: &mut Vec<(u16, AttackEvent)>) {
     if !events.iter().any(|(_, event)| {
@@ -19,7 +21,6 @@ mod attack;
 pub(crate) mod authored;
 #[cfg(all(test, feature = "test-support"))]
 mod falcon_tests;
-mod fierce;
 #[cfg(all(test, feature = "test-support"))]
 mod grand_fall_tests;
 mod guard;
@@ -34,27 +35,21 @@ mod shots;
 mod steal;
 #[cfg(all(test, feature = "test-support"))]
 mod test_support;
-pub(crate) use projectile::projectile_with_local;
+pub(super) use guard::Guard;
 
-/// The selected arte supplies the skill bank, even when it shares its attack
-/// track with a non-elemental version.
+/// The selected arte supplies the skill bank. The action owns all its tracks.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Technique {
+pub(super) struct Technique<'a> {
+    pub(super) owner: &'a resonance_content::characters::Key,
+    pub(super) alternate: Option<&'a TechniqueTrack>,
     pub(super) catalogue: u16,
-    pub(super) elemental: bool,
+    pub(super) motions: &'a std::collections::BTreeMap<u16, u16>,
 }
 
-fn attack_definition(attack: PreparedAttack, tp_cost: u16) -> ActionDefinition {
-    ActionDefinition {
-        normal: None,
-        tp_cost,
-        execution: super::ActionExecution::Attack(attack),
+impl Technique<'_> {
+    fn alternate(self) -> anyhow::Result<TechniqueTrack> {
+        self.alternate
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing alternate track"))
     }
-}
-
-fn recovery_pose(attack: &PreparedAttack) -> Option<AttackPose> {
-    attack.events.iter().find_map(|(at, event)| match event {
-        AttackEvent::Pose(pose) if *at == attack.end_at => Some(*pose),
-        _ => None,
-    })
 }

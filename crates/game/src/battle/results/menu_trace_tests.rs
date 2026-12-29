@@ -48,7 +48,7 @@ pub(super) fn fixture_with_effect(
             for actor in &mut setups[..2] {
                 actor.control = Some(control.clone());
                 actor.companion = Some(CompanionDefinition {
-                    character: None,
+                    tactics: Default::default(),
                     initial_policy: [0; 3],
                     defaults: [1; 3],
                     target_strategies: resonance_battle::TargetPolicy::PARTY,
@@ -61,7 +61,6 @@ pub(super) fn fixture_with_effect(
                     },
                     normal_selection: CompanionNormalSelection {
                         airborne_target_height: 1.,
-                        colette_melee_gap: 1.,
                     },
                 });
             }

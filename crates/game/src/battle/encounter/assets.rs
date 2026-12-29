@@ -4,8 +4,9 @@ mod named;
 use super::{Enemies, PrepareOptions, Prepared, placement::party_positions};
 use crate::battle::model;
 use anyhow::{Context, Result, ensure};
+use resonance_battle::ArteScene;
 use resonance_content::{
-    arte,
+    action, arte,
     battle_audio::Selection,
     battle_effect::{self, SourceBank},
     battle_enemy, battle_model, battle_profile,
@@ -31,7 +32,7 @@ pub(super) enum EquipmentKind {
 /// Verified CPU/art inputs can also enumerate required audio during cooking.
 /// A live encounter resolves available audio before binding simulation requests.
 pub struct Assets {
-    pub authored_cutins: BTreeMap<u16, resonance_content::font::UiTexture>,
+    pub authored_cutins: BTreeMap<ArteScene, resonance_content::font::UiTexture>,
     pub setup: Setup,
     pub(super) events: Option<crate::battle::event::Plan>,
     event_audio: Selection,
@@ -43,6 +44,7 @@ pub struct Assets {
     pub ui: Art,
     pub catalogue: Arc<arte::Catalogue>,
     pub unison: Arc<resonance_content::battle_unison::Catalogue>,
+    pub(super) unison_plan: crate::battle::unison::Plan,
     pub(super) projectiles: resonance_content::battle_projectile::Table,
     pub(super) recoil: crate::battle::recoil::Parameters,
     pub(crate) victory: resonance_content::battle_victory::Performances,
@@ -73,8 +75,7 @@ pub struct Assets {
     pub enemy_effects: BTreeMap<u8, Arc<SourceBank>>,
     pub(super) presentation_effects:
         BTreeMap<resonance_content::battle_enemy::document::EffectsKey, Arc<SourceBank>>,
-    pub spell_scenes: BTreeMap<u16, EncounterScene<Arc<SourceBank>>>,
-    pub skill_scenes: BTreeMap<u16, EncounterScene<Arc<SourceBank>>>,
+    pub arte_scenes: BTreeMap<ArteScene, EncounterScene<Option<Arc<SourceBank>>>>,
 }
 
 /// Choreography is immutable as the captured effect bank becomes a runtime resource.
@@ -103,7 +104,7 @@ impl EncounterScene<Option<Arc<SourceBank>>> {
         diagnostics: &resonance_content::diagnostics::Diagnostics,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
-        let (scene, bank) = resonance_content::battle_scene::document::capture_key(
+        let (scene, bank) = resonance_content::battle_scene::document::capture(
             snapshot,
             key,
             diagnostics,
@@ -117,13 +118,21 @@ impl EncounterScene<Option<Arc<SourceBank>>> {
 }
 
 pub(super) struct PartyInput {
+    pub(super) weapon_attachment: battle_profile::WeaponAttachment,
     pub(super) form_unison: Option<crate::battle::unison::FormTracks>,
     pub(super) form_weapon: Option<battle_model::Weapon>,
     pub(super) costume_weapon: Option<battle_model::Weapon>,
-    pub(super) event_body: Option<Box<(battle_model::Party, battle_profile::ProfileBody)>>,
+    pub(super) event_body: Option<
+        Box<(
+            battle_model::Party,
+            battle_profile::ProfileBody,
+            battle_profile::WeaponAttachment,
+        )>,
+    >,
     pub character: resonance_content::characters::Key,
+    pub(super) action_profile: resonance_content::battle_rules::ProfileKey,
     pub(super) actions: BTreeSet<resonance_content::action::Key>,
-    pub(super) native_skills: BTreeSet<u16>,
+    pub(super) weapon_models: BTreeSet<(Option<u16>, u8)>,
     pub position: [f32; 3],
     pub(super) source: battle_model::Party,
     pub(super) prepared_body: Option<Arc<super::CommonBody>>,
@@ -132,27 +141,11 @@ pub(super) struct PartyInput {
 }
 
 impl Assets {
-    /// Native cut-in cues carry the original recipe number selected by the action.
-    pub fn cutins(&self) -> BTreeMap<u16, &resonance_content::battle_scene::Texture> {
-        self.catalogue
-            .entries()
-            .values()
-            .filter_map(|entry| {
-                let action = self.actions.get(&entry.action)?;
-                let resonance_content::action::Execution::NativeRecipe { original_arte } =
-                    action.definition.execution
-                else {
-                    return None;
-                };
-                let scene = self.spell_scenes.get(&entry.rules.casting.action?)?;
-                Some((original_arte, scene.choreography.cutin.as_ref()?))
-            })
-            // Enemy physical callbacks bind skills directly, without a party arte.
-            .chain(
-                self.skill_scenes
-                    .iter()
-                    .filter_map(|(&id, scene)| Some((id, scene.choreography.cutin.as_ref()?))),
-            )
+    /// An arte can provide different cut-ins for its spell, skill, and battle form.
+    pub fn cutins(&self) -> BTreeMap<ArteScene, &resonance_content::battle_scene::Texture> {
+        self.arte_scenes
+            .iter()
+            .filter_map(|(&id, scene)| Some((id, scene.choreography.cutin.as_ref()?)))
             .collect()
     }
 
@@ -179,175 +172,93 @@ impl Assets {
     }
 }
 
+/// Retain the arte key through selection. Two aliases can share artwork while
+/// keeping independent rules, feedback, and menu identities.
 #[derive(Default)]
-pub(super) struct LearnedActions {
-    pub actions: BTreeSet<resonance_content::action::Key>,
-    pub spells: BTreeSet<u16>,
-    pub skills: BTreeSet<u16>,
+pub(super) struct SelectedArtes {
+    pub actions: BTreeSet<action::Key>,
+    pub scenes: BTreeMap<ArteScene, resonance_content::battle_scene::document::Key>,
+    pub weapon_models: BTreeSet<(Option<u16>, u8)>,
+}
+
+impl SelectedArtes {
+    pub(super) fn select(
+        &mut self,
+        library: &resonance_content::library::Library,
+        catalogue: &arte::Catalogue,
+        key: &arte::document::Key,
+    ) -> Result<()> {
+        use action::{Execution, Release, WeaponModel};
+        let arte = catalogue.entries().get(key)?;
+        let action = &arte.action;
+        self.actions.insert(action.clone());
+        let definition = library.catalogue::<action::Definition>()?.get(action)?;
+        let index = u16::try_from(catalogue.entries().resolve(key)?)?;
+        match &definition.execution {
+            Execution::Technique { weapon_model, .. } => {
+                if let Some(WeaponModel::Techniques(slot)) = *weapon_model {
+                    self.weapon_models.insert((None, slot));
+                }
+                if let Some(scene) = &arte.skill {
+                    self.scenes.insert(ArteScene::Skill(index), scene.clone());
+                    // A portrait-only scene has no effect bank to attach a weapon to.
+                    if let Some(WeaponModel::Skill(slot)) = *weapon_model
+                        && library.catalogue()?.get(scene)?.effects.is_some()
+                    {
+                        self.weapon_models.insert((Some(index), slot));
+                    }
+                }
+            }
+            Execution::Cast { release } => {
+                if let Release::Scene { scene } = release.as_ref() {
+                    self.scenes.insert(ArteScene::Spell(index), scene.clone());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn enemy(
+        &mut self,
+        library: &resonance_content::library::Library,
+        catalogue: &arte::Catalogue,
+        definition: &action::Definition,
+    ) -> Result<()> {
+        use resonance_content::battle_action::EnemyEvent;
+        if let Some(track) = definition.enemy() {
+            let mut skills = BTreeSet::from_iter(track.effect_skill());
+            for (_, event) in track.events() {
+                skills.extend(track.event_skill(event)?);
+                if let EnemyEvent::ReleaseSpell { technique, .. } = event {
+                    self.select(library, catalogue, technique)?;
+                }
+            }
+            for skill in skills {
+                let index = u16::try_from(catalogue.entries().resolve(skill)?)?;
+                let scene = catalogue
+                    .entries()
+                    .get(skill)?
+                    .skill
+                    .as_ref()
+                    .with_context(|| format!("missing skill artwork for {skill}"))?;
+                self.scenes.insert(ArteScene::Skill(index), scene.clone());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn learned_actions<'a>(
     library: &resonance_content::library::Library,
     catalogue: &arte::Catalogue,
-    profiles: &battle_profile::Table,
     characters: impl IntoIterator<Item = &'a resonance_content::characters::Key>,
-) -> Result<LearnedActions> {
-    use super::resources::{NativeTechnique, native_technique};
-    use resonance_content::{
-        battle_scene::document::{Definition, Kind},
-        resources::NativeBindings,
-    };
-    let artwork = library.document::<NativeBindings<Definition>>(Kind::Skill.mapping())?;
-    let mut learned = LearnedActions::default();
-    let owners = library.catalogue::<resonance_content::characters::Entry>()?;
-    let definitions = library.catalogue::<resonance_content::action::Definition>()?;
+) -> Result<SelectedArtes> {
+    let mut learned = SelectedArtes::default();
     for character in characters {
-        let role = owners.get(character)?.native_role;
         for key in catalogue.learned_by(character)? {
-            let entry = catalogue.entries().get(key)?;
-            learned.actions.insert(entry.action.clone());
-            let resonance_content::action::Execution::NativeRecipe { original_arte } =
-                definitions.get(&entry.action)?.execution
-            else {
-                continue;
-            };
-            let Some(role) = role else { continue };
-            match native_technique(profiles, role, original_arte, &entry.rules) {
-                Some(NativeTechnique::Spell(action)) => {
-                    learned.spells.insert(action);
-                }
-                Some(NativeTechnique::Martial(_))
-                    if artwork.find(original_arte.into()).is_some() =>
-                {
-                    learned.skills.insert(original_arte);
-                }
-                _ => {}
-            }
+            learned.select(library, catalogue, key)?;
         }
     }
     Ok(learned)
-}
-
-pub(super) fn choreography_keys(
-    snapshot: &mut resonance_content::library::Snapshot,
-    mut spells: BTreeSet<u16>,
-    mut skills: BTreeSet<u16>,
-    enemies: &BTreeMap<resonance_content::action::Key, resonance_content::action::Captured>,
-) -> Result<[BTreeMap<u16, resonance_content::battle_scene::document::Key>; 2]> {
-    use resonance_content::{
-        action::{self, Execution},
-        battle_action::EnemyEvent,
-        battle_scene::document::{Definition, Kind},
-        resources::NativeBindings,
-    };
-    let library = snapshot.library();
-    let artwork = library.document::<NativeBindings<Definition>>(Kind::Skill.mapping())?;
-    let artes = library.catalogue::<arte::document::Entry>()?;
-    let definitions = library.catalogue::<action::Definition>()?;
-    for action in enemies.values() {
-        if let Execution::NativeRecipe { original_arte } = action.definition.execution {
-            if artwork.find(original_arte.into()).is_some() {
-                skills.insert(original_arte);
-            }
-            let key = library.native_key::<arte::document::Entry>(u32::from(original_arte))?;
-            spells.extend(artes.get(&key)?.rules.casting.action);
-        }
-        let Some(execution) = &action.native_enemy else {
-            continue;
-        };
-        for (_, event) in execution.events() {
-            match event {
-                EnemyEvent::AuthoredCallback { skill, .. }
-                | EnemyEvent::SkillPresentation { skill, .. } => {
-                    skills.insert(*skill);
-                }
-                EnemyEvent::ReleaseSpell { technique, .. } => {
-                    let child = enemy_spell(library, *technique)?;
-                    if matches!(
-                        definitions.get(&child.action)?.execution,
-                        Execution::NativeRecipe { .. }
-                    ) {
-                        spells.extend(child.rules.casting.action);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    // Resident and support actions use projectile tables and have no scene binding.
-    let scenes = snapshot.document::<NativeBindings<Definition>>(Kind::Technique.mapping())?;
-    let spell_keys = spells
-        .into_iter()
-        .filter_map(|id| Some((id, scenes.find(u32::from(id))?.clone())))
-        .collect();
-    let bindings = snapshot.document::<NativeBindings<Definition>>(Kind::Skill.mapping())?;
-    let skill_keys = skills
-        .into_iter()
-        .map(|id| Ok((id, bindings.target(u32::from(id))?.clone())))
-        .collect::<Result<_>>()?;
-    Ok([spell_keys, skill_keys])
-}
-
-fn enemy_spell(
-    library: &resonance_content::library::Library,
-    selector: u16,
-) -> Result<&arte::document::Entry> {
-    let arte = library
-        .document::<resonance_content::battle_rules::NativeMatching>(
-            resonance_content::battle_rules::UNISON_MATCHING,
-        )?
-        .target(u32::from(selector))?;
-    library.catalogue::<arte::document::Entry>()?.get(arte)
-}
-
-pub(super) fn native_action_closure(
-    library: &resonance_content::library::Library,
-    mut keys: BTreeSet<resonance_content::action::Key>,
-) -> Result<BTreeSet<resonance_content::action::Key>> {
-    use resonance_content::{
-        action::Execution,
-        battle_action::{EnemyEvent, EnemyExecution},
-        battle_enemy::document::{NATIVE_ACTIONS, NativeActions},
-    };
-    let mut pending = keys.clone();
-    while let Some(key) = pending.pop_first() {
-        let action = library
-            .catalogue::<resonance_content::action::Definition>()?
-            .get(&key)?;
-        if let Execution::NativeEnemy {
-            original_enemy,
-            attack,
-        } = &action.execution
-        {
-            let binding = library
-                .document::<resonance_content::resources::NativeBindings<NativeActions>>(
-                    NATIVE_ACTIONS,
-                )?
-                .target(u32::from(*original_enemy))?;
-            let execution = library
-                .catalogue::<NativeActions>()?
-                .get(binding)?
-                .0
-                .get(attack)
-                .context("native enemy action is missing")?;
-            let mut magic = execution
-                .events()
-                .iter()
-                .filter_map(|(_, event)| match event {
-                    EnemyEvent::ReleaseSpell { technique, .. } => Some(*technique),
-                    _ => None,
-                })
-                .collect::<BTreeSet<_>>();
-            if let EnemyExecution::Spell(id) = execution.as_ref() {
-                magic.insert(*id);
-            }
-            for selector in magic {
-                let child = enemy_spell(library, selector)?.action.clone();
-                if keys.insert(child.clone()) {
-                    pending.insert(child);
-                }
-            }
-        }
-    }
-    Ok(keys)
 }

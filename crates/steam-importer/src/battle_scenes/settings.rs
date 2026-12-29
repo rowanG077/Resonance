@@ -7,11 +7,40 @@ mod recovery;
 mod summons;
 pub(super) mod unison_points;
 
+fn title(source: &Source, handler: u32) -> Result<String> {
+    let title = source.menu()?.handler_caption(handler, 0)?;
+    // Holy Judgment's French title stores the final é as the broken pair A1 A6.
+    if source.language == crate::Language::French && title == "Jugement sacr¡¦" {
+        return Ok("Jugement sacré".into());
+    }
+    Ok(title)
+}
+
+/// The English scene already owns the complete recovery and contact schedules.
+pub(super) fn localize_caption(source: &Source, id: u16, rules: &mut Definition) -> Result<()> {
+    use battle_scene::SpellRecipe;
+    let caption = match (id, &mut rules.spell_recipe) {
+        (284..=293, Some(SpellRecipe::Summon(summon))) => &mut summon.title,
+        (296, Some(SpellRecipe::FixedPattern(pattern))) => {
+            let (_, text, _) = pattern
+                .cutin
+                .as_mut()
+                .and_then(|cutin| cutin.reveal.as_mut())
+                .context("missing Holy Judgment reveal")?;
+            text
+        }
+        _ => anyhow::bail!("missing scene caption for spell {id}"),
+    };
+    let handler = crate::techniques::spell_handler(&source.executable, id)?;
+    *caption = title(source, handler)?;
+    Ok(())
+}
+
 /// Stored spells specify the stage tint as RGBA and the minimum camera
 /// bounds as two floats, elevation first and distance second.
 fn spell_style(image: &pe::Image, id: u16, rules: &mut Definition) -> Result<()> {
     let word = |at| pe::word(image.slice(at, 4)?, 0);
-    let init = word(word(0x8e9b08 + u32::from(id) * 4)?)?;
+    let init = word(crate::techniques::spell_handler(image, id)?)?;
     let code = image.slice(init, 100)?;
     let call = code
         .windows(5)
@@ -88,18 +117,18 @@ fn protection(image: &pe::Image, id: u16, rules: &mut Definition) -> Result<()> 
 
 pub(super) fn bind(
     source: &Source,
-    image: &pe::Image,
     id: u16,
     rules: &mut Definition,
     audio: &Audio<'_>,
 ) -> Result<()> {
+    let image = source.executable.as_ref();
     let voice = |id| audio(crate::battle_voices::sound(id)?.context("silent scene voice")?);
     if (symphonia_constants::FIRST_SPELL_ACTION..300).contains(&id) {
         spell_style(image, id, rules)?;
         protection(image, id, rules)?;
     }
     if id == 271 {
-        let entry = pe::word(image.slice(0x8e9b08 + 271 * 4, 4)?, 0)?;
+        let entry = crate::techniques::spell_handler(image, id)?;
         ensure!(
             pe::word(image.slice(entry, 4)?, 0)? == 0x418f60
                 && pe::word(image.slice(0x41901e, 4)?, 0)? == 0x419030,
@@ -258,57 +287,111 @@ fn strike_points(image: &pe::Image, id: u16) -> Result<Vec<[f32; 3]>> {
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_STEAM with the installed spell tables"]
+fn installed_spell_translations_only_change_captions() -> Result<()> {
+    let english = crate::tests::english_source()?;
+    let french = english.localized(crate::Language::French);
+    for (id, path, caption) in [
+        (285, "/spell_recipe/title", "-Ondine-"),
+        (296, "/spell_recipe/cutin/reveal/1", "Jugement sacré"),
+    ] {
+        let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
+        bind(english, id, &mut scene, &|_| {
+            resonance_content::sound::Key::new("audio/sounds/test")
+        })?;
+        if id == 296 {
+            assert_eq!(scene.recovery.len(), 1);
+        }
+        let base = serde_json::to_value(&scene)?;
+        localize_caption(&french, id, &mut scene)?;
+        assert_eq!(
+            resonance_content::localization::difference(&base, &serde_json::to_value(&scene)?),
+            BTreeMap::from([(path.into(), caption.into())])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_STEAM with the installed spell tables"]
 fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Result<()> {
     use battle_scene::RecoveryBenefit;
     use resonance_content::{
+        action::Release,
         battle_conditions::Condition::{AttackUp, DefenseUp},
         battle_projectile::SupportBenefit,
     };
     use symphonia_constants::{
-        BattleSequenceId::{AcidRain, Acuteness, FieldBarrier, Keenness, Permaguard},
-        ResidentSpellId::{AquaEdge, FireBall},
-        SupportSpellId::{Barrier, Charge, FirstAid, PurgatorySeal, Sharpness},
+        BattleSequenceId::{AcidRain, Acuteness, FieldBarrier, Keenness, Permaguard, TimeStop},
+        ResidentSpellId::{self, AquaEdge, FireBall, Icicle, Lightning, StoneBlast, WindBlade},
+        SupportSpellId::{self, Barrier, Charge, FirstAid, PurgatorySeal, Sharpness},
     };
     let source = crate::tests::english_source()?;
     let image = source.executable.as_ref();
-    let spells = crate::battle_projectiles::read(image, &source.require("btlusual.pac")?)?;
-    assert_eq!(spells.resident_spells[&FireBall.raw()].duration, 91);
-    assert_eq!(spells.resident_spells[&AquaEdge.raw()].duration, 151);
+    let spells = crate::battle_projectiles::spells(source)?;
+    let resident = |id: ResidentSpellId| match &spells[&id.raw()] {
+        Release::Resident { spell } => spell,
+        _ => panic!("expected resident spell for {id}"),
+    };
+    assert_eq!(resident(FireBall).duration, 91);
+    assert_eq!(resident(AquaEdge).duration, 151);
+    for (id, projectile, launches) in [
+        (AquaEdge, 8, &[2, 2, 2][..]),
+        (FireBall, 3, &[4, 12, 20]),
+        (WindBlade, 1, &[12, 22, 32]),
+        (StoneBlast, 1, &[32, 38, 44]),
+        (Lightning, 4, &[22]),
+        (Icicle, 1, &[4, 28]),
+    ] {
+        let spell = resident(id);
+        spell.validate()?;
+        assert!(spell.contacts.iter().all(|c| c.projectile == projectile));
+        let ticks: Vec<_> = spell.contacts.iter().map(|c| c.tick + 1).collect();
+        assert_eq!(ticks, launches, "{id}");
+    }
+    let icicle = resident(Icicle);
+    assert_eq!(icicle.contacts[1].hit_variant, Some(1));
+    assert!(icicle.hits[0].prevents_defeat && !icicle.hits[1].prevents_defeat);
+    let support = |id: SupportSpellId| match &spells[&id.raw()] {
+        Release::Support { spell } => spell,
+        _ => panic!("expected support spell for {id}"),
+    };
     for (id, ticks) in [(FirstAid, 91), (Charge, 161), (PurgatorySeal, 1)] {
-        assert_eq!(spells.support_spells[&id.raw()].duration, ticks, "{id}");
+        assert_eq!(support(id).duration, ticks, "{id}");
     }
     for id in [Sharpness, Barrier] {
         assert!(matches!(
-            spells.support_spells[&id.raw()].benefit,
-            SupportBenefit::Stat {
+            support(id).benefit,
+            SupportBenefit::Recovery(RecoveryBenefit::Stat {
                 percent: 10,
                 duration: Some(1800),
                 ..
-            }
+            })
         ));
     }
     let benefit = |id| -> Result<_> {
         let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
         spell_style(image, id, &mut scene)?;
-        Ok(scene.recovery.context("missing spell benefit")?.benefit)
+        let [recovery] = scene.recovery.as_slice() else {
+            anyhow::bail!("expected a single schedule for {id}");
+        };
+        let [benefit] = recovery.benefits.as_slice() else {
+            anyhow::bail!("expected a single effect for {id}");
+        };
+        Ok(*benefit)
     };
-    for (id, stat, amount, lifetime) in [
+    for (id, condition, percent, duration) in [
         (Keenness, AttackUp, 15, None),
         (Permaguard, DefenseUp, 15, None),
         (Acuteness, AttackUp, 10, Some(1800)),
         (FieldBarrier, DefenseUp, 10, Some(1800)),
     ] {
-        let RecoveryBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        } = benefit(id.raw())?
-        else {
-            anyhow::bail!("missing stat boost for {id}");
-        };
         assert_eq!(
-            (condition, percent, duration),
-            (stat, amount, lifetime),
+            benefit(id.raw())?,
+            RecoveryBenefit::Stat {
+                condition,
+                percent,
+                duration
+            },
             "{id}"
         );
     }
@@ -316,5 +399,22 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         benefit(AcidRain.raw())?,
         RecoveryBenefit::DefenseDown { duration: None, .. }
     ));
+    let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
+    spell_style(image, 279, &mut scene)?; // Fairy Circle
+    assert!(scene.recovery[0].benefits.contains(&RecoveryBenefit::Stat {
+        condition: resonance_content::battle_conditions::Condition::MagicAttackUp,
+        percent: 20,
+        duration: Some(1800),
+    }));
+    scene.recovery.clear();
+    spell_style(image, TimeStop.raw(), &mut scene)?;
+    let [stop] = scene.recovery.as_slice() else {
+        anyhow::bail!("expected a single Time Stop pulse")
+    };
+    assert_eq!(stop.ticks, [283]);
+    assert_eq!(stop.duration, 1);
+    assert_eq!(stop.targets, battle_scene::RecoveryTargets::LivingOpponents);
+    assert_eq!(stop.benefits, [RecoveryBenefit::Stop { duration: 300 }]);
+    assert_eq!(stop.startup_member, Some(1));
     Ok(())
 }

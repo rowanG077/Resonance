@@ -1,7 +1,7 @@
 use super::*;
 use battle::{
     model::ModelSource,
-    voice::{Phase, Resolver, Sound},
+    voice::{Resolver, Sound},
 };
 use resonance_content::{battle_profile, battle_voice, diagnostics::Diagnostics};
 
@@ -23,6 +23,13 @@ pub(super) fn selected(files: &Files, id: u16) -> Result<Sound> {
     )?))
 }
 pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)> {
+    snapshot_with(paranoid, |_| Ok(()))
+}
+
+pub(super) fn snapshot_with(
+    paranoid: bool,
+    edit: impl FnOnce(&std::path::Path) -> Result<()>,
+) -> Result<(Files, battle_profile::Table)> {
     use resonance_content::{battle_rules, resources::Key};
     let (_root, library) = source::library_with(|root| {
         for id in [
@@ -63,7 +70,6 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
             },
             companion_normal_selection: battle_profile::CompanionNormalSelection {
                 airborne_target_height: 100.,
-                colette_melee_gap: 150.,
             },
             entry: Default::default(),
             death_voice_pairs: vec![],
@@ -106,6 +112,7 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
                 &key.entry_path(),
                 &battle_rules::Character {
                     profile,
+                    combat: Default::default(),
                     body_collider: battle_profile::StandingCollider {
                         radius: 30.,
                         height: 150.,
@@ -113,6 +120,7 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
                     default_strategy: serde_json::from_value(
                         serde_json::json!({"target":"nearest", "techniques":"at-once", "position":"frontlines"}),
                     )?,
+                    companion_tactics: Default::default(),
                     normal_attacks: resonance_content::battle_normal::document::Role::ALL
                         .into_iter()
                         .map(|role| {
@@ -146,7 +154,7 @@ pub(super) fn snapshot(paranoid: bool) -> Result<(Files, battle_profile::Table)>
             owner["battle"] = serde_json::to_value(key)?;
             source::write(root, &path, &owner)?;
         }
-        Ok(())
+        edit(root)
     })?;
     let files = Files::from_snapshot(
         library.metadata_snapshot()?,
@@ -178,16 +186,21 @@ fn prepared_lines_use_supplied_profiles_and_spell_overrides_without_reloading() 
     }
     let speaker = ModelSource::Party(character(1));
     let technique = source::arte(2);
-    assert_eq!(
-        resolver.chant(speaker.clone(), &technique, resolve)?,
-        Some((selected(&files, 1)?, 75))
-    );
-    assert_eq!(
-        resolver.chant(speaker.clone(), &technique, |sound| Ok((sound
-            == selected(&files, 509)?)
-        .then_some(sound)))?,
-        Some((selected(&files, 509)?, 60))
-    );
+    let mut rule = resonance_content::arte::Definition::default();
+    rule.capabilities.target = resonance_battle::TechniqueTarget::Ally;
+    rule.casting.fallback_when_idle = true;
+    let lines = resolver.casting_lines(&speaker, &technique, &rule, None, resolve)?;
+    assert_eq!(lines.chant, Some((selected(&files, 1)?, 75)));
+    assert_eq!(lines.self_chant, None);
+    assert_eq!(lines.fallback, Some((selected(&files, 509)?, 60)));
+    assert_eq!(lines.release, Some(selected(&files, 2)?));
+    let fallback = resolver.casting_lines(&speaker, &technique, &rule, lines.release, |sound| {
+        assert_ne!(Some(sound), lines.release);
+        Ok((sound == selected(&files, 509)?).then_some(sound))
+    })?;
+    assert_eq!(fallback.chant, lines.fallback);
+    assert_eq!(fallback.fallback, None);
+    assert_eq!(fallback.release, None);
     assert_eq!(resolver.absolute(speaker.clone(), None, resolve)?, None);
     assert_eq!(
         resolver.absolute(
@@ -197,29 +210,13 @@ fn prepared_lines_use_supplied_profiles_and_spell_overrides_without_reloading() 
         )?,
         None
     );
-    assert_eq!(
-        resolver.technique(speaker.clone(), &technique, Phase::Release, resolve)?,
-        Some(selected(&files, 2)?)
-    );
-    for phase in [Phase::Chant, Phase::SelfChant] {
-        assert_eq!(
-            resolver.technique(speaker.clone(), &technique, phase, resolve)?,
-            Some(selected(&files, 1)?)
-        );
-    }
-    assert_eq!(
-        resolver.technique(speaker.clone(), &technique, Phase::Fallback, resolve)?,
-        Some(selected(&files, 509)?)
-    );
-    assert_eq!(
-        resolver.technique(speaker.clone(), &source::arte(12), Phase::Release, resolve)?,
-        None
-    );
+    let default = resolver.casting_lines(&speaker, &source::arte(12), &rule, None, resolve)?;
+    assert_eq!(default.release, None);
     for source in [ModelSource::Party(character(2)), ModelSource::Enemy(36)] {
-        assert_eq!(
-            resolver.technique(source, &technique, Phase::Release, resolve)?,
-            None
-        );
+        let silent = resolver.casting_lines(&source, &technique, &rule, None, |_| {
+            panic!("actor has no casting voice sequence")
+        })?;
+        assert_eq!(silent.release, None);
     }
     assert!(
         resolver
@@ -258,12 +255,15 @@ fn selected_voice_failures_follow_diagnostics_and_leave_other_lines_available() 
                 resolve(request)
             };
             let failed = if fault == "spell" {
-                resolver.technique(
-                    ModelSource::Party(character(2)),
-                    &source::arte(2),
-                    Phase::Release,
-                    &mut sound,
-                )
+                resolver
+                    .casting_lines(
+                        &ModelSource::Party(character(2)),
+                        &source::arte(2),
+                        &Default::default(),
+                        None,
+                        &mut sound,
+                    )
+                    .map(|lines| lines.release)
             } else {
                 resolver.select(
                     ModelSource::Party(character(2)),

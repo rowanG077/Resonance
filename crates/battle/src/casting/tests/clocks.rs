@@ -107,6 +107,24 @@ fn casting_modifiers_apply_once_at_entry() {
 }
 
 #[test]
+fn chant_modifiers_change_only_the_fresh_cast_clock() -> Result<()> {
+    for (condition, expected) in [(Condition::ShortChant, 80), (Condition::LongChant, 120)] {
+        let mut battle = prepared_cast(Control::Manual, 100, CASTER_TP).finish()?;
+        battle.actors[0]
+            .conditions
+            .apply_stat_condition(condition, 20, 10, false);
+        battle.step(request())?;
+        assert_eq!(cast_remaining(&battle), expected);
+        for _ in 0..11 {
+            battle.step(BattleInput::default())?;
+        }
+        assert!(!battle.actors[0].conditions.effective().contains(condition));
+        assert_eq!(cast_remaining(&battle), expected - 11);
+    }
+    Ok(())
+}
+
+#[test]
 fn duration_accepts_full_tick_range_and_has_a_one_tick_minimum() {
     for duration in [0, 32780, u32::MAX] {
         let mut prepared = prepared_cast(Control::Manual, 0, CASTER_TP);

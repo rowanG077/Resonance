@@ -117,7 +117,6 @@ captions! {
         cancel_orders: "Cancel orders",
         acquired_skill: "-Acquired Skill-",
         acquired_spell: "-Acquired Spell-",
-        toss_hammer: "Toss Hammer",
         stole: "Stole",
         stolen_gald: "Gald",
         compound_attack: "-Compound Special Attack-",

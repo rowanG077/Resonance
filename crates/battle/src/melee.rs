@@ -87,7 +87,8 @@ impl MeleeDefinition {
 #[derive(Clone)]
 pub(crate) struct Window {
     pub definition: Arc<MeleeDefinition>,
-    pub remaining: u16,
+    /// First action age outside this contact window. A wait extends the deadline.
+    pub end_at: u32,
     pub origins: Vec<crate::contact::Origin>,
     /// Each victim can be contacted once until the attack opens a new window.
     pub struck: Vec<ActorId>,

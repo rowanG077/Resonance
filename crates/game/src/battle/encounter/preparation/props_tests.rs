@@ -1,11 +1,9 @@
 use super::*;
+use crate::battle::encounter::fixtures::native_formation;
 use resonance_content::{
     diagnostics::Diagnostics, library::Library, preparation, session::SessionData,
 };
-use resonance_events::{
-    battle::{DefeatPolicy, Encounter, Setup},
-    party::Party,
-};
+use resonance_events::{battle::DefeatPolicy, party::Party};
 
 #[test]
 #[ignore = "requires current cooked Steam costume props; CPU preparation and unchanged-stat checks"]
@@ -24,10 +22,6 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
     for (character, costume, expected_prop) in [(5, 2, 534), (6, 1, 532), (7, 1, 535), (7, 5, 536)]
     {
         let owner = library.native_key::<resonance_content::characters::Entry>(character)?;
-        let native = library
-            .catalogue::<resonance_content::characters::Entry>()?
-            .get(&owner)?
-            .native_role;
         let mut baseline = None;
         for clears in [0, 1] {
             let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
@@ -41,20 +35,14 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
                 menus,
                 &data,
                 &party,
-                Setup {
-                    route: [0; 5],
-                    encounter: Encounter::Formation(library.native_key(1)?),
-                    arena: library.native_key(13)?,
-                    music: None,
-                    defeat: DefeatPolicy::ResumeEvent,
-                },
+                native_formation(&library, 1, 13, DefeatPolicy::ResumeEvent)?,
                 Diagnostics::new(true),
                 &|| false,
             )?;
             let input = &inputs.party_actors[0];
             let profile = &inputs.party_profiles.member(&owner)?.profile.body;
             let member = &party.members[slot];
-            let loadout = battle::party::loadout(menus, member, native)?;
+            let loadout = battle::party::loadout(menus, member, &data)?;
             let initial = entry::initial_playback(
                 &mut resonance_battle::Random::default(),
                 &inputs.party_profiles.entry,
@@ -90,7 +78,7 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
                 let mut prepared = inputs.prepare_party_member(
                     menus,
                     0,
-                    battle::party::loadout(menus, member, native)?,
+                    battle::party::loadout(menus, member, &data)?,
                     battle::party::Setup {
                         position: input.position,
                         heading: 0.,

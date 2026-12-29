@@ -108,7 +108,7 @@ pub(super) fn read(image: &pe::Image, init: u32) -> Result<Option<PatternSpell>>
                 let angle = pattern.heading_offset + f32::from(i) * spacing;
                 let (sin, cos) = (angle * radians).sin_cos();
                 pattern.effects.push(PatternEffect {
-                    tick,
+                    tick: Some(tick),
                     member,
                     placement: PatternPlacement::Scene([radius * sin, 0., radius * cos]),
                     heading_offset: None,

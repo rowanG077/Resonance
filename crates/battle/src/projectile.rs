@@ -79,16 +79,6 @@ pub struct ProjectileDefinition {
     pub contact: Option<ProjectileContact>,
 }
 
-impl ProjectileContact {
-    /// Projectile contacts follow their flight response, including when an action overrides the hit.
-    pub fn replace_hit(&mut self, mut hit: crate::HitRule, cooldown: u8) {
-        hit.overlimit_pause = false;
-        hit.reaction.direction = self.hit.reaction.direction;
-        self.hit = hit;
-        self.cooldown = cooldown;
-    }
-}
-
 impl ProjectileDefinition {
     /// Bind a physical projectile once its owner has resolved the selected visual and hit resources.
     pub fn from_document<B>(
@@ -135,8 +125,22 @@ impl ProjectileDefinition {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_one()?;
+        if let Some(rebound) = &self.effects.rebound_projectile {
+            rebound.validate_independent_launch()?;
+        }
+        Ok(())
+    }
+
+    /// Only a contact burst can supply a melee victim. Rebounds and other
+    /// independent releases have their own launch positions.
+    pub(crate) fn validate_independent_launch(&self) -> Result<()> {
         let mut next = Some(self);
         while let Some(projectile) = next {
+            ensure!(
+                projectile.motion.origin != ProjectileOrigin::ContactFloor,
+                "contact_floor requires a melee follow-up"
+            );
             projectile.validate_one()?;
             next = projectile.effects.rebound_projectile.as_deref();
         }
@@ -184,6 +188,13 @@ impl ProjectileDefinition {
                 && reset.acceleration_scale.is_finite()
                 && self.motion.speed.is_none()),
             "invalid projectile velocity reset"
+        );
+        ensure!(
+            self.motion.turn.is_none_or(|turn| turn.ticks > 0
+                && turn.braking.is_finite()
+                && turn.acceleration.is_finite()
+                && self.motion.speed.is_some()),
+            "invalid projectile turn"
         );
         ensure!(
             (self.motion.contact_path.is_empty() || self.contact.is_some())
@@ -321,16 +332,14 @@ pub(crate) struct Projectile {
     pub departed: bool,
     rebound: Option<Rebound>,
     pub attack_power: u16,
+    /// A spell projectile can outlive its volley and still reads live casting power.
+    pub from_spell: bool,
     pub target_point: [f32; 3],
     pub pending_launch: bool,
     ground_emitted: bool,
     cooldowns: Vec<u8>,
     hits: Vec<u8>,
 }
-
-const AQUA_EDGE_TURN_TICKS: u32 = 30;
-const AQUA_EDGE_BRAKING: f32 = 0.5;
-const AQUA_EDGE_ACCELERATION: f32 = 0.75;
 
 impl Projectile {
     pub fn new(
@@ -340,7 +349,8 @@ impl Projectile {
         actor_count: usize,
     ) -> Self {
         Self {
-            velocity: rotate(definition.velocity, frame.heading),
+            // Launch applies the heading after sampling local jitter.
+            velocity: definition.velocity,
             acceleration: if definition.motion.world_direction {
                 definition.acceleration
             } else {
@@ -365,6 +375,7 @@ impl Projectile {
             seal_target: None,
             rebound_target: None,
             attack_power: 100,
+            from_spell: false,
             target_point: [0.; 3],
             pending_launch: false,
             ground_emitted: false,
@@ -380,9 +391,8 @@ impl Projectile {
         draw: impl FnMut(usize, f32) -> Result<u16>,
         direction: Option<[f32; 3]>,
     ) -> Result<Option<crate::EffectRequest>> {
-        if direction.is_none() {
-            self.prepare_velocity(draw)?;
-        }
+        // Consume jitter in emission order even when cone aim overrides the result.
+        self.prepare_velocity(draw)?;
         Ok(self.finish_launch(cues, direction))
     }
 
@@ -391,12 +401,12 @@ impl Projectile {
         &mut self,
         mut draw: impl FnMut(usize, f32) -> Result<u16>,
     ) -> Result<()> {
-        if self.definition.motion.bone_direction.is_none() && !self.definition.motion.aim_at_target
-        {
+        let motion = &self.definition.motion;
+        if motion.bone_direction.is_none() && !motion.aim_at_target {
             let mut local_velocity = self.definition.velocity;
             for (axis, (velocity, amplitude)) in local_velocity
                 .iter_mut()
-                .zip(self.definition.motion.velocity_jitter)
+                .zip(motion.velocity_jitter)
                 .enumerate()
             {
                 if amplitude.abs() >= 1. {
@@ -405,14 +415,13 @@ impl Projectile {
                     *velocity = (sample as f32).mul_add(0.1, *velocity);
                 }
             }
-            self.velocity = if self.definition.motion.world_direction {
-                local_velocity
-            } else {
-                rotate(local_velocity, self.frame.heading)
-            };
-            if self.definition.motion.aqua_edge {
-                self.velocity = rotate(self.velocity, self.frame.heading);
+            if !motion.world_direction {
+                local_velocity = rotate(local_velocity, self.frame.heading);
+                if motion.turn.is_some_and(|turn| turn.rotate_spread) {
+                    local_velocity = rotate(local_velocity, self.frame.heading);
+                }
             }
+            self.velocity = local_velocity;
         }
         Ok(())
     }
@@ -497,20 +506,23 @@ impl Projectile {
 
     pub fn step(&mut self) -> Result<()> {
         let fresh = self.age == 0;
-        for axis in 0..3 {
-            if let Some(mut speed) = self.definition.motion.speed {
-                if self.definition.motion.aqua_edge {
-                    speed -= AQUA_EDGE_BRAKING * self.age.min(AQUA_EDGE_TURN_TICKS - 1) as f32;
-                    speed += AQUA_EDGE_ACCELERATION
-                        * self.age.saturating_sub(AQUA_EDGE_TURN_TICKS) as f32;
-                }
+        let turn = self.definition.motion.turn;
+        if let Some(mut speed) = self.definition.motion.speed {
+            if let Some(turn) = turn {
+                // The first step in the new direction retains the final braking speed.
+                speed -= turn.braking * self.age.min(turn.ticks - 1) as f32;
+                speed += turn.acceleration * self.age.saturating_sub(turn.ticks) as f32;
+            }
+            for axis in 0..3 {
                 self.frame.position[axis] += self.velocity[axis] * speed;
-            } else {
+            }
+        } else {
+            for axis in 0..3 {
                 self.frame.position[axis] += self.velocity[axis];
                 self.velocity[axis] += self.acceleration[axis];
             }
         }
-        if self.definition.motion.aqua_edge && self.age + 1 == AQUA_EDGE_TURN_TICKS {
+        if turn.is_some_and(|turn| self.age + 1 == turn.ticks) {
             let direction = [
                 self.target_point[0] - self.frame.position[0],
                 0.,
@@ -821,6 +833,39 @@ mod tests {
     }
 
     #[test]
+    fn contact_floor_requires_a_melee_follow_up() -> Result<()> {
+        use crate::{AttackEvent, HammerProjectile, PreparedAttack, ProjectileShot};
+
+        let mut shot = crate::tests::contact_projectile(false, true);
+        shot.motion.origin = ProjectileOrigin::ContactFloor;
+        let shot = Arc::new(shot);
+        let mut attack = PreparedAttack::new(1);
+        attack
+            .events
+            .push((0, AttackEvent::projectile(Arc::clone(&shot))));
+        attack.validate()?;
+        for event in [
+            AttackEvent::Projectile(Arc::clone(&shot)),
+            AttackEvent::HammerProjectile(Arc::new(HammerProjectile {
+                fallback: Arc::clone(&shot),
+                variants: vec![],
+                ring: None,
+            })),
+            AttackEvent::ProjectileShot(Arc::new(ProjectileShot {
+                definition: shot,
+                offset: [0.; 3],
+                heading_offset: 0.,
+                scatter: None,
+            })),
+        ] {
+            attack.events[0].1 = event;
+            let error = attack.validate().unwrap_err().to_string();
+            assert!(error.contains("contact_floor"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn floor_origin_preserves_airborne_owner_horizontal_placement_and_offset() -> Result<()> {
         for (origin, height) in [
             (ProjectileOrigin::Actor, 110.),
@@ -979,11 +1024,46 @@ mod tests {
     }
 
     #[test]
+    fn turning_shots_respect_world_direction_and_optional_spread_rotation() -> Result<()> {
+        let turn: resonance_content::battle_projectile::ProjectileTurn =
+            serde_json::from_str(r#"{"ticks":30,"braking":0.5,"acceleration":0.75}"#)?;
+        assert!(!turn.rotate_spread);
+        for (world_direction, rotate_spread, expected) in [
+            (true, false, [0., 0., 1.]),
+            (true, true, [0., 0., 1.]),
+            (false, false, [1., 0., 0.]),
+            (false, true, [0., 0., -1.]),
+        ] {
+            let mut projectile = instance(
+                [0., 0., 1.],
+                ProjectileMotion {
+                    world_direction,
+                    speed: Some(15.),
+                    turn: Some(resonance_content::battle_projectile::ProjectileTurn {
+                        rotate_spread,
+                        ..turn
+                    }),
+                    ..Default::default()
+                },
+            );
+            projectile.frame.heading = 90.;
+            projectile.initialize(&mut Vec::new(), |_, _| unreachable!(), None)?;
+            crate::tests::assert_vector_close(projectile.frame.velocity, expected, 0.0001);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn water_blade_brakes_then_turns_once_and_accelerates_beyond_the_arena() -> Result<()> {
         let mut projectile = instance(
             [0., 0., 1.],
             ProjectileMotion {
-                aqua_edge: true,
+                turn: Some(resonance_content::battle_projectile::ProjectileTurn {
+                    ticks: 30,
+                    braking: 0.5,
+                    acceleration: 0.75,
+                    rotate_spread: true,
+                }),
                 unlimited_range: true,
                 speed: Some(15.),
                 ..Default::default()
@@ -1020,6 +1100,22 @@ mod tests {
         }
         assert!(projectile.frame.position[0] > 2200.);
         assert!(!projectile.retiring);
+
+        let mut motion = projectile.definition.motion.clone();
+        let turn = motion.turn.as_mut().unwrap();
+        turn.ticks = 2;
+        turn.braking = 3.;
+        turn.acceleration = 2.;
+        let mut edited = instance([0., 0., 1.], motion);
+        edited.target_point = [100., 0., 27.];
+        for _ in 0..4 {
+            edited.step()?;
+        }
+        assert_eq!(edited.frame.position, [26., 5., 27.]);
+        let definition = Arc::make_mut(&mut edited.definition);
+        definition.validate()?;
+        definition.motion.turn.as_mut().unwrap().ticks = 0;
+        assert!(definition.validate().is_err());
         Ok(())
     }
 

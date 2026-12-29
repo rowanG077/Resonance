@@ -27,7 +27,7 @@ import effect_sources
 import effect_entry
 import effect_model_joints
 import reaction_inputs
-from named_content import Snapshot as ContentSnapshot, scene_effect_range, same_evidence
+from named_content import Snapshot as ContentSnapshot, enemy_events, scene_effect_range, same_evidence
 import entry_history
 import entry_motions
 import support_outcomes
@@ -117,12 +117,10 @@ def f32(word):
     return value if math.isfinite(value) else None
 
 
-def movement_only(definition, execution=None):
+def movement_only(definition, events):
     if capabilities := definition.get("capabilities"):
         return not capabilities["offensive"] and not capabilities["spell"] and capabilities["target"] == "enemy"
-    execution = execution or {}
-    attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
-    kinds = {kind for _, event in attack.get("events", []) for kind in event}
+    kinds = {kind for _, event in events for kind in event}
     displacement = {"forward", "set_position", "position_from_target", "offset_position"}
     return bool(kinds & displacement) and kinds <= displacement | {
         "effect", "pose", "vertical", "acceleration", "gravity", "braking", "turn_motion", "sound", "voice"}
@@ -134,20 +132,19 @@ def has_requested_body_contacts(names, groups):
                for name in names)
 
 
-def presentation_requirements(definition, body=None, null_motions=(), execution=None):
-    execution = execution or {}
-    events = execution.get("attack", execution.get("physical", {}).get("attack", {})).get("events", [])
+def presentation_requirements(events, body, null_motions, motion_slots):
     poses, effects, groups = [], [], set()
     retained_pose = False
     for _, event in events:
         if "pose" in event:
-            if event["pose"]["clip"] in null_motions:
+            clip = motion_slots[event["pose"]["clip"]]
+            if clip in null_motions:
                 retained_pose = True
             else:
-                poses.append(dict(clip=event["pose"]["clip"], first_bone=None))
+                poses.append(dict(clip=clip, first_bone=None))
         elif "partial_pose" in event:
             part = event["partial_pose"]
-            poses.append(dict(clip=part["pose"]["clip"], first_bone=part["first_bone"]))
+            poses.append(dict(clip=motion_slots[part["pose"]["clip"]], first_bone=part["first_bone"]))
         elif "effect" in event:
             effects.append(event["effect"])
         elif event in ({"offset_position": {"height": 0, "retreat": 0}},
@@ -201,14 +198,21 @@ def observe_presentation_contacts(case, setup, states, assets):
 def resolve_cases(assets, descriptors, packages=None):
     """Resolve authored payloads for the single Rust-generated selection."""
     content = ContentSnapshot(assets)
-    learning = content.native_learning()
-    placements = content.unison_placements()
+    learning = placements = None
+
+    def action_selector(key):
+        # Enemy commands name primary artes directly, independent of party placement aliases.
+        return content.original("bindings/unison-artes.jsonc", key)
+
     contact_fixtures = read(Path(__file__).with_name("fixtures") / "enemy_contacts.json")
-    items = None
     result = []
     for descriptor in descriptors:
         binding = descriptor["binding"]
+        events = ()
         if binding["side"] == "party":
+            if learning is None:
+                learning = content.native_learning()
+                placements = content.unison_placements()
             character, arte = binding["character"], binding["arte"]
             if arte not in learning[character]:
                 raise ValueError("selected binding is absent from authored learning")
@@ -226,28 +230,32 @@ def resolve_cases(assets, descriptors, packages=None):
             definition = enemy_definition["actions"]["rows"][row]
             execution = content.enemy_execution(enemy, row, None if packages is None else Path(packages) / f"{enemy:03}.bin")
             resolved = dict(id=f"enemy:{enemy}:{row}", enemy=enemy, action_row=row, definition=definition, native_execution=execution)
-            if isinstance(execution, dict) and "spell" in execution:
-                resolved["native"] = execution["spell"]
             execution = execution if isinstance(execution, dict) else {}
-            if "spell" in execution and any(
-                    item["capabilities"]["healing"] and arte in placements and placements[arte]["native_id"] == execution["spell"]
-                    for arte in placements for item in [content.technique(arte)]):
-                resolved["healing"] = True
-            attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
-            for _, event in attack.get("events", []):
-                if isinstance(event, dict) and "use_item" in event:
-                    if items is None:
-                        items = {id: content.item(id) for id in map(int, content.observe("items")["bindings"])}
-                    item = items[event["use_item"]["item"]].get("field_use")
+            if "spell" in execution:
+                resolved["native"] = execution["spell"]
+                spell = definition["execution"]["spell"]
+                if content.techniques()["definitions"][spell]["capabilities"]["healing"]:
+                    resolved["healing"] = True
+            elif physical := execution.get("physical"):
+                resolved["native"] = action_selector(physical["callbacks"]["arte"])
+            events = enemy_events(execution)
+            releases = set()
+            for _, event in events:
+                if event == "stun":
+                    resolved["self_stun"] = True
+                elif "defeat" in event:
+                    resolved["self_defeat"] = dict(retain_body=enemy_definition["profile"]["traits"]["retain_defeated_body"])
+                elif "release_spell" in event:
+                    releases.add(event["release_spell"]["technique"])
+                elif "use_item" in event:
+                    item = content.item(event["use_item"]["item"]).get("battle_use")
                     if item and item["kind"] == "recover":
-                        if item.get("hp", 0):
+                        if item["hp"]:
                             resolved["healing"] = True
-                        if item.get("tp", 0):
+                        if item["tp"]:
                             resolved["restores_tp"] = True
-            if any("defeat" in event for _, event in attack.get("events", [])):
-                resolved["self_defeat"] = dict(retain_body=enemy_definition["profile"]["traits"]["retain_defeated_body"])
-            if any(event == "stun" for _, event in attack.get("events", [])):
-                resolved["self_stun"] = True
+            if releases:
+                resolved["released_spells"] = sorted(map(action_selector, releases))
         else:
             raise ValueError("unknown selected binding side")
         if descriptor["id"] != resolved["id"]:
@@ -259,14 +267,16 @@ def resolve_cases(assets, descriptors, packages=None):
             raise ValueError("departure context requires an authored leave-arena action")
         if resolved["context"] == "presentation":
             if "enemy" in resolved:
-                body = content.enemy_inputs(enemy)["body"]
+                inputs = content.enemy_inputs(enemy)
+                body = inputs["body"]
                 body = dict(body, rig=body["body"])
-                resolved["presentation"] = presentation_requirements(definition, body, enemy_definition["null_motions"], resolved["native_execution"])
+                resolved["presentation"] = presentation_requirements(
+                    events, body, enemy_definition["null_motions"], inputs["motion_slots"])
             elif resolved["arte"] == 222:  # Sacred Light only presents its stored scene.
                 resolved["presentation"] = dict(poses=[], effects=[1])
             else:
                 raise ValueError("presentation requires an authored presentation action")
-        if resolved["context"] == "movement" and not movement_only(definition, resolved.get("native_execution")):
+        if resolved["context"] == "movement" and not movement_only(definition, events):
             raise ValueError("movement context requires an authored non-damaging movement action")
         result.append(resolved)
     return result
@@ -996,23 +1006,22 @@ def detached_contact_bindings(state, usual, enemy_packages=()):
 def stored_effect_banks(case, rows, setup, terminal_path, assets, usual, evidence_directory):
     """Register loaded scene bytes against the authored package and retained RAM."""
     owner = setup["initial_battle"]["actors"][setup["owner"]]["address"]
-    execution = case.get("native_execution")
-    attack = execution.get("attack", {}) if isinstance(execution, dict) else {}
-    release_ids = {event["release_spell"]["technique"]
-        for _, event in attack.get("events", [])
-        if isinstance(event, dict) and "release_spell" in event}
+    release_ids = case.get("released_spells", [])
     physical_release = len(release_ids) == 1
-    requested_native = next(iter(release_ids)) if physical_release else case.get("native")
-    content = ContentSnapshot(assets, evidence_directory)
+    requested_native = release_ids[0] if physical_release else case.get("native")
     observed = {(slot, row[f"battle_stored_{slot}_resource_word"],
                  row[f"battle_stored_{slot}_flags_technique_word"] & 65535)
                 for row in rows for slot in range(2)
                 if row.get(f"battle_stored_{slot}_resource_word") and
                    row[f"battle_stored_{slot}_owner_word"] == owner and
                    row["battle_stored_slots_word"] & (0xff00 >> (slot * 8))}
+    if not observed and requested_native is None:
+        return {}
+    content = ContentSnapshot(assets, evidence_directory)
+    skill, path = content.stored_scene_path(requested_native, case.get("arte"))
     attached_banks = set()
     if not observed:
-        if requested_native is None or content.scene_path(requested_native) is None:
+        if not skill and path is None:
             return {}
         counts = observation_counts(rows[0]) if rows else {}
         for row in rows:
@@ -1025,7 +1034,8 @@ def stored_effect_banks(case, rows, setup, terminal_path, assets, usual, evidenc
             return {}
         observed = {(None, None, requested_native)}
     module = Path(usual).parent.parent / "US_r_Top2Btl.rel"
-    skill = case.get("arte") is not None and content.scene_path(case["arte"], skill=True) is not None
+    if path is None:
+        raise ValueError("observed stored scene has no current ID mapping")
     archive = Path(usual).with_name("BTLskill.dat" if skill else "BTLmagic.dat")
     raw = module.read_bytes()
     table = struct.unpack_from(">I", raw, 0x10)[0]
@@ -1036,10 +1046,6 @@ def stored_effect_banks(case, rows, setup, terminal_path, assets, usual, evidenc
     for slot, resource, native in sorted(observed):
         if native != requested_native or not skill and not 201 <= native < 200 + len(offsets):
             raise ValueError("loaded stored scene does not match the requested physical action")
-        content = ContentSnapshot(assets, evidence_directory)
-        path = content.scene_path(case["arte"] if skill else native, skill=skill)
-        if path is None:
-            raise ValueError("observed stored scene has no current ID mapping")
         scene, _ = content.scene(path)
         candidates = range(1, len(offsets)) if skill else [native - 200]
         matches = []
@@ -2683,7 +2689,7 @@ def normalize(case, rows, setup, banks, expected, images):
     """Never promote appearance, action start or arbitrary HP loss to a hit."""
     owner, target = setup["owner"], setup["target"]
     execution = case.get("native_execution")
-    attack = execution.get("attack", {}) if isinstance(execution, dict) else {}
+    authored = enemy_events(execution)
     departure = case.get("context") == "departure"
     if departure and execution != "leave_arena":
         raise ValueError("departure context requires an authored leave-arena action")
@@ -2921,7 +2927,7 @@ def normalize(case, rows, setup, banks, expected, images):
         if started_now:
             if "selected" in expected:
                 try:
-                    target = bind_action_target(row, setup, attack.get("events", []),
+                    target = bind_action_target(row, setup, authored,
                         allied_spell=isinstance(execution, dict) and "spell" in execution
                             and case.get("definition", {}).get("target_allies", False))
                 except (KeyError, ValueError) as error:
@@ -3614,9 +3620,6 @@ def normalize(case, rows, setup, banks, expected, images):
                 "revived" if outcome == "revival" else
                 "departed" if outcome == "departure" else
                 "recovered" if outcome == "support" and support is None else None)
-    execution = case.get("native_execution")
-    execution = execution if isinstance(execution, dict) else {}
-    authored = execution.get("attack", execution.get("physical", {}).get("attack", {})).get("events", [])
     if (required == "hit" and scripted_defeat is not None and authored
             and all(isinstance(event, dict) and set(event) <= {"pose", "partial_pose", "sound", "voice", "defeat"}
                     for _, event in authored)):
@@ -3627,7 +3630,7 @@ def normalize(case, rows, setup, banks, expected, images):
     if required and not any(e["kind"] == required for e in semantics):
         limits.add(f"intended {outcome} outcome was not attributed to the requested action")
     if outcome == "presentation":
-        expected_presentation = case.get("presentation") or presentation_requirements(case["definition"], execution=case.get("native_execution"))
+        expected_presentation = case["presentation"]
         if groups := expected_presentation.get("empty_contact_groups"):
             observed = setup.get("presentation_contact_bindings")
             if observed != dict(groups=groups, samples=[dict(stage=stage, counts=[0] * len(groups))
@@ -3652,7 +3655,7 @@ def normalize(case, rows, setup, banks, expected, images):
             if not any(e["kind"] == "program_started" and e["owner"] == owner and e["program"] == effect for e in semantics):
                 limits.add("authored presentation effect did not start")
     if outcome == "movement":
-        if not movement_only(case.get("definition", {}), case.get("native_execution")):
+        if not movement_only(case.get("definition", {}), authored):
             limits.add("movement context requires an authored non-damaging movement row")
         if not any(frame["action_age"] is not None and
                    frame["actors"][owner]["position"] != setup["actors"][owner]["position"]
@@ -4151,9 +4154,9 @@ def enemy_placement_interval(row):
     return minimum, maximum
 
 
-def enemy_contact_gap(attack, enemy, party, minimum, maximum, attacking_target):
+def enemy_contact_gap(events, enemy, party, minimum, maximum, attacking_target):
     """Choose an admitted distance which the authored contact can actually reach."""
-    contacts = [event["contact"] for _, event in attack.get("events", []) if "contact" in event]
+    contacts = [event["contact"] for _, event in events if "contact" in event]
     # A positive selection minimum must survive ordinary idle-pose movement.
     # Reserve one contact radius inside that interval, rather than placing the
     # pair at an almost exact boundary that can select a fallback action.
@@ -4164,10 +4167,10 @@ def enemy_contact_gap(attack, enemy, party, minimum, maximum, attacking_target):
     gap = maximum - clearance if attacking_target and math.isfinite(maximum) else minimum + clearance
     if attacking_target:
         return gap
-    for _, event in attack.get("events", []):
-        projectile = event.get("projectile", {}).get("definition")
-        if not projectile:
+    for _, event in events:
+        if "projectile" not in event:
             continue
+        projectile = event["projectile"]["definition"]
         motion = projectile["motion"]
         velocity, acceleration = projectile["velocity"], projectile["acceleration"]
         if (motion["origin"] != "actor" or motion.get("steering")
@@ -4235,10 +4238,10 @@ def _arrange_enemy_contact(base, path, initialized, case, assets):
     execution = case.get("native_execution", {})
     if not isinstance(execution, dict):
         return None
-    attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
+    events = enemy_events(execution)
     spell = "spell" in execution and case.get("context") == "attack"
     if not behind_front_rank and not any(row["range"]) and case.get("context") != "movement" and not spell and not any("contact" in event or "projectile" in event
-                             for _, event in attack.get("events", [])):
+                             for _, event in events):
         return None
     minimum, maximum = enemy_placement_interval(row)
     target = next(a for a in battle["actors"] if a["slot"] == 0)
@@ -4252,7 +4255,7 @@ def _arrange_enemy_contact(base, path, initialized, case, assets):
     # An admission radius is not the reach of the emitted contact. Start near
     # its close edge so stationary recipients are inside short melee/projectile
     # paths, without changing an action's selection or movement rules.
-    gap = enemy_contact_gap(attack, enemy, party, minimum, maximum, attacking_target)
+    gap = enemy_contact_gap(events, enemy, party, minimum, maximum, attacking_target)
     fixture = case.get("contact_fixture", {})
     if fixture.get("placement") == "selection":
         # Conditional actions can need a physical prerequisite while outside

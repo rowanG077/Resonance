@@ -1,46 +1,50 @@
 use super::*;
-use crate::TechniqueId;
 use crate::{ActionDefinition, ActionRequest, BattleInput, Control, Cue, PreparedBattle, Side};
 use std::{collections::BTreeMap, sync::Arc};
 
 fn prepared(initial: u16) -> PreparedBattle {
-    let action = ActionDefinition {
-        normal: None,
-        execution: crate::ActionExecution::Attack(crate::tests::attack(20)),
-        tp_cost: 7,
-    };
-    let mut actors = vec![
-        crate::tests::actor(Side::Party),
-        crate::tests::actor(Side::Enemy),
-    ];
-    actors[0].control = Control::Auto;
-    actors[0].movement.target_direction = [1., 0., 0.];
-    actors[1].position[0] = 100.;
-
-    for actor in &mut actors {
+    let mut owner = crate::tests::actor(Side::Party);
+    owner.control = Control::Auto;
+    owner.movement.target_direction = [1., 0., 0.];
+    let mut target = crate::tests::actor(Side::Enemy);
+    target.position[0] = 100.;
+    for actor in [&mut owner, &mut target] {
         actor.body.collider = Some(crate::Collider::sphere(10.));
     }
-    PreparedBattle::new(
-        (actors)
-            .into_iter()
-            .zip(vec![
-                crate::ActorSetup {
-                    techniques: vec![crate::tests::technique(crate::ActionKey(0), 1)],
-                    ..Default::default()
-                },
-                crate::ActorSetup::default(),
-            ])
-            .collect(),
-        (vec![action]).into(),
-        1,
-    )
-    .unwrap()
-    .with_technique_learning_members(vec![crate::tests::counted_techniques(
-        ActorId(0),
-        &[1],
-        &[(1, initial)],
-    )])
-    .unwrap()
+    let mut setup = crate::tests::prepared(vec![owner, target], 20);
+    Arc::make_mut(&mut setup.resources.actions.entries[0]).tp_cost = 7;
+    setup
+        .with_technique_learning_members(vec![crate::tests::counted_techniques(
+            ActorId(0),
+            &[1],
+            &[(1, initial)],
+        )])
+        .unwrap()
+}
+
+#[test]
+fn learning_rolls_wait_until_the_candidate_can_activate() -> Result<()> {
+    for (requires_overlimit, hp_below_percent) in [(true, None), (false, Some(50))] {
+        let mut setup = dormant_martial()?;
+        let caps = &mut setup.resources.actor_setup[0].techniques[0].capabilities;
+        caps.requires_overlimit = requires_overlimit;
+        caps.hp_below_percent = hp_below_percent;
+        let mut battle = setup.finish()?;
+        let before = battle.random;
+        let normal = crate::ActionKey(1);
+        assert_eq!(
+            battle.commit_martial_use(ActorId(0), normal, &mut vec![])?,
+            None
+        );
+        assert_eq!(battle.random, before);
+        assert!(battle.technique_acquisitions().is_empty());
+
+        battle.actors[0].overlimit = crate::OverLimit::active(60)?;
+        battle.actors[0].hp = 49;
+        battle.commit_martial_use(ActorId(0), normal, &mut vec![])?;
+        assert_ne!(battle.random, before);
+    }
+    Ok(())
 }
 
 #[test]
@@ -283,6 +287,103 @@ fn usage_totals_and_proficiency_are_bounded() -> Result<()> {
     Ok(())
 }
 
+fn hammer(prior: u16, luck: u16) -> Result<(PreparedBattle, Arc<ActionDefinition>)> {
+    let mut setup = prepared(prior);
+    setup.actors[0].equipment.luck = luck;
+    let mut toss = crate::tests::action(40);
+    let attack = crate::tests::attack_mut(&mut toss);
+    attack.chain_at = Some(8);
+    attack.events.push((
+        0,
+        crate::AttackEvent::EffectNotice {
+            text: "Lucky Toss".into(),
+            duration: 60,
+        },
+    ));
+    let alternate = Arc::new(toss);
+    let primary = Arc::make_mut(&mut setup.resources.actions.entries[0]);
+    crate::tests::attack_mut(primary).entry = Some(crate::AttackEntry {
+        alternate: Arc::clone(&alternate),
+        condition: crate::EntryCondition::Lucky {
+            minimum_uses: 17,
+            luck_divisor: 8u16.try_into()?,
+        },
+    });
+    Ok((setup, alternate))
+}
+
+#[test]
+fn single_hammer_uses_its_own_threshold_without_an_elemental_variant() -> Result<()> {
+    for (prior, luck, toss, stop) in [
+        (15, 800, false, 0),
+        (16, 800, true, 0),
+        (16, 0, false, 0),
+        (16, 0, false, 2),
+    ] {
+        let (setup, alternate) = hammer(prior, luck)?;
+        let mut battle = setup.finish()?;
+        battle.start(request(), &mut vec![])?;
+        battle.actors[0].hit_stop = stop;
+        let mut expected_random = battle.random;
+        if prior + 1 >= 17 {
+            expected_random.next_u16();
+        }
+        // A failed roll keeps the primary track without rerolling during hit stop.
+        for _ in 0..stop {
+            battle.step(BattleInput::default())?;
+            assert_eq!(battle.random, expected_random);
+        }
+        let frame = battle.step(BattleInput::default())?;
+        assert_eq!(battle.random, expected_random);
+        let sequence = battle.sequences().next().unwrap().1;
+        let primary = &battle.prepared.actions[request().action];
+        let expected = if toss { &alternate } else { primary };
+        assert!(Arc::ptr_eq(&sequence.definition, expected));
+        assert_eq!(
+            frame.cues.iter().any(|cue| matches!(
+                cue,
+                Cue::EffectNotice { actor: ActorId(0), text, duration: 60 } if text == "Lucky Toss"
+            )),
+            toss
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn toss_hammer_uses_its_own_combo_window_unless_unison_owns_the_action() -> Result<()> {
+    for preselected in [false, true] {
+        let (mut setup, _) = hammer(16, 800)?;
+        if preselected {
+            // An elemental alternative makes the luck roll happen at admission.
+            let ice = crate::Element::Ice;
+            setup.actors[0].equipment.base_element = Some(ice);
+            let action = setup.resources.actions.insert(crate::tests::action(30));
+            let mut row = crate::tests::technique(action, 2);
+            row.element = Some(ice);
+            setup.resources.actor_setup[0].techniques.push(row);
+            setup = setup.with_elemental_variants([(TechniqueId(1), ice, row.catalogue, 17)])?;
+        }
+        let mut battle = setup.finish()?;
+        let mut unison = battle.clone();
+        battle.start(request(), &mut vec![])?;
+        unison.start_unison_arte(request(), &mut vec![])?;
+        battle.step(BattleInput::default())?;
+        unison.step(BattleInput::default())?;
+        assert_eq!(
+            battle.sequences().next().unwrap().1.combo,
+            Some(crate::control::ComboWindow {
+                opens_at: 8,
+                retry_at: None,
+                ends_at: 40,
+                closed_input_ticks: 0,
+            })
+        );
+        assert!(unison.sequences().next().unwrap().1.combo.is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn death_during_approach_does_not_count_an_unstarted_action() -> Result<()> {
     let mut battle = prepared(49).finish().unwrap();
@@ -422,16 +523,7 @@ fn dormant_martial() -> Result<PreparedBattle> {
     prepared.actors[0].movement.direction = [0., 0., 1.];
     let mut table = crate::tests::learning_catalogue(2, &[1]);
     table.rules[1].required_level = 1;
-    let member = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?.prepare_member(
-        crate::learning::LearningEntry {
-            character: crate::tests::learning_owner(),
-            level: 1,
-            balance: 0,
-            angel_progress: 1,
-            current: Default::default(),
-            counts: [(TechniqueId(1), 49)].into_iter().collect(),
-        },
-    )?;
+    let learner = table.member(ActorId(0), &[], &[(1, 49)])?;
     prepared.resources.actor_setup[0].control = Some(Arc::new(crate::ControlDefinition {
         normals,
         walk_speed: 5.,
@@ -439,12 +531,7 @@ fn dormant_martial() -> Result<PreparedBattle> {
         turn_ticks: 1,
         motions: None,
     }));
-    prepared.resources.actor_setup[0].techniques =
-        vec![crate::tests::technique(crate::ActionKey(0), 1)];
-    prepared.with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
-        actor: ActorId(0),
-        member,
-    }])
+    prepared.with_technique_learning_members(vec![learner])
 }
 
 #[test]

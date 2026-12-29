@@ -206,10 +206,6 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     ] {
         registry.fixed::<crate::battle_effect::document::Definition>(field, path)?;
     }
-    registry.family::<battle_enemy::document::NativeActions>(
-        "native_enemy_actions",
-        Some(battle_enemy::document::NATIVE_ACTIONS),
-    )?;
     registry.named_family::<battle_rules::Formation>(
         "formations",
         "Formation",
@@ -234,24 +230,6 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
         .fixed("battle_rules", battle_rules::PARTY)?
         .validate(battle_rules::Party::validate)
         .validate_links(battle_rules::Party::validate_links);
-    registry
-        .fixed::<battle_rules::NativeNormals>(
-            "native_normal_attacks",
-            battle_rules::NORMAL_ATTACKS,
-        )?
-        .validate(|characters| {
-            for attacks in characters.values() {
-                crate::battle_normal::document::validate_native(attacks)?;
-            }
-            Ok(())
-        });
-    registry
-        .fixed("native_martial_attacks", battle_rules::MARTIAL_ATTACKS)?
-        .validate(crate::battle_martial::Catalogue::validate_bindings);
-    registry.fixed::<battle_rules::NativeOpeners>(
-        "native_unison_openers",
-        battle_rules::UNISON_OPENERS,
-    )?;
     registry.fixed::<battle_rules::NativeMatching>(
         "native_unison_matching",
         battle_rules::UNISON_MATCHING,

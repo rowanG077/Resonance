@@ -10,6 +10,47 @@ pub(super) fn profile() -> battle_profile::Profile<resonance_content::sound::Key
 }
 
 #[test]
+fn shared_combat_profile_follows_an_owner_without_a_native_role_across_weapon_swaps() -> Result<()>
+{
+    use crate::menu_fixture::{character, item, write};
+    use resonance_content::{battle_rules::ProfileKey, characters::Entry};
+    let (files, profiles) = voice::snapshot_with(true, |root| {
+        let key = ProfileKey::new("battle/profiles/voice-test-6")?;
+        let mut profile: resonance_content::battle_rules::Character =
+            serde_json::from_slice(&std::fs::read(root.join(key.entry_path()))?)?;
+        profile.combat = serde_json::from_value(serde_json::json!({
+            "normal_combo_limit": 4,
+            "arte_chain_limit": 2,
+            "dagger_reach": true
+        }))?;
+        write(root, &key.entry_path(), &profile)?;
+        let path = character(1).entry_path();
+        let mut owner: Entry = serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
+        owner.native_role = None;
+        owner.native_actor_slot = None;
+        owner.battle = Some(key);
+        write(root, &path, &owner)
+    })?;
+    assert_eq!(
+        profiles.member(&character(1))?.combat,
+        profiles.member(&character(6))?.combat
+    );
+    let session = SessionData::load(&files)?;
+    let mut menus = MenuData::load(&files)?;
+    menus.items.get_mut(&item(2)).unwrap().category = symphonia_constants::ItemCategory::Dagger;
+    let mut party = resonance_events::party::Party::new(&session, Default::default())?;
+    let member = &mut party.members[0];
+    for (weapon, short) in [(1, false), (2, true), (1, false)] {
+        member.equipment[0] = Some(item(weapon));
+        let loadout = battle::party::loadout(&menus, member, &session)?;
+        assert_eq!(loadout.attributes.dagger_reach, short);
+        assert_eq!(loadout.attributes.normal_combo_limit, 4);
+        assert_eq!(loadout.arte_chain_limit, Some(2));
+    }
+    Ok(())
+}
+
+#[test]
 fn party_templates_use_prepared_hp_and_preserve_session_statistics() -> Result<()> {
     let files = files();
     let recoil = battle::recoil::Parameters::load(&files)?;

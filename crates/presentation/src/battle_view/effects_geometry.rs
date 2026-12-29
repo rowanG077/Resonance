@@ -97,12 +97,13 @@ pub(super) fn validate(declaration: &Declaration) -> Result<()> {
         ParticleShape::VertexQuad { copy_axis, .. } => {
             ensure!(*copy_axis < 3, "invalid particle copy axis")
         }
-        ParticleShape::Ribbon { .. } => {
-            ensure!(
-                matches!(template.state.geometry, ParticleGeometry::Ribbon { jitter, .. } if jitter >= 0.)
-                    && visual.copies == 0,
-                "invalid ribbon geometry"
-            );
+        ParticleShape::Ribbon { depth } => {
+            let valid = match template.state.geometry {
+                ParticleGeometry::Ribbon { jitter, .. } => jitter >= 0.,
+                ParticleGeometry::MotionTrail { .. } => !depth && !visual.ground_relative,
+                _ => false,
+            };
+            ensure!(valid && visual.copies == 0, "invalid ribbon geometry");
         }
         ParticleShape::TriangleBand | ParticleShape::SquareBand => {
             ensure!(
@@ -374,6 +375,30 @@ fn fill_geometry(
                     colors,
                     panel,
                 );
+            }
+        }
+        ParticleShape::Ribbon { .. }
+            if let ParticleGeometry::MotionTrail { width, ref points } = state.geometry =>
+        {
+            // Particle placement adds the head position after tessellation.
+            // Stationary steps still age the remaining tail through the gradient.
+            let mut edge = None;
+            for (i, pair) in points.windows(2).enumerate() {
+                let [a, b] =
+                    [pair[0], pair[1]].map(|p| Vec3::from_array(p) - Vec3::from_array(points[0]));
+                let Some(side) = (b - a).cross(camera.z_axis).try_normalize() else {
+                    continue;
+                };
+                let half = side * (0.5 * width);
+                let [left, right] = edge.unwrap_or([a - half, a + half]);
+                let next = [b - half, b + half];
+                out.strip(
+                    [left, right, next[0], next[1]],
+                    [i, i + 1]
+                        .map(|n| segment_color(state, gradient, n as u8, state.geometry_count)),
+                    uv,
+                );
+                edge = Some(next);
             }
         }
         ParticleShape::Ribbon { depth } => {
@@ -1265,6 +1290,42 @@ mod tests {
             );
             assert!(first[0] < 20. && first[1] < 30. && first[2] < 40.);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn motion_trail_joins_bends_and_fades_while_stopped() -> Result<()> {
+        let declaration: Declaration = serde_json::from_value(serde_json::json!({
+            "kind": "particle",
+            "template": {
+                "follow_origin": true, "gradient": true,
+                "state": {
+                    "geometry": {"MotionTrail": {"width": 2}},
+                    "geometry_count": 3,
+                    "colors": [[240, 240, 240, 240], [0, 0, 0, 0]]
+                }
+            },
+            "visual": {
+                "geometry": {"kind": "ribbon"},
+                "texture": {"kind": "untextured"},
+                "blend": "additive"
+            }
+        }))?;
+        validate(&declaration)?;
+        let mut state = declaration.particle()?.state;
+        let head = [6., 3., 5.];
+        let ParticleGeometry::MotionTrail { points, .. } = &mut state.geometry else {
+            panic!("expected motion trail")
+        };
+        points.extend([head, head, [2., 3., 5.], [2., 4., 5.]]);
+        let output = geometry(&state, &declaration, 0., [1; 2], Mat3::IDENTITY)?.unwrap();
+        assert_eq!(output.positions.len(), 12);
+        assert_eq!(output.positions[0], [0., -1., 0.]);
+        assert_eq!(output.positions[1], [0., 1., 0.]);
+        assert_eq!(output.positions[2], output.positions[6]);
+        assert_eq!(output.positions[5], output.positions[7]);
+        assert_eq!(output.colors[0], [160. / 255.; 4]);
+        assert_eq!(output.colors[11], [0.; 4]);
         Ok(())
     }
 

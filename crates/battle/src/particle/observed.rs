@@ -30,6 +30,7 @@ impl FixtureParticle {
         let orbit_velocity = template.orbit_velocity;
         let element_tint = template.element_tint;
         Ok(Self(Particle {
+            jerk: template.jerk,
             definition: Arc::new(ParticleDefinition {
                 member: 0,
                 model: None,

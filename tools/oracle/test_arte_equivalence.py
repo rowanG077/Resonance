@@ -38,26 +38,66 @@ class ArteTraceTests(unittest.TestCase):
             self.assertEqual(selected["programs"], [[]])
             self.assertEqual(selected["templates"], {})
 
-    def test_enemy_item_recovery_uses_named_items_and_omitted_defaults(self):
-        executions = [dict(attack=dict(events=[[1,dict(use_item=dict(item=id))]])) for id in (1,3,4)]
-        descriptors = [dict(id=f"enemy:1:{row}", context="combat",
-            binding=dict(side="enemy", enemy=1, row=row)) for row in range(3)]
-        with patch.object(bridge, "ContentSnapshot") as content:
-            snapshot = content.return_value
-            snapshot.native_learning.return_value = {}
-            snapshot.unison_placements.return_value = {}
-            snapshot.enemy_rules.return_value = dict(actions=dict(rows=[dict(execution=f"battle/actions/test/{i}") for i in range(3)]))
-            snapshot.enemy_execution.side_effect = executions
-            snapshot.observe.return_value = dict(bindings={"1":"items/apple-gel","3":"items/orange-gel","4":"items/empty"})
-            snapshot.item.side_effect = [dict(field_use=dict(kind="recover",hp=30)),
-                dict(field_use=dict(kind="recover",tp=30)),dict(category="unclassified")]
-            cases = bridge.resolve_cases(Path("assets"), descriptors)
+    def test_enemy_item_recovery_uses_battle_policy(self):
+        items = {
+            "items/apple-gel": dict(battle_use=dict(kind="recover", hp=30, tp=0)),
+            "items/orange-gel": dict(field_use=dict(kind="recover", hp=30),
+                                     battle_use=dict(kind="recover", hp=0, tp=30)),
+            "items/hourglass": dict(battle_use=dict(kind="hourglass")),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write_fixture_descriptor(root)
+            bridge.write(root / "items.collection.jsonc", {
+                f"{key}/item.jsonc": dict(category="unclassified", **item) for key, item in items.items()})
+            rows = [dict(execution=f"battle/artes/test/{i}") for i in range(len(items))]
+            executions = [dict(attack=dict(events=[[1, dict(use_item=dict(item=key, party=key == "items/hourglass"))]]))
+                          for key in items]
+            with patch.object(bridge.ContentSnapshot, "enemy_rules", return_value=dict(actions=dict(rows=rows))), \
+                    patch.object(bridge.ContentSnapshot, "enemy_execution", side_effect=executions):
+                cases = bridge.resolve_cases(root, [
+                    dict(id=f"enemy:1:{i}", context="support", binding=dict(side="enemy", enemy=1, row=i))
+                    for i in range(len(items))])
         self.assertTrue(cases[0]["healing"])
         self.assertNotIn("restores_tp", cases[0])
         self.assertTrue(cases[1]["restores_tp"])
         self.assertNotIn("healing", cases[1])
         self.assertNotIn("healing", cases[2])
         self.assertNotIn("restores_tp", cases[2])
+
+    def test_enemy_physical_and_spell_release_keep_named_tracks_and_observed_selectors(self):
+        strike, rain = "battle/artes/test/strike", "battle/artes/test/rain"
+        release = dict(release_spell=dict(technique=rain, slot="primary"))
+        track = dict(physical=dict(callbacks=dict(arte=strike),
+                                   attack=dict(events=[[1, release], [2, release]])))
+        with patch.object(bridge, "ContentSnapshot") as content:
+            snapshot = content.return_value
+            originals = {"bindings/unison-artes.jsonc": {strike:77, rain:214}}
+            snapshot.original.side_effect = lambda mapping, key: originals[mapping][key]
+            snapshot.enemy_rules.return_value = dict(actions=dict(rows=[dict(execution=strike)]))
+            snapshot.enemy_execution.return_value = track
+            case, = bridge.resolve_cases(Path("assets"), [
+                dict(id="enemy:1:0", context="attack", binding=dict(side="enemy", enemy=1, row=0))])
+        snapshot.unison_placements.assert_not_called()
+        self.assertEqual(case["native_execution"], track)
+        self.assertEqual(case["native"], 77)
+        self.assertEqual(case["released_spells"], [214])
+
+    def test_enemy_spell_aliases_keep_the_selected_artes_healing_rules(self):
+        damage, heal = "battle/artes/test/rain", "battle/artes/test/healing-rain"
+        with patch.object(bridge, "ContentSnapshot") as content:
+            snapshot = content.return_value
+            snapshot.enemy_rules.return_value = dict(actions=dict(rows=[
+                dict(execution=dict(spell=key)) for key in (damage, heal)]))
+            snapshot.enemy_execution.return_value = dict(spell=214)
+            snapshot.techniques.return_value = dict(definitions={
+                key:dict(capabilities=dict(healing=key == heal)) for key in (damage, heal)})
+            cases = bridge.resolve_cases(Path("assets"), [
+                dict(id=f"enemy:1:{row}", context="attack", binding=dict(side="enemy", enemy=1, row=row))
+                for row in (0, 1)])
+        self.assertEqual([case["native"] for case in cases], [214, 214])
+        self.assertNotIn("healing", cases[0])
+        self.assertTrue(cases[1]["healing"])
 
     def test_completed_ready_condition_birth_requires_exact_continuation(self):
         copied = bytes(range(24))
@@ -167,7 +207,7 @@ class ArteTraceTests(unittest.TestCase):
                   dict(combat_tick=2, presentation_tick=2,
                        programs=[dict(id=7, age=1, owner=0, bank="rain", program=1)])]
         events = [dict(kind="started", owner=0, action=1)]
-        case = dict(native_execution=dict(spell=265))
+        case = dict(native=265)
         observe = bridge.support_outcomes.spell_debuffs
         self.assertEqual(observe(case, [row, after], setup, frames, events),
             [dict(kind="condition_changed", owner=0, target=1, action=1,
@@ -839,15 +879,18 @@ class ArteTraceTests(unittest.TestCase):
         item_setup = copy.deepcopy(setup)
         item_setup.update(target=1, requested_target=1)
         item_row = dict(bound, actor_0_support_target=setup["initial_battle"]["actors"][0]["address"])
-        item_events = [[28, dict(use_item=dict(item=4, party=False))]]
-        self.assertEqual(bridge.bind_action_target(item_row, item_setup, item_events), 0)
+        item_events = [[28, dict(use_item=dict(item="items/apple-gel", party=False))]]
+        physical = dict(physical=dict(attack=dict(events=item_events)))
+        result = bridge.normalize(dict(id="enemy:209:1", native_execution=physical),
+                                  [item_row], item_setup, {}, {"selected": 123}, None)
+        self.assertEqual(result["setup"]["target"], 0)
         self.assertEqual(item_setup["requested_target"], 1)
         self.assertEqual(item_row["battle_actor_0_target"], bound["battle_actor_0_target"])
         with self.assertRaisesRegex(ValueError, "not an allied actor"):
             bridge.bind_action_target(dict(item_row, actor_0_support_target=bound["battle_actor_0_target"]),
                                       item_setup, item_events)
         self.assertEqual(bridge.bind_action_target(item_row, item_setup,
-            [[28, dict(use_item=dict(item=39, party=True))]]), 1)
+            [[28, dict(use_item=dict(item="items/hourglass", party=True))]]), 1)
         self.assertEqual(bridge.bind_action_target(item_row, item_setup, allied_spell=True), 0)
         with self.assertRaisesRegex(ValueError, "not an allied actor"):
             bridge.bind_action_target(dict(item_row, actor_0_support_target=bound["battle_actor_0_target"]),

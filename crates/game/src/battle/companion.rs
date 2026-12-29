@@ -1,19 +1,12 @@
-//! Resolve companion defaults by actual owner; native roles only enable native policy branches.
-use super::party::Character;
+//! Resolve companion defaults and tactics from the owner's battle profile.
 use anyhow::{Context, Result};
 use resonance_battle::CompanionDefinition;
 use resonance_content::{battle_profile, strategy::TechniqueStrategy};
 use resonance_events::party::Member;
 
-pub fn prepare(
-    profiles: &battle_profile::Table,
-    native_role: Option<Character>,
-    member: &Member,
-) -> Result<CompanionDefinition> {
-    let defaults = profiles
-        .member(&member.character)?
-        .default_strategy
-        .choices()?;
+pub fn prepare(profiles: &battle_profile::Table, member: &Member) -> Result<CompanionDefinition> {
+    let profile = profiles.member(&member.character)?;
+    let defaults = profile.default_strategy.choices()?;
     let target_strategies = resonance_battle::TargetPolicy::PARTY
         .into_iter()
         .map(|policy| {
@@ -39,7 +32,7 @@ pub fn prepare(
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid companion technique policy count"))?;
     Ok(CompanionDefinition {
-        character: native_role,
+        tactics: profile.companion_tactics,
         initial_policy: member.strategy,
         defaults,
         target_strategies,

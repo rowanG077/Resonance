@@ -633,35 +633,335 @@ fn enemy_portrait_is_cooked_without_a_particle_reference() -> Result<()> {
     Ok(())
 }
 
+// Table-only cooks skip the recording banks. Give each selector a distinct key so
+// the tests can check which takes survive publication, including shared aliases.
+fn technique_sound(
+    sound: resonance_content::battle_voice::Sound,
+) -> Result<resonance_content::sound::Key> {
+    use resonance_content::battle_voice::Sound;
+    let (bank, id) = match sound {
+        Sound::Cue(id) => ("effects", id),
+        Sound::Stream(id) => ("speech", id),
+        Sound::Named(_) => anyhow::bail!("prepared sound in native technique"),
+    };
+    resonance_content::sound::Key::new(format!("audio/sounds/{bank}/test-{id}"))
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
+fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
+    use resonance_content::{
+        action::{Definition, Execution, Release, TechniqueEvent as Event, WeaponModel},
+        arte::document::{BINDINGS, Entry},
+        battle_action::HitElement,
+        battle_martial::{HammerPattern, Presentation, ProjectileCondition},
+        battle_scene::RecipientEffect,
+        battle_voice::{Choice, Sound},
+        menu_data::Element,
+    };
+    use resonance_importer::output;
+    use symphonia_constants::{BattleStream, PartyCharacterId, ResidentSpellId};
+    let english = english_source()?;
+    let image = &english.executable;
+    let base = tempfile::tempdir()?;
+    let root = base.path();
+    techniques::cook(english, root, &technique_sound)?;
+    let resident = tempfile::tempdir()?;
+    let focused = techniques::casts(english, resident.path(), None)?;
+    let bindings: NativeBindings<Entry> = json(root, BINDINGS)?;
+    // Genis and the knights have Fire Ball. Enemy rows use the first matching arte.
+    let spells = techniques::spell_actions(image)?;
+    assert_eq!(
+        &spells[&ResidentSpellId::FireBall.raw()],
+        bindings.target(66)?
+    );
+
+    let mut attacks = BTreeMap::new();
+    let mut unavailable = Vec::new();
+    let mut counts = [0; 3];
+    for (id, key) in bindings.iter() {
+        let entry: Entry = json(root, &key.entry_path())?;
+        let path = entry.action.entry_path();
+        let action: Definition = json(root, &path)?;
+        action.validate().with_context(|| format!("action {key}"))?;
+        match action.execution {
+            Execution::Technique {
+                track,
+                variants,
+                alternates,
+                weapon_model,
+            } => {
+                let model = match id {
+                    35..=39 | 50 => Some(WeaponModel::Techniques(0)),
+                    261 => Some(WeaponModel::Skill(14)),
+                    _ => None,
+                };
+                assert_eq!(weapon_model, model, "{key}");
+                let skill = matches!(id, 51 | 153 | 200 | 228 | 249 | 260 | 261);
+                assert_eq!(entry.skill.is_some(), skill, "{key}");
+                let slot = match id {
+                    29 => Some(1),
+                    40 => Some(2),
+                    259 => Some(3),
+                    _ => None,
+                };
+                assert!(alternates.keys().copied().eq(slot), "{key}");
+                if id == 257 {
+                    assert_eq!(entry.menu.elemental_uses, 200);
+                }
+                attacks.insert(id, (*track, variants, alternates));
+            }
+            Execution::Cast { release } => {
+                assert!(entry.rules.capabilities.spell);
+                let index = match *release {
+                    Release::Scene { .. } => 0,
+                    Release::Resident { .. } => 1,
+                    Release::Support { spell } => {
+                        if id == 142 {
+                            assert_eq!(spell.effect, RecipientEffect::Common { member: 42 });
+                        } else {
+                            assert!(matches!(spell.effect, RecipientEffect::Techniques { .. }));
+                        }
+                        2
+                    }
+                    Release::Timeline(_) => anyhow::bail!("unexpected timeline for {key}"),
+                };
+                counts[index] += 1;
+                assert_eq!(focused.contains(&id), index != 0, "{key}");
+                if focused.contains(&id) {
+                    assert_eq!(
+                        output::read(&root.join(&path))?,
+                        output::read(&resident.path().join(&path))?
+                    );
+                }
+            }
+            Execution::Unavailable => unavailable.push(id),
+            _ => anyhow::bail!("unexpected action for {key}"),
+        }
+    }
+    assert_eq!(attacks.len(), 143);
+    assert_eq!(counts, [81, 10, 20]);
+    assert_eq!(
+        unavailable,
+        [31, 32, 33, 47, 49, 53, 54, 55, 61, 87, 158, 166, 174]
+    );
+
+    let track = |id: u32| &attacks[&id].0;
+    let speech = |line| technique_sound(Sound::Stream(line)).map(Some);
+    let notice = |text: &str| Presentation::Notice {
+        text: text.into(),
+        duration: 90,
+    };
+    assert!(track(30).manual_trails && track(30).presentation.is_none());
+    let crest = track(228)
+        .presentation
+        .as_ref()
+        .context("missing Falcon's Crest presentation")?;
+    assert!(crest.contains(&(130, notice("Falcon's Crest"))));
+    let (main, _, alternates) = &attacks[&259];
+    assert_eq!(main.effect, Some(137));
+    assert_eq!(alternates[&3].effect, Some(138));
+
+    // Ring Whirlwind's second take overlaps a shared selector.
+    let choice = Choice {
+        first_chance: 75,
+        sounds: [speech(144)?, speech(battle_voices::stream_id(179)?)?],
+    };
+    assert!(
+        track(45)
+            .events
+            .contains(&(0, Event::WeightedVoice(choice)))
+    );
+    let (zelos, variants, _) = &attacks[&207];
+    let kratos = resonance_importer::authoring::source_key(PartyCharacterId::Kratos)?;
+    assert!(variants.keys().eq([&kratos]));
+    assert_eq!(kratos.as_str(), "battle/profiles/kratos");
+    for (row, line) in [(zelos, 505), (&variants[&kratos], 749)] {
+        assert!(row.events.contains(&(0, Event::Voice(speech(line)?))));
+        assert!(
+            row.events
+                .contains(&(8, Event::sound(technique_sound(Sound::Cue(826))?)))
+        );
+    }
+    for id in [223, 224] {
+        let steal = track(id).steal.as_ref().context("missing steal attempt")?;
+        assert_eq!(steal.gald, id == 224);
+        assert_eq!(steal.luck_divisor.get(), 10);
+        assert_eq!(
+            steal.success_voice,
+            speech(BattleStream::ColetteStealSuccess.raw())?
+        );
+        assert_eq!(
+            steal.failure_voice,
+            speech(BattleStream::ColetteStealFailure.raw())?
+        );
+        assert!(
+            steal
+                .success_events
+                .contains(&(steal.attempt_at, Event::ReactionArmor(60)))
+        );
+        let bonus = steal.bonus.as_ref().context("missing steal bonus")?;
+        assert!(bonus.at < steal.attempt_at);
+        assert_eq!(bonus.odds.minimum_uses, 200);
+        assert_eq!(bonus.odds.base_percent, 10);
+        assert_eq!(bonus.odds.luck_divisor.get(), 10);
+        assert_eq!(bonus.odds.max_count.get(), 3);
+    }
+
+    // Pow, Ice and Toss Hammer each emit a single shot with shared impact feedback.
+    let (pow, _, alternates) = &attacks[&40];
+    let choice = pow.lucky_alternate.context("missing Toss Hammer roll")?;
+    assert_eq!(choice.minimum_uses, 200);
+    assert_eq!(choice.luck_divisor.get(), 1u16 << image.byte(0x408417)?);
+    let toss = &alternates[&choice.alternate];
+    assert_eq!(
+        toss.presentation.as_deref(),
+        Some([(0, notice("Toss Hammer"))].as_slice())
+    );
+    assert!(toss.events.contains(&(7, Event::Voice(speech(177)?))));
+    let ice = track(257);
+    assert!(ice.lucky_alternate.is_none() && toss.lucky_alternate.is_none());
+    let birth = image.byte(0x4085b7)?;
+    let mut impact = None;
+    for (index, row) in [(0, pow), (1, ice), (2, toss)] {
+        assert!(row.hammer.is_none() && row.launches.is_empty());
+        let mut throws = row.events.iter().filter_map(|(_, event)| match event {
+            Event::EmitProjectile {
+                definition,
+                hit,
+                feedback,
+            } => Some((definition, hit, feedback)),
+            _ => None,
+        });
+        let (definition, hit, feedback) = throws.next().context("missing hammer throw")?;
+        assert!(throws.next().is_none());
+        assert_eq!(
+            definition.bindings.birth_effect.member,
+            birth.wrapping_add(index)
+        );
+        if index == 1 {
+            assert_eq!(hit.element, HitElement::Element(Element::Ice));
+        }
+        assert!(hit.sound.is_none() && hit.effect.is_none());
+        let feedback = feedback.context("missing hammer feedback")?;
+        assert!(feedback.on_guard);
+        assert_eq!(*impact.get_or_insert(feedback), feedback);
+    }
+    for (id, operand) in [(41, 0x408748), (42, 0x4089ad)] {
+        let row = track(id);
+        let hammer = row.hammer.as_ref().context("missing repeated hammers")?;
+        assert!(row.lucky_alternate.is_none() && row.launches.len() >= 2);
+        assert!(matches!(
+            (id, &hammer.pattern),
+            (41, HammerPattern::Volley { .. }) | (42, HammerPattern::Ring { .. })
+        ));
+        let [toss, ice] = hammer.variants.as_slice() else {
+            anyhow::bail!("missing repeated hammer variants");
+        };
+        assert!(matches!(toss.when, ProjectileCondition::Luck { .. }));
+        assert!(matches!(ice.when, ProjectileCondition::Element { .. }));
+        let birth = image.byte(operand)?;
+        assert_eq!(hammer.fallback.birth_effect, birth);
+        assert_eq!(toss.projectile.birth_effect, birth.wrapping_add(2));
+        assert_eq!(ice.projectile.birth_effect, birth.wrapping_add(1));
+    }
+
+    // The elemental variants replace the original shockwaves with earth contacts.
+    for id in [4, 209, 255, 256] {
+        let (main, variants, _) = &attacks[&id];
+        for row in std::iter::once(main).chain(variants.values()) {
+            assert!(row.launches.is_empty());
+            if matches!(id, 4 | 209) {
+                let pulses = &row.shockwaves;
+                assert!(!pulses.is_empty());
+                assert!(pulses.windows(2).all(|p| p[0].at < p[1].at));
+                for (i, pulse) in pulses.iter().enumerate() {
+                    let operand = if i < 2 { 0x406f81 } else { 0x406f82 };
+                    assert_eq!(pulse.hit.recoil, image.byte(operand)?);
+                }
+            } else {
+                assert!(row.shockwaves.is_empty());
+                assert!(
+                    row.events
+                        .iter()
+                        .any(|(_, e)| matches!(e, Event::Projectile { hit: Some(_), .. }))
+                );
+                let mut contacts = row.events.iter().filter_map(|(_, event)| match event {
+                    Event::Contact(contact) => Some(contact.hit.element),
+                    _ => None,
+                });
+                assert_eq!(contacts.next(), Some(HitElement::Element(Element::Earth)));
+                assert!(contacts.next().is_none());
+            }
+        }
+    }
+
+    for (arte, path, expected) in [
+        ("falcons-crest", "track/presentation/6", "Emblème du faucon"),
+        (
+            "pow-hammer",
+            "alternates/2/presentation/0",
+            "Lancer de marteau",
+        ),
+    ] {
+        let file = format!("localization/french/battle/artes/{arte}/action.jsonc");
+        let text: BTreeMap<String, String> = json(root, &file)?;
+        assert_eq!(text[&format!("/execution/{path}/1/notice/text")], expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires RESONANCE_TEST_STEAM and a reference RESONANCE_TEST_LIBRARY"]
+fn installed_focused_arte_patches_match_all_languages() -> Result<()> {
+    use resonance_content::localization::path;
+    use serde_json::Value;
+
+    let english = english_source()?;
+    let reference = PathBuf::from(
+        std::env::var_os("RESONANCE_TEST_LIBRARY").context("set RESONANCE_TEST_LIBRARY")?,
+    );
+    let stage = tempfile::tempdir()?;
+    let root = stage.path();
+    let (_, martial) = techniques::cook(english, root, &technique_sound)?;
+    localization::category(english, root, Category::MartialAttacks)?;
+    // The six enemy owners include both Holy Binds callbacks and a boss
+    // with two finishers. The focused stage has no other enemy resources.
+    let owners = [215, 226, 234, 235, 239, 241];
+    battle_enemies::cook(
+        english,
+        &reference,
+        root,
+        Some(&owners),
+        martial,
+        &technique_sound,
+    )?;
+    let files = translations::files(root)?;
+    for language in Language::ALL.into_iter().skip(1) {
+        let prefix = path(language, "battle/artes/");
+        let mut expected: BTreeMap<String, Value> =
+            json(&reference, &path(language, "battle.collection.jsonc"))?;
+        expected.retain(|key, _| key.starts_with(&prefix));
+        for key in files.iter().filter(|key| key.starts_with(&prefix)) {
+            assert_eq!(expected.remove(key), Some(json(root, key)?), "{key}");
+        }
+        assert!(
+            expected.is_empty(),
+            "missing {language:?} patches: {:?}",
+            expected.keys()
+        );
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
 fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
     use resonance_content::{
-        action, arte, battle_martial::Presentation, battle_rules, characters, grade, menu::Sprite,
-        menu_data, overworld, strategy as orders,
+        arte, characters, grade, menu::Sprite, menu_data, overworld, strategy as orders,
     };
     let base = tempfile::tempdir()?;
     let english = english_source()?;
-    battle_martial::cook(english, base.path())?;
-    let martial: resonance_content::battle_martial::Catalogue =
-        json(base.path(), battle_rules::MARTIAL_ATTACKS)?;
-    martial.validate_bindings()?;
-    let tempest = martial.attack(30, 1)?;
-    assert!(tempest.manual_trails && tempest.presentation.is_none());
-    let crest = martial.attack(228, 1)?;
-    assert!(
-        crest
-            .presentation
-            .as_deref()
-            .context("missing Falcon's Crest presentation")?
-            .contains(&(
-                130,
-                Presentation::Notice {
-                    text: "Falcon's Crest".into(),
-                    duration: 90,
-                },
-            ))
-    );
     let font = dialogue_font::cook(english, base.path())?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     let mut journal_keys = None;
@@ -669,11 +969,14 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
         let source = &english.localized(language);
         let stage;
         let (output, atlas) = if language == Language::English {
-            (&base, cook_tables(english, base.path(), &mut |_| {})?)
+            (
+                &base,
+                cook_tables(english, base.path(), &technique_sound, &mut |_| {})?.0,
+            )
         } else {
             stage = tempfile::tempdir()?;
-            let atlas = localization::tables(source, base.path(), stage.path())?;
-            (&stage, atlas)
+            let tables = localization::tables(source, base.path(), stage.path())?;
+            (&stage, tables)
         };
         // These are the only regional cells in the shared icon sheet.
         for index in [1, 3] {
@@ -831,15 +1134,6 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
                     items.get(&ingredient)?;
                     assert!(count > 0);
                 }
-            }
-            let techniques: NativeBindings<arte::document::Entry> =
-                json(output.path(), arte::document::BINDINGS)?;
-            for (id, key) in techniques.iter() {
-                let entry: arte::document::Entry = json(output.path(), &key.entry_path())?;
-                let action: action::Definition = json(output.path(), &entry.action.entry_path())?;
-                assert!(
-                    matches!(action.execution, action::Execution::NativeRecipe { original_arte } if u32::from(original_arte) == id)
-                );
             }
             assert_eq!(synopsis.record(0)?.title, "Light of the Oracle");
             assert_eq!(synopsis.months["january"], "Jan");

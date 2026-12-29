@@ -4715,7 +4715,6 @@ dependencies = [
  "resonance-content",
  "serde",
  "serde_json",
- "symphonia-constants",
 ]
 
 [[package]]
@@ -4803,6 +4802,7 @@ dependencies = [
  "resonance-steam-importer",
  "serde_json",
  "sha2",
+ "symphonia-script",
  "tempfile",
 ]
 

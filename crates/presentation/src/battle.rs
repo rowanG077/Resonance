@@ -947,14 +947,8 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
 
             hud.load_cutins(assets.cutins(), &mut materials, &server)?;
 
-            for (&catalogue, portrait) in &assets.authored_cutins {
-                hud.add_cutin(
-                    (resonance_battle::TechniqueId(catalogue), 0),
-                    portrait,
-                    &mut materials,
-                    &server,
-                    true,
-                );
+            for (&scene, portrait) in &assets.authored_cutins {
+                hud.add_cutin((scene, 0), portrait, &mut materials, &server, true);
             }
 
             Ok::<_, anyhow::Error>((hud, game_over, dialogue))

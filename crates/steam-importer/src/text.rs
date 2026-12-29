@@ -414,6 +414,11 @@ impl Menu<'_> {
         self.bank
             .menu(self.word(at + index * 4)?, encoding_rs::WINDOWS_1252)
     }
+    /// Six language pointers precede a martial or spell handler descriptor.
+    pub fn handler_caption(&self, handler: u32, index: u32) -> Result<String> {
+        let directory = handler.checked_sub(24).context("missing handler titles")?;
+        self.caption(self.directory(directory)?, index)
+    }
     pub fn strings(&self, at: u32, count: u32) -> Result<Vec<String>> {
         let directory = self.directory(at)?;
         (0..count).map(|i| self.caption(directory, i)).collect()

@@ -260,6 +260,28 @@ pub(crate) fn particle_definition(member: u16) -> ParticleDefinition {
     }
 }
 
+pub(crate) fn attach_weapon(
+    body: &mut ModelDefinition,
+    slot: Option<crate::WeaponSlot>,
+    initially_visible: bool,
+) {
+    body.weapons.push(Arc::new(crate::WeaponDefinition {
+        slot,
+        initially_visible,
+        attachment: Some(0),
+        effect_interval: None,
+        layers: vec![crate::WeaponLayerDefinition {
+            resource: ResourceId(body.resource.0 + 1),
+            skeleton: body.skeleton.clone(),
+            motions: body.motions.clone(),
+            playback: crate::WeaponPlayback::Rigid,
+            secondary_motion: vec![],
+            texture_animation: None,
+        }],
+        links: vec![],
+    }));
+}
+
 /// A single-root model for fixtures whose behavior does not depend on animation tracks.
 pub(crate) fn model_definition(
     resource: u32,
@@ -309,6 +331,7 @@ pub(crate) fn model_definition(
         active_expression: [0; 4],
         forced_eye_frame: None,
         blinks: vec![],
+        weapon_motion_slots: Default::default(),
         weapon_fallbacks: Default::default(),
         weapons: vec![],
 
@@ -334,11 +357,7 @@ pub(crate) fn attack(end_at: u16) -> PreparedAttack {
 }
 
 pub(crate) fn action(end_at: u16) -> ActionDefinition {
-    ActionDefinition {
-        normal: None,
-        tp_cost: 0,
-        execution: ActionExecution::Attack(attack(end_at)),
-    }
+    ActionDefinition::attack(attack(end_at), 0)
 }
 
 pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
@@ -346,21 +365,9 @@ pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
         normal: None,
         tp_cost: cost,
         execution: ActionExecution::Casting(Arc::new(CastingDefinition {
-            release_voice: None,
-            armor: None,
-            incantation_lead: None,
-            self_incantation_lead: None,
-            fallback_incantation_lead: None,
-            chant: vec![],
             duration_override: Some(duration),
             profile_ticks: i16::try_from(duration).unwrap(),
-            spell_ticks: 0,
-            fixed_timing: false,
-            release_pose: Default::default(),
-            hide_primary_weapons: false,
-            recovery: 0,
-            release: Arc::new(crate::tests::volley()),
-            threat: None,
+            ..CastingDefinition::new(TechniqueTarget::Enemy, Arc::new(volley()))
         })),
     }
 }
@@ -395,6 +402,13 @@ pub(crate) fn normal_continuation(kind: NormalAttack) -> NormalContinuation {
         directions,
         fallback,
     }
+}
+
+pub(crate) fn cast_mut(action: &mut ActionDefinition) -> &mut CastingDefinition {
+    let ActionExecution::Casting(cast) = &mut action.execution else {
+        panic!("fixture requires a casting action")
+    };
+    Arc::make_mut(cast)
 }
 
 pub(crate) fn attack_mut(action: &mut ActionDefinition) -> &mut PreparedAttack {
@@ -586,7 +600,7 @@ fn boosted_recovery_reports_full_amount_without_signed_narrowing() {
     recipient.equipment.recovery.boost = true;
     let mut battle = prepare_actors(vec![recipient], 1).finish().unwrap();
     let mut cues = vec![];
-    battle.recover(ActorId(0), 40, &mut cues).unwrap();
+    battle.recover(ActorId(0), 40, true, &mut cues).unwrap();
     assert!(matches!(
         cues.as_slice(),
         [Cue::Recovered {
@@ -660,6 +674,29 @@ fn projectile_definition() -> ProjectileDefinition {
             member: 28,
         }),
         ..Default::default()
+    }
+}
+
+pub(crate) fn heal(percent: u8) -> RecoveryBenefit {
+    RecoveryBenefit::Hp {
+        percent,
+        lucky: true,
+    }
+}
+
+pub(crate) fn recovery(
+    at: u16,
+    targets: RecoveryTargets,
+    benefit: impl Into<SpellBenefit>,
+) -> SpellRecovery {
+    SpellRecovery {
+        at,
+        duration: 1,
+        targets,
+        benefits: vec![benefit.into()],
+        effect: None,
+        effect_placement: Default::default(),
+        flash: None,
     }
 }
 
@@ -1392,15 +1429,49 @@ pub(crate) fn learning_owner() -> resonance_content::characters::Key {
 pub(crate) struct LearningFixture {
     pub rules: Vec<resonance_content::arte::Definition>,
     pub allowed: Vec<resonance_content::arte::document::Key>,
+    pub elemental_learning: bool,
+    menus: std::collections::BTreeMap<u16, resonance_content::arte::document::Menu>,
 }
 impl LearningFixture {
-    pub fn build(self) -> resonance_content::arte::Catalogue {
+    pub fn link_elemental(&mut self, base: u16, variant: u16, element: crate::Element) {
+        self.rules[usize::from(variant)].element = Some(element);
+        self.menus.entry(variant).or_default().elemental_base = Some(arte_key(base));
+    }
+
+    pub fn member(
+        self,
+        actor: ActorId,
+        current: &[u16],
+        counts: &[(u16, u16)],
+    ) -> anyhow::Result<crate::learning::TechniqueLearningMember> {
+        use crate::learning::{LearningCatalogue, LearningEntry, TechniqueLearningMember};
+
+        let enabled = self.elemental_learning;
+        let member = LearningCatalogue::new(Arc::new(self.build()))?
+            .with_elemental_learning(enabled)
+            .prepare_member(LearningEntry {
+                character: learning_owner(),
+                level: 1,
+                balance: 0,
+                angel_progress: 1,
+                current: current.iter().copied().map(TechniqueId).collect(),
+                counts: counts
+                    .iter()
+                    .map(|&(id, count)| (TechniqueId(id), count))
+                    .collect(),
+            })?;
+        Ok(TechniqueLearningMember { actor, member })
+    }
+
+    pub fn build(mut self) -> resonance_content::arte::Catalogue {
         let entries = self.rules.into_iter().enumerate().map(|(id, rules)| {
-            let key = arte_key(id.try_into().unwrap());
+            let id = id.try_into().unwrap();
+            let key = arte_key(id);
             let entry = resonance_content::arte::document::Entry {
+                skill: None,
                 action: resonance_content::action::Key::new(key.as_str()).unwrap(),
                 rules,
-                menu: Default::default(),
+                menu: self.menus.remove(&id).unwrap_or_default(),
                 text: Default::default(),
             };
             (key, entry)
@@ -1416,6 +1487,8 @@ pub(crate) fn learning_catalogue(count: usize, allowed: &[u16]) -> LearningFixtu
     LearningFixture {
         rules: vec![Default::default(); count],
         allowed: allowed.iter().copied().map(arte_key).collect(),
+        elemental_learning: false,
+        menus: Default::default(),
     }
 }
 
@@ -1433,23 +1506,7 @@ pub(crate) fn counted_techniques(
         usize::from(ids.last().copied().unwrap_or(0)) + 1,
         &ids.into_iter().collect::<Vec<_>>(),
     );
-    crate::learning::TechniqueLearningMember {
-        actor,
-        member: crate::learning::LearningCatalogue::new(Arc::new(catalogue.build()))
-            .unwrap()
-            .prepare_member(crate::learning::LearningEntry {
-                character: learning_owner(),
-                level: 1,
-                balance: 0,
-                angel_progress: 1,
-                current: current.iter().copied().map(crate::TechniqueId).collect(),
-                counts: counts
-                    .iter()
-                    .map(|&(id, count)| (crate::TechniqueId(id), count))
-                    .collect(),
-            })
-            .unwrap(),
-    }
+    catalogue.member(actor, current, counts).unwrap()
 }
 
 pub(crate) fn companion_positioning() -> resonance_content::battle_profile::CompanionPositioning {
@@ -1465,6 +1522,14 @@ pub(crate) fn companion_normal_selection()
 -> resonance_content::battle_profile::CompanionNormalSelection {
     resonance_content::battle_profile::CompanionNormalSelection {
         airborne_target_height: 100.,
-        colette_melee_gap: 150.,
+    }
+}
+
+pub(crate) fn companion_throws() -> resonance_content::battle_profile::CompanionThrows {
+    resonance_content::battle_profile::CompanionThrows {
+        ground: crate::NormalAttack::Thrust,
+        flying: crate::NormalAttack::Low,
+        melee_gap: 150.,
+        melee_min_hp_percent: 75,
     }
 }

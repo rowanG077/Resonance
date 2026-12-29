@@ -171,7 +171,7 @@ mod tests {
             member.compound_ex_skills.clear();
             let before = serde_json::to_value(&*member).unwrap();
             let base = member.stats(&menus);
-            let projected = super::super::loadout(&menus, member, character)?.battle_stats(
+            let projected = super::super::loadout(&menus, member, &session)?.battle_stats(
                 &[2, 4, 5, 7],
                 false,
                 0,
@@ -187,7 +187,7 @@ mod tests {
             assert_eq!(serde_json::to_value(&*member).unwrap(), before);
             member.hp = 0;
             assert_eq!(
-                super::super::loadout(&menus, member, character)?.battle_stats(
+                super::super::loadout(&menus, member, &session)?.battle_stats(
                     &[2, 4, 5, 7],
                     false,
                     0
@@ -198,7 +198,7 @@ mod tests {
                 .compound_ex_skills
                 .extend(menus.ex_skills.characters[&owner].compounds.keys().cloned());
             assert_eq!(
-                super::super::loadout(&menus, member, character)?.battle_stats(
+                super::super::loadout(&menus, member, &session)?.battle_stats(
                     &[2, 4, 5, 7],
                     false,
                     0
@@ -206,7 +206,7 @@ mod tests {
                 projected
             );
             member.ex_skills[0] = None;
-            let removed = super::super::loadout(&menus, member, character)?.battle_stats(
+            let removed = super::super::loadout(&menus, member, &session)?.battle_stats(
                 &[2, 4, 5, 7],
                 false,
                 0,

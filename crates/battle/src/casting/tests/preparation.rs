@@ -5,13 +5,7 @@ fn casting_payment_release_and_recovery_are_independent_of_artwork() -> anyhow::
     let mut prepared = prepared_cast(Control::Manual, 3, CASTER_TP);
     let cast = casting_definition(&mut prepared);
     cast.recovery = 6;
-    let mut battle = prepared
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[66],
-            &[(66, 49)],
-        )])?
-        .finish()?;
+    let mut battle = with_training(prepared, &[66], &[(66, 49)])?.finish()?;
     battle.step(request())?;
     let mut releases = 0;
     let mut projectiles = 0;

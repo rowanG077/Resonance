@@ -12,6 +12,7 @@ const HANDOFF_AGE: u16 = 151;
 const CASTER_RECOVERY: u32 = 210;
 const ENEMY_RECOVERY: u32 = 120;
 const RESUME_CLIP: u16 = 12;
+const ENEMY_RESUME_CLIP: u16 = 3;
 const RECOVERY_IDLE_BLEND: u8 = 16;
 
 #[derive(Debug, Clone, Copy)]
@@ -36,7 +37,6 @@ pub struct SummonFrame {
 struct Placement {
     position: [f32; 3],
     heading: f32,
-    resume: Option<MotionBinding>,
 }
 
 #[derive(Clone)]
@@ -176,40 +176,19 @@ impl Battle {
         let placements = self
             .actors
             .iter()
-            .enumerate()
-            .map(|(index, actor)| {
-                let resume = if actor.side == Side::Enemy && actor.available() {
-                    let model = self
-                        .models
-                        .as_ref()
-                        .and_then(|models| models.definition(ActorId(index as u8)))
-                        .context("summon restore has no enemy model")?;
-                    ensure!(
-                        model.motions.contains_key(&3),
-                        "summon enemy restore motion is not prepared"
-                    );
-                    Some(MotionBinding {
-                        model: model.resource,
-                        clip: 3,
-                    })
-                } else {
-                    None
-                };
-                Ok(Placement {
-                    position: [
-                        actor.position[0],
-                        if actor.movement.flying {
-                            actor.movement.hover_height
-                        } else {
-                            crate::movement::GROUND_TOLERANCE
-                        },
-                        actor.position[2],
-                    ],
-                    heading: actor.heading,
-                    resume,
-                })
+            .map(|actor| Placement {
+                position: [
+                    actor.position[0],
+                    if actor.movement.flying {
+                        actor.movement.hover_height
+                    } else {
+                        crate::movement::GROUND_TOLERANCE
+                    },
+                    actor.position[2],
+                ],
+                heading: actor.heading,
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         let generation = self
             .summon_entry
             .generation
@@ -355,27 +334,36 @@ impl Battle {
                 continue;
             }
             if id == caster || actor.side == Side::Enemy {
-                let idle_pose = self
+                let model = self
                     .models
                     .as_ref()
-                    .and_then(|models| models.definition(id))
-                    .and_then(|model| {
-                        model.idle_motions[0].map(|clip| {
-                            (
-                                MotionBinding {
-                                    model: model.resource,
-                                    clip,
-                                },
-                                crate::Pose {
-                                    repeat: true,
-                                    blend: RECOVERY_IDLE_BLEND,
-                                    ..Default::default()
-                                },
-                            )
-                        })
-                    });
-                if id != caster {
-                    self.request_pose(id, saved.resume, crate::Pose::default());
+                    .and_then(|models| models.definition(id));
+                let idle_pose = model.and_then(|model| {
+                    let clip = model.idle_motions[0]?;
+                    Some((
+                        MotionBinding {
+                            model: model.resource,
+                            clip,
+                        },
+                        crate::Pose {
+                            repeat: true,
+                            blend: RECOVERY_IDLE_BLEND,
+                            ..Default::default()
+                        },
+                    ))
+                });
+                if id != caster
+                    && let Some(model) =
+                        model.filter(|m| m.motions.contains_key(&ENEMY_RESUME_CLIP))
+                {
+                    self.request_pose(
+                        id,
+                        Some(MotionBinding {
+                            model: model.resource,
+                            clip: ENEMY_RESUME_CLIP,
+                        }),
+                        crate::Pose::default(),
+                    );
                 }
                 self.set_task(
                     index,
@@ -473,6 +461,7 @@ mod tests {
             active_expression: [0; 4],
             forced_eye_frame: None,
             blinks: vec![],
+            weapon_motion_slots: Default::default(),
             weapon_fallbacks: Default::default(),
             weapons: vec![],
             shadow: None,

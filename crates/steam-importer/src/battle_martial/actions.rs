@@ -1,6 +1,6 @@
 //! Convert Steam poses, contacts and commands to elapsed martial action events.
 use crate::{
-    battle_callbacks, battle_normal,
+    battle_callbacks,
     pe::{half, word},
 };
 use TechniqueId::*;
@@ -9,11 +9,12 @@ use resonance_content::{
     arte::elemental,
     battle_action::{ActionHit, HitElement},
     battle_martial::{
-        Attack, BurstProjectile, ChainDelay, ContactBurst, FierceFang, Hammer, HammerOdds,
-        HammerPattern, Launch, PoseStart, PoseStep, ProjectileFeedback, ShotBurst, Shots, Steal,
-        animation_rate_tick, gameplay_tick, pose_tick,
+        Attack, BurstProjectile, ChainDelay, ContactBurst, Hammer, HammerPattern, HammerShot,
+        Launch, LuckyAlternate, PoseStart, PoseStep, ProjectileCondition, ProjectileFeedback,
+        ProjectileVariant, Shockwave, ShotBurst, Shots, Steal, StealBonus, StealBonusOdds,
+        elapse_events, gameplay_tick,
     },
-    battle_normal::Event,
+    battle_normal::{Event, ProjectileRef},
     battle_projectile::{DamageKind, Effect, ProjectileOrigin},
 };
 use resonance_importer::{
@@ -101,11 +102,11 @@ pub(super) struct Recipes<'a> {
 }
 
 impl Recipes<'_> {
-    fn projectile(&self, member: usize) -> Result<&[u8; 400]> {
+    fn projectile(&self, member: u16) -> Result<&[u8; 400]> {
         self.projectiles
             .as_chunks::<400>()
             .0
-            .get(member)
+            .get(usize::from(member))
             .context("missing martial projectile")
     }
 
@@ -117,8 +118,11 @@ impl Recipes<'_> {
         Ok((offset / 400).try_into()?)
     }
 
-    fn callback_projectile(&self, operand: u32) -> Result<&[u8; 400]> {
-        self.projectile(usize::from(self.projectile_member(operand)?))
+    fn alternate(&self, id: u16) -> Result<&crate::techniques::elemental::Variant> {
+        self.elemental
+            .iter()
+            .find(|v| v.id == id)
+            .with_context(|| format!("missing elemental variant {id}"))
     }
 }
 
@@ -133,22 +137,11 @@ pub(super) fn prepare(
     tracks: &Tracks<'_>,
     source: &Recipes<'_>,
 ) -> Result<Attack> {
-    let mut action = attack(id, variant, tracks, source, false)
-        .with_context(|| format!("martial action {id:?}, variant {variant}"))?;
-    for (_, event) in &mut action.events {
-        if let Event::Projectile {
-            member,
-            hit: Some(hit),
-            ..
-        } = event
-        {
-            hit.recoil = source.projectile(usize::from(*member))?[0x13];
-        }
-    }
-    if variant == 0
-        && let Some(id @ (PowHammer | PowPowHammer | HammerRain)) = id
+    let mut action = attack(id, variant, tracks, source, false)?;
+    if let Some(id @ (PowHammer | PowPowHammer | HammerRain)) = id
+        && (id == PowHammer || variant == 0)
     {
-        action.hammer = Some(hammer(id, source, tracks)?);
+        hammer(&mut action, id, variant.try_into()?, source, tracks)?;
     }
     if let Some(id @ (ItemThief | ItemRover)) = id {
         action.steal = Some(steal(id, source, tracks, &action)?);
@@ -156,7 +149,7 @@ pub(super) fn prepare(
     let image = source.image;
     let mut projectile = |index, operand| -> Result<u16> {
         let member = source.projectile_member(operand)?;
-        let row = source.projectile(usize::from(member))?;
+        let row = source.projectile(member)?;
         // Some handlers override the projectile's damage kind or recoil
         // immediately after spawning it.
         let (kind, recoil) = match (id, index) {
@@ -216,7 +209,7 @@ pub(super) fn prepare(
         }),
         Some(StardustCross) => {
             let opening = projectile(0, 0x409417)?;
-            let lifetime = signed(source.projectile(usize::from(opening))?, 0xc)?;
+            let lifetime = signed(source.projectile(opening)?, 0xc)?;
             let adjustment = image.byte(0x409443)? as i8;
             Some(Shots::Rain {
                 opening,
@@ -232,12 +225,9 @@ pub(super) fn prepare(
         Some(FieryDestruction) => Some(sweep(0x40b50e)?),
         Some(FieryInfliction) => Some(sweep(0x40bafe)?),
         Some(EternalDamnation) => Some(sweep(0x40bc0e)?),
-        Some(EagleFall) => {
-            projectile(1, 0x40c142)?;
-            None
-        }
         _ => None,
     };
+    action.landing = super::landing::read(image, id, tracks.member, variant, projectile)?;
     // The initializer looks up the joint by name on the active model
     // and overwrites the opening contact's numeric bone slot.
     let joint = match id {
@@ -316,7 +306,8 @@ fn elemental_events(
             Ok(callback + (pos + prefix.len()) as u32)
         };
         let index = hit_index(image.byte(operand(&[0x83, 0xc6])?)?)?;
-        let row = source.callback_projectile(operand(&[0x8d, 0x87])?)?;
+        let member = source.projectile_member(operand(&[0x8d, 0x87])?)?;
+        let row = source.projectile(member)?;
         let mut bolt =
             resonance_importer::battle_projectiles::scene_record(row, source.reset_scale)?;
         // Actor-relative bolts add a double to the forward coordinate.
@@ -368,7 +359,7 @@ fn attack(
         .get(variant)
         .context("missing martial variant")?;
     let mut events = Vec::new();
-    let mut pose_sequence = matches!(
+    let model_timing = matches!(
         id,
         Some(
             TripleKick
@@ -382,8 +373,8 @@ fn attack(
                 | TorrentialParaBall
                 | FalconsCrest
         )
-    )
-    .then(Vec::new);
+    );
+    let mut pose_sequence = Vec::new();
     let mut holds = Vec::new();
     let mut finish_pose = None;
     let mut cursor = word(row, 20)? as usize * 12;
@@ -409,6 +400,7 @@ fn attack(
         let pose = poses
             .get(cursor..cursor + 12)
             .context("truncated martial pose")?;
+        cursor += 12;
         if pose[2] == 254 {
             ensure!(
                 pose[3..8].iter().all(|&value| value == 0),
@@ -419,7 +411,6 @@ fn attack(
                     .context("martial animation rate control is not prepared")?,
                 Event::AnimationRate(float(pose, 8)?),
             ));
-            cursor += 12;
             continue;
         }
         ensure!(
@@ -428,7 +419,7 @@ fn attack(
         );
         let blend = pose[3];
         let pose = native::action_pose(pose)?;
-        if let Some(sequence) = &mut pose_sequence {
+        if model_timing {
             // Para Ball has fixed pose starts, so its release clock can be
             // resolved here even though animation playback uses the model.
             if matches!(id, Some(ParaBall | TorrentialParaBall)) {
@@ -437,7 +428,7 @@ fn attack(
                     blend,
                 ));
             }
-            sequence.push(PoseStep {
+            pose_sequence.push(PoseStep {
                 start: if at == -3 {
                     PoseStart::AfterPrevious
                 } else {
@@ -448,19 +439,14 @@ fn attack(
                 },
                 pose,
             });
-            cursor += 12;
-            continue;
-        }
-        if at == -3 {
+        } else if at == -3 {
             ensure!(finish_pose.is_none(), "duplicate martial finish pose");
             finish_pose = Some(pose);
-            cursor += 12;
-            continue;
+        } else {
+            let at = u16::try_from(at).context("martial pose control is not prepared")?;
+            holds.push((at, blend));
+            events.push((at, Event::Pose(pose)));
         }
-        let at = u16::try_from(at).context("martial pose control is not prepared")?;
-        holds.push((at, blend));
-        events.push((at, Event::Pose(pose)));
-        cursor += 12;
     }
     let mut cursor = word(row, 16)? as usize * 32;
     if steal_success {
@@ -480,11 +466,16 @@ fn attack(
                 contact[3] == 1 && half(contact, 22)? == 0,
                 "martial projectile count or modifier is not prepared"
             );
-            let (hit, feedback) = projectile_hit(rules, contact)?;
+            let recoil = if steal_success {
+                contact[20]
+            } else {
+                source.projectile(contact[4].into())?[0x13]
+            };
+            let (hit, feedback) = projectile_hit(rules, contact, recoil)?;
             events.push((
                 at,
                 Event::Projectile {
-                    member: contact[4],
+                    member: ProjectileRef::Resident(contact[4]),
                     hit: Some(hit),
                     feedback,
                 },
@@ -496,99 +487,8 @@ fn attack(
         }
         cursor += 32;
     }
-    let mut cursor = word(row, 24)? as usize * 2;
     if !steal_success {
-        let mut command_at = 0;
-        loop {
-            let at = signed(commands, cursor)?;
-            if at == -1 {
-                break;
-            }
-            let at = u16::try_from(at).context("martial command control is not prepared")?;
-            // An overdue command still waits for earlier commands in its stream.
-            command_at = command_at.max(at);
-            let at = command_at;
-            let operand = |offset| half(commands, cursor + offset);
-            let (event, width) = match operand(2)? {
-                0 => (Event::Forward(f32::from(operand(4)? as i16) / 10.), 6),
-                1 => (Event::Vertical(f32::from(operand(4)? as i16) / 10.), 6),
-                3 => (Event::Gravity(f32::from(operand(4)? as i16) / 10.), 6),
-                5 => {
-                    ensure!(
-                        operand(4)? <= 1 && operand(6)? == 0,
-                        "unsupported martial collision mode"
-                    );
-                    (Event::PassThrough(operand(4)? != 0), 8)
-                }
-                7 => (battle_normal::weapon_visibility(operand(4)?)?, 6),
-                9 => {
-                    let braking = f32::from(operand(4)? as i16) / 10.;
-                    ensure!(braking >= 0., "negative martial braking");
-                    (Event::Braking(braking), 6)
-                }
-                12 => {
-                    let enabled = operand(4)?;
-                    let duration = operand(6)? as i16;
-                    ensure!(
-                        enabled <= 1 && duration >= 0,
-                        "invalid martial reaction armor"
-                    );
-                    (
-                        Event::ReactionArmor(if enabled == 0 { 0 } else { duration as u16 }),
-                        8,
-                    )
-                }
-                13 => (
-                    Event::Trail {
-                        slot: operand(4)?
-                            .try_into()
-                            .context("martial trail slot exceeds limit")?,
-                        duration: operand(6)?,
-                    },
-                    8,
-                ),
-                23 => {
-                    let enabled = operand(4)?;
-                    ensure!(enabled <= 1, "invalid martial secondary wind mode");
-                    (
-                        Event::SecondaryWind {
-                            enabled: enabled != 0,
-                            duration: operand(6)?,
-                        },
-                        8,
-                    )
-                }
-                27 | 42 => battle_normal::voice(&commands[cursor..])?,
-                28 => {
-                    ensure!(operand(6)? == 0, "unsupported martial sound mode");
-                    (Event::sound(operand(4)?), 8)
-                }
-                37 => {
-                    let duration = operand(4)?;
-                    let distance = operand(6)?;
-                    ensure!(
-                        distance == operand(8)?,
-                        "martial camera distance range is not prepared"
-                    );
-                    ensure!(
-                        duration != 0 && distance != 0,
-                        "martial camera distance and duration must be positive"
-                    );
-                    (
-                        Event::CameraDistance {
-                            distance: f32::from(distance),
-                            duration,
-                            focus_offset: None,
-                        },
-                        10,
-                    )
-                }
-                40 if id == Some(Mirage) => (Event::Turn(f32::from(operand(4)? as i16) / 10.), 6),
-                opcode => anyhow::bail!("martial command {opcode} is not prepared"),
-            };
-            events.push((at, event));
-            cursor += width;
-        }
+        super::CommandSet::Martial(id).append(row, commands, &mut events)?;
     }
     if let Some(alternate) = source.elemental.iter().find(|v| {
         Some(v.base) == id.map(TechniqueId::raw) && v.track.map(usize::from) == Some(variant)
@@ -596,45 +496,16 @@ fn attack(
         elemental_events(alternate, tracks, source, &mut events)?;
     }
     // Pose clocks consume full blends. Gameplay runs before a new pose is selected.
-    let model_timing = pose_sequence.is_some();
     let elapsed = |at: u16| -> Result<u16> {
         if model_timing || at == 0 {
             return Ok(at);
         }
         gameplay_tick(at, 0, &holds)
     };
-    let mut preceding_contacts = 0;
-    for (at, event) in &mut events {
-        if !model_timing && matches!(event, Event::Contact(_) | Event::Projectile { .. }) {
-            *at = gameplay_tick(*at, preceding_contacts, &holds)?;
-            if matches!(event, Event::Contact(_)) {
-                preceding_contacts = preceding_contacts
-                    .checked_add(1)
-                    .context("too many martial contacts")?;
-            }
-            continue;
-        }
-        *at = if *at == 0
-            && matches!(
-                event,
-                Event::Forward(_) | Event::Vertical(_) | Event::Gravity(_)
-            ) {
-            holds.first().map_or(0, |(_, ticks)| u16::from(*ticks))
-        } else if !model_timing && matches!(event, Event::Pose(_)) {
-            pose_tick(*at, &holds)?
-        } else if !model_timing && matches!(event, Event::AnimationRate(_)) {
-            animation_rate_tick(*at, &holds)?
-        } else {
-            elapsed(*at)?
-        };
+    if !model_timing {
+        elapse_events(&mut events, &holds, 0)?;
     }
-    let opening_blend = events
-        .iter()
-        .find_map(|(at, event)| match event {
-            Event::Pose(pose) if *at == 0 => Some(u16::from(pose.blend)),
-            _ => None,
-        })
-        .unwrap_or(0);
+    let opening_blend = super::opening_blends(&events).next().unwrap_or(0);
     let ribbon_age = |(at, event): &(u16, Event)| match event {
         Event::Trail { .. } if *at == 0 => opening_blend,
         _ => *at,
@@ -649,7 +520,7 @@ fn attack(
     } else {
         half(row, 0)?
     };
-    let duration = if pose_sequence.is_some() {
+    let duration = if model_timing {
         duration
     } else {
         elapsed(duration)?
@@ -685,7 +556,9 @@ fn attack(
             effect => Some(effect),
         },
         chain_delay,
-        manual_trails: false,
+        // These tracks supply their own ribbons or suppress them entirely.
+        manual_trails: matches!(tracks.member, 132 | 134 | 135 | 140 | 148 | 149 | 151),
+        rearm_on_blend: true,
         skill_effects: false,
         presentation: None,
         events,
@@ -693,39 +566,78 @@ fn attack(
         seal: None,
         shots: None,
         launches: launches(id, variant, tracks, source.image, holds)?,
+        blend_timing: model_timing,
         pose_sequence,
         finish_pose,
-        landing: super::landing::read(source.image, id, tracks.member, variant)?,
+        landing: None,
+        lucky_alternate: None,
         hammer: None,
         steal: None,
-        fierce_fang: if id == Some(FierceDemonFangLloyd) {
-            let hit = |operand, recoil| {
-                hit_rule(
-                    rules,
-                    hit_index(source.image.byte(operand)?)?,
-                    DamageKind::Slash,
-                    recoil,
-                )
-            };
-            Some(FierceFang {
-                earth_projectile: source.projectile_member(0x407023)?,
-                // The earth effect selects a byte offset directly in the
-                // technique bank's table of 16-bit program offsets.
-                earth_effect: u16::from(source.image.byte(0x406eb7)?) / 2,
-                hits: [
-                    hit(0x4070ab, source.image.byte(0x406f81)?)?,
-                    hit(0x40703b, source.callback_projectile(0x407023)?[0x13])?,
-                ],
-                // The callback indexes the packed recoil pair by pulse / 2.
-                finisher_recoil: source.image.byte(0x406f82)?,
-                lifetime: source.image.byte(0x4070c9)?.into(),
-                size: source.image.float(0x730444)?,
-            })
-        } else {
-            None
-        },
+        shockwaves: Vec::new(),
         contact_burst: contact_burst(id, rules, source)?,
     })
+}
+
+/// Split the two callback branches after converting their releases to elapsed
+/// ticks. Neither the pulses nor the rocks wait for previous melee contacts.
+pub(super) fn grave_blade(
+    base: &mut Attack,
+    variant: usize,
+    tracks: &Tracks<'_>,
+    source: &Recipes<'_>,
+) -> Result<Attack> {
+    let image = source.image;
+    let launches = std::mem::take(&mut base.launches);
+    let mut earth = base.clone();
+    let id = if variant == 0 {
+        elemental::GRAVE_BLADE
+    } else {
+        elemental::KNIGHT_GRAVE_BLADE
+    };
+    elemental_events(source.alternate(id)?, tracks, source, &mut earth.events)?;
+    // The effect operand is a byte offset into the bank's table of u16s.
+    earth.effect = Some(u16::from(image.byte(0x406eb7)?) / 2);
+    let hit = |operand, recoil| {
+        hit_rule(
+            &tracks.rules,
+            hit_index(image.byte(operand)?)?,
+            DamageKind::Slash,
+            recoil,
+        )
+    };
+    let member = source.projectile_member(0x407023)?;
+    let rock = hit(0x40703b, source.projectile(member)?[0x13])?;
+    let member = member.try_into()?;
+    let mut pulse = hit(0x4070ab, image.byte(0x406f81)?)?;
+    let finisher = image.byte(0x406f82)?;
+    let lifetime = image.byte(0x4070c9)?.into();
+    let size = image.float(0x730444)?;
+    for launch in launches {
+        if launch.secondary {
+            earth.events.push((
+                launch.at,
+                Event::Projectile {
+                    member: ProjectileRef::Resident(member),
+                    hit: Some(rock),
+                    feedback: None,
+                },
+            ));
+        } else {
+            // The callback indexes the packed recoil pair by pulse / 2.
+            if base.shockwaves.len() == 2 {
+                pulse.recoil = finisher;
+            }
+            base.shockwaves.push(Shockwave {
+                at: launch.at,
+                offset: launch.offset,
+                hit: pulse,
+                lifetime,
+                size,
+            });
+        }
+    }
+    earth.events.sort_by_key(|(at, _)| *at);
+    Ok(earth)
 }
 
 /// All three callbacks release a blockable burst on contact. The two
@@ -766,7 +678,7 @@ fn contact_burst(
     let recoil = if id == Some(SLightningBlade) {
         image.byte(0x40aee2)?
     } else {
-        source.projectile(usize::from(member))?[0x13]
+        source.projectile(member)?[0x13]
     };
     Ok(Some(ContactBurst {
         hit: hit_rule(rules, 1, native::damage_kind(image.byte(kind)?)?, recoil)?,
@@ -778,41 +690,40 @@ fn contact_burst(
     }))
 }
 
-fn projectile_hit(rules: &[u8], contact: &[u8]) -> Result<(ActionHit, Option<ProjectileFeedback>)> {
+/// Projectile feedback owns the guard flag, sound and effect independently of damage.
+fn take_feedback(hit: &mut ActionHit) -> ProjectileFeedback {
+    ProjectileFeedback {
+        effect: hit.effect.take().unwrap_or_default(),
+        sound: hit.sound.take().unwrap_or_default(),
+        on_guard: std::mem::take(&mut hit.effect_on_guard),
+    }
+}
+
+fn projectile_hit(
+    rules: &[u8],
+    contact: &[u8],
+    recoil: u8,
+) -> Result<(ActionHit, Option<ProjectileFeedback>)> {
     let offset = usize::from(contact[18]) * 28;
-    let mut row: [u8; 28] = rules
+    let row = rules
         .get(offset..offset + 28)
-        .context("missing martial projectile hit")?
-        .try_into()?;
-    const EFFECT_ON_GUARD: u16 = 0x0800;
-    let flags = half(&row, 0)?;
+        .context("missing martial projectile hit")?;
     // Party-default and explicit techniques selectors use the same bank.
     ensure!(
-        row[22] == 0 || row[24] <= 1,
+        (row[22] == 0 || row[24] <= 1) && row[25..] == [0; 3],
         "martial projectile contact effect bank is not prepared"
     );
-    let sound = half(&row, 16)?;
-    let on_guard = flags & EFFECT_ON_GUARD != 0;
+    let mut hit = native::decode_hit(row, native::damage_kind(contact[17])?, recoil)?;
+    if hit.effect.is_some() {
+        let feedback = take_feedback(&mut hit);
+        return Ok((hit, Some(feedback)));
+    }
     ensure!(
-        row[22] != 0 || sound == 0 || !on_guard,
+        hit.sound.is_none() || !hit.effect_on_guard,
         "martial projectile guard sound without an effect is not prepared"
     );
-    let feedback = (row[22] != 0).then_some(ProjectileFeedback {
-        effect: u16::from(row[22]),
-        sound,
-        on_guard,
-    });
-    // Feedback owns the guard flag, sound and bank selector. The strict shared
-    // decoder still checks every remaining damage and reaction field.
-    row[..2].copy_from_slice(&(flags & !EFFECT_ON_GUARD).to_le_bytes());
-    row[16..18].fill(0);
-    row[22] = 0;
-    row[24] = 0;
-    let mut hit = hit_rule(&row, 0, native::damage_kind(contact[17])?, contact[20])?;
-    if feedback.is_none() && sound != 0 {
-        hit.sound = Some(sound);
-    }
-    Ok((hit, feedback))
+    hit.effect_on_guard = false;
+    Ok((hit, None))
 }
 
 // The native callback checks action age before selecting a new pose. Convert
@@ -964,9 +875,13 @@ fn launches(
     Ok(shots)
 }
 
-fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<Hammer> {
-    use resonance_content::battle_martial::Binding;
-
+fn hammer(
+    action: &mut Attack,
+    id: TechniqueId,
+    variant: u8,
+    source: &Recipes<'_>,
+    tracks: &Tracks<'_>,
+) -> Result<()> {
     let all_rules = tracks.rules.as_ref();
     let rules = if id == HammerRain {
         all_rules.get(28..).context("missing hammer ring hits")?
@@ -974,105 +889,140 @@ fn hammer(id: TechniqueId, source: &Recipes<'_>, tracks: &Tracks<'_>) -> Result<
         all_rules
     };
     // Each callback adds the selected hit index to its first birth program.
-    let (projectile, birth) = match id {
-        PowHammer => (0x408588, 0x4085b7),
-        PowPowHammer => (0x40870d, 0x408748),
-        HammerRain => (0x408968, 0x4089ad),
+    // Repeated throws also read a use threshold, luck shift, element and random mask.
+    let (projectile, birth, repeat_checks) = match id {
+        PowHammer => (0x408588, 0x4085b7, None),
+        PowPowHammer => (
+            0x40870d,
+            0x408748,
+            Some([0x408648, 0x408668, 0x40869f, 0x4086a8]),
+        ),
+        HammerRain => (
+            0x408968,
+            0x4089ad,
+            Some([0x408883, 0x4088bb, 0x4088d8, 0x4088f6]),
+        ),
         _ => unreachable!("hammer action ID"),
     };
     let member = source.projectile_member(projectile)?;
-    let projectile = source.projectile(usize::from(member))?;
+    let projectile = source.projectile(member)?;
     let birth = source.image.byte(birth)?;
     ensure!(rules.len() == 3 * 28, "invalid hammer hit count");
-    let impact_effect = u16::from(rules[22]);
-    let impact_sound = half(rules, 16)?;
+    let impact = ProjectileFeedback {
+        effect: u16::from(rules[22]),
+        sound: half(rules, 16)?,
+        on_guard: true,
+    };
+    let shot = |index| -> Result<_> {
+        let mut hit = hit_rule(rules, index, DamageKind::Slash, projectile[0x13])?;
+        ensure!(
+            take_feedback(&mut hit) == impact,
+            "hammer contact feedback differs between variants"
+        );
+        Ok(HammerShot {
+            birth_effect: birth.wrapping_add(index),
+            hit,
+        })
+    };
     // A right shift converts luck into a percentage. Repeated launches also
     // test the held element and a random bit mask before choosing Ice Hammer.
     let image = source.image;
-    let divisor = |at| -> Result<u16> {
+    let divisor = |at| {
         1u16.checked_shl(image.byte(at)?.into())
+            .and_then(std::num::NonZeroU16::new)
             .context("invalid hammer luck shift")
     };
-    let odds = |minimum, shift, element, mask| -> Result<HammerOdds> {
-        Ok(HammerOdds {
-            minimum_uses: half(image.slice(minimum, 2)?, 0)?,
-            toss_luck_divisor: divisor(shift)?,
-            ice_element: *resonance_content::menu_data::Element::ALL
-                .get(usize::from(image.byte(element)?.wrapping_sub(1)))
-                .context("invalid hammer element")?,
-            ice_one_in: u16::from(image.byte(mask)?) + 1,
-        })
-    };
-    let pattern = match id {
-        PowHammer => {
-            // The high nibble selects the track. Ice uses variant one,
-            // and a successful luck check selects Toss directly.
-            let sibling = |variant| Binding {
-                member: tracks.member,
-                variant,
-            };
-            HammerPattern::Single {
-                toss_luck_divisor: divisor(0x408417)?,
-                ice: sibling(1),
-                toss: sibling(image.byte(0x40842a)? >> 4),
+    let Some([minimum, shift, element, mask]) = repeat_checks else {
+        // Each single throw has its own track, with one fixed hit and release.
+        // The high nibble selects the track for a successful luck check.
+        let toss = image.byte(0x40842a)? >> 4;
+        let index = match variant {
+            // Steam gates both Toss and Ice Hammer with the same use count.
+            0 => {
+                action.lucky_alternate = Some(LuckyAlternate {
+                    minimum_uses: source.alternate(elemental::ICE_HAMMER)?.uses,
+                    luck_divisor: divisor(0x408417)?,
+                    alternate: toss,
+                });
+                0
             }
-        }
-        PowPowHammer => HammerPattern::Volley {
-            odds: odds(0x408648, 0x408668, 0x40869f, 0x4086a8)?,
-            offset: [
-                0.,
-                source.image.float(0x72f8cc)?,
-                source.image.float(0x882e10)?,
-            ],
-            forward: source.image.float(0x882bd0)?,
-            jitter: source.image.float(0x72f418)?,
-        },
-        HammerRain => {
-            let opening_member = source.projectile_member(0x408829)?;
-            HammerPattern::Ring {
-                odds: odds(0x408883, 0x4088bb, 0x4088d8, 0x4088f6)?,
-                count: image.byte(0x408ac5)?,
-                jitter_range: half(image.slice(0x408a13, 2)?, 0)?,
-                offset: [0., image.float(0x88308c)?, image.float(0x8830b0)?],
-                radians: image.double_as_float(0x882fe8)?,
-                step: image.double_as_float(0x8830a8)?,
-                speed: image.double_as_float(0x882e18)?,
-                speed_jitter: image.double_as_float(0x882d18)?,
-                lift: image.double_as_float(0x8829c8)?,
-                lift_jitter: image.double_as_float(0x882b50)?,
-                opening_member,
-                opening_hit: hit_rule(
-                    all_rules,
-                    0,
-                    DamageKind::Slash,
-                    source.projectile(usize::from(opening_member))?[0x13],
-                )?,
-            }
-        }
-        _ => unreachable!("hammer action ID"),
+            super::ICE_HAMMER_TRACK => 1,
+            _ if variant == toss => 2,
+            _ => anyhow::bail!("unexpected Pow Hammer track"),
+        };
+        let mut definition =
+            resonance_importer::battle_projectiles::scene_record(projectile, source.reset_scale)?;
+        let shot = shot(index)?;
+        definition.bindings.birth_effect.member = shot.birth_effect;
+        let launch = action.launches.pop().context("missing Pow Hammer launch")?;
+        action.events.push((
+            launch.at,
+            Event::EmitProjectile {
+                definition: Box::new(definition),
+                hit: shot.hit,
+                feedback: Some(impact),
+            },
+        ));
+        action.events.sort_by_key(|(at, _)| *at);
+        return Ok(());
     };
-    let hammer_hit = |index| -> Result<_> {
-        let mut hit = hit_rule(rules, index, DamageKind::Slash, projectile[0x13])?;
-        ensure!(
-            hit.effect_on_guard
-                && hit.effect.unwrap_or_default() == impact_effect
-                && hit.sound.unwrap_or_default() == impact_sound,
-            "hammer contact feedback differs between variants"
-        );
-        // All three variants use the hammer's shared impact feedback.
-        hit.effect_on_guard = false;
-        hit.sound = None;
-        hit.effect = None;
-        Ok(hit)
+    let pattern = if id == PowPowHammer {
+        HammerPattern::Volley {
+            offset: [0., image.float(0x72f8cc)?, image.float(0x882e10)?],
+            forward: image.float(0x882bd0)?,
+            jitter: image.float(0x72f418)?,
+        }
+    } else {
+        let opening_member = source.projectile_member(0x408829)?;
+        HammerPattern::Ring {
+            count: image.byte(0x408ac5)?,
+            jitter_range: half(image.slice(0x408a13, 2)?, 0)?,
+            offset: [0., image.float(0x88308c)?, image.float(0x8830b0)?],
+            radians: image.double_as_float(0x882fe8)?,
+            step: image.double_as_float(0x8830a8)?,
+            speed: image.double_as_float(0x882e18)?,
+            speed_jitter: image.double_as_float(0x882d18)?,
+            lift: image.double_as_float(0x8829c8)?,
+            lift_jitter: image.double_as_float(0x882b50)?,
+            opening_member,
+            opening_hit: hit_rule(
+                all_rules,
+                0,
+                DamageKind::Slash,
+                source.projectile(opening_member)?[0x13],
+            )?,
+        }
     };
-    Ok(Hammer {
+    let minimum_uses = half(image.slice(minimum, 2)?, 0)?;
+    let element = *resonance_content::menu_data::Element::ALL
+        .get(usize::from(image.byte(element)?.wrapping_sub(1)))
+        .context("invalid hammer element")?;
+    action.hammer = Some(Hammer {
         pattern,
         member,
-        birth_effects: [birth, birth.wrapping_add(1), birth.wrapping_add(2)],
-        hits: [hammer_hit(0)?, hammer_hit(1)?, hammer_hit(2)?],
-        impact_effect,
-        impact_sound,
-    })
+        fallback: shot(0)?,
+        // Toss is tried before Ice, despite their reversed order in the hit table.
+        variants: vec![
+            ProjectileVariant {
+                when: ProjectileCondition::Luck {
+                    minimum_uses,
+                    luck_divisor: divisor(shift)?,
+                },
+                projectile: shot(2)?,
+            },
+            ProjectileVariant {
+                when: ProjectileCondition::Element {
+                    minimum_uses,
+                    element,
+                    one_in: (u16::from(image.byte(mask)?) + 1).try_into()?,
+                },
+                projectile: shot(1)?,
+            },
+        ],
+        impact_effect: impact.effect,
+        impact_sound: impact.sound,
+    });
+    Ok(())
 }
 
 fn following_stream(
@@ -1093,35 +1043,52 @@ fn steal(
     tracks: &Tracks<'_>,
     primary: &Attack,
 ) -> Result<Steal> {
-    let success = attack(Some(id), 0, tracks, source, true)?;
-    let opening_blend = primary
-        .events
-        .iter()
-        .find_map(|(at, event)| match event {
-            Event::Pose(pose) if *at == 0 => Some(u16::from(pose.blend)),
-            _ => None,
-        })
+    let mut success = attack(Some(id), 0, tracks, source, true)?;
+    let opening_blend = super::opening_blends(&primary.events)
+        .next()
         .context("missing Item Thief opening pose")?;
     let rules = tracks.rules.as_ref();
     ensure!(rules.len() == 3 * 28, "invalid Item Thief hit count");
     let bonus_member = source.projectile_member(0x408c74)?;
-    let projectile = source.projectile(usize::from(bonus_member))?;
+    let projectile = source.projectile(bonus_member)?;
     let image = source.image;
     let jitter = image.float(0x72f418)?;
     ensure!(jitter >= 0., "invalid Item Thief bonus motion");
+    let attempt_at = u16::from(image.byte(0x408cf0)?) + opening_blend;
+    let armor = half(image.slice(0x408dbe, 2)?, 0)?;
+    success.events.insert(
+        success.events.partition_point(|(at, _)| *at < attempt_at),
+        (attempt_at, Event::ReactionArmor(armor)),
+    );
+    let luck_divisor = |multiplier, shift| -> Result<std::num::NonZeroU16> {
+        let multiplier = word(image.slice(multiplier, 4)?, 0)?;
+        Ok(battle_callbacks::luck_divisor(multiplier, image.byte(shift)?)?.try_into()?)
+    };
+    use symphonia_constants::BattleStream;
     Ok(Steal {
+        success_voice: Some(BattleStream::ColetteStealSuccess.into()),
+        failure_voice: Some(BattleStream::ColetteStealFailure.into()),
         // The steal variants share the acquisition logic. Only the matching
         // arte awards extra gald.
         gald: id.raw() == half(image.slice(0x408d79, 2)?, 0)?,
-        attempt_at: u16::from(image.byte(0x408cf0)?) + opening_blend,
-        bonus_at: u16::from(image.byte(0x408b6b)?) + opening_blend,
+        attempt_at,
+        luck_divisor: luck_divisor(0x408d2b, 0x408d3b)?,
         success_duration: success.duration,
         success_events: success.events,
-        bonus_member,
-        bonus_effect: image.byte(0x408ca9)?,
-        bonus_hit: hit_rule(rules, 2, DamageKind::Slash, projectile[0x13])?,
-        bonus_offset: [0., 0., image.float(0x882ea4)?],
-        bonus_forward_speed: image.float(0x882bd0)?,
-        bonus_velocity_jitter: [jitter; 3],
+        bonus: Some(StealBonus {
+            at: u16::from(image.byte(0x408b6b)?) + opening_blend,
+            odds: StealBonusOdds {
+                minimum_uses: half(image.slice(0x408be7, 2)?, 0)?,
+                base_percent: image.byte(0x408bf7)?,
+                luck_divisor: luck_divisor(0x408bbe, 0x408bd2)?,
+                max_count: image.byte(0x408c1e)?.try_into()?,
+            },
+            member: bonus_member,
+            effect: image.byte(0x408ca9)?,
+            hit: hit_rule(rules, 2, DamageKind::Slash, projectile[0x13])?,
+            offset: [0., 0., image.float(0x882ea4)?],
+            forward_speed: image.float(0x882bd0)?,
+            velocity_jitter: [jitter; 3],
+        }),
     })
 }

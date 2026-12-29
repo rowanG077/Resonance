@@ -6,7 +6,6 @@ mod elemental;
 mod lances;
 mod pulses;
 mod tetraspell;
-mod time_stop;
 pub(super) use angel::holy_judgment;
 use angel::{divine_judgment, grand_cross};
 
@@ -25,9 +24,6 @@ pub(super) fn read(
     if id == 281 {
         return divine_judgment(image, points, voice).map(Some);
     }
-    if id == 266 {
-        return time_stop::read(image).map(Some);
-    }
     if matches!(id, 263 | 279) {
         return raine_finisher(image, id, voice).map(Some);
     }
@@ -35,7 +31,7 @@ pub(super) fn read(
         return angel::judgment(image, points, None).map(Some);
     }
     let word = |at| pe::word(image.slice(at, 4)?, 0);
-    let init = word(word(0x8e9b08 + u32::from(id) * 4)?)?;
+    let init = word(crate::techniques::spell_handler(image, id)?)?;
     for read in [pulses::read, elemental::read, lances::read, angel::read] {
         if let Some(pattern) = read(image, init)? {
             return Ok(Some(SpellRecipe::FixedPattern(pattern)));

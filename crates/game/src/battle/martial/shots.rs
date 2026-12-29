@@ -2,17 +2,39 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackOrigin, HitShape, ProjectileScatter, ProjectileShot};
-use resonance_content::battle_martial::{Attack, BurstProjectile, ContactBurst, Launch, Shots};
+use resonance_content::{
+    action::TechniqueTrack as Attack,
+    battle_martial::{BurstProjectile, ContactBurst, Launch, Shockwave, Shots},
+};
 use std::sync::Arc;
 
 impl Resources<'_> {
+    pub(in crate::battle) fn shockwaves(
+        &mut self,
+        pulses: &[Shockwave],
+        events: &mut Vec<(u16, AttackEvent)>,
+    ) -> Result<()> {
+        for pulse in pulses {
+            let mut definition = super::stationary_contact(
+                self,
+                &pulse.hit,
+                pulse.lifetime,
+                HitShape::Box,
+                [pulse.size; 2],
+            )?;
+            definition.offset = pulse.offset;
+            definition.validate()?;
+            events.push((pulse.at, AttackEvent::projectile(Arc::new(definition))));
+        }
+        Ok(())
+    }
+
     pub(super) fn shot_events(
         &mut self,
         source: &Attack,
         shots: Shots,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
-        let recoil = self.recoil;
         let mut projectile = |member: u16, rule: u8, burst| {
             let mut row = self.projectiles.member(member)?.clone();
             let hit = source
@@ -23,7 +45,7 @@ impl Resources<'_> {
                 row.contact.bypass_guard = false;
                 row.bindings.birth_effect.member = effect;
             }
-            super::projectile::prepare(self, &row, hit, None, recoil)
+            self.martial_projectile(&row, hit, None, None)
         };
         let shot = |definition, launch: &Launch, scatter| {
             (
@@ -101,7 +123,7 @@ impl Resources<'_> {
                     events.push(if launch.secondary {
                         shot(Arc::clone(&rain), launch, Some(scatter))
                     } else {
-                        (launch.at, AttackEvent::Projectile(Arc::clone(&opening)))
+                        (launch.at, AttackEvent::projectile(Arc::clone(&opening)))
                     });
                 }
             }
@@ -116,8 +138,8 @@ impl Resources<'_> {
                 radius,
                 height,
             } => Arc::new(super::stationary_contact(
+                self,
                 &burst.hit,
-                self.recoil,
                 lifetime,
                 HitShape::Cylinder,
                 [radius, height],
@@ -126,7 +148,7 @@ impl Resources<'_> {
                 let mut row = self.projectiles.member(member)?.clone();
                 row.contact.bypass_guard = false;
                 row.bindings.birth_effect.member = birth;
-                super::projectile::prepare(self, &row, &burst.hit, None, self.recoil)?
+                self.martial_projectile(&row, &burst.hit, None, None)?
             }
         };
         Ok(AttackEvent::ContactBurst {

@@ -169,6 +169,8 @@ fn stat_conditions_change_damage_in_the_expected_direction_without_changing_base
         (DamageKind::Slash, Condition::AccuracyUp, 10, true, true),
         (DamageKind::Slash, Condition::EvasionDown, -10, false, true),
         (DamageKind::Magic, Condition::MagicAttackUp, 10, true, true),
+        (DamageKind::Magic, Condition::MagicAttackUp, 20, true, true),
+        (DamageKind::Magic, Condition::MagicAttackUp, 80, true, true),
         (DamageKind::Magic, MagicAttackDown, -10, true, false),
         (DamageKind::Magic, MagicDefenseUp, 10, false, false),
         (DamageKind::Magic, MagicDefenseDown, -10, false, true),
@@ -209,6 +211,12 @@ fn stat_conditions_change_damage_in_the_expected_direction_without_changing_base
             &mut neutral_roll,
             false,
         );
+        if condition == Condition::MagicAttackUp {
+            assert_eq!(
+                i64::from(result.amount),
+                percentage(i64::from(baseline.amount), 100 + i64::from(magnitude))
+            );
+        }
         assert_ne!(result.amount, baseline.amount, "{condition:?}");
         assert_eq!(result.amount > baseline.amount, increases, "{condition:?}");
         assert_eq!(target.hp, 2000 - result.amount);
@@ -246,6 +254,13 @@ fn physical_buffs_and_protection_apply_their_damage_modifiers() {
             .amount
         };
         let baseline = amount(&owner, &target, false);
+        if kind == DamageKind::Magic {
+            owner.conditions = Conditions::new(Layers {
+                equipment_overlay: Condition::MagicAttackUp.into(),
+                ..Default::default()
+            });
+            assert_eq!(amount(&owner, &target, false), baseline * 12 / 10);
+        }
         owner.conditions = Conditions::new(Layers {
             base: Condition::Flare.into(),
             ..Default::default()

@@ -424,6 +424,65 @@ fn recipients(frame: &BattleFrame) -> Vec<ActorId> {
 }
 
 #[test]
+fn mystic_combo_needs_a_contact_tick_after_the_blend() -> anyhow::Result<()> {
+    for (duration, rearm, pending) in [(3, true, false), (4, true, true), (4, false, false)] {
+        let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+        attack.rearm_on_blend = rearm;
+        attack.events = vec![contact(1, duration, &definition())];
+        let mut battle = prepared.finish()?;
+        let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
+        caps.family = Some(crate::ArteFamily::Finisher);
+        caps.requires_overlimit = true;
+        battle.actors[0].overlimit = crate::OverLimit::active(100)?;
+        let id = started_action(&battle.step(request(0))?, ActorId(0));
+        battle.sequence_mut(&id).unwrap().begin_pose_blend(3);
+        assert_eq!(
+            recipients(&battle.step(BattleInput::default())?),
+            [ActorId(1)]
+        );
+        assert_eq!(battle.mystic_combo_pending(ActorId(1)), pending);
+    }
+    Ok(())
+}
+
+#[test]
+fn attack_controls_blend_rehits_for_both_party_members_and_forms() -> anyhow::Result<()> {
+    for (form, rearm) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
+        prepared.resources.actor_setup[0].battle_form = form;
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+        attack.rearm_on_blend = rearm;
+        let mut shot = crate::ProjectileDefinition::default();
+        shot.motion.origin = crate::ProjectileOrigin::ContactFloor;
+        attack.events = vec![
+            contact(1, 5, &definition()),
+            (5, crate::AttackEvent::projectile(Arc::new(shot))),
+        ];
+        let mut battle = prepared.finish()?;
+        let frame = battle.step(request(0))?;
+        let id = started_action(&frame, ActorId(0));
+        battle.sequence_mut(&id).unwrap().begin_pose_blend(3);
+        let mut hits = 0;
+        let mut shots = 0;
+        for _ in 0..7 {
+            let frame = battle.step(BattleInput::default())?;
+            hits += recipients(&frame).len();
+            shots += frame
+                .cues
+                .iter()
+                .filter(|cue| matches!(cue, Cue::ProjectileStarted { action, .. } if *action == id))
+                .count();
+        }
+        assert_eq!(hits, if rearm { 2 } else { 1 }, "form={form}");
+        assert_eq!(shots, 1, "form={form}, rearm={rearm}");
+    }
+    Ok(())
+}
+
+#[test]
 fn melee_windows_expire_and_rearm_without_repeating_targets() {
     let mut distant = actor(Side::Enemy);
     distant.position[0] = 1000.;

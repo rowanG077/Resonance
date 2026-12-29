@@ -41,16 +41,19 @@ impl Battle {
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let index = actor.index();
+        // A secondary release dispatches the learned spell directly, without elemental changes.
+        let Some(spell) = self.learned_technique(actor, action) else {
+            return Ok(false);
+        };
         if !self.can_use_aerial_spell(actor, action, height)
-            || self.spell_active(actor, crate::SpellSlot::Secondary)
-            || !self.learned_technique(actor, action).is_some()
+            || !self.secondary_spell_ready(actor, action)
             || !self.actors[index].conditions.arte_queue_allowed()
-            || !self.action_family_available(actor, action)
+            || !self.technique_family_available(actor, spell)
             || !self.chain_count_available(actor, self.runtime[index].combo.normal_links)
         {
             return Ok(false);
         }
-        let quote = self.action_quote(actor, action);
+        let quote = self.resolved_action_quote(actor, action, action);
         if u32::from(self.actors[index].tp) < quote {
             return Ok(false);
         }

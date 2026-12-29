@@ -1,111 +1,122 @@
 //! Prepare aerial tracks and their transitions back to the ground.
-use super::{PreparedAttack, Sound, Technique};
+use super::{PreparedAttack, Sound, Technique, attack::entry_choice};
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Context, Result};
-use resonance_battle::{AttackEvent, ModelDefinition};
-use resonance_content::battle_martial::{Attack, Landing, LandingKind};
-use std::sync::Arc;
+use anyhow::{Context, Result, ensure};
+use resonance_battle::{AttackEvent, AttackPose, EntryCondition, ModelDefinition};
+use resonance_content::{
+    action::TechniqueTrack as Attack,
+    battle_action::ActionHit,
+    battle_martial::{Landing, LandingKind},
+};
+use std::collections::BTreeMap;
 
-impl Technique {
+/// Only the final recovery pose moves to the settling deadline.
+fn take_recovery_pose(attack: &mut PreparedAttack) -> Result<AttackPose> {
+    // A long clip can push an after_previous pose past the end of the aerial track.
+    attack
+        .events
+        .retain(|(at, event)| *at <= attack.end_at || !matches!(event, AttackEvent::Pose(_)));
+    let index = attack
+        .events
+        .iter()
+        .rposition(|(at, event)| matches!(event, AttackEvent::Pose(pose)
+            if *at == attack.end_at || pose.motion.clip == crate::battle::model::MotionRole::Idle.id()))
+        .context("missing aerial recovery pose")?;
+    let (_, AttackEvent::Pose(pose)) = attack.events.remove(index) else {
+        unreachable!()
+    };
+    Ok(pose)
+}
+
+fn after_contact(attack: &PreparedAttack, dive_at: u16) -> Result<u16> {
+    attack
+        .events
+        .iter()
+        .filter_map(|(at, event)| matches!(event, AttackEvent::Contact { .. }).then_some(*at))
+        .max()
+        .context("missing dive contact")?
+        .max(dive_at)
+        .checked_add(1)
+        .context("landing exceeds action timeline")
+}
+
+/// Authored events on the first waiting tick run before the ground check.
+/// Later feedback and cleanup still run on the original action clock.
+fn insert_landing(
+    attack: &mut PreparedAttack,
+    at: u16,
+    events: impl IntoIterator<Item = AttackEvent>,
+) -> Result<()> {
+    for (tick, event) in &attack.events {
+        ensure!(
+            *tick <= at || event.runs_during_landing(),
+            "event at tick {tick} cannot run during the landing starting at tick {at}"
+        );
+    }
+    attack
+        .events
+        .extend(events.into_iter().map(|event| (at, event)));
+    attack.events.sort_by_key(|(tick, _)| *tick);
+    Ok(())
+}
+
+impl Technique<'_> {
     pub(super) fn prepare_landing(
         self,
         resources: &mut Resources<'_>,
         model: Option<&ModelDefinition>,
         tp_cost: u16,
-        timeline: Attack,
+        mut timeline: Attack,
         landing: Landing,
     ) -> Result<PreparedAttack> {
-        let LandingKind::Dive {
-            sound,
-            airborne,
-            elemental,
-        } = landing.kind
-        else {
-            let hit = timeline.callback_hits.get(&1).copied();
-            let mut action = self.prepare_authored_attack(resources, model, timeline)?;
-            resources.finish_landing(&mut action, model, landing, hit.as_ref())?;
+        let LandingKind::Dive { sound, .. } = landing.kind else {
+            let mut action = self.prepare_authored_attack(resources, model, &mut timeline)?;
+            resources.finish_landing(&mut action, model, landing, &timeline.callback_hits)?;
             return Ok(action);
         };
-        // Choose the starting pose from the live airborne state. The elemental
-        // tracks already contain their hit elements and have their own clocks.
+        // Choose the starting pose from the live airborne state.
         let pose = crate::battle::model::action_pose(model, landing.pose)
             .context("missing dive landing pose")?;
-        let tracks = &resources.voices.party_table().martial_attacks;
-        let [ground, air] = if self.elemental {
-            [
-                tracks.variant(elemental[0])?.clone(),
-                tracks.variant(elemental[1])?.clone(),
-            ]
-        } else {
-            [timeline, tracks.variant(airborne)?.clone()]
-        };
-        let mut prepare = |timeline: Attack| -> Result<PreparedAttack> {
+        let mut prepare = |timeline: &mut Attack| -> Result<PreparedAttack> {
             let mut action = self.prepare_authored_attack(resources, model, timeline)?;
-            let recovery_pose =
-                super::recovery_pose(&action).context("missing Rising Falcon recovery pose")?;
+            let recovery_pose = take_recovery_pose(&mut action)?;
             let dive_at = action
                 .events
                 .iter()
                 .find_map(|(at, event)| {
                     matches!(event, AttackEvent::PassThrough { enabled: true, .. }).then_some(*at)
                 })
-                .context("missing Rising Falcon dive")?;
-            let contact_at = action
-                .events
-                .iter()
-                .filter_map(|(at, event)| {
-                    matches!(event, AttackEvent::Contact { .. }).then_some(*at)
-                })
-                .max()
-                .context("missing Rising Falcon dive contact")?;
-            let landing_at = dive_at.max(contact_at) + 1;
-            // The landing callback replaces the pose. Authored sounds and collision
-            // cleanup still run on the dive's original clock.
-            action
-                .events
-                .retain(|(at, event)| *at < landing_at || event.runs_during_landing());
+                .context("dive requires pass-through")?;
+            let landing_at = after_contact(&action, dive_at)?;
             for (at, event) in &mut action.events {
                 if matches!(event, AttackEvent::PassThrough { enabled: false, .. }) {
                     // The closing command's tick is the last bypassed update.
-                    *at = at
-                        .checked_add(1)
-                        .context("Rising Falcon bypass exceeds timeline")?;
+                    *at = at.checked_add(1).context("dive bypass exceeds timeline")?;
                 }
             }
-            action.events.push((
+            insert_landing(
+                &mut action,
                 landing_at,
-                AttackEvent::Land {
-                    pose: None,
-                    effect: None,
-                    settle: None,
-                    recovery_pose: None,
-                },
-            ));
-            action.events.push((
-                landing_at,
-                AttackEvent::sound((resources.sound)(Sound::Cue(sound))?),
-            ));
-            action.events.push((
-                landing_at,
-                AttackEvent::Land {
-                    pose: Some(pose),
-                    effect: None,
-                    settle: Some(landing.settle),
-                    recovery_pose: Some(recovery_pose),
-                },
-            ));
-            action.events.sort_by_key(|(at, _)| *at);
+                [
+                    AttackEvent::Land {
+                        pose: None,
+                        effect: None,
+                        settle: None,
+                        recovery_pose: None,
+                    },
+                    AttackEvent::sound((resources.sound)(Sound::Cue(sound))?),
+                    AttackEvent::Land {
+                        pose: Some(pose),
+                        effect: None,
+                        settle: Some(landing.settle),
+                        recovery_pose: Some(recovery_pose),
+                    },
+                ],
+            )?;
             Ok(action)
         };
-        let variants = [prepare(ground)?, prepare(air)?];
-        let mut entry = variants[0].clone();
-        entry.events = vec![(
-            0,
-            AttackEvent::ChooseAirborne(
-                variants.map(|attack| Arc::new(super::attack_definition(attack, tp_cost))),
-            ),
-        )];
-        Ok(entry)
+        let variants = [prepare(&mut timeline)?, prepare(&mut self.alternate()?)?];
+        Ok(entry_choice(variants, tp_cost, EntryCondition::Airborne))
     }
 }
 
@@ -116,27 +127,23 @@ impl Resources<'_> {
         attack: &mut PreparedAttack,
         model: Option<&ModelDefinition>,
         landing: Landing,
-        hit: Option<&resonance_content::battle_action::ActionHit>,
+        hits: &BTreeMap<u8, ActionHit>,
     ) -> Result<()> {
         let landing_pose = crate::battle::model::action_pose(model, landing.pose)
             .context("missing martial landing pose")?;
-        let recovery_pose = super::recovery_pose(attack).context("missing aerial recovery pose")?;
+        let recovery_pose = take_recovery_pose(attack)?;
         let (effect, projectile) = match landing.kind {
             LandingKind::AfterStrikes => {
-                attack.events.retain(|(at, event)| {
-                    *at != attack.end_at || !matches!(event, AttackEvent::Pose(_))
-                });
-                let landing_at = attack
-                    .events
-                    .iter()
-                    .map(|(at, event)| {
-                        *at + match event {
-                            AttackEvent::Contact { duration, .. } => *duration,
-                            _ => 0,
-                        }
-                    })
-                    .max()
-                    .unwrap_or(0);
+                let mut landing_at = 0;
+                for (at, event) in &attack.events {
+                    let end = match event {
+                        AttackEvent::Contact { duration, .. } => at
+                            .checked_add(*duration)
+                            .context("strike exceeds landing timeline")?,
+                        _ => *at,
+                    };
+                    landing_at = landing_at.max(end);
+                }
                 attack.events.push((
                     landing_at,
                     AttackEvent::Land {
@@ -151,60 +158,121 @@ impl Resources<'_> {
             LandingKind::Chain { effect, projectile } => (effect, projectile),
             LandingKind::Dive { .. } => anyhow::bail!("dive requires a starting track"),
         };
-        let landing_ring = if let Some(member) = projectile {
-            let row = self.projectiles.member(member)?.clone();
-            let hit = hit.context("missing landing projectile hit")?;
-            Some(super::projectile::prepare(
-                self,
-                &row,
-                hit,
-                None,
-                self.recoil,
-            )?)
-        } else {
-            None
-        };
+        let landing_ring = projectile
+            .map(|shot| self.callback_projectile(shot, hits))
+            .transpose()?;
         let landing_effect = self.prepared.effect_member(&self.techniques, effect)?;
-        let landing_at = attack
-            .events
-            .iter()
-            .filter_map(|(at, event)| matches!(event, AttackEvent::Contact { .. }).then_some(*at))
-            .max()
-            .context("missing Eagle dive contact")?
-            + 1;
-        attack.events.retain(|(at, _)| *at < landing_at);
+        let landing_at = after_contact(attack, 0)?;
+        let mut events = Vec::new();
         if attack.chain_at.is_some() {
-            attack.events.push((
-                landing_at,
-                AttackEvent::WaitForLandingChain {
-                    settle: landing.settle,
-                },
-            ));
+            events.push(AttackEvent::WaitForLandingChain {
+                settle: landing.settle,
+            });
         }
         // The ring is released only after the grounded pose and before recovery.
-        attack.events.push((
-            landing_at,
-            AttackEvent::Land {
-                pose: Some(landing_pose),
-                effect: Some(landing_effect),
-                settle: landing_ring.is_none().then_some(landing.settle),
-                recovery_pose: Some(recovery_pose),
-            },
-        ));
+        events.push(AttackEvent::Land {
+            pose: Some(landing_pose),
+            effect: Some(landing_effect),
+            settle: landing_ring.is_none().then_some(landing.settle),
+            recovery_pose: Some(recovery_pose),
+        });
         if let Some(projectile) = landing_ring {
-            attack
-                .events
-                .push((landing_at, AttackEvent::Projectile(projectile)));
-            attack.events.push((
-                landing_at,
-                AttackEvent::Land {
-                    pose: None,
-                    effect: None,
-                    settle: Some(landing.settle),
-                    recovery_pose: Some(recovery_pose),
-                },
+            events.push(AttackEvent::projectile(projectile));
+            events.push(AttackEvent::Land {
+                pose: None,
+                effect: None,
+                settle: Some(landing.settle),
+                recovery_pose: Some(recovery_pose),
+            });
+        }
+        insert_landing(attack, landing_at, events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn landing() -> AttackEvent {
+        AttackEvent::Land {
+            pose: None,
+            effect: None,
+            settle: Some(8),
+            recovery_pose: None,
+        }
+    }
+
+    #[test]
+    fn landing_takes_the_idle_pose_even_if_a_clip_runs_short_or_long() -> Result<()> {
+        let pose = AttackPose {
+            motion: resonance_battle::MotionBinding {
+                model: resonance_battle::ResourceId(0),
+                clip: 1,
+            },
+            start: 0.,
+            end: None,
+            repeat: false,
+            rate: 1.,
+            blend: 0,
+        };
+        let mut idle = pose;
+        idle.motion.clip = 0;
+        idle.rate = 0.5;
+        for at in [24, 30] {
+            let mut attack = PreparedAttack::new(30);
+            attack.events = vec![
+                (20, AttackEvent::Pose(pose)),
+                (at, AttackEvent::Pose(idle)),
+                (100, AttackEvent::Pose(pose)),
+            ];
+            assert_eq!(take_recovery_pose(&mut attack)?.motion.clip, 0);
+            assert!(matches!(
+                attack.events.as_slice(),
+                [(20, AttackEvent::Pose(_))]
             ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn landing_keeps_same_tick_events_and_later_feedback_in_order() -> Result<()> {
+        let mut attack = PreparedAttack::new(12);
+        attack.events = vec![
+            (4, AttackEvent::Gravity(-1.)),
+            (6, AttackEvent::sound(Some(Sound::Cue(1)))),
+            (6, AttackEvent::ReactionArmor(0)),
+            (
+                8,
+                AttackEvent::PassThrough {
+                    enabled: false,
+                    duration: 0,
+                },
+            ),
+        ];
+        insert_landing(
+            &mut attack,
+            4,
+            [AttackEvent::WaitForLandingChain { settle: 8 }, landing()],
+        )?;
+        assert!(matches!(
+            attack.events.as_slice(),
+            [
+                (4, AttackEvent::Gravity(-1.)),
+                (4, AttackEvent::WaitForLandingChain { .. }),
+                (4, AttackEvent::Land { .. }),
+                (6, AttackEvent::Sound { .. }),
+                (6, AttackEvent::ReactionArmor(0)),
+                (8, AttackEvent::PassThrough { enabled: false, .. }),
+            ]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn landing_rejects_late_gameplay_instead_of_dropping_it() {
+        let mut attack = PreparedAttack::new(12);
+        attack.events.push((7, AttackEvent::Gravity(-1.)));
+        let error = insert_landing(&mut attack, 4, [landing()]).unwrap_err();
+        assert!(error.to_string().contains("tick 7"));
     }
 }

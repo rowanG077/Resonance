@@ -100,13 +100,14 @@ pub fn cook_all(installation: &Path, output: &Path) -> Result<()> {
 }
 
 const TABLE_PASSES: usize = 11;
-const ALL_PASSES: usize = TABLE_PASSES + 52;
+const ALL_PASSES: usize = TABLE_PASSES + 51;
 
 fn cook_tables(
     source: &source::Source,
     output: &Path,
+    audio: &battle_audio::Audio<'_>,
     heading: &mut impl FnMut(&'static str),
-) -> Result<menu_art::Atlas> {
+) -> Result<(menu_art::Atlas, battle_martial::Catalogue)> {
     heading("descriptor");
     resonance_importer::descriptor::cook(output).context("library descriptor")?;
     heading("scripts");
@@ -116,17 +117,21 @@ fn cook_tables(
     script::treasure(source, output).context("Steam treasure notices")?;
     heading("field directory and foraging");
     field_directory::cook(source, output).context("Steam field directory")?;
-    let atlas = cook_table_text(source, output, heading)?;
+    heading("techniques and battle actions");
+    let (learning, martial) =
+        techniques::cook(source, output, audio).context("Steam techniques")?;
+    let atlas = cook_table_text(source, output, learning, heading)?;
     heading("battle formations");
     formations::cook(source, output).context("Steam battle formations")?;
     heading("recoil");
     recoil::cook(source, output).context("Steam battle recoil")?;
-    Ok(atlas)
+    Ok((atlas, martial))
 }
 
 fn cook_table_text(
     source: &source::Source,
     output: &Path,
+    learning: techniques::Learning,
     heading: &mut impl FnMut(&'static str),
 ) -> Result<menu_art::Atlas> {
     heading("items");
@@ -134,8 +139,6 @@ fn cook_table_text(
     items::cook(source, output, &atlas).context("Steam items")?;
     heading("recipes and ingredient groups");
     cooking::cook(source, output, &atlas).context("Steam cooking rules")?;
-    heading("techniques");
-    let learning = techniques::cook(source, output).context("Steam techniques")?;
     heading("EX skills");
     let menu = source.menu().context("Steam EX skills")?;
     let ex = ex_skills::cook(output, &menu).context("Steam EX skills")?;
@@ -191,7 +194,10 @@ fn cook_audio(
 fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     let start = Instant::now();
     let mut heading = crate::pass_logger(ALL_PASSES);
-    let atlas = cook_tables(source, output, &mut heading)?;
+    // Technique timelines bind sounds while publishing the gameplay tables.
+    cook_audio(source, output, &mut heading)?;
+    let audio = resonance_importer::battle_audio::sound_keys(output)?;
+    let (atlas, martial) = cook_tables(source, output, &audio, &mut heading)?;
     heading("manual, name editor and options");
     menu_settings::cook(source, output).context("Steam menu settings")?;
     heading("dialogue font and artwork");
@@ -223,7 +229,6 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     field_actors::cook(source, output, &mut models, &fields).context("Steam field actors")?;
     heading("figurine previews");
     figurines::models(source, output, &models.resources).context("Steam figurine previews")?;
-    cook_audio(source, output, &mut heading)?;
     heading("boot logos and title artwork");
     startup::cook(source, output).context("Steam startup artwork")?;
     heading("skit catalogue and scenarios");
@@ -241,8 +246,8 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("Defense System rules");
     battle_defense::cook(source, output).context("Steam Defense System")?;
     heading("Unison rules and scene mappings");
-    battle_unison::cook(source, output).context("Steam Unison rules")?;
-    heading("resident projectiles and spell rules");
+    battle_unison::cook(source, output, &audio).context("Steam Unison rules")?;
+    heading("resident projectiles");
     battle_projectiles::cook(source, output).context("Steam resident projectiles")?;
     heading("resident battle effect banks");
     battle_effects::cook_resident(source, output).context("Steam resident effects")?;
@@ -251,11 +256,10 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("battle party models and motions");
     battle_party_model::cook(source, output, output).context("Steam battle party models")?;
     heading("party normal attacks");
-    battle_normal::cook(source, output).context("Steam normal attacks")?;
-    heading("party martial attacks");
-    battle_martial::cook(source, output).context("Steam martial attacks")?;
+    let normals = battle_normal::cook(source, output).context("Steam normal attacks")?;
     heading("party battle profiles and policies");
-    battle_party_rules::cook(source, output).context("Steam party battle rules")?;
+    battle_party_rules::cook(source, output, normals, &martial, &audio)
+        .context("Steam party battle rules")?;
     heading("equipment models and controls");
     equipment::cook(source, output).context("Steam equipment")?;
     heading("battle environments and local effects");
@@ -263,14 +267,15 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     heading("battle HUD, fonts and portraits");
     battle_ui::cook(source, output).context("Steam battle UI")?;
     heading("stored battle scenes and skill artwork");
-    battle_scenes::cook(source, output).context("Steam stored battle scenes")?;
+    battle_scenes::cook(source, output, &audio).context("Steam stored battle scenes")?;
     heading("enemy models and battle motions");
     monsters::models(source, output).context("Steam enemy model media")?;
     heading("enemy effect programs, textures and models");
     battle_effects::cook_enemies(source, output, output, None)
         .context("Steam enemy effect programs, textures and models")?;
     heading("enemy rules and artwork owners");
-    battle_enemies::cook(source, output, output, None).context("Steam enemy owners")?;
+    battle_enemies::cook(source, output, output, None, martial, &audio)
+        .context("Steam enemy owners")?;
     heading("victory tracks and battle event owners");
     battle_rules_extra::cook(source, output).context("Steam battle presentation rules")?;
     heading("battle event scripts and actors");

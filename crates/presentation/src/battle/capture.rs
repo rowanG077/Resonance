@@ -310,7 +310,7 @@ impl Owner {
             "stage_color": unison.stage_color,
             "completion": unison.completion.as_ref().map(|completion| format!("{completion:?}")),
             "combination": unison.combination.as_ref().map(|combination| json!({
-                "id": combination.id.0, "native_id": combination.native_id.0,
+                "id": combination.id.0,
                 "actors": combination.actors.map(|actor| actor.index()),
             })),
         })));

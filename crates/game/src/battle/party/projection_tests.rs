@@ -120,14 +120,14 @@ pub(in crate::battle) fn fixture() -> Result<(MenuData, Member)> {
 }
 
 // A changed content view rebinds immutable rules through the production Party API.
-fn bound_loadout(menus: &MenuData, member: &Member, role: Character) -> Result<Loadout> {
+fn bound_loadout(menus: &MenuData, member: &Member) -> Result<Loadout> {
     let files = source::files(library())?;
     let mut data = resonance_content::session::SessionData::load(&files)?;
     data.rules = Some(Arc::new(menus.clone()));
     let mut party = Party::new(&data, Default::default())?;
     party.members = vec![member.clone()];
     party.bind_rules(&data);
-    super::loadout(menus, &party.members[0], role)
+    super::loadout(menus, &party.members[0], &data)
 }
 fn select_owner(member: &mut Member, id: u8) {
     member.character = character(id);
@@ -142,9 +142,9 @@ fn costume_titles_do_not_prevent_battle_loadouts() -> Result<()> {
         resonance_content::costumes::Key::new("costumes/projection-alt")?,
     );
     member.costume = resonance_content::costumes::Key::new("costumes/projection-alt")?;
-    bound_loadout(&menus, &member, Character::Lloyd)?;
+    bound_loadout(&menus, &member)?;
     member.title = resonance_content::titles::Key::new("titles/missing")?;
-    assert!(bound_loadout(&menus, &member, Character::Lloyd).is_err());
+    assert!(bound_loadout(&menus, &member).is_err());
     Ok(())
 }
 
@@ -170,7 +170,7 @@ fn gear_bonuses_saturate_and_weapon_species_uses_only_the_primary_weapon() -> Re
         .properties
         .resistance
         .insert(Element::Fire, 64);
-    let attributes = bound_loadout(&menus, &member, Character::Lloyd)?.attributes;
+    let attributes = bound_loadout(&menus, &member)?.attributes;
     assert_eq!(
         attributes.damage.weapon_species,
         Some(resonance_content::battle_profile::Species::Human)
@@ -183,14 +183,14 @@ fn gear_bonuses_saturate_and_weapon_species_uses_only_the_primary_weapon() -> Re
     );
     item_mut(&mut menus, 1).properties.species_bonus = None;
     assert_eq!(
-        bound_loadout(&menus, &member, Character::Lloyd)?
+        bound_loadout(&menus, &member)?
             .attributes
             .damage
             .weapon_species,
         None
     );
     item_mut(&mut menus, 1).properties.unsupported_modifier = true;
-    assert!(bound_loadout(&menus, &member, Character::Lloyd).is_err());
+    assert!(bound_loadout(&menus, &member).is_err());
     Ok(())
 }
 
@@ -207,9 +207,7 @@ fn damage_rings_rebuild_without_stacking_and_keep_live_vitals() -> Result<()> {
         ([1, 3], [true, false, true]),
     ] {
         member.equipment[4..].clone_from_slice(&gear(items));
-        let damage = bound_loadout(&menus, &member, Character::Lloyd)?
-            .attributes
-            .damage;
+        let damage = bound_loadout(&menus, &member)?.attributes.damage;
         assert_eq!(
             [
                 damage.physical_damage_boost,
@@ -220,7 +218,7 @@ fn damage_rings_rebuild_without_stacking_and_keep_live_vitals() -> Result<()> {
         );
     }
     let current = actor(
-        &bound_loadout(&menus, &member, Character::Lloyd)?,
+        &bound_loadout(&menus, &member)?,
         &member,
         Control::Manual,
         [0.; 3],
@@ -230,8 +228,11 @@ fn damage_rings_rebuild_without_stacking_and_keep_live_vitals() -> Result<()> {
     let id = prepared.actor_ids().next().unwrap();
     let mut battle = prepared.finish()?;
     member.equipment[4..].clone_from_slice(&gear([2, 0]));
-    let (attributes, conditions) = bound_loadout(&menus, &member, Character::Lloyd)?
-        .equipment_attributes(&member, &battle.actors()[0].conditions, false)?;
+    let (attributes, conditions) = bound_loadout(&menus, &member)?.equipment_attributes(
+        &member,
+        &battle.actors()[0].conditions,
+        false,
+    )?;
     battle.replace_equipment_batch(vec![EquipmentReplacement {
         actor: id,
         attributes,
@@ -270,13 +271,13 @@ fn equipped_compounds_supply_critical_and_cost_traits_without_learned_history() 
     member.equipment[0] = gear([1])[0].clone();
     item_mut(&mut menus, 1).properties.critical_chance_bonus = 92;
     member.ex_skills = equipped([1, 2, 0, 0]);
-    let equipped = bound_loadout(&menus, &member, Character::Lloyd)?;
+    let equipped = bound_loadout(&menus, &member)?;
     assert_eq!(equipped.attributes.damage.critical_chance_bonus, 97);
     assert!(equipped.attributes.tp_cost_reduction);
     assert_eq!(member.technique_cost(&menus, &arte(1), true), 2);
     item_mut(&mut menus, 1).properties.critical_chance_bonus = 100;
     assert_eq!(
-        bound_loadout(&menus, &member, Character::Lloyd)?
+        bound_loadout(&menus, &member)?
             .attributes
             .damage
             .critical_chance_bonus,
@@ -285,7 +286,7 @@ fn equipped_compounds_supply_critical_and_cost_traits_without_learned_history() 
     member.compound_ex_skills.extend([skill(69), skill(75)]);
     item_mut(&mut menus, 1).properties.critical_chance_bonus = 92;
     member.ex_skills[1] = None;
-    let removed = bound_loadout(&menus, &member, Character::Lloyd)?;
+    let removed = bound_loadout(&menus, &member)?;
     assert!(!removed.attributes.tp_cost_reduction);
     assert_eq!(removed.attributes.damage.critical_chance_bonus, 92);
     Ok(())
@@ -302,7 +303,18 @@ fn spell_charge_is_available_to_each_character_that_equips_it() -> Result<()> {
     member.ex_skills = [None, None, None, Some(effect(ex::SPELL_CHARGE))];
     for character in [Character::Genis, Character::Zelos, Character::Kratos] {
         select_owner(&mut member, u8::try_from(character.index() + 1)?);
-        assert!(bound_loadout(&menus, &member, character)?.spell_charge);
+        assert!(bound_loadout(&menus, &member)?.spell_charge.is_some());
+        for automatic in [false, true] {
+            let combat = Combat {
+                automatic_spell_charge: automatic,
+                ..Default::default()
+            };
+            let charge = profile_loadout(&menus, &member, combat)?
+                .spell_charge
+                .unwrap();
+            assert!(charge.enabled);
+            assert_eq!(charge.automatic, automatic);
+        }
     }
     Ok(())
 }
@@ -335,19 +347,19 @@ fn seal_and_aerial_compounds_follow_equipped_recipes_without_spell_charge() -> R
             );
     }
     member.ex_skills = equipped([1, 2, 0, 0]);
-    let equipped = bound_loadout(&menus, &member, Character::Lloyd)?;
+    let equipped = bound_loadout(&menus, &member)?;
     assert!(equipped.attributes.recovery.life_drain);
     assert!(equipped.attributes.recovery.spirit_drain);
     assert!(equipped.aerial_spells);
     assert!(!equipped.attributes.damage.charge_guard_break);
-    assert!(!equipped.spell_charge);
+    assert!(equipped.spell_charge.is_none());
     member.ex_skills[1] = None;
-    let removed = bound_loadout(&menus, &member, Character::Lloyd)?;
+    let removed = bound_loadout(&menus, &member)?;
     assert!(!removed.attributes.recovery.life_drain);
     assert!(!removed.attributes.recovery.spirit_drain);
     assert!(!removed.aerial_spells);
     member.ex_skills[1] = Some(effect(ex::CHARGE_GUARD_BREAK));
-    let direct = bound_loadout(&menus, &member, Character::Lloyd)?;
+    let direct = bound_loadout(&menus, &member)?;
     assert!(direct.attributes.damage.charge_guard_break);
     Ok(())
 }
@@ -363,11 +375,11 @@ fn movement_ignores_empty_items_and_combines_dash_with_heavy_boots() -> Result<(
         .ailments
         .insert(EquipmentAilment::Heavy);
     member.ex_skills = equipped([6, 0, 0, 0]);
-    let attributes = bound_loadout(&menus, &member, Character::Lloyd)?.attributes;
+    let attributes = bound_loadout(&menus, &member)?.attributes;
     assert!((attributes.speed_multiplier - 1.1).abs() < 0.0001);
     member.equipment[3] = gear([1])[0].clone();
-    let (attributes, conditions) = bound_loadout(&menus, &member, Character::Lloyd)?
-        .equipment_attributes(&member, &Default::default(), true)?;
+    let (attributes, conditions) =
+        bound_loadout(&menus, &member)?.equipment_attributes(&member, &Default::default(), true)?;
     assert!((attributes.speed_multiplier - 1.0).abs() < 0.0001);
     assert_eq!(
         conditions.layers().equipment_overlay,
@@ -405,7 +417,7 @@ fn caption_suppression_does_not_remove_equipment_gameplay() -> Result<()> {
         Technique {
             target: Default::default(),
             tp: 12,
-            tp_percent: false,
+            spell: false,
             unison_usable: false,
             rank: 0,
             element: 0,
@@ -423,7 +435,7 @@ fn caption_suppression_does_not_remove_equipment_gameplay() -> Result<()> {
         "discounts belong to properties, regardless of item identity"
     );
     let owner = actor(
-        &bound_loadout(&menus, &member, Character::Lloyd)?,
+        &bound_loadout(&menus, &member)?,
         &member,
         Control::Manual,
         [0.; 3],
@@ -467,11 +479,8 @@ fn regeneration_stacks_independently_of_caption_suppression() -> Result<()> {
         member.equipment_captions(&menus).unwrap(),
         [&description("large-hp-regeneration")]
     );
-    let (_, conditions) = bound_loadout(&menus, &member, Character::Lloyd)?.equipment_attributes(
-        &member,
-        &Default::default(),
-        true,
-    )?;
+    let (_, conditions) =
+        bound_loadout(&menus, &member)?.equipment_attributes(&member, &Default::default(), true)?;
     assert_eq!(
         conditions.gear_regeneration(),
         conditions::GearRegeneration {
@@ -485,8 +494,11 @@ fn regeneration_stacks_independently_of_caption_suppression() -> Result<()> {
     ] {
         item_mut(&mut menus, 1).properties.kill_hp_recovery = hp;
         item_mut(&mut menus, 1).properties.kill_tp_recovery = tp;
-        let (_, conditions) = bound_loadout(&menus, &member, Character::Lloyd)?
-            .equipment_attributes(&member, &Default::default(), true)?;
+        let (_, conditions) = bound_loadout(&menus, &member)?.equipment_attributes(
+            &member,
+            &Default::default(),
+            true,
+        )?;
         assert_eq!(
             conditions.layers().intrinsic,
             ConditionSet::of(&[conditions::Condition::RegenerateHp, recovery])
@@ -503,7 +515,7 @@ fn actor_projection_keeps_saved_overlimit_and_clamps_negative_luck() -> Result<(
     for value in [0, 99, 100] {
         member.overlimit = value;
         let projected = actor(
-            &bound_loadout(&menus, &member, Character::Lloyd)?,
+            &bound_loadout(&menus, &member)?,
             &member,
             Control::Manual,
             [0.; 3],
@@ -515,7 +527,7 @@ fn actor_projection_keeps_saved_overlimit_and_clamps_negative_luck() -> Result<(
     }
     for value in [101, 125, 255] {
         member.overlimit = value;
-        assert!(bound_loadout(&menus, &member, Character::Lloyd).is_err());
+        assert!(bound_loadout(&menus, &member).is_err());
     }
     // Unbound saves must use the explicit character's compound rules for luck too.
     member.overlimit = 0;
@@ -544,31 +556,16 @@ fn actor_projection_keeps_saved_overlimit_and_clamps_negative_luck() -> Result<(
             stat: resonance_content::menu_data::ExStat::Luck,
             percent: 10,
         });
-    assert_eq!(
-        bound_loadout(&menus, &member, Character::Colette)?
-            .attributes
-            .luck,
-        7
-    );
+    assert_eq!(bound_loadout(&menus, &member)?.attributes.luck, 7);
     member.compound_ex_skills.insert(skill(69));
     let saved = serde_json::to_value(&member)?;
     let mut wrong_owner = member.clone();
     select_owner(&mut wrong_owner, 1);
-    assert!(bound_loadout(&menus, &wrong_owner, Character::Lloyd).is_err());
-    assert_eq!(
-        bound_loadout(&menus, &member, Character::Colette)?
-            .attributes
-            .luck,
-        7
-    );
+    assert!(bound_loadout(&menus, &wrong_owner).is_err());
+    assert_eq!(bound_loadout(&menus, &member)?.attributes.luck, 7);
     assert_eq!(serde_json::to_value(&member)?, saved);
     member.ex_skills[1] = None;
-    assert_eq!(
-        bound_loadout(&menus, &member, Character::Colette)?
-            .attributes
-            .luck,
-        5
-    );
+    assert_eq!(bound_loadout(&menus, &member)?.attributes.luck, 5);
     Ok(())
 }
 
@@ -582,7 +579,7 @@ fn rescue_equipment_uses_capabilities_and_retains_consumption_slot_order() -> Re
     item_mut(&mut menus, 2).properties.rescue = Some(EquipmentRescue::Chance);
     item_mut(&mut menus, 3).properties.rescue = Some(EquipmentRescue::Consumable);
     assert_eq!(
-        bound_loadout(&menus, &member, Character::Lloyd)?
+        bound_loadout(&menus, &member)?
             .attributes
             .recovery
             .lethal
@@ -618,11 +615,8 @@ fn devils_arms_display_matches_combat_without_changing_the_saved_base() -> Resul
                             &(1..=9).map(|id| (self::character(id), kills)).collect(),
                         )
                         .member(&menus, &member);
-                        let combat = bound_loadout(&menus, &member, character)?.battle_stats(
-                            &[],
-                            unlocked,
-                            kills,
-                        );
+                        let combat =
+                            bound_loadout(&menus, &member)?.battle_stats(&[], unlocked, kills);
                         assert_eq!(i32::from(display.slash), combat.slash);
                         assert_eq!(i32::from(display.thrust), combat.thrust);
                         assert_eq!(display.strength, base.strength);

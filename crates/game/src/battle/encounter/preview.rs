@@ -9,11 +9,14 @@ use super::{
     common::BodyInputs,
     preparation::{COLETTE_WING_CENTER_RISE, CostumeDetails, Handles, PartyArt},
 };
-use crate::battle::model::{self, MotionRole};
+use crate::battle::{
+    model::{self, MotionRole},
+    party::Character,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{
-    Actor, ActorId, Character, Collider, Control, EquipmentAttributes, ModelFrame, ModelSample,
-    ModelSampler, ParticleFrame, Playback, ResourceId, Side, TechniqueTarget, WeaponFrame,
+    Actor, ActorId, Collider, Control, EquipmentAttributes, ModelFrame, ModelSample, ModelSampler,
+    ParticleFrame, Playback, ResourceId, Side, TechniqueTarget, WeaponFrame,
 };
 use resonance_content::{
     ANIMATION_HZ, animation::FRAME_HZ, appearance, arte, battle_audio, battle_enemy,
@@ -272,9 +275,13 @@ impl Prepared {
                 Attachment::Shield(weapon) => (weapon, true),
             };
             // Equipment trails depend on encounter trail emitters.
-            let parts = art.equipment(appearance.role, weapon, shield, &mut handles, |_, _| {
-                Ok(None)
-            })?;
+            let parts = art.equipment(
+                member.combat.weapon_attachment,
+                weapon,
+                shield,
+                &mut handles,
+                |_, _| Ok(None),
+            )?;
             models.extend(parts.models);
             binding.weapons.extend(parts.weapons);
         }

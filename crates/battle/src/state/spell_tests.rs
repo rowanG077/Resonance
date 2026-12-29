@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    Activity, ResourceId, SpellSlot,
-    tests::{actor, prepared},
+    Activity, RecoveryBenefit, ResourceId, SpellSlot,
+    tests::{actor, prepared, recovery},
 };
 use std::sync::Arc;
 
@@ -22,25 +22,13 @@ fn request() -> BattleInput {
 }
 
 fn volley(definition: crate::PreparedSpell, battle: &Battle) -> crate::release::Volley {
-    crate::release::Volley {
-        definition: Arc::new(definition),
-        actor: ActorId(0),
-        target: ActorId(1),
-        release_target: ActorId(1),
-        projectile_target: battle.actors[1].effect_origin(),
-        slot: SpellSlot::Primary,
-        age: 0,
-        origin: None,
-        effect_origin: None,
-        effect_positions: Vec::new(),
-        heading: 0.,
-        emitted: 0,
-        summon: None,
-        recipient: None,
-        cast_pose: None,
-        scene_action: None,
-        transfer_phase: Default::default(),
-    }
+    crate::release::Volley::new(
+        battle,
+        definition.into(),
+        ActorId(0),
+        ActorId(1),
+        SpellSlot::Primary,
+    )
 }
 
 fn release_primary(
@@ -68,10 +56,7 @@ fn casting_action(
     release: Arc<crate::PreparedSpell>,
 ) -> Arc<crate::ActionDefinition> {
     let mut action = crate::tests::cast(duration, cost);
-    let crate::ActionExecution::Casting(definition) = &mut action.execution else {
-        unreachable!()
-    };
-    let definition = Arc::make_mut(definition);
+    let definition = crate::tests::cast_mut(&mut action);
     definition.recovery = 90;
     definition.release = release;
     Arc::new(action)
@@ -111,6 +96,16 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     let projectile = Arc::clone(&definition.projectiles[0].definition);
     definition.projectiles.clear();
     definition.duration = 100;
+    let scene = crate::ArteScene::Form { arte: 7, owner: 2 };
+    definition.cutin = Some(crate::SpellCutin {
+        scene,
+        at: 0,
+        duration: 10,
+        hold_ticks: 0,
+        enemy_image: None,
+        reveal: None,
+        deferred_notice: None,
+    });
     definition.summon = Some(Arc::new(PreparedSummon {
         entry: crate::SummonEntryDefinition {
             effect,
@@ -149,6 +144,11 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     let mut volley = volley(definition, &battle);
     let mut cues = Vec::new();
     volley.step(&mut battle, ActionId(42), &mut cues).unwrap();
+    assert!(cues.iter().any(|cue| matches!(cue,
+        Cue::Cutin { scene: actual, action: ActionId(42), duration: 10, image: 0 }
+            if *actual == scene
+    )));
+    assert_eq!(battle.timed_hold_remaining(), None);
     assert!(cues.iter().any(
         |c| matches!(c, Cue::DeferredEffect(e) if e.origin == [200., 0., 100.] && e.heading == 90.)
     ));
@@ -256,7 +256,8 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     casting.set_models(
         crate::Models::new(
             casting.actors(),
-            vec![Some(model); 3],
+            // An invisible target still participates in spirit entry and restoration.
+            vec![Some(Arc::clone(&model)), None, Some(model)],
             Default::default(),
             casting.diagnostics.clone(),
         )
@@ -299,6 +300,11 @@ fn summon_keeps_arrival_and_heading_and_visits_each_ally_once() {
     casting.step(BattleInput::default()).unwrap();
     assert!(casting.summon_entry.active());
     assert_eq!(casting.actors[0].tp, 33);
+    for _ in 0..160 {
+        casting.advance_summon_entry(&mut Vec::new()).unwrap();
+    }
+    assert!(!casting.summon_entry.active());
+    assert_eq!(casting.volleys.len(), 1);
 }
 
 #[test]
@@ -371,7 +377,7 @@ fn stored_origins_capture_position_and_heading_before_later_placements() {
             definition.origin = origin;
             definition.transition_ticks = transition_ticks;
             definition.duration = transition_ticks + 4;
-            definition.startup = Some((
+            definition.startup.push((
                 transition_ticks + 1,
                 SpellStartup::Effect(EffectAppearance {
                     resource: ResourceId(2),
@@ -476,18 +482,16 @@ fn healing_cast_pays_once_and_recovers_a_living_ally_at_its_current_position() {
                 (89, crate::Sound::Cue(8)),
             ],
             recovery: vec![crate::SpellRecovery {
-                duration: 1,
-                effect_placement: Default::default(),
-                flash: None,
-                at: 10,
-                benefit: crate::SpellBenefit::Hp(30),
-                targets: crate::RecoveryTargets::Target,
                 effect: Some((effect, Default::default())),
+                ..recovery(10, crate::RecoveryTargets::Target, crate::tests::heal(30))
             }],
             ..crate::PreparedSpell::new(crate::SpellOrigin::Target, 90)
         };
         release.validate().unwrap();
         prepared.resources.actions.entries[0] = casting_action(1, 8, Arc::new(release));
+        prepared.resources.actor_setup[0].techniques[0]
+            .capabilities
+            .target = crate::TechniqueTarget::Ally;
         let mut battle = prepared.finish().unwrap();
         let tp = battle.actors[0].tp;
         let enemy_hp = battle.actors[1].hp;
@@ -600,7 +604,7 @@ fn delayed_volley_preserves_shot_spacing() {
             volley.cutin = Some(crate::SpellCutin {
                 at: 8,
                 enemy_image,
-                catalogue: crate::TechniqueId(251),
+                scene: crate::ArteScene::Spell(251),
                 duration: 71,
                 hold_ticks,
                 reveal: enemy_image
@@ -646,7 +650,7 @@ fn delayed_volley_preserves_shot_spacing() {
                     Cue::InitializedEffect(effect) if effect.appearance == trail && effect.origin == first.frame.position)));
             }
             if frame.cues.iter().any(|cue| {
-                matches!(cue, Cue::Cutin { action, catalogue: crate::TechniqueId(251), image, .. }
+                matches!(cue, Cue::Cutin { action, scene: crate::ArteScene::Spell(251), image, .. }
                     if *action == resident && *image == enemy_image.unwrap_or_default())
             }) {
                 portraits.push(elapsed);
@@ -796,7 +800,7 @@ fn following_spell_keeps_its_visual_target_and_samples_each_pulse_center() {
         crate::SpellProjectile::new(4, Arc::clone(&definition.projectiles[0].definition)),
         crate::SpellProjectile::new(6, Arc::clone(&definition.projectiles[0].definition)),
     ];
-    definition.startup = Some((
+    definition.startup.push((
         3,
         crate::SpellStartup::Effect(crate::EffectAppearance {
             resource: ResourceId(2),
@@ -875,7 +879,7 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
     };
     definition.projectiles.truncate(1);
     definition.projectiles[0].at = 4;
-    definition.startup = Some((
+    definition.startup.push((
         2,
         crate::SpellStartup::DeferredEffect(crate::EffectAppearance {
             resource: ResourceId(1),
@@ -982,6 +986,44 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
         );
     }
     assert!(!battle.spell_active(ActorId(0), SpellSlot::Primary));
+}
+
+#[test]
+fn periodic_spells_reset_power_only_when_releasing_projectiles() {
+    for (with_projectile, initial, expected) in
+        [(true, 0, 100), (true, 150, 100), (false, 150, 150)]
+    {
+        let mut spell = crate::PreparedSpell::new(crate::SpellOrigin::Caster, 3);
+        spell.recovery.push(recovery(
+            0,
+            crate::RecoveryTargets::Target,
+            crate::tests::heal(30),
+        ));
+        if with_projectile {
+            let mut shot = crate::tests::contact_projectile(false, false);
+            shot.contact.as_mut().unwrap().hit.kind = crate::DamageKind::Magic;
+            spell
+                .projectiles
+                .push(crate::SpellProjectile::new(0, Arc::new(shot)));
+        }
+        let mut prepared =
+            crate::tests::prepare_actors(vec![actor(Side::Party), actor(Side::Enemy)], 1);
+        prepared.resources.actor_setup[1].periodic_spell = Some(crate::PeriodicSpell {
+            interval_ticks: 1,
+            choices: vec![Arc::new(spell)],
+        });
+        let mut battle = prepared.finish().unwrap();
+        battle.step(BattleInput::default()).unwrap();
+        battle.actors[1].casting_state.power_percent = initial;
+        battle.step(BattleInput::default()).unwrap();
+        assert!(battle.spell_active(ActorId(1), SpellSlot::Secondary));
+        assert_eq!(battle.actors[1].casting_state.power_percent, expected);
+
+        // The next roll finds the secondary slot occupied.
+        battle.actors[1].casting_state.power_percent = 145;
+        battle.step(BattleInput::default()).unwrap();
+        assert_eq!(battle.actors[1].casting_state.power_percent, 145);
+    }
 }
 
 #[test]
@@ -1108,6 +1150,66 @@ fn released_spell_survives_caster_interruption_hurt_and_death_then_cleans_up() {
     assert!(!battle.spell_active(ActorId(0), SpellSlot::Primary));
 }
 
+fn nurse_effect(member: u16) -> crate::EffectAppearance {
+    crate::EffectAppearance {
+        resource: ResourceId(2),
+        member,
+    }
+}
+
+fn nurse() -> crate::PreparedSpell {
+    let definition = crate::PreparedSpell {
+        recovery: vec![crate::SpellRecovery {
+            effect: Some((nurse_effect(6), Default::default())),
+            ..recovery(
+                182,
+                crate::RecoveryTargets::LivingAllies,
+                crate::tests::heal(40),
+            )
+        }],
+        transition_ticks: 60,
+        startup: vec![
+            (61, crate::SpellStartup::Effect(nurse_effect(1))),
+            (
+                61,
+                crate::SpellStartup::AllyRing {
+                    effects: [2, 3, 4, 5].map(nurse_effect),
+                    first_heading: 15.,
+                    heading_step: 90.,
+                },
+            ),
+        ],
+        ..crate::PreparedSpell::new(crate::SpellOrigin::Caster, 313)
+    };
+    definition.validate().unwrap();
+    definition
+}
+
+#[test]
+fn enemy_nurse_heals_more_allies_than_the_ring_has_models() {
+    let mut actors = vec![actor(Side::Party)];
+    actors.extend((0..5).map(|_| actor(Side::Enemy)));
+    let mut battle = prepared(actors, 30).finish().unwrap();
+    release_primary(&mut battle, nurse(), ActorId(1), ActorId(1));
+    let mut cues = Vec::new();
+    for age in 0..=182 {
+        cues.clear();
+        battle.advance_volleys(&mut cues, VolleyPass::All).unwrap();
+        if age == 61 {
+            let ring: Vec<_> = cues
+                .iter()
+                .filter_map(|cue| match cue {
+                    Cue::DeferredEffect(request) => Some(request.appearance.member),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ring, [2, 3, 4, 5]);
+        }
+    }
+    assert_eq!(battle.actors[0].hp, 50);
+    assert!(battle.actors[1..].iter().all(|enemy| enemy.hp == 90));
+}
+
 #[test]
 fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
     let mut battle = prepared(
@@ -1132,33 +1234,7 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
     battle.actors[4].availability = crate::ActorAvailability::Petrified;
     battle.actors[2].availability = crate::ActorAvailability::Absent;
     battle.actors[0].heading = 90.;
-    let effect = |member| crate::EffectAppearance {
-        resource: ResourceId(2),
-        member,
-    };
-    let definition = crate::PreparedSpell {
-        recovery: vec![crate::SpellRecovery {
-            duration: 1,
-            effect_placement: Default::default(),
-            flash: None,
-            at: 182,
-            benefit: crate::SpellBenefit::Hp(40),
-            targets: crate::RecoveryTargets::LivingAllies,
-            effect: Some((effect(6), Default::default())),
-        }],
-        transition_ticks: 60,
-        startup: Some((
-            61,
-            crate::SpellStartup::AllyRing {
-                effects: [effect(2), effect(3), effect(4), effect(5)],
-                first_heading: 15.,
-                heading_step: 90.,
-            },
-        )),
-        ..crate::PreparedSpell::new(crate::SpellOrigin::Caster, 313)
-    };
-    definition.validate().unwrap();
-    release_primary(&mut battle, definition, ActorId(0), ActorId(0));
+    release_primary(&mut battle, nurse(), ActorId(0), ActorId(0));
     battle
         .advance_volleys(&mut vec![], VolleyPass::All)
         .unwrap();
@@ -1179,7 +1255,8 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
             })
             .collect();
         if elapsed == 61 {
-            assert_eq!(effects.len(), 3);
+            assert_eq!(effects.len(), 4);
+            assert_eq!(effects[0].appearance, nurse_effect(1));
             assert_eq!(
                 frame
                     .cues
@@ -1188,8 +1265,8 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
                     .count(),
                 3
             );
-            for (slot, request) in effects.into_iter().enumerate() {
-                assert_eq!(request.appearance, effect(2 + slot as u16));
+            for (slot, request) in effects[1..].iter().enumerate() {
+                assert_eq!(request.appearance, nurse_effect(2 + slot as u16));
                 assert_eq!(request.origin, [0.; 3]);
                 assert_eq!(request.heading, 105. + slot as f32 * 90.);
             }
@@ -1234,14 +1311,14 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
 #[test]
 fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
     use crate::RecoveryEffectPlacement;
-    use crate::conditions::{Condition, ConditionLabel, Conditions, Cure, Layers};
+    use crate::conditions::{Condition, ConditionLabel, Conditions, Layers};
     let effect = crate::EffectAppearance {
         resource: ResourceId(0),
         member: 1,
     };
     for (benefit, placement, owner, follow, height, heading, scale) in [
         (
-            crate::SpellBenefit::Tp(15),
+            RecoveryBenefit::Tp { amount: 15 },
             RecoveryEffectPlacement::RecipientCenter,
             ActorId(2),
             crate::EffectFollow::Center(ActorId(2)),
@@ -1250,7 +1327,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             1.25,
         ),
         (
-            crate::SpellBenefit::Stat {
+            RecoveryBenefit::Stat {
                 condition: Condition::DefenseUp,
                 percent: 10,
                 duration: Some(1800),
@@ -1263,7 +1340,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             1.25,
         ),
         (
-            crate::SpellBenefit::Tp(15),
+            RecoveryBenefit::Tp { amount: 15 },
             RecoveryEffectPlacement::RecipientFacingCenterUnscaled,
             ActorId(0),
             crate::EffectFollow::Center(ActorId(2)),
@@ -1272,7 +1349,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             1.,
         ),
         (
-            crate::SpellBenefit::Cure(Cure::Physical),
+            RecoveryBenefit::Cure { magical: false },
             RecoveryEffectPlacement::RecipientRoot,
             ActorId(2),
             crate::EffectFollow::Actor(ActorId(2)),
@@ -1281,7 +1358,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             1.,
         ),
         (
-            crate::SpellBenefit::Tp(15),
+            RecoveryBenefit::Tp { amount: 15 },
             RecoveryEffectPlacement::CasterFacingCenter,
             ActorId(0),
             crate::EffectFollow::Center(ActorId(2)),
@@ -1304,7 +1381,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
         target.effect_scale = 1.25;
         target.equipment.max_tp = 200;
         target.tp = 195;
-        if matches!(benefit, crate::SpellBenefit::Cure(_)) {
+        if matches!(benefit, RecoveryBenefit::Cure { .. }) {
             target.availability = crate::ActorAvailability::Petrified;
             target.conditions = Conditions::new(Layers {
                 base: [
@@ -1319,13 +1396,9 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
         }
         let release = crate::PreparedSpell {
             recovery: vec![crate::SpellRecovery {
-                duration: 1,
                 effect_placement: placement,
-                flash: None,
-                at: 3,
-                benefit,
-                targets: crate::RecoveryTargets::Target,
                 effect: Some((effect, Default::default())),
+                ..recovery(3, crate::RecoveryTargets::Target, benefit)
             }],
             ..crate::PreparedSpell::new(crate::SpellOrigin::Caster, 6)
         };
@@ -1354,7 +1427,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             }
             let target = &battle.actors[2];
             match benefit {
-                crate::SpellBenefit::Tp(_) => {
+                RecoveryBenefit::Tp { .. } => {
                     assert_eq!(target.tp, if tick < 3 { 195 } else { 200 });
                     benefits += frame
                         .cues
@@ -1373,7 +1446,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
                         })
                         .count();
                 }
-                crate::SpellBenefit::Stat { .. } => {
+                RecoveryBenefit::Stat { .. } => {
                     assert_eq!(
                         target.conditions.magnitude(Condition::DefenseUp),
                         if tick < 3 { 0 } else { 10 }
@@ -1399,7 +1472,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
                         })
                         .count();
                 }
-                crate::SpellBenefit::Cure(_) => {
+                RecoveryBenefit::Cure { .. } => {
                     assert_eq!(target.is_petrified(), tick < 3);
                     assert_eq!(
                         target.conditions.base().contains(Condition::PoisonMild),
@@ -1410,7 +1483,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
                 _ => unreachable!(),
             }
         }
-        if !matches!(benefit, crate::SpellBenefit::Cure(_)) {
+        if !matches!(benefit, RecoveryBenefit::Cure { .. }) {
             assert_eq!(benefits, 1);
         }
         assert!(!battle.spell_active(ActorId(0), SpellSlot::Primary));
@@ -1429,7 +1502,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
         appearance: effect,
         apex: 120.,
         speed: 20.,
-        benefit: crate::SpellBenefit::Tp(15),
+        benefit: RecoveryBenefit::Tp { amount: 15 }.into(),
     };
     release.origin = crate::SpellOrigin::Caster;
     release.duration = 14;

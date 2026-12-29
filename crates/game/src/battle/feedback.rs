@@ -212,26 +212,19 @@ pub struct RescueFeedback {
 
 impl Feedback {
     pub fn notice(&self, cue: &Cue) -> Option<(ActorId, Cow<'_, str>)> {
-        use resonance_battle::{MartialNotice, item::Stolen};
+        use resonance_battle::item::Stolen;
         let (actor, text) = match *cue {
-            Cue::MartialNotice { actor, ref kind } => {
-                let labels = &self.captions;
-                let title = match kind {
-                    MartialNotice::TossHammer => &labels.toss_hammer,
-                    MartialNotice::Stole(loot) => {
-                        let prefix = &labels.stole;
-                        let currency = &labels.stolen_gald;
-                        let text = match loot {
-                            Stolen::Item(name) => format!("{prefix} {name}"),
-                            Stolen::Gald(amount) => format!("{prefix} {amount} {currency}"),
-                            Stolen::ItemAndGald(name, amount) => {
-                                format!("{prefix} {name} + {amount} {currency}")
-                            }
-                        };
-                        return Some((actor, Cow::Owned(text)));
+            Cue::Stole { actor, ref loot } => {
+                let prefix = &self.captions.stole;
+                let currency = &self.captions.stolen_gald;
+                let text = match loot {
+                    Stolen::Item(name) => format!("{prefix} {name}"),
+                    Stolen::Gald(amount) => format!("{prefix} {amount} {currency}"),
+                    Stolen::ItemAndGald(name, amount) => {
+                        format!("{prefix} {name} + {amount} {currency}")
                     }
                 };
-                (actor, title.as_str())
+                return Some((actor, Cow::Owned(text)));
             }
             Cue::SelfCured { actor } => (actor, self.self_cure_notice.as_deref()?),
             Cue::Rescued { actor, kind } => (

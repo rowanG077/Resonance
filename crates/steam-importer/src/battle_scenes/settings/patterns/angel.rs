@@ -29,8 +29,9 @@ pub(in crate::battle_scenes::settings) fn holy_judgment(
     voice: &Voice<'_>,
 ) -> Result<SpellRecipe> {
     let word = |at| pe::word(image.slice(at, 4)?, 0);
+    let handler = crate::techniques::spell_handler(image, 296)?;
     ensure!(
-        word(word(0x8e9b08 + 296 * 4)?)? == 0x41e9b0
+        word(handler)? == 0x41e9b0
             && word(0x41ea08)? == 0x41eb90
             && image.slice(0x41ed6e, 4)? == [0x66, 0x83, 0x7e, 0x36]
             && image.slice(0x41ed75, 3)? == [0x6a, 3, 0xbf]
@@ -40,17 +41,10 @@ pub(in crate::battle_scenes::settings) fn holy_judgment(
             && image.slice(0x41ee7c, 4)? == [0x66, 0x39, 0x4e, 0x36]
             && image.slice(0x41ee86, 5)? == [0xe8, 0xa5, 0xfa, 0xff, 0xff]
             && image.slice(0x41eedf, 2)? == [0x6a, 90]
-            && word(0x41e95a)? == 0x8ea6bc,
+            && word(0x41e95a)? == 0x8ea6bc
+            && handler == 0x8ea6bc + 24,
         "Holy Judgment scene callback changed"
     );
-    // The arte's ordinary name stays concealed until the scene reveals it.
-    let bank = source.text()?;
-    let index = word(word(0x8ea6bc + source.language.slot() * 4)?)?;
-    let mut title = bank.menu(index, encoding_rs::WINDOWS_1252)?;
-    // Only this French line stores the final é as the broken pair A1 A6.
-    if source.language == crate::Language::French && title == "Jugement sacr¡¦" {
-        title = "Jugement sacré".into();
-    }
     let tick = u16::from(image.slice(0x41ed72, 1)?[0]);
     let cutin = PatternCutin {
         tick,
@@ -62,7 +56,7 @@ pub(in crate::battle_scenes::settings) fn holy_judgment(
         ],
         reveal: Some((
             word(0x41ee78)?.try_into()?,
-            title,
+            title(source, handler)?,
             image.byte(0x41eee0)?.into(),
         )),
         deferred_notice: None,
@@ -197,7 +191,7 @@ pub(super) fn judgment(
             (short(0x41ee78)?, byte(0x41ef1d)?),
         ] {
             pattern.effects.push(PatternEffect {
-                tick,
+                tick: Some(tick),
                 member,
                 placement: PatternPlacement::CasterGround,
                 heading_offset: None,

@@ -1,33 +1,53 @@
 //! Prepare the selected track. Only mechanics that need a runtime choice
 //! or a landing wait extend the ordinary authored timeline.
-use super::{ActionDefinition, Technique};
+use super::{ActionDefinition, PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::Result;
-use resonance_battle::ModelDefinition;
-use resonance_content::{battle_martial::Attack, battle_rules::SpecialGuard};
+use resonance_battle::{AttackEntry, EntryCondition, ModelDefinition};
+use resonance_content::action::TechniqueTrack as Attack;
+use std::sync::Arc;
 
-impl Technique {
+/// The ordinary track remains playable when the entry condition fails.
+pub(super) fn entry_choice(
+    [mut primary, alternate]: [PreparedAttack; 2],
+    tp_cost: u16,
+    condition: EntryCondition,
+) -> PreparedAttack {
+    primary.entry = Some(AttackEntry {
+        condition,
+        alternate: Arc::new(ActionDefinition::attack(alternate, tp_cost)),
+    });
+    primary
+}
+
+impl Technique<'_> {
     pub(in crate::battle) fn prepare(
         self,
         resources: &mut Resources<'_>,
         model: Option<&ModelDefinition>,
         mut track: Attack,
-        guard: Option<&SpecialGuard>,
         tp_cost: u16,
     ) -> Result<ActionDefinition> {
-        let attack = if let Some(guard) = guard {
-            self.prepare_guard(resources, model, guard, track)?
-        } else if let Some(hammer) = track.hammer.take() {
-            self.prepare_hammer(resources, model, tp_cost, track, hammer)?
+        let attack = if let Some(choice) = track.lucky_alternate.take() {
+            let variants = [
+                self.prepare_authored_attack(resources, model, &mut track)?,
+                self.prepare_authored_attack(resources, model, &mut self.alternate()?)?,
+            ];
+            let condition = EntryCondition::Lucky {
+                minimum_uses: choice.minimum_uses,
+                luck_divisor: choice.luck_divisor,
+            };
+            entry_choice(variants, tp_cost, condition)
         } else if let Some(steal) = track.steal.take() {
             self.prepare_steal(resources, model, tp_cost, track, steal)?
-        } else if let Some(fang) = track.fierce_fang.take() {
-            self.prepare_fierce_fang(resources, model, track, fang)?
-        } else if let Some(landing) = track.landing.take() {
+        } else if let Some(mut landing) = track.landing.take() {
+            if let Some(&slot) = self.motions.get(&landing.pose.clip) {
+                landing.pose.clip = slot;
+            }
             self.prepare_landing(resources, model, tp_cost, track, landing)?
         } else {
-            self.prepare_authored_attack(resources, model, track)?
+            self.prepare_authored_attack(resources, model, &mut track)?
         };
-        Ok(super::attack_definition(attack, tp_cost))
+        Ok(ActionDefinition::attack(attack, tp_cost))
     }
 }

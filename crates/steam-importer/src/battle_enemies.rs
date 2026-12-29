@@ -1,13 +1,16 @@
 //! Steam enemy packages contain a halfword section directory and absolute member pointers.
 use crate::{
-    audio_effects, battle_profiles, battle_voices,
+    audio_effects,
+    battle_martial::Catalogue,
+    battle_profiles, battle_voices,
     pe::{self, half, word},
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
+    action, arte,
     battle_action::{ActionPose, EnemyActions, EnemyEvent, EnemyExecution},
-    battle_martial::Catalogue,
     battle_voice::Sound,
+    resources::NativeBindings,
 };
 use resonance_importer::le::signed;
 use std::{
@@ -24,65 +27,19 @@ mod rules;
 pub(crate) use carried::{bind_effects as bind_carried_effects, trail_material};
 pub(crate) use owner::cook;
 
-/// Enemy finishers borrow party callbacks, but use their own animation clock
-/// and omit some party notices. Translate those callbacks without rebuilding
-/// the models and effects. A category update contains only selected enemies.
-pub(crate) fn localized(
-    source: &crate::source::Source,
-    english: &Path,
-    stage: &Path,
-    martial: &Catalogue,
-) -> Result<()> {
-    use resonance_content::{battle_enemy::document::NativeActions, battle_martial::Presentation};
-    use resonance_importer::{authoring, output};
-    let image = source.executable.as_ref();
-    for id in 0..u16::try_from(crate::monsters::count(image)?)? {
-        let key = crate::monsters::native_actions_key(id)?;
-        let Some(mut actions) =
-            authoring::optional_json::<NativeActions>(english, &key.entry_path())?
-        else {
-            continue;
-        };
-        let mut changed = false;
-        for execution in actions.0.values_mut() {
-            let EnemyExecution::Physical { technique, attack } =
-                std::sync::Arc::make_mut(execution)
-            else {
-                continue;
-            };
-            let callbacks =
-                crate::battle_callbacks::enemy_finisher(image, martial, *technique, id)?;
-            let mut titles = callbacks
-                .into_iter()
-                .filter_map(|(_, callback)| match callback {
-                    EnemyEvent::SkillPresentation {
-                        event: Presentation::Notice { text, .. },
-                        ..
-                    } => Some(text),
-                    _ => None,
-                });
-            for (_, event) in &mut attack.events {
-                if let EnemyEvent::SkillPresentation {
-                    event: Presentation::Notice { text, .. },
-                    ..
-                } = event
-                {
-                    *text = titles
-                        .next()
-                        .context("missing translated enemy finisher notice")?;
-                    changed = true;
-                }
-            }
-            ensure!(
-                titles.next().is_none(),
-                "extra translated enemy finisher notice for {id}"
-            );
-        }
-        if changed {
-            output::resource(stage, &key, &actions)?;
-        }
-    }
-    Ok(())
+type ArteKeys = NativeBindings<arte::document::Entry>;
+
+struct ActionBindings<'a> {
+    martial: Catalogue,
+    keys: ArteKeys,
+    spells: BTreeMap<u16, arte::document::Key>,
+    audio: &'a crate::battle_audio::Audio<'a>,
+    inputs: &'a Path,
+    output: &'a Path,
+}
+
+fn action_key(owner: &str, index: usize) -> Result<action::Key> {
+    action::Key::new(format!("battle/artes/enemies/{owner}/action-{}", index + 1))
 }
 
 fn section(bytes: &[u8], field: usize) -> Result<&[u8]> {
@@ -180,6 +137,64 @@ fn physical_effect(bytes: &[u8], effect: u16) -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_update_retires_only_changed_enemy_action_translations() -> Result<()> {
+        use crate::{Language, translations};
+        use resonance_content::{library::Library, localization};
+        use resonance_importer::{authoring, cook_library, descriptor, output, update_library};
+
+        let source = tempfile::tempdir()?;
+        let library = tempfile::tempdir()?;
+        let root = library.path();
+        let changed = action_key("test", 0)?;
+        let removed = action_key("test", 1)?;
+        let other = action_key("other", 0)?;
+        let track = |text: &str| -> Result<EnemyExecution> {
+            let notice = serde_json::json!({"notice":{"text":text,"duration":5}});
+            Ok(serde_json::from_value(serde_json::json!({"attack":{
+                "duration":10,"recovery_ticks":2,"recovery_pose":{"clip":"idle"},
+                "events":[[0,{"skill_presentation":{"event":notice}}]]
+            }}))?)
+        };
+        let publish = |stage: &Path, keys: &[&action::Key], text: &str| -> Result<()> {
+            for key in keys {
+                let track = Box::new(track(text)?);
+                output::action(stage, key, action::Execution::Enemy { track })?;
+            }
+            Ok(())
+        };
+        cook_library(source.path(), root, |stage| {
+            descriptor::cook(stage)?;
+            let keys = [&changed, &removed, &other];
+            publish(stage, &keys, "Incoming")?;
+            translations::stage(Language::French, stage, |localized| {
+                publish(localized, &keys, "Attention")
+            })
+        })?;
+        assert!(root.join("battle/enemies/test.collection.jsonc").is_file());
+        let french = |key: &action::Key| localization::path(Language::French, &key.entry_path());
+        update_library(source.path(), root, |inputs, stage| {
+            assert!(authoring::optional_document(inputs, &french(&changed))?.is_some());
+            publish(stage, &[&changed], "Stop")?;
+            let mut retired = vec![removed.entry_path()];
+            translations::retire(inputs, stage, &mut retired)?;
+            Ok(retired)
+        })?;
+        assert!(authoring::optional_document(root, &removed.entry_path())?.is_none());
+        for key in [&changed, &removed] {
+            assert!(authoring::optional_document(root, &french(key))?.is_none());
+        }
+        let localized = Library::open_with_languages(root, &[], "french", "english")?;
+        for (key, expected) in [(&changed, "Stop"), (&other, "Attention")] {
+            let action = localized.snapshot().capture_resource(key)?;
+            assert_eq!(
+                action.enemy().context("missing attack")?.events(),
+                track(expected)?.events()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn physical_effect_aliases_require_the_original_empty_program() -> Result<()> {

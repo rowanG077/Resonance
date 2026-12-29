@@ -3,7 +3,6 @@ use super::{
     test_support::{Fixture, release},
 };
 use anyhow::{Context, Result, ensure};
-use resonance_battle::TechniqueId;
 use resonance_battle::{BattleInput, Cue};
 use resonance_content::library::Library;
 
@@ -48,10 +47,17 @@ fn steam_falcon_authored_action_keeps_native_projectile_clock_and_presentation()
                     );
                 }
                 Cue::Cutin {
-                    catalogue: TechniqueId(228),
+                    action: id,
+                    scene: resonance_battle::ArteScene::Skill(catalogue),
                     duration: 44,
                     ..
-                } => portrait = true,
+                } if Some(*id) == started => {
+                    let technique = core
+                        .prepared_technique(owner, resonance_battle::TechniqueId(*catalogue))
+                        .context("Falcon's Crest portrait has no matching arte")?;
+                    assert_eq!(technique.action, action);
+                    portrait = true;
+                }
                 _ => {}
             }
         }

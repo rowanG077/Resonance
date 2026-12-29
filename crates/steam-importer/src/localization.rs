@@ -1,10 +1,10 @@
 //! Only run converters that read a text directory or localized artwork. The
 //! complete English library supplies all shared media and native bindings.
 use crate::{
-    Category, Language, battle_defense, battle_effects, battle_enemies, battle_martial,
-    battle_party_rules, battle_scenes, battle_ui, battle_unison, cook_menu_text, cook_table_text,
-    field_overlays, field_settings, figurines, game_over, menu_art, menu_settings, monsters,
-    movies, skits, source::Source, startup, techniques, translations, world, world_landmarks,
+    Category, Language, battle_defense, battle_effects, battle_party_rules, battle_scenes,
+    battle_ui, battle_unison, cook_menu_text, cook_table_text, field_overlays, field_settings,
+    figurines, game_over, menu_art, menu_settings, monsters, movies, skits, source::Source,
+    startup, techniques, translations, world, world_landmarks,
 };
 use anyhow::{Context, Result};
 use resonance_content::{font::BitmapFont, library::FIELDS};
@@ -30,7 +30,8 @@ pub(super) fn tables(source: &Source, english: &Path, stage: &Path) -> Result<me
         &stage.join(FIELDS),
         &authoring::read_document(english, FIELDS)?,
     )?;
-    cook_table_text(source, stage, &mut |_| {})
+    let learning = techniques::localized(source, stage)?;
+    cook_table_text(source, stage, learning, &mut |_| {})
 }
 
 pub(crate) fn cook(source: &Source, output: &Path, font: &BitmapFont) -> Result<()> {
@@ -50,9 +51,6 @@ pub(crate) fn cook(source: &Source, output: &Path, font: &BitmapFont) -> Result<
         battle_defense::publish(source, output, stage)?;
         battle_party_rules::localized(output, stage)?;
         battle_unison::localized(source, output, stage)?;
-        let martial = battle_martial::read(source)?;
-        battle_martial::publish(stage, &martial)?;
-        battle_enemies::localized(source, output, stage, &martial)?;
         battle_effects::localized(source, output, stage)?;
         battle_ui::localized(source, output, stage)?;
         battle_scenes::localized(source, output, stage)?;
@@ -76,11 +74,7 @@ pub(crate) fn category(source: &Source, output: &Path, category: Category) -> Re
             field_settings::localized(source, output, stage)
         }),
         Category::MartialAttacks => translate(source, output, |source, stage| {
-            battle_martial::publish(stage, &battle_martial::read(source)?)?;
-            techniques::cook(source, stage).map(drop)
-        }),
-        Category::EnemyRules => translate(source, output, |source, stage| {
-            battle_enemies::localized(source, output, stage, &battle_martial::read(source)?)
+            techniques::localized(source, stage).map(drop)
         }),
         Category::EnemyEffects => translate(source, output, |source, stage| {
             battle_effects::localized(source, output, stage)

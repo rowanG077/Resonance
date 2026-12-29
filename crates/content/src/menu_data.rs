@@ -125,6 +125,8 @@ pub struct MenuData {
     pub techniques: MenuTechniques,
     #[serde(default)]
     pub unison_members: BTreeSet<crate::characters::Key>,
+    /// An offensive arte can be a guard for just one of its owners.
+    pub special_guards: BTreeMap<crate::characters::Key, crate::arte::document::Key>,
     #[serde(default)]
     pub strategy: StrategyData,
     #[serde(default)]
@@ -141,10 +143,11 @@ pub struct MenuData {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Technique {
     pub target: crate::arte::TechniqueTarget,
     pub tp: u8,
-    pub tp_percent: bool,
+    pub spell: bool,
     pub unison_usable: bool,
     /// Authored technique category marker.
     pub rank: u8,
@@ -154,7 +157,6 @@ pub struct Technique {
     pub route: u8,
     pub prerequisite: Option<crate::arte::document::Key>,
     pub alternatives: Vec<crate::arte::document::Key>,
-    #[serde(default)]
     pub elemental: bool,
     pub field_use: Option<TechniqueUse>,
 }
@@ -269,15 +271,18 @@ impl MenuData {
     }
 
     pub(crate) fn prepare_rules(files: &crate::prepared::Files) -> Result<PreparedRules> {
-        let items = crate::items::load(files)?;
+        let mut items = crate::items::load(files)?;
         let techniques = crate::arte::document::load(files)?;
-        for (key, item) in &items.menu {
-            if let Some(form) = &item.properties.battle_form {
+        for (key, item) in &mut items.menu {
+            if let Some(form) = &mut item.properties.battle_form {
                 ensure!(
                     item.category == symphonia_constants::ItemCategory::Doll,
                     "battle form requires a doll item: {key}"
                 );
-                form.validate(&techniques)
+                let profile = files
+                    .catalogue::<crate::battle_rules::Character>()?
+                    .get(&form.profile)?;
+                form.prepare(&techniques, profile)
                     .with_context(|| format!("invalid Narikiri Doll {key}"))?;
             }
         }
@@ -334,12 +339,19 @@ impl MenuData {
         presentation.ex_skills = crate::ex_skills::captions(files, files.diagnostics())?;
         let cooking = crate::cooking::prepare(files)?;
         presentation.cooking = crate::cooking::captions(files, files.diagnostics())?;
-        let initial_names = files
-            .catalogue::<crate::characters::Entry>()?
-            .iter()
-            .filter(|(_, entry)| entry.initial.is_some())
-            .map(|(key, entry)| (key.clone(), entry.name.clone()))
-            .collect();
+        let mut initial_names = BTreeMap::new();
+        let mut special_guards = BTreeMap::new();
+        let profiles = files.catalogue::<crate::battle_rules::Character>()?;
+        for (key, entry) in files.catalogue::<crate::characters::Entry>()?.iter() {
+            if entry.initial.is_some() {
+                initial_names.insert(key.clone(), entry.name.clone());
+            }
+            if let Some(profile) = &entry.battle
+                && let Some(guard) = &profiles.get(profile)?.special_guard
+            {
+                special_guards.insert(key.clone(), guard.arte.clone());
+            }
+        }
         presentation.names = crate::characters::full_names(files)?;
         if let Some(text) = &mut presentation.status {
             text.equipment_effects = items.description_text(files.diagnostics())?;
@@ -359,6 +371,7 @@ impl MenuData {
             initial_names,
             techniques: techniques.menu,
             unison_members: techniques.unison_members,
+            special_guards,
             strategy: strategy_rules,
             cooking,
             crafting,
@@ -380,6 +393,7 @@ impl MenuData {
         arte: &crate::arte::document::Key,
     ) -> bool {
         self.unison_members.contains(owner)
+            && self.special_guards.get(owner) != Some(arte)
             && self
                 .techniques
                 .get(arte)

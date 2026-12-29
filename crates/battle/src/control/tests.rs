@@ -77,16 +77,22 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
     let mut attack = crate::tests::action(6);
     attack.tp_cost = 100;
     let hidden = actions.insert(attack);
+    let fallback = actions.insert(crate::tests::action(6));
     let spell = actions.insert(crate::tests::cast(1, 40));
     let setup = &mut prepared.resources.actor_setup[0];
     setup.techniques = vec![
         crate::tests::technique(base, 150),
         crate::tests::technique(hidden, 153),
         crate::tests::technique(spell, 124),
+        crate::tests::technique(fallback, 154),
     ];
     setup.techniques[1].capabilities.family = Some(crate::ArteFamily::Finisher);
+    setup.techniques[1].capabilities.requires_overlimit = true;
+    setup.techniques[1].capabilities.hp_below_percent = Some(15);
     setup.techniques[1].player_range = [0., 2000.];
     setup.techniques[2].capabilities.spell = true;
+    setup.techniques[3].capabilities.family = Some(crate::ArteFamily::Finisher);
+    setup.techniques[3].capabilities.hp_below_percent = Some(15);
     setup.martial_finishers.push(crate::MartialFinisher {
         trigger: crate::MartialTrigger::Overlimit {
             input: TechniqueId(150),
@@ -98,24 +104,37 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
         output: hidden,
         learn_on_victory: Some(TechniqueId(124)),
     });
+    setup.martial_finishers.push(crate::MartialFinisher {
+        trigger: setup.martial_finishers[0].trigger.clone(),
+        output: fallback,
+        learn_on_victory: None,
+    });
     let mut battle = prepared
         .with_technique_learning_members(vec![crate::tests::counted_techniques(
             actor,
             &[150],
-            &[(150, 100), (153, 0), (124, 0)],
+            &[(150, 100), (153, 0), (124, 0), (154, 0)],
         )])?
         .finish()?;
+    // At 15% the trigger passes, but the output requires strictly less HP.
+    assert_eq!(battle.technique_readiness(actor, base), Ok(base));
+    battle.actors[0].hp = 14;
+    assert_eq!(battle.technique_readiness(actor, base), Ok(hidden));
     assert!(!battle.technique_ready(actor, hidden));
     let command = ControlInput {
         assigned_arte: Some(TechniqueId(150)),
         ..ControlInput::neutral(actor)
     };
-    // An input on the last active tick keeps its finisher across the approach handoff.
-    let mut expiring = battle.clone();
-    expiring.actors[0].overlimit = crate::OverLimit::active(2)?;
-    expiring.step(command.into())?;
-    step_idle(&mut expiring, 2)?;
-    assert_eq!(expiring.technique_uses(actor, TechniqueId(153)), Some(1));
+    // Both ordinary fighters and dolls keep the finisher's longer reach after Over Limit ends.
+    for battle_form in [false, true] {
+        let mut expiring = battle.clone();
+        expiring.prepared.actor_setup[0].battle_form = battle_form;
+        expiring.actors[0].overlimit = crate::OverLimit::active(2)?;
+        expiring.step(command.into())?;
+        step_idle(&mut expiring, 2)?;
+        assert_eq!(expiring.technique_uses(actor, TechniqueId(153)), Some(1));
+        assert_eq!(expiring.actors[0].position[0], 0.);
+    }
     battle.step(command.into())?;
     step_idle(&mut battle, 20)?;
     assert_eq!(battle.actors[0].position[0], 0.);
@@ -124,12 +143,48 @@ fn hidden_finisher_replaces_the_trained_command_once_and_teaches_a_spell_on_vict
     assert_eq!(battle.technique_uses(actor, TechniqueId(153)), Some(1));
     assert_eq!(battle.technique_uses(actor, TechniqueId(150)), Some(100));
     battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
+    // As with Presea's two Beast finishers, the used winner blocks a lower priority move.
     assert_eq!(battle.attack_finisher(actor, base), None);
+    battle.prepared.actor_setup[0].martial_finishers.swap(0, 1);
+    assert_eq!(battle.attack_finisher(actor, base), Some(fallback));
     assert!(!battle.technique_ready(actor, spell));
     battle.terminal.result = Some(crate::BattleResult::Victory);
     battle.retire_combat()?;
     assert!(battle.technique_ready(actor, spell));
     assert!(!battle.technique_ready(actor, hidden));
+    Ok(())
+}
+
+#[test]
+fn button_finisher_checks_output_requirements_in_addition_to_the_trigger() -> Result<()> {
+    let mut prepared = prepared(Control::Manual);
+    let output = prepared.resources.actions.insert(crate::tests::action(6));
+    let setup = &mut prepared.resources.actor_setup[0];
+    let mut row = crate::tests::technique(output, 153);
+    row.capabilities.family = Some(crate::ArteFamily::Finisher);
+    row.capabilities.requires_overlimit = true;
+    row.capabilities.hp_below_percent = Some(50);
+    setup.techniques.push(row);
+    setup.martial_finishers.push(crate::MartialFinisher {
+        trigger: crate::MartialTrigger::Buttons {
+            hp_below_percent: 60,
+            weapon: None,
+            unless_equipped: None,
+        },
+        output,
+        learn_on_victory: None,
+    });
+    let mut battle = prepared.finish()?;
+    let buttons = player_buttons(true, true, true, [0, 0]).controllers[0];
+    let mut cues = Vec::new();
+    battle.actors[0].hp = 49;
+    assert!(!battle.try_button_finisher(buttons, &mut cues)?);
+    battle.actors[0].overlimit = crate::OverLimit::active(1000)?;
+    battle.actors[0].hp = 50;
+    assert!(!battle.try_button_finisher(buttons, &mut cues)?);
+    battle.actors[0].hp = 49;
+    assert!(battle.try_button_finisher(buttons, &mut cues)?);
+    assert!(battle.used_finishers.contains(&(ActorId(0), output)));
     Ok(())
 }
 
@@ -403,7 +458,7 @@ fn locomotion_keeps_airborne_momentum_and_resumes_run_after_guard() -> Result<()
 
 fn companion_policy(technique: u8) -> crate::CompanionDefinition {
     crate::CompanionDefinition {
-        character: Some(crate::Character::Lloyd),
+        tactics: Default::default(),
         target_strategies: crate::TargetPolicy::PARTY,
         positioning: crate::tests::companion_positioning(),
         normal_selection: crate::tests::companion_normal_selection(),
@@ -510,7 +565,10 @@ fn colette_approach(control: Control, normal: NormalAttack, target_x: f32) -> Ba
     thrust.minimum_reach = 320.;
     thrust.reach = 400.;
     setup.companion = Some(crate::CompanionDefinition {
-        character: Some(crate::Character::Colette),
+        tactics: resonance_content::battle_profile::CompanionTactics {
+            throws: Some(crate::tests::companion_throws()),
+            ..Default::default()
+        },
         initial_policy: [
             0,
             0,
@@ -816,10 +874,15 @@ fn automatic_approach_can_admit_an_attack_without_optional_body_volumes() -> Res
 
 #[test]
 fn command_target_projection_does_not_consume_controller_navigation() -> Result<()> {
-    let mut battle = battle(Control::Manual);
+    let mut prepared = prepared(Control::Manual);
+    let attack = prepared.resources.actions.insert(crate::tests::action(6));
+    prepared.resources.actor_setup[0]
+        .techniques
+        .push(crate::tests::technique(attack, 150));
+    let mut battle = prepared.finish()?;
     let owner = ActorId(0);
     let ordinary = battle.target(owner);
-    battle.project_command_target(Some((owner, ActorId(2))))?;
+    battle.select_command_target(owner, owner, TechniqueId(150), Some(ActorId(2)), 0)?;
     let update = battle.snapshot().update;
     for direction in [-1, 1, -1] {
         let mut controllers = input([0, 0], false);
@@ -830,9 +893,14 @@ fn command_target_projection_does_not_consume_controller_navigation() -> Result<
         assert_eq!(battle.target(owner), ordinary);
         assert_eq!(frame.update, update);
     }
-    battle.project_command_target(None)?;
+    battle.clear_command_target();
     assert_eq!(battle.snapshot().target_selector, None);
     assert_eq!(battle.snapshot().targets[owner.index()], ordinary);
+    battle.actors[2].availability = crate::ActorAvailability::Dead;
+    assert_eq!(
+        battle.select_command_target(owner, owner, TechniqueId(150), Some(ActorId(2)), 0)?,
+        Some(ActorId(1))
+    );
     Ok(())
 }
 
@@ -872,11 +940,6 @@ fn target_navigation_cycles_live_targets_and_drops_unavailable_choices() -> Resu
     battle.actors[2].availability = crate::ActorAvailability::Dead;
     selected = battle.select_target_step(owner, selected, 0);
     assert_eq!(selected, Some(ActorId(1)));
-    assert!(
-        battle
-            .project_command_target(Some((owner, ActorId(2))))
-            .is_err()
-    );
     battle.actors[1].availability = crate::ActorAvailability::Dead;
     assert_eq!(battle.select_target_step(owner, selected, 1), None);
     Ok(())

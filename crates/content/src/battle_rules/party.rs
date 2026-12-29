@@ -38,8 +38,12 @@ pub struct AffinityVoice {
 #[serde(deny_unknown_fields)]
 pub struct Character {
     pub profile: profile::Profile<sound::Key>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub combat: profile::Combat,
     pub body_collider: profile::StandingCollider,
     pub default_strategy: Strategy,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub companion_tactics: profile::CompanionTactics,
     pub normal_attacks: BTreeMap<crate::battle_normal::document::Role, Normal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub special_guard: Option<SpecialGuard>,
@@ -78,6 +82,26 @@ pub struct Finisher {
     pub minimum_story: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learn_on_victory: Option<crate::arte::document::Key>,
+}
+
+impl Finisher {
+    /// Hidden commands need prepared actions even before the character learns them.
+    pub(crate) fn required_artes(&self) -> impl Iterator<Item = &crate::arte::document::Key> {
+        let (input, training) = match &self.trigger {
+            FinisherTrigger::ChanceCast {
+                input,
+                required_uses,
+                ..
+            } => (Some(input), Some(required_uses.keys())),
+            FinisherTrigger::OverlimitCast { input, .. }
+            | FinisherTrigger::OverlimitAttack { input, .. } => (Some(input), None),
+            FinisherTrigger::Buttons { .. } => (None, None),
+        };
+        std::iter::once(&self.output)
+            .chain(&self.learn_on_victory)
+            .chain(input)
+            .chain(training.into_iter().flatten())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -125,6 +149,7 @@ pub struct Normal {
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub continuation: crate::battle_normal::document::Choices,
     pub reach: [u16; 2],
+    /// A second combo decision on the same attack timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_retry_at: Option<u16>,
 }
@@ -133,7 +158,9 @@ impl Resource for Character {
     const ROOT: &'static str = "battle/profiles";
     const ENTRY: &'static str = "profile.jsonc";
     fn validate(&self) -> Result<()> {
+        self.combat.validate()?;
         self.body_collider.validate()?;
+        self.companion_tactics.validate()?;
         ensure!(
             crate::battle_normal::document::Role::ALL
                 .iter()
@@ -164,15 +191,24 @@ impl Resource for Character {
             ensure!(
                 matches!(
                     action.execution,
-                    crate::action::Execution::Martial(_)
-                        | crate::action::Execution::NativeNormal { .. }
+                    crate::action::Execution::Martial(_) | crate::action::Execution::Normal { .. }
                 ),
-                "profile {owner} normal {role:?} requires a martial action"
+                "profile {owner} normal {role:?} requires a normal or martial action"
             );
         }
+        use crate::action::Execution;
+        let artes = library.catalogue::<crate::arte::document::Entry>()?;
+        let actions = library.catalogue::<crate::action::Definition>()?;
         let mut rewards = BTreeMap::new();
         for (index, rule) in self.finishers.iter().enumerate() {
-            let artes = library.catalogue::<crate::arte::document::Entry>()?;
+            for key in rule.required_artes() {
+                let arte = artes.get(key)?;
+                ensure!(
+                    !matches!(actions.get(&arte.action)?.execution, Execution::Unavailable),
+                    "profile {owner} finishers[{index}] requires {key}, but {} is unavailable",
+                    arte.action
+                );
+            }
             let output = artes.get(&rule.output)?;
             if let Some((previous, reward)) =
                 rewards.insert(&rule.output, (index, &rule.learn_on_victory))
@@ -194,13 +230,10 @@ impl Resource for Character {
                 "profile {owner} has incompatible finisher {}",
                 rule.output
             );
-            if let Some(learned) = &rule.learn_on_victory {
-                artes.get(learned)?;
-                ensure!(
-                    !output.rules.capabilities.spell,
-                    "only martial finishers grant an arte on victory"
-                );
-            }
+            ensure!(
+                rule.learn_on_victory.is_none() || !output.rules.capabilities.spell,
+                "only martial finishers grant an arte on victory"
+            );
             if let FinisherTrigger::OverlimitAttack {
                 condition:
                     FinisherCondition::LastSurvivorStrongCharge { maximum_hp_percent }
@@ -222,14 +255,15 @@ impl Resource for Character {
                 } => {
                     ensure!(
                         *one_in > 0
+                            && !required_uses.is_empty()
+                            && required_uses
+                                .values()
+                                .all(|uses| (1..=crate::arte::MAX_USES).contains(uses))
                             && input != &rule.output
                             && artes.get(input)?.rules.capabilities.spell,
-                        "invalid cast replacement for {}",
+                        "profile {owner} finishers[{index}] has invalid cast replacement for {}",
                         rule.output
                     );
-                    for key in required_uses.keys() {
-                        artes.get(key)?;
-                    }
                 }
                 FinisherTrigger::OverlimitCast { input, uses }
                 | FinisherTrigger::OverlimitAttack { input, uses, .. } => {

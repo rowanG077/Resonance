@@ -1,9 +1,10 @@
 //! Party HUD composed on bitmap UI surfaces.
 use super::*;
 use anyhow::ensure;
-use resonance_battle::{Activity, ActorId, BattleFrame, Character, Side};
+use resonance_battle::{Activity, ActorId, BattleFrame, Side};
 use resonance_content::battle_ui::Art;
 use std::collections::BTreeMap;
+use symphonia_constants::PartyCharacterId as Character;
 
 fn show_combat_indicators(frame: &BattleFrame) -> bool {
     frame.recognized_result.is_none()

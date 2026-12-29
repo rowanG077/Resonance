@@ -94,6 +94,27 @@ fn choices_are_learned_unison_eligible_artes_in_catalogue_order() {
 }
 
 #[test]
+fn a_reassigned_guard_is_excluded_from_defaults_saved_choices_and_edits() {
+    let (mut session, mut data, _) = menu_fixture::fixture();
+    let guard = menu_fixture::arte(2);
+    data.special_guards
+        .insert(menu_fixture::character(1), guard.clone());
+    Arc::make_mut(&mut session).rules = Some(Arc::new(data.clone()));
+    let mut party = resonance_events::party::Party::new(&session, Default::default()).unwrap();
+    assert_eq!(party.members[0].unison_arte, Some(menu_fixture::arte(3)));
+    party.members[0].unison_arte = Some(guard.clone());
+    assert!(party.members[0].active_unison_arte().is_none());
+    let page = unison::Page {
+        party: &party,
+        session: &session,
+        data: &data,
+    };
+    let guard_id = data.arte_ui_handle(&guard).unwrap();
+    assert!(!page.arte_ids(0).any(|id| id == guard_id));
+    assert!(party.assign_unison_arte(&data, 0, Some(guard)).is_err());
+}
+
+#[test]
 fn opening_resets_stale_slots_and_leaving_selects_the_shared_character() {
     let mut menu = field_menu(4);
     assert_eq!(menu.unison_page().party_count(), 4);

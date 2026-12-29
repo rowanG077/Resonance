@@ -78,7 +78,7 @@ second particle key and change just its call site.
 Copy `mods/haste` to `workshop/high-clock`. Follow the three references
 starting from `battle/artes/haste/action.jsonc` in that copy.
 
-1. `execution.effects` schedules `battle/effects/haste#main` at update 12.
+1. `execution.release.effects` schedules `battle/effects/haste#main` at update 12.
 2. In `battle/effects/haste/effect.jsonc`, `programs.main` spawns named
    particles. Their `templates` define the geometry and appearance.
 3. The artwork section maps `bank-0` to `battle/effects/haste/clock.ktx2`
@@ -146,7 +146,7 @@ alongside `main` in the Haste copy's `programs` map.
 }
 ```
 
-In the spell's `execution.effects`, try `[12, "battle/effects/haste#tick"]`.
+In the spell's `execution.release.effects`, try `[12, "battle/effects/haste#tick"]`.
 Martial actions, hit feedback and projectiles accept the same syntax.
 To try the shorter flash on its own, run
 
@@ -226,7 +226,19 @@ To move an existing particle, use `set_motion` with `previous_spawn: 1`.
 That selects the last birth in playback order. Sounds and notices don't
 count. Set individual `angles` in degrees, add `angles_add` once or set
 `angular_velocity` for a continuing spin. A missing lifetime leaves the
-particle without a time limit.
+particle without a time limit. Use `local_jerk` to replace the change in
+acceleration per tick. The three components use the emitter's heading
+at birth. For example, `[0, -0.05, 0.05]` adds downward and forward
+acceleration on each update. Set the vector to zero to stop changing
+acceleration.
+
+To draw a trail along a projectile's flight, put a particle in its
+`birth` effect. Set `follow_origin` to true, choose `{"kind":"ribbon"}`
+for the visual geometry and use `{"MotionTrail":{"width":2.5}}` for
+`state.geometry`. Set `state.geometry_count` to the number of segments
+to retain. Five segments connect the last six world positions, including
+the current head. Use a positive width and segment count and leave
+`owner_bone` unset. A stationary projectile ages the tail in place.
 
 ## Reuse imported artwork
 

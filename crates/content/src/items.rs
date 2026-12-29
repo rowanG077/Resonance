@@ -30,6 +30,12 @@ impl crate::resources::Resource for Entry {
         }
         Ok(())
     }
+    fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
+        if let Some(form) = &self.properties.battle_form {
+            crate::arte::document::validate_profile_skills(library, &form.profile, &form.artes)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]

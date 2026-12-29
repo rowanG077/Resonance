@@ -20,8 +20,6 @@ pub struct Scene<W = Weapon> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effects: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unison: Option<UnisonPerformance>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutin: Option<Texture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weapon: Option<W>,
@@ -43,8 +41,8 @@ pub struct Scene<W = Weapon> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caster_protection: Option<CasterProtection>,
     /// Timed healing, support or status changes, independent of projectile choreography.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery: Option<Recovery>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery: Vec<Recovery>,
     /// Native strategies consume these parameters after resolving all dependencies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spell_recipe: Option<SpellRecipe>,
@@ -56,39 +54,47 @@ pub struct Scene<W = Weapon> {
     pub effect_paths: Vec<EffectPath>,
 }
 
-/// Ordinary team choreography addresses local recipe participants and actual actions.
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UnisonPerformance {
-    pub roles: [Vec<UnisonRole>; 2],
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub voices: Vec<UnisonVoice>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UnisonRole {
-    pub participant: u8,
-    pub action: crate::action::Key,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placement: Option<UnisonPlacement>,
-    pub visible: bool,
-}
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UnisonPlacement {
-    pub direction: [f32; 3],
-    pub distance: f32,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UnisonVoice {
-    pub participants: [u8; 2],
-    pub speaker: u8,
-    pub sound: crate::sound::Key,
-}
-
-impl Scene {
+impl<W> Scene<W> {
     pub fn validate(&self) -> Result<()> {
+        if let Some(path) = &self.effects {
+            crate::library::validate_path(path)?;
+        }
+        if matches!(self.spell_recipe, Some(SpellRecipe::Summon(_))) {
+            for (field, present) in [
+                ("recovery", !self.recovery.is_empty()),
+                ("effect_paths", !self.effect_paths.is_empty()),
+                ("caster_protection", self.caster_protection.is_some()),
+                ("spell_reservation", self.spell_reservation.is_some()),
+            ] {
+                if present {
+                    return crate::resources::property(
+                        format!(r#"$["{field}"]"#),
+                        Err(anyhow::anyhow!("summon scenes cannot use {field}")),
+                    );
+                }
+            }
+        }
+        for (index, recovery) in self.recovery.iter().enumerate() {
+            ensure!(
+                recovery.scene_origin() == self.recovery[0].scene_origin()
+                    && recovery.aid_response == self.recovery[0].aid_response,
+                "recovery schedules must share an origin and aid_response"
+            );
+            ensure!(
+                !recovery.benefits.is_empty(),
+                "recovery needs at least one benefit"
+            );
+            for (i, benefit) in recovery.benefits.iter().enumerate() {
+                benefit.validate_at(format!(r#"$["recovery"][{index}]["benefits"][{i}]"#))?;
+            }
+            ensure!(
+                !recovery.ticks.is_empty() && recovery.duration > 0,
+                "empty recovery schedule"
+            );
+        }
+        if let Some(camera) = self.camera {
+            camera.validate()?;
+        }
         if let Some(recipe) = &self.spell_recipe {
             recipe.validate(self)?;
         }
@@ -153,15 +159,32 @@ impl EffectPath {
     }
 }
 
+/// A stored participant track. The Unison role supplies its callbacks and equipment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonTrack {
+    pub duration: u16,
+    pub recovery: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_pose: Option<crate::battle_action::ActionPose>,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub manual_trails: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shockwaves: Vec<crate::battle_martial::Shockwave>,
+    pub events: Vec<(u16, crate::battle_normal::Event)>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SceneAction {
-    Prepared(Box<crate::battle_martial::Attack>),
+    Prepared(Box<UnisonTrack>),
     Unsupported { reason: String },
 }
 
 impl SceneAction {
-    pub fn prepared(&self) -> Result<&crate::battle_martial::Attack> {
+    pub fn prepared(&self) -> Result<&UnisonTrack> {
         match self {
             Self::Prepared(attack) => Ok(attack),
             Self::Unsupported { reason } => bail!("scene action is not prepared: {reason}"),
@@ -189,34 +212,32 @@ impl CameraBounds {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SceneProjectile {
     pub projectile: crate::battle_projectile::Projectile,
-    pub hit: Option<crate::battle_action::ActionHit>,
+    /// Index in `hits` for contacts that omit `hit_variant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_hit: Option<usize>,
     /// Authored contact variants, bound to this template's damage kind and recoil.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<Option<crate::battle_action::ActionHit>>,
+    /// Import diagnostics for empty slots. Filling a slot makes it usable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hit_errors: BTreeMap<usize, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unsupported_reason: Option<String>,
 }
 
 impl SceneProjectile {
-    pub fn hit(&self) -> Result<&crate::battle_action::ActionHit> {
-        if let Some(reason) = &self.unsupported_reason {
-            bail!("scene contact is not prepared: {reason}");
+    pub fn hit(&self, variant: Option<usize>) -> Result<&crate::battle_action::ActionHit> {
+        let index = variant
+            .or(self.default_hit)
+            .context("scene projectile has no contact")?;
+        if let Some(Some(hit)) = self.hits.get(index) {
+            return Ok(hit);
         }
-        self.hit.as_ref().context("scene projectile has no contact")
-    }
-
-    pub fn hit_variant(&self, index: usize) -> Result<&crate::battle_action::ActionHit> {
         if let Some(reason) = self.hit_errors.get(&index) {
             bail!("scene contact variant {index} is not prepared: {reason}");
         }
-        self.hits
-            .get(index)
-            .and_then(Option::as_ref)
-            .with_context(|| format!("scene projectile has no contact variant {index}"))
+        bail!("scene projectile has no contact variant {index}")
     }
 }
 

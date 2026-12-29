@@ -2,169 +2,139 @@
 use super::{ActionResources, EffectResource, stored_spells};
 use anyhow::{Context, Result};
 use resonance_battle::{
-    PreparedSpell, RecoveryTargets, SpellBenefit, SpellEffect, SpellEffectPlacement, SpellOrigin,
-    SpellRecovery, SpellStartup,
-    conditions::{Buff, Cure},
+    PreparedSpell, RecoveryTargets, SpellBenefit, SpellEffect, SpellEffectPlacement, SpellRecovery,
+    SpellStartup,
 };
-use resonance_content::battle_scene::{RecipientEffect, Recovery, RecoveryBenefit, RecoveryOrigin};
+use resonance_content::battle_scene::{RecipientEffect, Recovery, RecoveryOrigin};
 
 const INITIALIZATION: u16 = stored_spells::TRANSITION_TICKS + 1;
 
-pub(super) fn origin(rule: &Recovery) -> SpellOrigin {
-    match rule.origin {
-        RecoveryOrigin::Center => SpellOrigin::SceneFixed { position: [0.; 3] },
-        RecoveryOrigin::CasterRoot => SpellOrigin::SceneCasterRoot,
-        RecoveryOrigin::Ground => SpellOrigin::SceneGround { toward_caster: 0. },
-        // Purify places its artwork at body height but tests the radius from the feet.
-        RecoveryOrigin::RecipientCenter if matches!(rule.targets, RecoveryTargets::Area { .. }) => {
-            SpellOrigin::SceneGround { toward_caster: 0. }
+/// Scenes specify each pulse's recipients. Single-target spells follow the arte's aim.
+pub(super) fn recipient(aim: resonance_content::arte::TechniqueTarget) -> RecoveryTargets {
+    use resonance_content::arte::TechniqueTarget;
+    match aim {
+        TechniqueTarget::SelfTarget => RecoveryTargets::Caster,
+        TechniqueTarget::Enemy => RecoveryTargets::OpponentTarget,
+        TechniqueTarget::Ally | TechniqueTarget::Unavailable => RecoveryTargets::Target,
+    }
+}
+
+pub(super) fn timeline(
+    spell: &resonance_content::action::Spell,
+    aim: resonance_content::arte::TechniqueTarget,
+) -> Vec<SpellRecovery> {
+    spell
+        .benefits
+        .iter()
+        .map(|&(at, source)| SpellRecovery {
+            at,
+            duration: 1,
+            targets: recipient(aim),
+            benefits: vec![source.into()],
+            effect: None,
+            effect_placement: Default::default(),
+            flash: None,
+        })
+        .collect()
+}
+
+impl ActionResources {
+    pub(super) fn recipient_effect(
+        &mut self,
+        effect: RecipientEffect,
+        techniques: &EffectResource,
+        common: &EffectResource,
+        scene: Option<&EffectResource>,
+    ) -> Result<resonance_battle::EffectAppearance> {
+        match effect {
+            RecipientEffect::Scene { member } => {
+                self.effect_member(scene.context("missing scene for recipient effect")?, member)
+            }
+            RecipientEffect::Techniques { member } => self.effect_member(techniques, member),
+            RecipientEffect::Common { member } => self.effect_member(common, member),
         }
-        RecoveryOrigin::RecipientCenter => SpellOrigin::SceneTarget { minimum_height: 0. },
     }
 }
 
 pub(super) fn attach(
     spell: &mut PreparedSpell,
-    rule: &Recovery,
+    rules: &[Recovery],
     bank: &EffectResource,
     common: &EffectResource,
     techniques: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<()> {
-    spell.aid_response = rule.aid_response;
-    if let Some(member) = rule.startup_member {
-        let appearance = resources.effect_member(bank, member)?;
-        let placement = match rule.origin {
-            RecoveryOrigin::RecipientCenter => SpellEffectPlacement::RecipientCenter,
-            RecoveryOrigin::CasterRoot => SpellEffectPlacement::CasterRoot,
-            _ => SpellEffectPlacement::Scene([0.; 3]),
-        };
-        spell.effects.push(SpellEffect {
-            at: INITIALIZATION,
-            appearance,
-            placement,
-            deferred: true,
-            captured_heading_offset: Some(0.),
-        });
-        spell.effects.sort_by_key(|event| event.at);
-    }
-    if let Some(ring) = rule.ring {
-        let mut member = |slot| {
-            resources.effect_member(
-                bank,
-                ring.first_member
-                    .checked_add(slot)
-                    .context("invalid ring member")?,
-            )
-        };
-        spell.startup = Some((
-            INITIALIZATION,
-            SpellStartup::AllyRing {
-                effects: [member(0)?, member(1)?, member(2)?, member(3)?],
-                first_heading: ring.first_heading,
-                heading_step: ring.heading_step,
-            },
-        ));
-    }
-    let effect = rule
-        .recipient
-        .map(|source| {
-            let (source, member) = match source {
-                RecipientEffect::Scene { member } => (bank, member),
-                RecipientEffect::Techniques { member } => (techniques, member),
-                RecipientEffect::Common { member } => (common, member),
+    spell.aid_response = rules.first().is_some_and(|rule| rule.aid_response);
+    for rule in rules {
+        anyhow::ensure!(
+            !matches!(
+                rule.targets,
+                RecoveryTargets::Area { .. } | RecoveryTargets::OpponentArea { .. }
+            ) || spell.origin == rule.scene_origin(),
+            "area recovery and its attack pattern must share a scene origin"
+        );
+        if let Some(member) = rule.startup_member {
+            let appearance = resources.effect_member(bank, member)?;
+            let placement = match rule.origin {
+                RecoveryOrigin::RecipientCenter => SpellEffectPlacement::RecipientCenter,
+                RecoveryOrigin::CasterRoot => SpellEffectPlacement::CasterRoot,
+                _ => SpellEffectPlacement::Scene([0.; 3]),
             };
-            resources.effect_member(source, member)
-        })
-        .transpose()?;
-    let mut barrier = None;
-    let benefit = match rule.benefit {
-        RecoveryBenefit::Hp {
-            percent,
-            lucky: true,
-        } => SpellBenefit::Hp(percent),
-        RecoveryBenefit::Hp {
-            percent,
-            lucky: false,
-        } => SpellBenefit::HpWithoutLuck(percent),
-        RecoveryBenefit::Revive { fallen_hp } => SpellBenefit::Revive { fallen_hp },
-        RecoveryBenefit::Resurrect { percent } => SpellBenefit::Resurrect(percent),
-        RecoveryBenefit::HolySong { duration } => SpellBenefit::Buff(Buff::HolySong { duration }),
-        RecoveryBenefit::Sacrifice(healing) => SpellBenefit::ReviveByDistance(healing),
-        RecoveryBenefit::Cure {
-            magical,
-            barrier_ticks,
-        } => {
-            barrier = barrier_ticks.map(|ticks| {
-                let duration = Some(ticks);
-                if magical {
-                    Buff::MagicalBarrier { duration }
-                } else {
-                    Buff::PhysicalBarrier { duration }
-                }
+            spell.effects.push(SpellEffect {
+                at: INITIALIZATION,
+                appearance,
+                placement,
+                deferred: true,
+                captured_heading_offset: Some(0.),
             });
-            SpellBenefit::Cure(if magical {
-                Cure::AntiMagic
-            } else {
-                Cure::Physical
-            })
         }
-        RecoveryBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        } => SpellBenefit::Stat {
-            condition,
-            percent,
-            duration,
-        },
-        RecoveryBenefit::DefenseDown {
-            amount,
-            chance,
-            duration,
-            tint,
-        } => SpellBenefit::DefenseDown {
-            amount,
-            chance,
-            duration,
-            tint,
-        },
-        RecoveryBenefit::FairyCircle { percent, stats } => {
-            SpellBenefit::FairyCircle { percent, stats }
+        if let Some(ring) = rule.ring {
+            let mut member = |slot| {
+                resources.effect_member(
+                    bank,
+                    ring.first_member
+                        .checked_add(slot)
+                        .context("invalid ring member")?,
+                )
+            };
+            spell.startup.push((
+                INITIALIZATION,
+                SpellStartup::AllyRing {
+                    effects: [member(0)?, member(1)?, member(2)?, member(3)?],
+                    first_heading: ring.first_heading,
+                    heading_step: ring.heading_step,
+                },
+            ));
         }
-    };
-    for &tick in &rule.ticks {
-        let pulse = SpellRecovery {
-            at: INITIALIZATION
+        let effect = rule
+            .recipient
+            .map(|source| resources.recipient_effect(source, techniques, common, Some(bank)))
+            .transpose()?;
+        let benefits: Vec<_> = rule
+            .benefits
+            .iter()
+            .copied()
+            .map(SpellBenefit::Recovery)
+            .collect();
+        for &tick in &rule.ticks {
+            let at = INITIALIZATION
                 .checked_add(tick)
-                .context("recovery tick overflow")?,
-            duration: rule.duration,
-            benefit,
-            targets: rule.targets,
-            effect: effect.map(|appearance| (appearance, Default::default())),
-            effect_placement: rule.placement,
-            flash: rule.flash,
-        };
-        if matches!(benefit, SpellBenefit::ReviveByDistance(_)) {
-            // The caster pays first. Only the recipients get artwork and a flash.
+                .context("recovery tick overflow")?;
+            if rule.defeat_caster {
+                spell.defeat_caster_at = Some(spell.defeat_caster_at.map_or(at, |old| old.min(at)));
+            }
             spell.recovery.push(SpellRecovery {
-                benefit: SpellBenefit::Sacrifice,
-                targets: RecoveryTargets::Caster,
-                effect: None,
-                flash: None,
-                ..pulse
-            });
-        }
-        spell.recovery.push(pulse);
-        if let Some(buff) = barrier {
-            spell.recovery.push(SpellRecovery {
-                benefit: SpellBenefit::Buff(buff),
-                effect: None,
-                flash: None,
-                ..pulse
+                at,
+                duration: rule.duration,
+                benefits: benefits.clone(),
+                targets: rule.targets,
+                effect_placement: rule.placement,
+                effect: effect.map(|appearance| (appearance, Default::default())),
+                flash: rule.flash,
             });
         }
     }
+    spell.effects.sort_by_key(|event| event.at);
     spell.recovery.sort_by_key(|pulse| pulse.at);
     Ok(())
 }
@@ -172,21 +142,103 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::recoil;
+    use crate::battle::pattern_spells::tests::{cooked_scene, prepare_cooked};
+    use resonance_content::battle_scene::RecoveryBenefit;
     const SCENE: u16 = 279;
+
+    #[test]
+    fn shared_and_local_benefits_follow_the_arte_target() -> Result<()> {
+        use resonance_content::{arte::TechniqueTarget as Aim, battle_projectile::SupportBenefit};
+        let json =
+            serde_json::json!({"kind":"defense_down","amount":-20,"chance":100,"tint":[1,2,3]});
+        let spell: resonance_content::action::Spell = serde_json::from_value(serde_json::json!({
+            "cast_ticks": 1, "recovery_ticks": 2, "duration": 8, "origin": {"kind":"caster"},
+            "benefits": [[4, json]]
+        }))?;
+        let SupportBenefit::Recovery(shared) = serde_json::from_value(json)? else {
+            panic!("expected a recovery benefit");
+        };
+        assert_eq!(spell.benefits, [(4, shared)]);
+        for (aim, targets) in [
+            (Aim::Enemy, RecoveryTargets::OpponentTarget),
+            (Aim::SelfTarget, RecoveryTargets::Caster),
+            (Aim::Ally, RecoveryTargets::Target),
+        ] {
+            let pulses = timeline(&spell, aim);
+            assert_eq!(pulses.len(), 1);
+            let pulse = &pulses[0];
+            assert_eq!((pulse.at, pulse.duration, pulse.targets), (4, 1, targets));
+            assert_eq!(pulse.benefits, [SpellBenefit::Recovery(shared)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_keeps_pattern_startup_and_charges_the_caster_on_first_pulse() -> Result<()> {
+        let schedules: Vec<Recovery> = serde_json::from_value(serde_json::json!([{
+            "ticks": [8, 2],
+            "duration": 3,
+            "origin": "recipient_center",
+            "targets": { "kind": "scene_target" },
+            "benefits": [{ "kind": "resurrect", "percent": 30 }],
+            "ring": { "first_member": 2, "first_heading": 0, "heading_step": 90 },
+            "defeat_caster": true
+        }, {
+            "ticks": [8, 5],
+            "duration": 1,
+            "origin": "recipient_center",
+            "targets": { "kind": "living_opponents" },
+            "benefits": [{ "kind": "stop", "duration": 300 }],
+            "defeat_caster": true
+        }]))?;
+        let bank = EffectResource::empty(1);
+        let mut spell = PreparedSpell::new(schedules[0].scene_origin(), INITIALIZATION + 12);
+        let mut resources = ActionResources::default();
+        let emitter = resources.effect_member(&bank, 1)?;
+        spell
+            .startup
+            .push((INITIALIZATION, SpellStartup::Effect(emitter)));
+        attach(&mut spell, &schedules, &bank, &bank, &bank, &mut resources)?;
+        assert!(matches!(
+            spell.startup.as_slice(),
+            [
+                (INITIALIZATION, SpellStartup::Effect(_)),
+                (INITIALIZATION, SpellStartup::AllyRing { .. })
+            ]
+        ));
+        assert_eq!(spell.defeat_caster_at, Some(INITIALIZATION + 2));
+        assert_eq!(spell.recovery.len(), 4);
+        for (pulse, (tick, rule)) in spell.recovery.iter().zip([(2, 0), (5, 1), (8, 0), (8, 1)]) {
+            assert_eq!(pulse.at, INITIALIZATION + tick);
+            assert_eq!(pulse.duration, schedules[rule].duration);
+            assert_eq!(pulse.targets, schedules[rule].targets);
+        }
+        assert!(matches!(
+            spell.recovery[1].benefits.as_slice(),
+            [SpellBenefit::Recovery(RecoveryBenefit::Stop {
+                duration: 300
+            })]
+        ));
+        let area = [Recovery {
+            targets: RecoveryTargets::Area {
+                radius: 90.,
+                inclusive: true,
+            },
+            origin: RecoveryOrigin::CasterRoot,
+            ..schedules[0].clone()
+        }];
+        assert!(attach(&mut spell, &area, &bank, &bank, &bank, &mut resources).is_err());
+        spell.origin = area[0].scene_origin();
+        attach(&mut spell, &area, &bank, &bank, &bank, &mut resources)?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires cooked Fairy Circle at RESONANCE_TEST_ASSETS"]
     fn fairy_circle_prepares_healing_attack_and_four_moving_emitters() -> Result<()> {
-        let (files, selected) = super::super::pattern_spells::tests::cooked_scene(SCENE)?;
+        let (files, selected) = cooked_scene(SCENE)?;
         let mut resources = ActionResources::default();
-        let spell = stored_spells::prepare(
-            &files,
-            &recoil::Parameters::load(&files)?,
-            &selected,
-            &selected.bank,
-            &selected.bank,
-            &mut resources,
-        )?;
+        let spell = prepare_cooked(&files, &selected, &mut resources)?;
         assert_eq!(spell.effect_paths.len(), 4);
         assert!(
             spell
@@ -194,17 +246,43 @@ mod tests {
                 .iter()
                 .all(|path| path.at == 61 && path.positions.len() == 361)
         );
+        use RecoveryBenefit::{Cleanse, Hp, Stat};
+        use SpellBenefit::Recovery as Op;
+        let [pulse] = spell.recovery.as_slice() else {
+            panic!("expected one Fairy Circle pulse")
+        };
+        assert_eq!(
+            (pulse.at, pulse.targets),
+            (242, RecoveryTargets::LivingAllies)
+        );
         assert!(matches!(
-            spell.recovery.as_slice(),
-            [SpellRecovery {
-                at: 242,
-                targets: RecoveryTargets::LivingAllies,
-                benefit: SpellBenefit::FairyCircle { percent: 75, .. },
-                ..
-            }]
+            pulse.benefits.as_slice(),
+            [
+                Op(Hp {
+                    percent: 75,
+                    lucky: true
+                }),
+                Op(Cleanse),
+                Op(Stat { .. }),
+                Op(Stat { .. }),
+                Op(Stat { .. })
+            ]
         ));
         assert_eq!(spell.projectiles.len(), 1);
         assert_eq!(spell.projectiles[0].at, 253);
+        // A direct enemy spell with this mix of pulses and damage still
+        // announces the attack's element when aimed at an opponent.
+        use crate::battle::enemy::projectile_threat;
+        use resonance_battle::{CastingThreat, Element, TechniqueTarget as Aim};
+        assert_eq!(
+            projectile_threat(Aim::Enemy, &spell),
+            Some(CastingThreat {
+                offensive: true,
+                element: Some(Element::Light)
+            })
+        );
+        assert_eq!(projectile_threat(Aim::SelfTarget, &spell), None);
+        assert_eq!(projectile_threat(Aim::Ally, &spell), None);
         resources.prepare_effects(
             &Default::default(),
             &mut |_| Ok(None),

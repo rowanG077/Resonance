@@ -39,7 +39,7 @@ pub fn decode<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_value(decode_value(bytes)?)?)
 }
 
-pub const VERSION: u32 = 158;
+pub const VERSION: u32 = 160;
 /// The game contract, independent of the release used to import its content.
 pub const GAME: &str = "tales-of-symphonia";
 pub const DESCRIPTOR: &str = "content.jsonc";

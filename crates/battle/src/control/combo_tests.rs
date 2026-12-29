@@ -370,6 +370,45 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
 }
 
 #[test]
+fn linked_arte_samples_its_first_input_against_the_selected_track() -> Result<()> {
+    for (stop, lucky) in [(0, false), (2, false), (0, true), (2, true)] {
+        let mut prepared = shared_prepared(Control::Manual);
+        prepared.actors[0].equipment.luck = 800;
+        let action = Arc::make_mut(&mut prepared.resources.actions.entries[7]);
+        let mut alternate = action.clone();
+        // Only the selected track accepts the first combo input.
+        let condition = if lucky {
+            crate::tests::attack_mut(action).chain_at = None;
+            crate::EntryCondition::Lucky {
+                minimum_uses: 0,
+                luck_divisor: 8u16.try_into()?,
+            }
+        } else {
+            crate::tests::attack_mut(&mut alternate).chain_at = None;
+            crate::EntryCondition::Airborne
+        };
+        crate::tests::attack_mut(action).entry = Some(crate::AttackEntry {
+            condition,
+            alternate: Arc::new(alternate),
+        });
+        let mut battle = prepared.finish()?;
+        normal(&mut battle)?;
+        battle.step(player_buttons(false, true, false, [0; 2]))?;
+        until_age(&mut battle, 15)?;
+        battle.step(BattleInput::default())?;
+        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(7));
+        assert_eq!(actor_sequence(&battle).1.age, 0);
+
+        battle.actors[0].hit_stop = stop;
+        battle.step(player_arte(Some(TechniqueId(35)), [0, 80]))?;
+        until_age(&mut battle, 3)?;
+        battle.step(BattleInput::default())?;
+        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(8));
+    }
+    Ok(())
+}
+
+#[test]
 fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()> {
     for (affordable, survives, pause) in [
         (false, true, false),
@@ -681,7 +720,7 @@ fn add_chain_learning(
     table.rules[34].required_level = 1;
     table.rules[34].learning.parent = Some(crate::tests::arte_key(1));
     table.rules[34].learning.parent_uses = 50;
-    let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?;
+    let learner = table.member(ActorId(0), current, &[(1, 49), (34, 49)])?;
     prepared.random_seed = seed;
     let row = prepared.resources.actor_setup[0]
         .techniques
@@ -689,19 +728,7 @@ fn add_chain_learning(
         .find(|row| row.action == action)
         .expect("prepared learning action");
     row.catalogue = TechniqueId(1);
-    prepared.with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
-        actor: ActorId(0),
-        member: catalogue.prepare_member(crate::learning::LearningEntry {
-            character: crate::tests::learning_owner(),
-            level: 1,
-            balance: 0,
-            angel_progress: 1,
-            current: current.iter().copied().map(TechniqueId).collect(),
-            counts: [(TechniqueId(1), 49), (TechniqueId(34), 49)]
-                .into_iter()
-                .collect(),
-        })?,
-    }])
+    prepared.with_technique_learning_members(vec![learner])
 }
 
 fn learning_chain_fixture(mode: Control, seed: u64) -> Result<Battle> {
@@ -1147,6 +1174,49 @@ fn landing_carries_only_techniques_still_waiting_for_the_aerial_chain_opening() 
         assert_eq!(battle.actors()[0].tp, tp - tp_cost);
         if !technique && !jump_combo {
             assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn elemental_combo_checks_the_executed_family_and_repeated_attack() -> Result<()> {
+    use crate::ArteFamily::{Advanced, Basic};
+    let actor = ActorId(0);
+    for form in [false, true] {
+        for (command, ability_plus) in [(Advanced, false), (Basic, true)] {
+            let mut prepared = shared_prepared(Control::Manual);
+            let equipment = &mut prepared.actors[0].equipment;
+            equipment.base_element = Some(crate::Element::Ice);
+            equipment.combo_traits.ability_plus = ability_plus;
+            let setup = &mut prepared.resources.actor_setup[0];
+            setup.battle_form = form;
+            setup.techniques[0].capabilities.family = Some(command);
+            setup.techniques[1].capabilities.family = Some(Basic);
+            setup.techniques[1].element = equipment.base_element;
+            let base = setup.techniques[0];
+            let variant = setup.techniques[1];
+            let mut battle = prepared
+                .with_elemental_variants([(
+                    base.catalogue,
+                    crate::Element::Ice,
+                    variant.catalogue,
+                    1,
+                )])?
+                .finish()?;
+            let old = martial(&mut battle, base.action)?;
+            assert_eq!(actor_sequence(&battle).1.action, variant.action);
+            let tp = battle.actors[0].tp;
+            battle.step(player_buttons(false, true, false, [0; 2]))?;
+            until_age(&mut battle, 3)?;
+            battle.step(BattleInput::default())?;
+            assert!(battle.sequence(&old).is_some(), "{form} {command:?}");
+            assert_eq!(battle.actors[0].tp, tp);
+            assert_eq!(battle.technique_uses(actor, base.catalogue), Some(50));
+            assert_eq!(battle.technique_uses(actor, variant.catalogue), Some(50));
+            // Removing the element makes the same shortcut a different, legal follow-up.
+            battle.actors[0].equipment.base_element = None;
+            assert!(battle.chain_technique_available(actor, base.action));
         }
     }
     Ok(())

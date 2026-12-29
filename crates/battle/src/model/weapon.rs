@@ -840,6 +840,33 @@ mod tests {
     }
 
     #[test]
+    fn private_body_clip_keeps_the_linked_weapon_track_on_play_and_reequip() -> Result<()> {
+        let mut body = crate::tests::model_definition(10, [(0, 6.), (30, 20.), (111, 10.)]);
+        body.weapon_motion_slots.insert(111, 30);
+        body.weapons.push(Arc::new(definition()));
+        let actor = crate::tests::actor(crate::Side::Party);
+        let mut model = crate::model::Model::new(Arc::new(body), ActorId(0), &actor)?;
+        model.play(
+            crate::MotionBinding {
+                model: ResourceId(10),
+                clip: 111,
+            },
+            2.,
+            0.5,
+            false,
+            0,
+        )?;
+        assert_eq!(model.bound_clip, 111);
+        let verify = |weapon: &Weapon| {
+            let (clip, animation) = weapon.layers[0].animation.as_ref().unwrap();
+            assert_eq!((*clip, animation.clock.frame), (90, 4.));
+        };
+        verify(&model.weapons[0]);
+        verify(&model.prepare_weapons(&[Arc::new(definition())])?[0]);
+        Ok(())
+    }
+
+    #[test]
     fn initially_hidden_attachment_stays_hidden_until_explicitly_shown() -> Result<()> {
         let owner = owner();
         let visible = Weapon::new(Arc::new(definition()), &owner)?;

@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     self as content,
+    battle_action::EnemyEvent,
     battle_enemy::document as enemy,
     diagnostics::Diagnostics,
     library::{Library, Snapshot},
@@ -148,25 +149,27 @@ pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
         .target(u32::from(original))?
         .clone();
     let captured = enemy::capture(snapshot, &key, &Diagnostics::new(true), &|| false)?;
-    let actions = captured
+    // Poses use named clips in documents and numeric slots in native observations.
+    let motion_slots = captured
         .actions
-        .iter()
-        .map(|(key, action)| (key.clone(), action.definition.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let native = captured
-        .actions
-        .iter()
-        .filter_map(|(key, action)| {
-            action
-                .native_enemy
-                .as_ref()
-                .map(|execution| (key.clone(), execution.clone()))
+        .values()
+        .filter_map(content::action::Definition::enemy)
+        .flat_map(|track| track.events())
+        .filter_map(|(_, event)| match event {
+            EnemyEvent::Pose(pose) | EnemyEvent::PartialPose { pose, .. } => {
+                Some((content::battle_motion::name(pose.clip), pose.clip))
+            }
+            _ => None,
         })
         .collect::<BTreeMap<_, _>>();
-    Ok(
-        json!({"entry":key.entry_path(),"rules":normalized(&captured.definition)?,"actions":normalized(&actions)?,
-        "native_executions":normalized(&native)?,"body":captured.artwork.as_ref().map(|artwork| &artwork.source),"preview":captured.artwork.as_ref().map(|artwork| &artwork.preview)}),
-    )
+    Ok(json!({
+        "entry": key.entry_path(),
+        "rules": normalized(&captured.definition)?,
+        "actions": normalized(&captured.actions)?,
+        "motion_slots": motion_slots,
+        "body": captured.artwork.as_ref().map(|artwork| &artwork.source),
+        "preview": captured.artwork.as_ref().map(|artwork| &artwork.preview),
+    }))
 }
 pub fn rules(snapshot: &mut Snapshot, domain: Domain) -> Result<Value> {
     Ok(match domain {
@@ -263,8 +266,7 @@ pub fn rules(snapshot: &mut Snapshot, domain: Domain) -> Result<Value> {
             json!({"unison":normalized(snapshot.document::<content::battle_rules::Unison>(content::battle_unison::PATH)?)?,
             "matching":bindings::<content::arte::document::Entry>(snapshot,content::battle_rules::UNISON_MATCHING)?})
         }
-        Domain::Items => json!({"items":catalogue::<content::items::Entry>(snapshot)?,
-            "bindings":bindings::<content::items::Entry>(snapshot,"bindings/items.jsonc")?}),
+        Domain::Items => json!({"items":catalogue::<content::items::Entry>(snapshot)?}),
         Domain::Monsters => {
             json!({"monsters":catalogue::<content::monster::Monster>(snapshot)?,
             "bindings":bindings::<content::monster::Monster>(snapshot,content::monster::BINDINGS)?})
@@ -291,12 +293,8 @@ pub fn entry(snapshot: &mut Snapshot, kind: EntryKind, path: &str) -> Result<Val
         }
         EntryKind::Scene => {
             let key = entry_key::<content::battle_scene::document::Definition>(path)?;
-            let (scene, bank) = content::battle_scene::document::capture_key(
-                snapshot,
-                &key,
-                &diagnostics,
-                &|| false,
-            )?;
+            let (scene, bank) =
+                content::battle_scene::document::capture(snapshot, &key, &diagnostics, &|| false)?;
             json!({"scene":scene,"effects":bank.map(bank_value).transpose()?})
         }
         EntryKind::Model => {

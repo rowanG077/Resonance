@@ -1,6 +1,6 @@
 //! Casting progress, payment, storage and independent spell release.
 use crate::conditions::Condition;
-use crate::{ActionExecution, ActorId, Battle, Cue};
+use crate::{ActionExecution, ActionKey, ActorId, Battle, Cue};
 use anyhow::{Result, ensure};
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ pub enum CastReplacementTrigger {
     Chance {
         one_in: u16,
     },
-    /// A stored finisher consumes Over Limit when its release starts.
+    /// Consume Over Limit when this replacement starts its release.
     SpendOverlimit,
 }
 
@@ -72,20 +72,20 @@ pub(crate) fn step(
 ) -> Result<Option<u32>> {
     match run {
         CastingRun::Starting => {
-            let command = sequence.action;
-            battle.replace_cast(sequence);
-            let ActionExecution::Casting(prepared) = &sequence.definition.execution else {
-                unreachable!("native cast has a casting definition")
-            };
+            let cast = CastRun::new(battle, sequence);
             let actor = sequence.actor;
+            // Choose the replacement before consuming the input spell's Over Limit.
+            // A spending replacement pays once, when it actually releases.
+            if !sequence.unison && !cast.spend_overlimit {
+                battle.spend_cast_overlimit(actor, cast.command)?;
+            }
             // Block Magic retains this history even after an interrupted cast.
             battle.runtime[actor.index()].has_cast_spell = true;
-            if let Some(threshold) = prepared.armor {
+            if let Some(threshold) = cast.definition.armor {
                 let armor = &mut battle.actors[actor.index()].reaction.armor;
                 armor.threshold = threshold;
                 armor.received = 0;
             }
-            let cast = CastRun::new(battle, sequence, command, Arc::clone(prepared));
             if cast.definition.chant.is_empty() {
                 battle.model_requests.push(crate::ModelRequest::Common {
                     actor,
@@ -163,6 +163,8 @@ pub struct CastingThreat {
 
 #[derive(Debug, Clone)]
 pub struct CastingDefinition {
+    /// Primary aim for casts without a party technique binding.
+    pub aim: crate::TechniqueTarget,
     pub release_voice: Option<crate::Sound>,
     /// Replace the actor's idle hit armor when this cast begins.
     pub armor: Option<u8>,
@@ -189,6 +191,28 @@ pub struct CastingDefinition {
 }
 
 impl CastingDefinition {
+    /// An ordinary cast before applying the caster's timing, gestures and voice.
+    pub fn new(aim: crate::TechniqueTarget, release: Arc<crate::PreparedSpell>) -> Self {
+        Self {
+            aim,
+            release_voice: None,
+            armor: None,
+            duration_override: None,
+            incantation_lead: None,
+            self_incantation_lead: None,
+            fallback_incantation_lead: None,
+            fixed_timing: false,
+            profile_ticks: 0,
+            spell_ticks: 0,
+            recovery: 0,
+            chant: Vec::new(),
+            release_pose: CastReleasePose::Ordinary,
+            hide_primary_weapons: false,
+            release,
+            threat: None,
+        }
+    }
+
     fn duration(&self, profile_ticks: i16) -> u32 {
         self.duration_override.unwrap_or_else(|| {
             (i32::from(profile_ticks) + i32::from(self.spell_ticks)).max(0) as u32
@@ -217,15 +241,31 @@ pub enum CastReleasePose {
 }
 
 impl Battle {
-    fn replace_cast(&mut self, sequence: &mut crate::action::Sequence) {
+    pub(crate) fn spend_cast_overlimit(&mut self, actor: ActorId, action: ActionKey) -> Result<()> {
+        if self
+            .prepared
+            .technique(actor, action)
+            .is_some_and(|row| row.capabilities.requires_overlimit)
+        {
+            self.end_overlimit(actor)?;
+        }
+        Ok(())
+    }
+
+    fn replace_cast(
+        &mut self,
+        sequence: &mut crate::action::Sequence,
+    ) -> Option<CastReplacementTrigger> {
         if sequence.unison || self.unison.active() || self.update < self.finisher_ready_at {
-            return;
+            return None;
         }
         let actor = sequence.actor;
         let owner = &self.actors[actor.index()];
         for rule in &self.prepared.actor_setup[actor.index()].cast_replacements {
-            if rule.input != sequence.action
+            // A finisher replaces the command even when its element would change the spell.
+            if rule.input != sequence.tp_action
                 || owner.tp < self.prepared.actions[rule.output].tp_cost
+                || !self.finisher_output_allowed(actor, rule.output)
                 || rule
                     .required_uses
                     .iter()
@@ -244,6 +284,7 @@ impl Battle {
             }
             sequence.action = rule.output;
             sequence.tp_action = rule.output;
+            sequence.elemental_change = false;
             sequence.definition = Arc::clone(&self.prepared.actions[rule.output]);
             // Admission recorded the base spell. Lock the combo only once it becomes a finisher.
             if let Some(row) = self.prepared.technique(actor, rule.output)
@@ -253,9 +294,11 @@ impl Battle {
                     .combo
                     .record(rule.output, Some(row.capabilities));
             }
+            let trigger = rule.trigger;
             self.snapshot_technique_proficiency(actor, rule.output);
-            break;
+            return Some(trigger);
         }
+        None
     }
 
     pub(crate) fn advance_cast_recovery_pose(&mut self, actor: ActorId, remaining: u32) {
@@ -425,6 +468,8 @@ enum CastStage {
 pub(crate) struct CastRun {
     /// Keep a retryable command in the queue even when the cast becomes a hidden arte.
     command: crate::ActionKey,
+    /// Several triggers can select the same spell with different release costs.
+    spend_overlimit: bool,
     pub(crate) held: bool,
     pub(crate) remaining: u32,
     support_cursor: Option<crate::ControllerPort>,
@@ -463,6 +508,7 @@ impl CastRun {
         {
             return None;
         }
+        let technique = battle.prepared.technique(owner, sequence.action)?;
         let slots = crate::PARTY_CAPACITY as i8;
         for distance in 1..=slots {
             let slot = (cursor + distance * step).rem_euclid(slots) as usize;
@@ -477,12 +523,8 @@ impl CastRun {
                 let eligible = matches!(
                     self.definition.release.policy,
                     crate::SpellPolicy::TransferRecovery { .. }
-                ) || battle.technique_target_eligible(owner, sequence.action, actor)
-                    || (recipient.is_petrified()
-                        && battle
-                            .prepared
-                            .technique(owner, sequence.action)
-                            .is_some_and(|row| row.capabilities.revives));
+                ) || battle.prepared_target_eligible(owner, technique, actor)
+                    || (recipient.is_petrified() && technique.capabilities.revives);
                 return Some(crate::CastTarget { actor, eligible });
             }
         }
@@ -595,67 +637,66 @@ impl CastRun {
         }
     }
 
-    pub(crate) fn new(
-        battle: &mut Battle,
-        sequence: &crate::action::Sequence,
-        command: crate::ActionKey,
-        definition: Arc<CastingDefinition>,
-    ) -> Self {
+    fn new(battle: &mut Battle, sequence: &mut crate::action::Sequence) -> Self {
+        // The queue retains the learned command through an elemental change or finisher.
+        let command = sequence.tp_action;
+        let replacement = battle.replace_cast(sequence);
+        let ActionExecution::Casting(definition) = &sequence.definition.execution else {
+            unreachable!("native cast has a casting definition")
+        };
         let actor = sequence.actor;
-        let remaining =
-            if sequence.unison || definition.fixed_timing || definition.release.summon.is_some() {
-                if sequence.unison {
-                    UNISON_CHANT_TICKS
-                } else {
-                    definition.duration(definition.profile_ticks).max(1)
-                }
+        let remaining = if sequence.unison {
+            UNISON_CHANT_TICKS
+        } else if definition.fixed_timing || definition.release.summon.is_some() {
+            definition.duration(definition.profile_ticks).max(1)
+        } else {
+            let owner = &battle.actors[actor.index()];
+            let traits = if owner.side == crate::Side::Party {
+                owner.equipment.casting
             } else {
-                let owner = &battle.actors[actor.index()];
-                let traits = if owner.side == crate::Side::Party {
-                    owner.equipment.casting
-                } else {
-                    Default::default()
-                };
-                let memory = owner.casting_state;
-                let resumed = memory.interrupted.filter(|&(action, remaining)| {
-                    traits.spell_save && action == sequence.action && remaining > 0
-                });
-                let profile_ticks = battle.runtime[actor.index()]
-                    .enemy_cast_base_ticks
-                    .unwrap_or(definition.profile_ticks);
-                let duration = i64::from(definition.duration(profile_ticks));
-                let profile_ticks = i64::from(profile_ticks);
-                let mut reduction = 0;
-                if owner.overlimit.is_active() {
-                    reduction += profile_ticks.div_euclid(2);
-                }
-                if traits.speed_cast {
-                    reduction += profile_ticks.div_euclid(4);
-                }
-                if traits.angel_song {
-                    reduction += profile_ticks.div_euclid(2);
-                }
-                if traits.reprise && memory.previous_spell == Some(sequence.action) {
-                    reduction += profile_ticks.div_euclid(2);
-                }
-                let mut duration = duration - reduction;
-                if duration != 0
-                    && owner
-                        .conditions
-                        .effective()
-                        .contains(Condition::CastingSpeed)
-                {
-                    duration -= i64::from(definition.spell_ticks).div_euclid(4);
-                }
-                let duration = resumed.map_or(
-                    duration.clamp(0, i64::from(u32::MAX)) as u32,
-                    |(_, remaining)| remaining,
-                );
-                crate::tp::initialize_random_clock(owner, resumed.is_some(), duration, || {
-                    battle.random.next_u16() % 100
-                })
-                .max(1)
+                Default::default()
             };
+            let memory = owner.casting_state;
+            let resumed = memory.interrupted.filter(|&(action, remaining)| {
+                traits.spell_save && action == sequence.action && remaining > 0
+            });
+            let profile_ticks = battle.runtime[actor.index()]
+                .enemy_cast_base_ticks
+                .unwrap_or(definition.profile_ticks);
+            let mut duration = i64::from(definition.duration(profile_ticks));
+            let profile_ticks = i64::from(profile_ticks);
+            if owner.overlimit.is_active() {
+                duration -= profile_ticks.div_euclid(2);
+            }
+            if traits.speed_cast {
+                duration -= profile_ticks.div_euclid(4);
+            }
+            if traits.angel_song {
+                duration -= profile_ticks.div_euclid(2);
+            }
+            if traits.reprise && memory.previous_spell == Some(sequence.action) {
+                duration -= profile_ticks.div_euclid(2);
+            }
+            if duration != 0
+                && owner
+                    .conditions
+                    .effective()
+                    .contains(Condition::CastingSpeed)
+            {
+                duration -= i64::from(definition.spell_ticks).div_euclid(4);
+            }
+            let chant = i64::from(owner.conditions.magnitude(Condition::ShortChant))
+                + i64::from(owner.conditions.magnitude(Condition::LongChant));
+            duration -= duration.max(0) * chant / 100;
+            let duration = resumed.map_or(
+                duration.clamp(0, i64::from(u32::MAX)) as u32,
+                |(_, remaining)| remaining,
+            );
+            crate::tp::initialize_random_clock(owner, resumed.is_some(), duration, || {
+                battle.random.next_u16() % 100
+            })
+            .max(1)
+        };
         let support_target = (!sequence.unison
             && battle
                 .prepared
@@ -664,6 +705,7 @@ impl CastRun {
         .then(|| battle.runtime[actor.index()].support_target);
         Self {
             command,
+            spend_overlimit: matches!(replacement, Some(CastReplacementTrigger::SpendOverlimit)),
             held: false,
             remaining,
             previous_remaining: remaining,
@@ -675,7 +717,7 @@ impl CastRun {
             support_cursor: support_target.map(|target| battle.actors[target.index()].control_slot),
             feedback_age: 0,
             stage: CastStage::Chanting,
-            definition,
+            definition: Arc::clone(definition),
         }
     }
 
@@ -688,7 +730,6 @@ impl CastRun {
         cues: &mut Vec<Cue>,
     ) -> Result<Progress> {
         let actor = sequence.actor;
-        let requested = sequence.action;
         if self.definition.release.summon.is_some() && sequence.unison {
             battle.cancel_cast(actor, cues);
             cues.push(Cue::Rejected {
@@ -701,7 +742,7 @@ impl CastRun {
             false
         } else {
             let owner = &battle.actors[actor.index()];
-            let quote = battle.action_quote(actor, sequence.tp_action);
+            let quote = battle.resolved_action_quote(actor, sequence.tp_action, sequence.action);
             if u32::from(owner.tp) < quote {
                 battle.cancel_cast(actor, cues);
                 cues.push(Cue::Rejected {
@@ -713,7 +754,7 @@ impl CastRun {
             let learned = if store {
                 None
             } else {
-                battle.commit_cast_use(actor, requested, cues)?
+                battle.commit_cast_use(sequence, cues)?
             };
             if let Some(action) = learned {
                 let definition = Arc::clone(&battle.prepared.actions[action]);
@@ -721,6 +762,9 @@ impl CastRun {
                     anyhow::bail!("learned spell has no prepared cast");
                 };
                 self.definition = Arc::clone(cast);
+                self.spend_overlimit = false;
+                // Learning skips the spell's normal startup.
+                battle.spend_cast_overlimit(actor, action)?;
                 sequence.action = action;
                 sequence.definition = definition;
                 battle.snapshot_technique_proficiency(actor, action);
@@ -730,7 +774,7 @@ impl CastRun {
                 let lucky = battle.pay_spell_cost(actor, quote);
                 // Storage retains the requested spell and its existing payment order.
                 if store {
-                    let _ = battle.commit_cast_use(actor, requested, cues)?;
+                    let _ = battle.commit_cast_use(sequence, cues)?;
                 }
                 lucky
             }
@@ -870,17 +914,20 @@ impl CastRun {
         cues: &mut Vec<Cue>,
     ) -> Result<Progress> {
         let actor = sequence.actor;
-        sequence.target = battle.spell_target(actor, &self.definition.release);
+        sequence.target = battle.spell_target(actor, sequence.action);
         if let Some(technique) = battle.prepared.technique(actor, sequence.action) {
             battle.ledger.achievements[actor.index()].release_spell(technique.element);
         }
-        battle.dispatch_spell(
+        let started = battle.dispatch_spell(
             actor,
             sequence.action,
             crate::SpellSlot::Primary,
             Some(id),
             cues,
         )?;
+        if started && self.spend_overlimit {
+            battle.end_overlimit(actor)?;
+        }
         // Keep the local gesture's final sample on this release update, before
         // ordinary recovery can choose idle without a native common-motion role.
         if matches!(

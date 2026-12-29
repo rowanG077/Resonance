@@ -229,6 +229,13 @@ pub enum ParticleGeometry {
         #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         velocity: [[f32; 3]; 4],
     },
+    /// Camera-facing ribbon along the particle's last `geometry_count` steps.
+    MotionTrail {
+        width: f32,
+        /// World positions, newest first. Only the live particle owns samples.
+        #[serde(skip)]
+        points: Vec<[f32; 3]>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -411,6 +418,9 @@ impl ParticleState {
                     jitter,
                     ..
                 } => finite(&[*length, *width, *jitter]),
+                ParticleGeometry::MotionTrail { width, points } => {
+                    width.is_finite() && points.iter().all(|p| finite(p))
+                }
                 ParticleGeometry::Size {
                     value,
                     velocity,
@@ -436,6 +446,12 @@ impl ParticleState {
 
 impl<Child> ParticleTemplate<Child> {
     pub fn validate(&self) -> Result<()> {
+        if let ParticleGeometry::MotionTrail { width, .. } = self.state.geometry {
+            ensure!(
+                width > 0. && self.state.geometry_count > 0 && self.owner_bone.is_none(),
+                "motion trail needs positive dimensions and world-space positions"
+            );
+        }
         ensure!(
             self.periodic_effect
                 .as_ref()

@@ -8,6 +8,7 @@ pub use effect::{
     PreparedEffectModel,
 };
 use resonance_content::animation::pose;
+use resonance_content::battle_action::valid_animation_rate;
 mod secondary;
 mod weapon;
 use crate::{Actor, ActorId, MeleeAnchor, ResourceId};
@@ -456,6 +457,8 @@ pub struct ModelDefinition {
     /// Story-selected eyes take precedence over ordinary expressions and blinking.
     pub forced_eye_frame: Option<u8>,
     pub blinks: Vec<resonance_content::battle_profile::Blink>,
+    /// Action-local body clips keep the original slot for linked weapon animations.
+    pub weapon_motion_slots: BTreeMap<u16, u16>,
     /// Body attachment joints for slots that can equip a nonvisual weapon.
     pub weapon_fallbacks: BTreeMap<u8, u16>,
     pub weapons: Vec<Arc<WeaponDefinition>>,
@@ -537,6 +540,41 @@ impl ModelDefinition {
             }
         }
         Ok(())
+    }
+
+    /// Validate the initial sample against the decoded motion before applying
+    /// the authored end, which can span several cycles of the clip.
+    pub fn action_pose(
+        &self,
+        pose: resonance_content::battle_action::ActionPose,
+    ) -> Result<crate::AttackPose> {
+        let duration = self.motion(pose.clip)?.duration_frames;
+        let play = Playback {
+            clip: pose.clip,
+            frame: pose.start,
+            rate: pose.rate,
+            repeat: pose.repeat,
+        };
+        Clock::new(play, duration, pose.blend).with_context(|| {
+            format!(
+                "clip {} starts at {} of {duration} frames",
+                pose.clip, pose.start
+            )
+        })?;
+        if let Some(end) = pose.end {
+            Clock::new(play, end, pose.blend)?;
+        }
+        Ok(crate::AttackPose {
+            motion: MotionBinding {
+                model: self.resource,
+                clip: pose.clip,
+            },
+            start: pose.start,
+            end: pose.end,
+            repeat: pose.repeat,
+            rate: pose.rate,
+            blend: pose.blend,
+        })
     }
 
     fn motion(&self, clip: u16) -> Result<&Motion> {
@@ -848,6 +886,47 @@ pub struct Playback {
     pub repeat: bool,
 }
 
+impl Playback {
+    /// Predict a non-looping clip's completion with the same clock as Model.
+    /// The starting update retains its sample. Rate requests run before each step.
+    pub fn completion_tick(
+        self,
+        start: u16,
+        end: f32,
+        blend: u8,
+        controls: &[(u16, f32)],
+    ) -> Result<u16> {
+        ensure!(
+            !self.repeat && self.rate >= 0.,
+            "pose continuation requires a forward motion"
+        );
+        let mut clock = Clock::new(self, end, blend)?;
+        let mut changes = controls
+            .iter()
+            .skip_while(|(at, _)| *at <= start)
+            .peekable();
+        for at in start..u16::MAX {
+            let tick = at + 1;
+            while let Some(&(_, rate)) = changes.next_if(|(at, _)| *at == tick) {
+                ensure!(
+                    rate >= 0. && valid_animation_rate(rate),
+                    "invalid pose continuation rate"
+                );
+                clock.rate = rate;
+            }
+            ensure!(
+                clock.rate != 0. || changes.peek().is_some(),
+                "continued pose remains held"
+            );
+            clock.step();
+            if clock.finished {
+                return Ok(tick);
+            }
+        }
+        anyhow::bail!("pose continuation exceeds timeline limit")
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelMaterial {
     #[default]
@@ -893,10 +972,6 @@ struct Clock {
     blend: u8,
     blend_age: u8,
     advance_during_blend: bool,
-}
-
-pub(crate) fn valid_animation_rate(rate: f32) -> bool {
-    rate == 0. || (0.005..=4.).contains(&rate.abs())
 }
 
 impl Clock {
@@ -1484,6 +1559,14 @@ impl Model {
         Ok(())
     }
 
+    fn weapon_motion_slot(&self, clip: u16) -> u16 {
+        self.definition
+            .weapon_motion_slots
+            .get(&clip)
+            .copied()
+            .unwrap_or(clip)
+    }
+
     pub(crate) fn prepare_play(
         &self,
         binding: MotionBinding,
@@ -1494,7 +1577,7 @@ impl Model {
     ) -> Result<PreparedPlay> {
         let duration = self.duration(binding)?;
         let playback = Playback {
-            clip: binding.clip,
+            clip: self.weapon_motion_slot(binding.clip),
             frame,
             rate,
             repeat,
@@ -1857,7 +1940,7 @@ impl Model {
             "duplicate weapon instance slot"
         );
         let body = Playback {
-            clip: self.clip,
+            clip: self.weapon_motion_slot(self.clip),
             frame: self.animation.clock.frame,
             rate: if self.animation.clock.stopped {
                 0.

@@ -20,7 +20,7 @@ pub struct Rules {
     pub profile: Profile<crate::sound::Key>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub weapon_visibility: BTreeMap<u8, WeaponVisibility>,
-    pub actions: EnemyActions<crate::action::Key, crate::sound::Key, super::document::Key>,
+    pub actions: EnemyActions<Execution, crate::sound::Key, super::document::Key>,
     #[serde(default)]
     pub target_strategy: Option<TargetPolicy>,
     pub entry_row: EntryRow,
@@ -29,6 +29,55 @@ pub struct Rules {
     #[serde(default)]
     pub presentation:
         Option<Presentation<crate::characters::Key, crate::sound::Key, super::document::Effect>>,
+}
+
+/// Direct actions supply their own track. Spells follow an arte's current action,
+/// using its release and default TP cost. The enemy row still chooses the target.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Execution {
+    Action(crate::action::Key),
+    Spell { spell: crate::arte::document::Key },
+}
+
+impl Execution {
+    pub fn action(&self) -> Option<&crate::action::Key> {
+        match self {
+            Self::Action(key) => Some(key),
+            Self::Spell { .. } => None,
+        }
+    }
+
+    pub fn spell(&self) -> Option<&crate::arte::document::Key> {
+        match self {
+            Self::Spell { spell } => Some(spell),
+            Self::Action(_) => None,
+        }
+    }
+
+    pub fn resolve<'a>(
+        &'a self,
+        catalogue: &'a crate::arte::Catalogue,
+    ) -> anyhow::Result<&'a crate::action::Key> {
+        match self {
+            Self::Action(key) => Ok(key),
+            Self::Spell { spell } => Ok(&catalogue.entries().get(spell)?.action),
+        }
+    }
+}
+
+impl Rules {
+    pub fn spells(&self) -> impl Iterator<Item = &crate::arte::document::Key> {
+        self.periodic_spell
+            .iter()
+            .flat_map(|spell| &spell.choices)
+            .chain(
+                self.actions
+                    .rows
+                    .iter()
+                    .filter_map(|row| row.execution.as_ref()?.spell()),
+            )
+    }
 }
 
 /// Cumulative adjustments for earlier statistics variants of the same enemy.
@@ -110,7 +159,7 @@ pub(crate) mod tests {
             battle_enemy::document as enemy,
         };
         let f = Fixture::new();
-        let mut entry = f.enemy("test")?;
+        f.enemy("test")?;
         let key = enemy::Key::new("battle/enemies/test")?;
         let projectile_key = keyed::ProjectileKey::new("battle/projectiles/seed")?;
         let projectile = projectile()?;
@@ -146,8 +195,12 @@ pub(crate) mod tests {
         );
         assert_eq!(captured.definition.actions.rows.len(), 2);
         for row in &captured.definition.actions.rows {
-            let action = &captured.actions[row.execution.as_ref().context("missing action")?];
-            let keyed::Execution::Martial(attack) = &action.definition.execution else {
+            let action = &captured.actions[row
+                .execution
+                .as_ref()
+                .and_then(Execution::action)
+                .context("missing action")?];
+            let keyed::Execution::Martial(attack) = &action.execution else {
                 panic!("missing attack")
             };
             assert_eq!(
@@ -166,7 +219,7 @@ pub(crate) mod tests {
         }
         assert_eq!(previous.capture_resource(&projectile_key)?.velocity[2], 1.);
 
-        // Native recipes use the actual admitted execution bank and keyed action adapter.
+        // A single action override replaces the execution for both enemy rows.
         let definition = json!({
             "velocity":projectile.velocity,"motion":projectile.motion,"contact":projectile.contact,
             "birth_effect":{"bank":0,"member":0},"ground_effect":{"bank":0,"member":0},
@@ -175,46 +228,38 @@ pub(crate) mod tests {
         let shot = json!({"definition":definition,"hit":projectile.bindings.hit});
         let contact = json!({"duration":2,"groups":[0],"shape":{"kind":"box"},
             "radius":1.0,"height":1.0,"hit":projectile.bindings.hit});
-        let executions: enemy::NativeActions = serde_json::from_value(json!({"spit":{"attack":{
+        let track = json!({"attack":{
             "duration":20,"recovery_ticks":1,"recovery_pose":{"clip":"walk","rate":1.0,"blend":0},
             "events":[[2,{"projectile":shot.clone()}],[5,{"projectile":shot}],
                 [8,{"contact":contact.clone()}],[9,{"continue_contact":contact}]]
-        }}}))?;
-        let native_key =
-            crate::resources::Key::<enemy::NativeActions>::new("battle/native-enemy-actions/test")?;
+        }});
+        let action_key = keyed::Key::new("battle/artes/test")?;
         f.publish(
-            "native",
-            &native_key.entry_path(),
-            serde_json::to_value(&executions)?,
+            "override",
+            &action_key.entry_path(),
+            json!({"execution":{"kind":"enemy","track":track}}),
         );
-        f.publish("native", enemy::NATIVE_ACTIONS, json!({"1":native_key}));
-        f.publish(
-            "native",
-            "battle/artes/native-test/action.jsonc",
-            json!({
-            "execution":{"kind":"native_enemy","original_enemy":1,"attack":"spit"}}),
-        );
-        for row in entry["rules"]["actions"]["rows"].as_array_mut().unwrap() {
-            row["execution"] = "battle/artes/native-test".into();
-        }
-        f.publish("native", &key.entry_path(), entry);
-        let mut native = f.open(&["native"])?.snapshot();
-        let captured = enemy::capture(&mut native, &key, &Diagnostics::new(true), &|| false)?;
-        let actual: enemy::NativeActions = native.capture_resource(&native_key)?;
+        let mut replaced = f.open(&["override"])?.snapshot();
+        let captured = enemy::capture(&mut replaced, &key, &Diagnostics::new(true), &|| false)?;
+        assert_eq!(captured.actions.len(), 1);
+        assert!(snapshot.capture_resource(&action_key)?.enemy().is_none());
+        let actual = replaced.capture_resource(&action_key)?;
         let bytes = serde_json::to_vec(&actual)?;
-        let decoded: enemy::NativeActions = serde_json::from_slice(&bytes)?;
+        let decoded: keyed::Definition = serde_json::from_slice(&bytes)?;
         assert_eq!(
             serde_json::to_value(decoded)?,
             serde_json::to_value(&actual)?
         );
         for row in &captured.definition.actions.rows {
-            let execution = captured.actions
-                [row.execution.as_ref().context("missing native action")?]
-            .native_enemy
-            .as_ref()
-            .context("missing native execution")?;
-            let EnemyExecution::Attack(attack) = execution.as_ref() else {
-                panic!("missing native attack")
+            let execution = captured.actions[row
+                .execution
+                .as_ref()
+                .and_then(Execution::action)
+                .context("missing enemy action")?]
+            .enemy()
+            .context("missing enemy track")?;
+            let EnemyExecution::Attack(attack) = execution else {
+                panic!("missing enemy attack")
             };
             assert_eq!(
                 attack.events.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
@@ -225,7 +270,7 @@ pub(crate) mod tests {
                     definition, hit, ..
                 } = event
                 else {
-                    panic!("missing native projectile")
+                    panic!("missing enemy projectile")
                 };
                 assert_eq!(definition.velocity[2], 1.);
                 assert_eq!(
@@ -237,7 +282,7 @@ pub(crate) mod tests {
                 let contact = match (index, event) {
                     (0, EnemyEvent::Contact(contact))
                     | (1, EnemyEvent::ContinueContact(contact)) => contact,
-                    _ => panic!("missing ordered native contact"),
+                    _ => panic!("missing ordered enemy contact"),
                 };
                 assert_eq!(contact.duration, 2);
                 assert_eq!(
@@ -246,6 +291,37 @@ pub(crate) mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_tracks_own_their_callbacks_and_require_named_artes() -> Result<()> {
+        use crate::{battle_voice::Sound, resources::Resource};
+        let mut document = json!({"execution":{"kind":"enemy","track":{"physical":{
+            "callbacks":{"arte":"battle/artes/finisher",
+                "callback_hits":{"1":{"kind":"slash","power":"normal","sound":17}}},
+            "attack":{"duration":20,"recovery_ticks":1,"recovery_pose":{"clip":"idle"},
+                "events":[[0,{"sound":8}],[0,{"release_spell":{
+                    "technique":"battle/artes/cure","slot":"primary"}}]]}
+        }}}});
+        let action: keyed::Definition = serde_json::from_slice(&serde_json::to_vec(&document)?)?;
+        action.validate()?;
+        let track = action.enemy().context("missing physical track")?;
+        assert_eq!(
+            track.sounds(),
+            BTreeSet::from([Sound::Cue(8), Sound::Cue(17)])
+        );
+        let f = Fixture::new();
+        f.publish("base", "battle/artes/test/action.jsonc", document.clone());
+        let error = format!("{:#}", f.open(&[]).unwrap_err());
+        assert!(
+            error.contains("battle/artes/finisher") || error.contains("battle/artes/cure"),
+            "{error}"
+        );
+
+        document["execution"]["track"]["physical"]["attack"]["events"][0][0] = 3.into();
+        let unsorted: keyed::Definition = serde_json::from_value(document)?;
+        assert!(unsorted.validate().is_err());
         Ok(())
     }
 
@@ -259,8 +335,7 @@ pub(crate) mod tests {
             action(json!("battle/projectiles/missing")),
         );
         assert!(format!("{:#}", f.open(&[]).unwrap_err()).contains("battle/projectiles/missing"));
-        // Authorable actions reference actual projectile owners; native inline payloads
-        // are exercised above through NativeActions, not the removed local-name DTO.
+        // Martial events require named projectiles even though enemy tracks embed them.
         f.publish(
             "base",
             "battle/artes/test/action.jsonc",

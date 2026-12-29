@@ -9,17 +9,7 @@ fn destruction_releases_four_rocks_and_finishes() -> Result<()> {
         .unwrap()
         .action;
     let tp = battle.actors()[owner.index()].tp;
-    let first = battle.step(BattleInput::from(resonance_battle::ActionRequest {
-        actor: owner,
-        action,
-        target: battle.target(owner).context("missing target")?,
-    }))?;
-    let handle = first
-        .actions
-        .iter()
-        .find(|(_, actor, _)| *actor == owner)
-        .context("Destruction did not start")?
-        .0;
+    let handle = start(&mut battle, owner, action)?;
     let mut emitted = 0;
     let mut ended = false;
     for _ in 0..300 {
@@ -29,10 +19,7 @@ fn destruction_releases_four_rocks_and_finishes() -> Result<()> {
             .iter()
             .filter(|cue| matches!(cue, Cue::ProjectileStarted { action, .. } if *action == handle))
             .count();
-        ended |= frame
-            .cues
-            .iter()
-            .any(|cue| matches!(cue, Cue::Completed { action } if *action == handle));
+        ended |= frame.cues.contains(&Cue::Completed { action: handle });
         if ended && frame.projectiles.iter().all(|p| p.owner != owner) {
             break;
         }

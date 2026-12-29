@@ -1,5 +1,36 @@
+use resonance_battle::{
+    ActionId, ActionKey, ActionRequest, ActorId, Battle, BattleFrame, BattleInput,
+};
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
+
+#[allow(dead_code)]
+pub fn request(actor: ActorId, action: ActionKey, target: ActorId) -> BattleInput {
+    ActionRequest {
+        actor,
+        action,
+        target,
+    }
+    .into()
+}
+
+#[allow(dead_code)]
+pub fn begin_action(
+    battle: &mut Battle,
+    actor: ActorId,
+    action: ActionKey,
+    target: ActorId,
+) -> anyhow::Result<(ActionId, BattleFrame)> {
+    use anyhow::Context;
+    let frame = battle.step(request(actor, action, target))?;
+    let handle = frame
+        .actions
+        .iter()
+        .find(|(id, owner, _)| *owner == actor && battle.action_definition(*id) == Some(action))
+        .with_context(|| format!("{action:?} did not start for {actor:?}"))?
+        .0;
+    Ok((handle, frame))
+}
 
 pub fn asset_root() -> PathBuf {
     std::env::var_os("RESONANCE_TEST_ASSETS")

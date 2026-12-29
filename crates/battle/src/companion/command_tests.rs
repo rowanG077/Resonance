@@ -395,19 +395,19 @@ fn support_shortcuts_select_the_lowest_hp_percentage_when_casting_starts() -> Re
 
     let caster = ActorId(2);
     let action = crate::ActionKey(7);
-    let buff = crate::SpellBenefit::Stat {
+    let buff = RecoveryBenefit::Stat {
         condition: AttackUp,
         percent: 10,
         duration: Some(600),
     };
-    let heal = crate::SpellBenefit::Hp(30);
+    let heal = crate::tests::heal(30);
     for (benefit, approach_control) in [
         (heal, None),
         (heal, Some(Control::Auto)),
         (buff, None),
         (buff, Some(Control::SemiAuto)),
     ] {
-        let healing = matches!(benefit, crate::SpellBenefit::Hp(_));
+        let healing = matches!(benefit, RecoveryBenefit::Hp { .. });
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
             healing,
             ..spell_capabilities(true)
@@ -520,7 +520,7 @@ fn revival_assist_cancels_when_the_last_fallen_ally_recovers_before_casting() ->
         ..spell_capabilities(true)
     })?;
     prepared.resources.actions.entries[7] = Arc::new(recovery_cast(
-        crate::SpellBenefit::Resurrect(30),
+        RecoveryBenefit::Resurrect { percent: 30 },
         crate::RecoveryTargets::Target,
         10,
     ));

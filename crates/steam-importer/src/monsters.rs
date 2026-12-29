@@ -2,7 +2,7 @@
 use crate::{package::Package, pe, preview_model, source::Source};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    battle_enemy::document::{self as enemy, NativeActions},
+    battle_enemy::document as enemy,
     menu_data::{Element, MONSTER_BOOK_PATH},
     model_preview, monster,
     resources::{Key, NativeBindings, Resource},
@@ -48,10 +48,6 @@ pub(crate) fn key(id: u16) -> Result<monster::Key> {
 
 pub(crate) fn enemy_key(id: u16) -> Result<enemy::Key> {
     enemy::Key::new(format!("battle/enemies/{}", symbol(id)))
-}
-
-pub(crate) fn native_actions_key(id: u16) -> Result<Key<NativeActions>> {
-    Key::new(format!("battle/native-enemy-actions/{}", symbol(id)))
 }
 
 pub(crate) fn preview_key(id: u16) -> Result<model_preview::Key> {

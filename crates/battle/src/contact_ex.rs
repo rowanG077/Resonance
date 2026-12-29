@@ -171,7 +171,7 @@ impl Battle {
         }
         if traits.aid_revenge && self.random.next_u16() % 100 < luck + 2 {
             const FIRST_AID_PERCENT: i16 = 20;
-            self.recover(victim, FIRST_AID_PERCENT, cues)?;
+            self.recover(victim, FIRST_AID_PERCENT, true, cues)?;
 
             self.contact_ex_label(victim, cues);
         }

@@ -2,28 +2,20 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackOrigin, SealDefinition};
-use resonance_content::battle_martial::{Attack, Seal, SealProjectile};
+use resonance_content::battle_martial::{Launch, Seal};
 use std::sync::Arc;
 
 impl Resources<'_> {
     pub(in crate::battle) fn seal_events(
         &mut self,
-        attack: &Attack,
+        launches: &[Launch],
+        hits: &std::collections::BTreeMap<u8, resonance_content::battle_action::ActionHit>,
         seal: Seal,
-        clock: impl Fn(u16) -> u16,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
         let release = |index: usize| -> Result<u16> {
-            let launch = attack.launches.get(index).context("missing seal release")?;
-            Ok(clock(launch.at))
-        };
-        let projectile = |resources: &mut Resources<'_>, shot: SealProjectile| {
-            let row = resources.projectiles.member(shot.member)?;
-            let hit = attack
-                .callback_hits
-                .get(&shot.hit)
-                .context("missing seal hit")?;
-            super::projectile::prepare(resources, row, hit, None, resources.recoil)
+            let launch = launches.get(index).context("missing seal release")?;
+            Ok(launch.at)
         };
         let tint = || -> Result<[u8; 3]> {
             let [r, g, b, _] = self
@@ -52,9 +44,9 @@ impl Resources<'_> {
                 };
                 events.push((release(0)?, AttackEvent::Seal(definition)));
                 if let Some(shot) = pinion {
-                    let mut projectile = projectile(self, shot)?;
+                    let mut projectile = self.callback_projectile(shot, hits)?;
                     Arc::make_mut(&mut projectile).effects.seal = Some(definition);
-                    events.push((release(1)?, AttackEvent::Projectile(projectile)));
+                    events.push((release(1)?, AttackEvent::projectile(projectile)));
                 }
             }
             Seal::Drain {
@@ -104,7 +96,7 @@ impl Resources<'_> {
                     events.push((
                         release(index)?,
                         AttackEvent::CycloneContact {
-                            definition: projectile(self, shot)?,
+                            definition: self.callback_projectile(shot, hits)?,
                             appearance: self.prepared.effect_member(&self.techniques, member)?,
                             capture: (index == 0).then_some(capture),
                         },

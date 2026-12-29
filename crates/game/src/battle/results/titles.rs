@@ -423,7 +423,7 @@ mod tests {
         let member = &mut party.members[role as usize - 1];
         member.level = 1;
         member.titles.clear();
-        let loadout = crate::battle::party::loadout(menus, member, role).unwrap();
+        let loadout = crate::battle::party::loadout(menus, member, session()).unwrap();
         let actor =
             crate::battle::party::actor(&loadout, member, Control::Manual, [0.; 3], 0.).unwrap();
         let ledger = PreparedBattle::new(
