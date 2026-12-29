@@ -284,12 +284,8 @@ pub fn entry(snapshot: &mut Snapshot, kind: EntryKind, path: &str) -> Result<Val
         }
         EntryKind::Scene => {
             let key = entry_key::<content::battle_scene::document::Definition>(path)?;
-            let (scene, bank) = content::battle_scene::document::capture_key(
-                snapshot,
-                &key,
-                &diagnostics,
-                &|| false,
-            )?;
+            let (scene, bank) =
+                content::battle_scene::document::capture(snapshot, &key, &diagnostics, &|| false)?;
             json!({"scene":scene,"effects":bank.map(bank_value).transpose()?})
         }
         EntryKind::Model => {

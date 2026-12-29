@@ -2,7 +2,8 @@
 use super::{double, effect, execution, owner, projectile, role, scalar, voice};
 use crate::{battle_scenes, battle_voices, pe};
 use anyhow::{Context, Result};
-use resonance_content::battle_unison::{Callback, Execution, NativeCombination, Origin, PairVoice};
+use resonance_content::battle_unison::{Callback, Execution, Origin, PairVoice};
+use resonance_importer::battle_unison::NativeCombination;
 
 pub(super) fn read(image: &pe::Image, combination: &NativeCombination) -> Result<Execution> {
     let native = combination.native_id;

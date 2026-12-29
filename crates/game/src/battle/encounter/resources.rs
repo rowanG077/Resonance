@@ -427,8 +427,7 @@ impl Resources<'_> {
         let release_voice = if cast.release_voice.is_some() {
             None
         } else {
-            self.voices
-                .technique(source, key, battle::voice::Phase::Release, &mut self.sound)?
+            self.voices.release(source, key, &mut self.sound)?
         };
         let [chant_effect, release] = rule.casting.effects.members();
         let opening = (transition_ticks > 0).then(|| rule.casting.effects.opening_member());

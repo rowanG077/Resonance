@@ -1,7 +1,7 @@
 use super::*;
 use battle::{
     model::ModelSource,
-    voice::{Phase, Resolver, Sound},
+    voice::{Resolver, Sound},
 };
 use resonance_content::{battle_profile, battle_voice, diagnostics::Diagnostics};
 
@@ -206,28 +206,12 @@ fn prepared_lines_use_supplied_profiles_and_spell_overrides_without_reloading() 
         None
     );
     assert_eq!(
-        resolver.technique(speaker.clone(), &technique, Phase::Release, resolve)?,
+        resolver.release(speaker.clone(), &technique, resolve)?,
         Some(selected(&files, 2)?)
     );
-    for phase in [Phase::Chant, Phase::SelfChant] {
-        assert_eq!(
-            resolver.technique(speaker.clone(), &technique, phase, resolve)?,
-            Some(selected(&files, 1)?)
-        );
-    }
-    assert_eq!(
-        resolver.technique(speaker.clone(), &technique, Phase::Fallback, resolve)?,
-        Some(selected(&files, 509)?)
-    );
-    assert_eq!(
-        resolver.technique(speaker.clone(), &source::arte(12), Phase::Release, resolve)?,
-        None
-    );
+    assert_eq!(resolver.release(speaker, &source::arte(12), resolve)?, None);
     for source in [ModelSource::Party(character(2)), ModelSource::Enemy(36)] {
-        assert_eq!(
-            resolver.technique(source, &technique, Phase::Release, resolve)?,
-            None
-        );
+        assert_eq!(resolver.release(source, &technique, resolve)?, None);
     }
     assert!(
         resolver
@@ -266,10 +250,9 @@ fn selected_voice_failures_follow_diagnostics_and_leave_other_lines_available() 
                 resolve(request)
             };
             let failed = if fault == "spell" {
-                resolver.technique(
+                resolver.release(
                     ModelSource::Party(character(2)),
                     &source::arte(2),
-                    Phase::Release,
                     &mut sound,
                 )
             } else {

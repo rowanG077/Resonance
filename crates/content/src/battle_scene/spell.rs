@@ -494,10 +494,10 @@ pub(crate) mod tests {
 
     fn read_scene(entry: &serde_json::Value) -> Result<()> {
         super::super::document::read(
-            "scene.json",
+            &super::super::document::Key::new("battle/scenes/test")?,
             &crate::diagnostics::Diagnostics::new(true),
             crate::media::plain(|path| match path {
-                "scene.json" => Ok(serde_json::to_vec(entry)?.into()),
+                "battle/scenes/test/scene.jsonc" => Ok(serde_json::to_vec(entry)?.into()),
                 "battle/scenes/test/effects.jsonc" => Ok(b"{}".as_slice().into()),
                 _ => anyhow::bail!("missing fixture document: {path}"),
             }),

@@ -1,10 +1,10 @@
 //! Measured participant tracks and shared callbacks for the original Unison scenes.
 use super::{effect, owner, projectile, role};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use resonance_content::battle_unison::{
-    Callback, Execution, Feedback, NativeCombination, Origin, PairVoice, Role, RolePlacement,
-    TemporaryWeapons,
+    Callback, Execution, Feedback, Origin, PairVoice, Role, RolePlacement, TemporaryWeapons,
 };
+use resonance_importer::battle_unison::NativeCombination;
 use symphonia_constants::{BattleCue, BattleSequenceId, BattleStream, UnisonRecipeId};
 
 const ANGLED: [f32; 3] = [0.9063078, 0., 0.42261818];
@@ -37,11 +37,11 @@ fn feedback(roles: &mut [Role; 2], at: u16, duration: u16, limit: u8) {
     }
 }
 
-pub(super) fn read(row: &NativeCombination) -> Result<Option<Execution>> {
+pub(super) fn read(row: &NativeCombination) -> Result<Execution> {
     use BattleSequenceId::*;
     use Origin::{ActorAim, ActorRoot, TargetAim, TargetRoot, World};
     let Ok(scene) = BattleSequenceId::try_from(row.native_id) else {
-        return Ok(None);
+        bail!("unknown Unison scene {}", row.native_id);
     };
     let mut voices = Vec::new();
     let mut color = [16; 3];
@@ -290,7 +290,7 @@ pub(super) fn read(row: &NativeCombination) -> Result<Option<Execution>> {
             ));
             [first, hidden(partners)]
         }
-        _ => return Ok(None),
+        _ => bail!("unsupported Unison scene {}", row.native_id),
     };
     let execution = Execution {
         roles,
@@ -299,7 +299,7 @@ pub(super) fn read(row: &NativeCombination) -> Result<Option<Execution>> {
         fallback_color: Some(color),
     };
     execution.validate()?;
-    Ok(Some(execution))
+    Ok(execution)
 }
 
 #[cfg(test)]
@@ -315,11 +315,10 @@ mod tests {
             recipes: Vec::new(),
             duration: 0,
             camera_pitch: 0.,
-            execution: None,
         };
-        let mut mirage = read(&row)?.unwrap();
+        let mut mirage = read(&row)?;
         row.id = UnisonRecipeId::PowerThrust.raw();
-        let mut power = read(&row)?.unwrap();
+        let mut power = read(&row)?;
         assert_eq!(
             mirage.roles[1].opening_voice.take(),
             Some(BattleStream::MirageThrust.into())

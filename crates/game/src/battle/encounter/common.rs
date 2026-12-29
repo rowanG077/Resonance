@@ -164,7 +164,7 @@ pub struct Common {
     // One captured public path per layer-qualified sheet, for this language.
     sprite_paths: BTreeMap<StorageKey, String>,
     pub scenes: BTreeMap<scenes::Key, super::EncounterScene<Option<Arc<SourceBank>>>>,
-    pub rules: resonance_content::battle_rules::Captured<resonance_content::arte::Catalogue>,
+    pub rules: resonance_content::battle_rules::Captured,
     pub audio: Arc<resonance_content::battle_audio::document::Catalogue>,
     pub actions: BTreeSet<resonance_content::action::Key>,
     extra_sounds: Selection,

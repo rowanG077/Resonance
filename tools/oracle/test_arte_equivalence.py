@@ -203,7 +203,7 @@ class ArteTraceTests(unittest.TestCase):
                   dict(combat_tick=2, presentation_tick=2,
                        programs=[dict(id=7, age=1, owner=0, bank="rain", program=1)])]
         events = [dict(kind="started", owner=0, action=1)]
-        case = dict(native_execution=dict(spell=265))
+        case = dict(native=265)
         observe = bridge.support_outcomes.spell_debuffs
         self.assertEqual(observe(case, [row, after], setup, frames, events),
             [dict(kind="condition_changed", owner=0, target=1, action=1,

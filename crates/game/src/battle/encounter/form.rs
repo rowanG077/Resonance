@@ -6,7 +6,6 @@ use crate::battle::{
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActionExecution, ArteScene, AttackEvent, PreparedAttack};
 use resonance_content::{
-    arte::Catalogue,
     battle_normal::document::Role,
     battle_rules::Captured,
     characters,
@@ -89,7 +88,7 @@ fn replace_cutin(
 
 pub(super) fn apply(
     snapshot: &mut Snapshot,
-    rules: &mut Captured<Catalogue>,
+    rules: &mut Captured,
     owner: &characters::Key,
     member: &mut Member,
     form: &BattleForm,

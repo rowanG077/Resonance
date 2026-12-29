@@ -72,16 +72,11 @@ fn read_projectiles(
     read: &mut Reader<'_>,
 ) -> Result<projectile::Table> {
     read(projectile::PATH)?;
-    let table = namespace
-        .document::<projectile::Table>(projectile::PATH)?
-        .clone();
-    ensure!(
-        table.version == projectile::VERSION,
-        "unsupported projectile table version"
-    );
     // Full projectile admission needs the selected actor/rig and remains in
     // encounter preparation. Preserve unused unsupported templates verbatim.
-    Ok(table)
+    Ok(namespace
+        .document::<projectile::Table>(projectile::PATH)?
+        .clone())
 }
 
 #[path = "battle_rules/recoil.rs"]
@@ -96,21 +91,17 @@ fn read_recoil(
     value.prepare()
 }
 
-// Import retains authored techniques for publication; runtime keeps their prepared catalogue.
 #[derive(Clone)]
-pub struct Captured<Techniques = crate::arte::Catalogue> {
+pub struct Captured {
     pub party: profile::Table,
     pub defense: DefenseSystem,
     pub unison: unison_runtime::Catalogue,
     pub projectiles: projectile::Table,
     pub recoil: recoil::Table,
-    pub techniques: Techniques,
+    pub techniques: crate::arte::Catalogue,
 }
 
-pub fn capture(
-    snapshot: &mut Snapshot,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Captured<crate::arte::Catalogue>> {
+pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<Captured> {
     let namespace = snapshot.library().clone();
     let mut read = |path: &str| {
         ensure!(!cancelled(), "battle rules preparation cancelled");

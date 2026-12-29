@@ -135,7 +135,7 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
                     windup_voice: None,
                     artes: vec![UnisonArte {
                         action: ActionKey(0),
-                        native_id: crate::UnisonArteId(1),
+                        ingredient: TechniqueId(1),
                         duration: 24,
                         distance: 10.,
                         altitude: 0.,
@@ -156,14 +156,13 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
             windup_sound: Sound::Stream(1),
             windup_color: Some([1, 2, 3]),
             entry_recovery: 0,
-            recipes: combination.then(|| {
+            recipes: if combination {
                 vec![UnisonRecipe {
                     id: crate::UnisonRecipeId(1),
-                    native_id: crate::UnisonArteId(301),
                     duration: 24,
                     camera_pitch: 0.,
                     prelude_x: [-10., 10.],
-                    ingredients: vec![[crate::UnisonArteId(1); 2]],
+                    ingredients: vec![[TechniqueId(1); 2]],
                     execution: Some(UnisonCombination {
                         roles: std::array::from_fn(|index| {
                             vec![UnisonRole {
@@ -178,8 +177,10 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
                         voices: vec![],
                     }),
                 }]
-            }),
-            combination_prelude: combination.then_some(UnisonPrelude {
+            } else {
+                vec![]
+            },
+            combination_prelude: UnisonPrelude {
                 duration: 60,
                 camera: CameraPose {
                     eye: [0., 100., 100.],
@@ -195,7 +196,7 @@ fn party_fixture<const N: usize>(combination: bool, participants: [u8; N]) -> Ba
                 },
                 sound: Sound::Stream(1),
                 voices: vec![],
-            }),
+            },
             damage_bonus: false,
         })
         .unwrap();
@@ -259,8 +260,8 @@ fn unison_advances_past_maximum_and_extended_deadlines() -> Result<()> {
     let mut battle = fixture(true);
     let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
     definition.entry_recovery = u16::MAX - definition.members[0].artes[0].duration;
-    definition.combination_prelude.as_mut().unwrap().duration = u16::MAX;
-    definition.recipes.as_mut().unwrap()[0].duration = u16::MAX;
+    definition.combination_prelude.duration = u16::MAX;
+    definition.recipes[0].duration = u16::MAX;
     let opener = opening(&mut battle);
     contact(&mut battle, opener);
     advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
@@ -301,7 +302,6 @@ fn shared_ingredient_skips_unbound_actors_and_respects_role_order() {
             complete_unison(party_fixture(true, [0, 1, 2]), &slots),
             UnisonCompletion::CombinationExecuted {
                 id: UnisonRecipeId(1),
-                native_id: UnisonArteId(301),
                 actors: [ActorId(0), ActorId(1)],
             }
         );
@@ -309,10 +309,29 @@ fn shared_ingredient_skips_unbound_actors_and_respects_role_order() {
 }
 
 #[test]
+fn canonical_ingredient_selects_the_matching_recipe_in_role_order() {
+    let mut battle = fixture(true);
+    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+    // The first actor's selected technique is still 1, but matches ingredient 7.
+    definition.members[0].artes[0].ingredient = TechniqueId(7);
+    let mut recipe = definition.recipes[0].clone();
+    recipe.id = UnisonRecipeId(2);
+    recipe.ingredients = vec![[TechniqueId(7), TechniqueId(1)]];
+    definition.recipes.push(recipe);
+    assert_eq!(
+        complete_unison(battle, &[1, 0]),
+        UnisonCompletion::CombinationExecuted {
+            id: UnisonRecipeId(2),
+            actors: [ActorId(0), ActorId(1)],
+        }
+    );
+}
+
+#[test]
 fn interchangeable_roles_use_distinct_actors_in_input_order() {
     let mut battle = fixture(true);
     let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-    let recipe = &mut definition.recipes.as_mut().unwrap()[0];
+    let recipe = &mut definition.recipes[0];
     let [first, second] = &mut recipe.execution.as_mut().unwrap().roles;
     first.push(second[0].clone());
     second.push(first[0].clone());
@@ -320,7 +339,6 @@ fn interchangeable_roles_use_distinct_actors_in_input_order() {
         complete_unison(battle, &[1, 0]),
         UnisonCompletion::CombinationExecuted {
             id: UnisonRecipeId(1),
-            native_id: UnisonArteId(301),
             actors: [ActorId(1), ActorId(0)],
         }
     );
@@ -331,12 +349,11 @@ fn pending_combination_requires_two_ingredients_and_keeps_the_first_match() {
     let mut battle = party_fixture(true, [0, 1, 2]);
     let pending = UnisonCompletion::CombinationPending {
         id: UnisonRecipeId(1),
-        native_id: UnisonArteId(301),
         actors: [ActorId(2), ActorId(1)],
     };
     assert_eq!(complete_unison(battle.clone(), &[2, 1]), pending);
     let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-    definition.recipes.as_mut().unwrap()[0].execution = None;
+    definition.recipes[0].execution = None;
     assert_eq!(complete_unison(battle, &[2, 1, 0]), pending);
     assert_eq!(
         complete_unison(fixture(true), &[1]),
@@ -657,7 +674,7 @@ fn unison_elemental_conversion_keeps_base_counts_and_recipe_identity() {
         assert!(battle.technique_acquisitions().is_empty());
         assert_eq!(battle.actors[0].tp, 0);
         let run = battle.unison.run.as_ref().unwrap();
-        assert_eq!(run.selections[0].arte.native_id, crate::UnisonArteId(1));
+        assert_eq!(run.selections[0].arte.ingredient, TechniqueId(1));
         assert!(run.deadline >= 120, "longer elemental action was truncated");
     }
 }
@@ -726,7 +743,7 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
         assert_eq!(run.camera.unwrap().yaw, orbit.yaw);
         assert_eq!(battle.random, expected);
         assert_eq!(run.deadline, duration + 12);
-        assert_eq!(run.selections[0].arte.native_id, UnisonArteId(1));
+        assert_eq!(run.selections[0].arte.ingredient, TechniqueId(1));
     }
     Ok(())
 }
@@ -1433,10 +1450,7 @@ fn combined_attack_stops_ingredient_recoil_and_keeps_its_last_stride() {
     // The performer moves from the left to the far side of the target at entry.
     // Its new body overlaps by two units, and its previous center directs the push along X.
     let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
-    let execution = definition.recipes.as_mut().unwrap()[0]
-        .execution
-        .as_mut()
-        .unwrap();
+    let execution = definition.recipes[0].execution.as_mut().unwrap();
     execution.roles[0][0].placement = Some(UnisonPlacement {
         direction: [0., 0., 1.],
         distance: 10.,
@@ -1649,11 +1663,10 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
             Some(&if combination {
                 UnisonCompletion::CombinationExecuted {
                     id: crate::UnisonRecipeId(1),
-                    native_id: crate::UnisonArteId(301),
                     actors: [ActorId(0), ActorId(1)],
                 }
             } else {
-                UnisonCompletion::RecipeCatalogueUnavailable
+                UnisonCompletion::NoCombination
             })
         );
         assert_eq!(

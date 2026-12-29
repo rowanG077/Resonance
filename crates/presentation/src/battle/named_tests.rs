@@ -113,23 +113,20 @@ fn named_shared_battle_rules_bind_original_encounters_and_controls() -> Result<(
 #[ignore = "requires a complete named library at RESONANCE_TEST_ASSETS; admits every stored scene model and both named event scripts"]
 fn named_choreography_prepares_scene_models_and_scoped_event_bindings() -> Result<()> {
     use resonance_content::{
-        battle_event::document as events,
-        battle_scene::document::{self as scenes, Kind},
+        battle_event::document as events, battle_scene::document as scenes,
         resources::NativeBindings,
     };
     let library = named_library()?;
     let mut readers = 0;
     let mut models = 0;
-    for kind in [Kind::Technique, Kind::Skill] {
-        let bindings = library.document::<NativeBindings<scenes::Definition>>(kind.mapping())?;
-        ensure!(!bindings.is_empty(), "missing {kind:?} scenes");
-        for (id, _) in bindings.iter() {
-            let id = u16::try_from(id)?;
+    for path in [scenes::TECHNIQUES, scenes::SKILLS] {
+        let bindings = library.document::<NativeBindings<scenes::Definition>>(path)?;
+        ensure!(!bindings.is_empty(), "missing scenes in {path}");
+        for (_, key) in bindings.iter() {
             let diagnostics = Diagnostics::new(true);
             let mut snapshot = library.snapshot();
-            scenes::capture(&mut snapshot, kind, id, &diagnostics, &|| false)?;
+            let (scene, _) = scenes::capture(&mut snapshot, key, &diagnostics, &|| false)?;
             let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
-            let scene = scenes::load(&files, kind, id)?;
             let bank = effect_program::load(
                 &files,
                 scene
@@ -142,13 +139,11 @@ fn named_choreography_prepares_scene_models_and_scoped_event_bindings() -> Resul
             for (&slot, part) in &bank.art.as_ref().unwrap().models {
                 let resource = resonance_battle::ResourceId(u32::from(slot));
                 resonance_game::battle::model::effect(&files, part, resource, true)
-                    .with_context(|| format!("named {kind:?} {id} model {slot}"))?;
+                    .with_context(|| format!("named scene {key} model {slot}"))?;
                 models += 1;
             }
-            // All source paths used above belong to the captured view, including
-            // the merged mapping. Later disk edits cannot alter runtime loading.
-            let mapping = files.document::<NativeBindings<scenes::Definition>>(kind.mapping())?;
-            assert!(files.contains_key(&mapping.target(u32::from(id))?.entry_path()));
+            assert!(files.contains_key(&key.entry_path()));
+            assert!(!files.contains_key(path));
             assert!(!files.diagnostics().has_errors());
             readers += 1;
         }

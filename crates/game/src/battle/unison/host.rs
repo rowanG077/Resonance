@@ -1,7 +1,7 @@
 //! Assemble team attacks from the selected owners and already captured actions.
 use super::*;
 use resonance_battle::{
-    ActionKey, CameraPose, Pose, UnisonArte, UnisonArteId, UnisonDefinition, UnisonMember,
+    ActionKey, CameraPose, Pose, TechniqueId, UnisonArte, UnisonDefinition, UnisonMember,
     UnisonPrelude, UnisonRecipe, UnisonRecipeId,
 };
 use resonance_content::{
@@ -38,13 +38,9 @@ pub(crate) fn prepare_host(
     actions: &mut ActionDefinitions,
 ) -> Result<UnisonDefinition> {
     let host = &catalogue.host;
-    let library = resources
-        .files
-        .library()
-        .context("battle namespace missing")?;
-    let arte_catalogue = library.catalogue::<arte::document::Entry>()?;
+    let arte_catalogue = resources.catalogue.entries();
     let arte_id = |key: &arte::document::Key| -> Result<_> {
-        Ok(UnisonArteId(u16::try_from(arte_catalogue.resolve(key)?)?))
+        Ok(TechniqueId(u16::try_from(arte_catalogue.resolve(key)?)?))
     };
     let common = resources.common.clone();
     let effect = resources
@@ -103,7 +99,7 @@ pub(crate) fn prepare_host(
             let placement = &ingredient.placement;
             artes.push(UnisonArte {
                 action,
-                native_id: arte_id(&ingredient.key)?,
+                ingredient: arte_id(&ingredient.key)?,
                 duration: placement.duration,
                 distance: f32::from(placement.distance),
                 altitude: placement.altitude as f32,
@@ -137,7 +133,7 @@ pub(crate) fn prepare_host(
             artes,
             selected: owner
                 .active_unison_arte()
-                .map(|key| -> Result<_> { Ok(resonance_battle::TechniqueId(arte_id(key)?.0)) })
+                .map(arte_id)
                 .transpose()?
                 .filter(|id| repertoire.contains_key(&id.0)),
             short_weapon: actor.short_weapon,
@@ -164,11 +160,6 @@ pub(crate) fn prepare_host(
         }
         recipes.push(UnisonRecipe {
             id: UnisonRecipeId(u8::try_from(index + 1)?),
-            native_id: UnisonArteId(u16::try_from(
-                library
-                    .catalogue::<resonance_content::battle_scene::document::Definition>()?
-                    .resolve(&combination.scene)?,
-            )?),
             duration: combination
                 .duration
                 .saturating_add(host.combination_recovery),
@@ -194,8 +185,8 @@ pub(crate) fn prepare_host(
         windup_sound: sound,
         windup_color: Some(host.windup_color),
         entry_recovery: host.entry_recovery,
-        recipes: Some(recipes),
-        combination_prelude: Some(UnisonPrelude {
+        recipes,
+        combination_prelude: UnisonPrelude {
             duration: host.prelude.duration,
             camera: CameraPose {
                 eye: host.prelude.camera_eye,
@@ -208,7 +199,7 @@ pub(crate) fn prepare_host(
             effect,
             sound,
             voices: prelude_voices,
-        }),
+        },
         damage_bonus: ex_sources.contains_key(&ex_effect::UNISON_DAMAGE),
     })
 }

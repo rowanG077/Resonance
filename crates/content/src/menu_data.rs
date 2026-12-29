@@ -126,7 +126,6 @@ pub struct MenuData {
     #[serde(default)]
     pub unison_members: BTreeSet<crate::characters::Key>,
     /// An offensive arte can be a guard for just one of its owners.
-    #[serde(default)]
     pub special_guards: BTreeMap<crate::characters::Key, crate::arte::document::Key>,
     #[serde(default)]
     pub strategy: StrategyData,
@@ -144,10 +143,10 @@ pub struct MenuData {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Technique {
     pub target: crate::arte::TechniqueTarget,
     pub tp: u8,
-    #[serde(default)]
     pub spell: bool,
     pub unison_usable: bool,
     /// Authored technique category marker.
@@ -158,7 +157,6 @@ pub struct Technique {
     pub route: u8,
     pub prerequisite: Option<crate::arte::document::Key>,
     pub alternatives: Vec<crate::arte::document::Key>,
-    #[serde(default)]
     pub elemental: bool,
     pub field_use: Option<TechniqueUse>,
 }

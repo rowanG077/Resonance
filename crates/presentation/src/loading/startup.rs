@@ -229,43 +229,36 @@ fn capture_cutins(
     diagnostics: &resonance_content::diagnostics::Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<resonance_content::font::UiTexture>> {
-    use resonance_content::battle_scene::document::{Definition, Kind};
+    use resonance_content::battle_scene::document::Definition;
+    let Some(scenes) = diagnostics.preload("common battle cut-ins", cancelled, || {
+        snapshot.catalogue::<Definition>().cloned()
+    })?
+    else {
+        return Ok(Vec::new());
+    };
     let mut cutins = std::collections::BTreeMap::new();
-    for kind in [Kind::Technique, Kind::Skill] {
-        let keys = diagnostics.preload(kind.mapping(), cancelled, || {
-            Ok(snapshot
-                .document::<resonance_content::resources::NativeBindings<Definition>>(
-                    kind.mapping(),
-                )?
-                .iter()
-                .map(|(_, key)| key.clone())
-                .collect::<std::collections::BTreeSet<_>>())
-        })?;
-        let Some(keys) = keys else {
+    for (key, scene) in scenes.iter() {
+        let Some(cutin) = &scene.cutin else {
             continue;
         };
-        for key in keys {
-            let images = diagnostics.preload(
-                &format!("common battle cut-in {key}"),
-                cancelled,
-                || -> Result<_> {
-                    let scene: Definition = snapshot.capture_resource(&key)?;
-                    let Some(mut cutin) = scene.cutin else {
-                        return Ok(Vec::new());
-                    };
-                    anyhow::ensure!(!cutin.images.is_empty(), "empty skill cut-in");
-                    for image in &mut cutin.images {
-                        [image.width, image.height] = resonance_asset_writer::texture::dimensions(
-                            &snapshot.read(&image.path, preparation::ASSET_LIMIT)?,
-                        )?;
-                        image.validate()?;
-                    }
-                    Ok(cutin.images)
-                },
-            )?;
-            for image in images.into_iter().flatten() {
-                cutins.insert(image.path.clone(), image);
-            }
+        let images = diagnostics.preload(
+            &format!("common battle cut-in {key}"),
+            cancelled,
+            || -> Result<_> {
+                snapshot.read(&key.entry_path(), preparation::JSON_LIMIT)?;
+                anyhow::ensure!(!cutin.images.is_empty(), "empty scene cut-in");
+                let mut images = cutin.images.clone();
+                for image in &mut images {
+                    [image.width, image.height] = resonance_asset_writer::texture::dimensions(
+                        &snapshot.read(&image.path, preparation::ASSET_LIMIT)?,
+                    )?;
+                    image.validate()?;
+                }
+                Ok(images)
+            },
+        )?;
+        for image in images.into_iter().flatten() {
+            cutins.insert(image.path.clone(), image);
         }
     }
     Ok(cutins.into_values().collect())
@@ -884,24 +877,12 @@ mod tests {
         )?;
         let scenes = root.path().join("battle/scenes");
         std::fs::create_dir_all(&scenes)?;
-        let names = ["missing", "broken", "healthy"];
-        let bindings = names
-            .iter()
-            .enumerate()
-            .map(|(id, name)| (id, format!("battle/scenes/{name}")))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        std::fs::create_dir(root.path().join("bindings"))?;
+        std::fs::create_dir(scenes.join("unrelated"))?;
         std::fs::write(
-            root.path()
-                .join(resonance_content::battle_scene::document::TECHNIQUES),
-            serde_json::to_vec(&bindings)?,
+            scenes.join("unrelated/scene.jsonc"),
+            serde_json::to_vec(&json!({"duration":1}))?,
         )?;
-        std::fs::write(
-            root.path()
-                .join(resonance_content::battle_scene::document::SKILLS),
-            b"{}",
-        )?;
-        for name in names {
+        for name in ["missing", "broken", "healthy"] {
             std::fs::create_dir(scenes.join(name))?;
             std::fs::write(
                 scenes.join(name).join("scene.jsonc"),
@@ -918,7 +899,11 @@ mod tests {
         )?;
         let library = Library::open(root.path(), &[])?;
         let diagnostics = Diagnostics::default();
-        let cutins = capture_cutins(&mut library.snapshot(), &diagnostics, &|| false)?;
+        let mut snapshot = library.snapshot();
+        let cutins = capture_cutins(&mut snapshot, &diagnostics, &|| false)?;
+        assert!(snapshot.contains_key("battle/scenes/healthy/scene.jsonc"));
+        assert!(!snapshot.contains_key("battle/scenes/unrelated/scene.jsonc"));
+        assert!(!snapshot.contains_key("unused.json"));
         assert_eq!(cutins.len(), 1);
         assert_eq!(
             (&*cutins[0].path, cutins[0].width, cutins[0].height),

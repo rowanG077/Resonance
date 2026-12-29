@@ -33,13 +33,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             scene_record(row, reset_scale).with_context(|| format!("resident projectile {index}"))
         })
         .collect::<Result<_>>()?;
-    output::json(
-        &library.join(battle_projectile::PATH),
-        &Table {
-            version: battle_projectile::VERSION,
-            records,
-        },
-    )
+    output::json(&library.join(battle_projectile::PATH), &Table { records })
 }
 
 fn rows<'a>(package: &Package<'a>) -> Result<&'a [[u8; 400]]> {

@@ -21,13 +21,13 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
     ]}}});
     let documents = [
         (
-            "battle/scenes/rain/scene.json",
-            json!({"effects":"battle/scenes/rain/effects/effects.json", "cutin":null, "weapon":null,
+            "battle/scenes/rain/scene.jsonc",
+            json!({"effects":"battle/scenes/rain/effects/effects.jsonc", "cutin":null, "weapon":null,
             "projectiles":[], "actions":{},
             "actions_error":null, "duration":120, "stage_color":null, "camera":null,
             "recovery":null, "spell_recipe":null}),
         ),
-        ("battle/scenes/rain/effects/effects.json", artwork.clone()),
+        ("battle/scenes/rain/effects/effects.jsonc", artwork.clone()),
     ];
     let mut files = BTreeMap::new();
     for (path, value) in documents {
@@ -55,8 +55,8 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
     let mut registration = json!({
         "package_sha256":source["sha256"], "bank_sha256":bank_source["sha256"],
         "effects_range":[6, 6+bank.len()],
-        "scene":{"version":1,"entry":"battle/scenes/rain/scene.json","files":files,"media":media,"source":source},
-        "effects":{"version":1,"entry":"battle/scenes/rain/effects/effects.json",
+        "scene":{"version":1,"entry":"battle/scenes/rain/scene.jsonc","files":files,"media":media,"source":source},
+        "effects":{"version":1,"entry":"battle/scenes/rain/effects/effects.jsonc",
             "files":effects,"media":media,"source":bank_source},
     });
     let (scene, effects) = registered_scene(&registration)?;
@@ -84,7 +84,7 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
     );
     fs::write(root.join("media/sprites#rain.json"), binding)?;
     fs::write(
-        root.join("battle/scenes/rain/effects/effects.json"),
+        root.join("battle/scenes/rain/effects/effects.jsonc"),
         br#"{"programs":[[]]}"#,
     )?;
     assert!(
@@ -92,7 +92,7 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
         "changed effect input must fail its pin"
     );
     fs::write(
-        root.join("battle/scenes/rain/effects/effects.json"),
+        root.join("battle/scenes/rain/effects/effects.jsonc"),
         serde_json::to_vec(&artwork)?,
     )?;
     fs::write(root.join("evidence/effects.bin"), b"changed original")?;
@@ -101,7 +101,7 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
         "changed original input must fail its pin"
     );
     assert!(
-        Evidence::parse(&registration["scene"]["files"]["battle/scenes/rain/scene.json"]).is_err(),
+        Evidence::parse(&registration["scene"]["files"]["battle/scenes/rain/scene.jsonc"]).is_err(),
         "an old single-file scene pin must not activate an old cooked reader"
     );
     Ok(())

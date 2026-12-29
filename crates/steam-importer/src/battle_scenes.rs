@@ -488,15 +488,13 @@ mod tests {
     fn cooked_ordinary_and_combination_scenes_prepare_shared_artwork() -> Result<()> {
         let library = crate::tests::cooked_library()?;
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
+        let bindings = library.document::<NativeBindings<Definition>>(document::TECHNIQUES)?;
         for id in [201, 213, 251, 301, 321] {
-            let (scene, bank) = document::capture(
-                &mut library.snapshot(),
-                document::Kind::Technique,
-                id,
-                &diagnostics,
-                &|| false,
-            )
-            .with_context(|| format!("prepare stored scene {id}"))?;
+            let key = bindings.target(id)?;
+            let (scene, bank) =
+                document::capture(&mut library.snapshot(), key, &diagnostics, &|| false)
+                    .with_context(|| format!("prepare stored scene {key}"))?;
+            let bank = bank.with_context(|| format!("missing effects for {key}"))?;
             ensure!(
                 !bank.programs.is_empty(),
                 "stored scene lost its effect programs"

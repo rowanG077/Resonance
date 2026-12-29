@@ -255,8 +255,7 @@ def enemy_debuffs(case, previous, row, setup, events, common, admission):
 
 def spell_debuffs(case, rows, setup, frames, events):
     """Attribute non-damaging status changes to an owned, released spell scene."""
-    execution = case.get("native_execution", {})
-    native = case.get("native", execution.get("spell") if isinstance(execution, dict) else None)
+    native = case.get("native")
     if native != 265:
         return []
     owner = setup["owner"]

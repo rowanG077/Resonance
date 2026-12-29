@@ -879,7 +879,6 @@ mod tests {
             completion: None,
             combination: Some(resonance_battle::UnisonCombinationFrame {
                 id: resonance_battle::UnisonRecipeId(12),
-                native_id: resonance_battle::UnisonArteId(311),
                 actors: [actor; 2],
             }),
             feedback: None,

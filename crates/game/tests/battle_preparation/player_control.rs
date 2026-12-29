@@ -4,56 +4,39 @@ use std::collections::BTreeMap;
 
 #[test]
 fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Result<()> {
-    let (_root, library) = crate::menu_fixture::library_with(|root| {
-        let rules = arte::Definition::default();
-        crate::menu_fixture::write(
-            root,
-            &crate::menu_fixture::arte(34).entry_path(),
-            &serde_json::json!({"action":"battle/artes/test", "rules":rules}),
-        )?;
-        crate::menu_fixture::write(
-            root,
-            "bindings/artes.jsonc",
-            &(1..=12)
-                .chain([34])
-                .map(|id| (id.to_string(), crate::menu_fixture::arte(id)))
-                .collect::<BTreeMap<_, _>>(),
-        )
-    })?;
-    let files = crate::menu_fixture::files(&library)?;
     let character = crate::menu_fixture::character(1);
     let technique = crate::menu_fixture::arte(1);
     let guard_key = crate::menu_fixture::arte(34);
-    let id = technique_id(&files, 1)?;
-    let guard_id = technique_id(&files, 34)?;
-    let mut entries = BTreeMap::new();
-    let original = files.catalogue::<arte::document::Entry>()?;
     let allowed = vec![
         technique.clone(),
         crate::menu_fixture::arte(2),
         guard_key.clone(),
     ];
-    for key in &allowed {
-        let mut entry = original.get(key)?.clone();
-        entry.rules = Default::default();
-        entries.insert(key.clone(), entry);
-    }
+    let entry = arte::document::Entry {
+        action: resonance_content::action::Key::new("battle/artes/test")?,
+        skill: None,
+        rules: Default::default(),
+        menu: Default::default(),
+        text: Default::default(),
+    };
+    let mut entries: BTreeMap<_, _> = allowed
+        .iter()
+        .cloned()
+        .map(|key| (key, entry.clone()))
+        .collect();
     let catalogue = |entries: &BTreeMap<_, _>| -> Result<arte::Catalogue> {
         arte::Catalogue::new(
             resonance_content::resources::Catalogue::new(entries.clone())?,
             [(character.clone(), allowed.clone())].into(),
         )
     };
+    let ids = catalogue(&entries)?;
+    let id = resonance_battle::TechniqueId(u16::try_from(ids.entries().resolve(&technique)?)?);
+    let guard_id = u16::try_from(ids.entries().resolve(&guard_key)?)?;
     let actions = BTreeMap::from([(id.0, resonance_battle::ActionKey(0))]);
     let prepare = |entries: &BTreeMap<_, _>,
                    actions: &BTreeMap<u16, resonance_battle::ActionKey>| {
-        battle::control::techniques(
-            &files,
-            &catalogue(entries)?,
-            &character,
-            Some(&guard_key),
-            actions,
-        )
+        battle::control::techniques(&catalogue(entries)?, &character, Some(&guard_key), actions)
     };
     for (uses_weapon_reach, maximum, ai_minimum) in
         [(true, 50., 0.), (false, 800., 700.), (false, 8000., 500.)]
@@ -82,7 +65,7 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
     }
     let guard = prepare(
         &entries,
-        &BTreeMap::from([(guard_id.0, resonance_battle::ActionKey(1))]),
+        &BTreeMap::from([(guard_id, resonance_battle::ActionKey(1))]),
     )?[0];
     assert_eq!(guard.player_range, guard.ai_range);
     assert_eq!(
@@ -95,7 +78,6 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
     assert!(prepare(&entries, &BTreeMap::new())?.is_empty());
     assert!(
         battle::control::techniques(
-            &files,
             &catalogue(&entries)?,
             &crate::menu_fixture::character(2),
             None,

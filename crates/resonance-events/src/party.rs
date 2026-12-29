@@ -829,6 +829,7 @@ pub(crate) mod tests {
         let gem_items = [1, 2, 3, 1, 2].map(key::<resonance_content::items::Entry>);
         serde_json::from_value(serde_json::json!({
             "grade_shop":{"options":[],"labels":{}}, "titles":titles, "techniques":techniques,
+            "special_guards":{},
             "world_map":{"field_locations":{},"shops":{}},
             "ex_skills":{"skills":skills,"characters":characters,"gem_items":gem_items}
         }))

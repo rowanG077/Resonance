@@ -41,7 +41,9 @@ pub(super) fn release(
         .raise_level(&data, index, level, None, || growth.next_u32())
         .map_err(anyhow::Error::msg)?;
     let arte = native_key::<arte::document::Entry>(&data, u32::from(catalogue))?;
-    let handle = u16::try_from(data.catalogue::<arte::document::Entry>()?.resolve(&arte)?)?;
+    let artes = data.catalogue::<arte::document::Entry>()?;
+    let handle = u16::try_from(artes.resolve(&arte)?)?;
+    let has_skill = artes.get(&arte)?.skill.is_some();
     let member = &mut party.members[index];
     member.techniques = [arte.clone()].into();
     member.disabled_techniques.clear();
@@ -61,15 +63,7 @@ pub(super) fn release(
         diagnostics.clone(),
         &|| false,
     )?;
-    use resonance_content::{
-        battle_scene::document::{Definition, Kind},
-        resources::NativeBindings,
-    };
-    if library
-        .document::<NativeBindings<Definition>>(Kind::Skill.mapping())?
-        .find(catalogue.into())
-        .is_some()
-    {
+    if has_skill {
         ensure!(
             inputs
                 .arte_scenes

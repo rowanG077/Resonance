@@ -3,12 +3,10 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const PATH: &str = "battle/projectiles.jsonc";
-pub const VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
-    pub version: u32,
     pub records: Vec<Projectile>,
 }
 

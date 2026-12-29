@@ -21,19 +21,15 @@ const CAMERA_PITCH: f32 = 12.5;
 #[cfg(test)]
 mod tests;
 
-/// Canonical arte identity used to match combination ingredients. Several
-/// learned techniques can share this identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct UnisonArteId(pub u16);
-
-/// A recipe row is distinct from the arte it produces.
+/// One-based position in the ordered combination catalogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnisonRecipeId(pub u8);
 
 #[derive(Debug, Clone, Copy)]
 pub struct UnisonArte {
     pub action: ActionKey,
-    pub native_id: UnisonArteId,
+    /// Canonical arte used to match recipes. Several learned artes can share it.
+    pub ingredient: TechniqueId,
     pub duration: u16,
     /// Distance between the participants' contact bodies.
     pub distance: f32,
@@ -70,13 +66,12 @@ impl UnisonMember {
 #[derive(Debug, Clone)]
 pub struct UnisonRecipe {
     pub id: UnisonRecipeId,
-    pub native_id: UnisonArteId,
     pub duration: u16,
     pub camera_pitch: f32,
     /// Prelude positions in recipe order, independent of the attack placements.
     pub prelude_x: [f32; 2],
     /// Alternatives in authored priority order. Ingredients use canonical arte identities.
-    pub ingredients: Vec<[UnisonArteId; 2]>,
+    pub ingredients: Vec<[TechniqueId; 2]>,
     /// Prepared character bindings for this recipe's two ordered roles.
     pub execution: Option<UnisonCombination>,
 }
@@ -141,10 +136,9 @@ pub struct UnisonDefinition {
     pub windup_sound: Sound,
     pub windup_color: Option<[u8; 3]>,
     pub entry_recovery: u16,
-    /// None means the catalogue is unavailable, not that no combination exists.
-    /// Some must contain the complete ordered recipe catalogue.
-    pub recipes: Option<Vec<UnisonRecipe>>,
-    pub combination_prelude: Option<UnisonPrelude>,
+    /// Recipes in combination priority order.
+    pub recipes: Vec<UnisonRecipe>,
+    pub combination_prelude: UnisonPrelude,
     pub damage_bonus: bool,
 }
 
@@ -170,15 +164,12 @@ pub enum UnisonPhase {
 pub enum UnisonCompletion {
     Cancelled,
     NoCombination,
-    RecipeCatalogueUnavailable,
     CombinationPending {
         id: UnisonRecipeId,
-        native_id: UnisonArteId,
         actors: [ActorId; 2],
     },
     CombinationExecuted {
         id: UnisonRecipeId,
-        native_id: UnisonArteId,
         actors: [ActorId; 2],
     },
 }
@@ -186,7 +177,6 @@ pub enum UnisonCompletion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnisonCombinationFrame {
     pub id: UnisonRecipeId,
-    pub native_id: UnisonArteId,
     pub actors: [ActorId; 2],
 }
 
@@ -524,10 +514,9 @@ impl State {
             completion: run.completion.clone(),
             feedback: run.feedback,
             combination: run.combined.as_ref().map(|combined| {
-                let recipe = &definition.recipes.as_ref().unwrap()[combined.recipe];
+                let recipe = &definition.recipes[combined.recipe];
                 UnisonCombinationFrame {
                     id: recipe.id,
-                    native_id: recipe.native_id,
                     actors: combined.actors,
                 }
             }),
@@ -682,83 +671,69 @@ impl Battle {
                 "invalid Unison immunity target"
             );
         }
-        if let Some(prelude) = &definition.combination_prelude {
+        let prelude = &definition.combination_prelude;
+        ensure!(
+            prelude
+                .camera
+                .eye
+                .iter()
+                .chain(&prelude.camera.focus)
+                .all(|value| value.is_finite()),
+            "invalid Unison prelude placement"
+        );
+        for &(actor, _) in &prelude.voices {
             ensure!(
-                prelude
-                    .camera
-                    .eye
-                    .iter()
-                    .chain(&prelude.camera.focus)
-                    .all(|value| value.is_finite()),
-                "invalid Unison prelude placement"
+                actors.contains(&actor),
+                "Unison prelude voice is not a member"
             );
-            for &(actor, _) in &prelude.voices {
-                ensure!(
-                    actors.contains(&actor),
-                    "Unison prelude voice is not a member"
-                );
-            }
         }
-        if let Some(recipes) = &definition.recipes {
-            let mut ids = BTreeSet::new();
-            for recipe in recipes {
-                ensure!(
-                    recipe.id.0 != 0
-                        && ids.insert(recipe.id)
-                        && recipe.duration > 0
-                        && recipe.camera_pitch.is_finite()
-                        && recipe.prelude_x.iter().all(|x| x.is_finite()),
-                    "invalid Unison combination recipe"
-                );
-                if let Some(execution) = &recipe.execution {
-                    ensure!(
-                        definition.combination_prelude.is_some(),
-                        "Unison combination has no prelude"
-                    );
-                    for role in &execution.roles {
-                        let mut bound = BTreeSet::new();
-                        ensure!(!role.is_empty(), "Unison combination has an unbound role");
-                        for performer in role {
+        let mut ids = BTreeSet::new();
+        for recipe in &definition.recipes {
+            ensure!(
+                recipe.id.0 != 0
+                    && ids.insert(recipe.id)
+                    && recipe.duration > 0
+                    && recipe.camera_pitch.is_finite()
+                    && recipe.prelude_x.iter().all(|x| x.is_finite()),
+                "invalid Unison combination recipe"
+            );
+            if let Some(execution) = &recipe.execution {
+                for role in &execution.roles {
+                    let mut bound = BTreeSet::new();
+                    ensure!(!role.is_empty(), "Unison combination has an unbound role");
+                    for performer in role {
+                        ensure!(
+                            actors.contains(&performer.actor)
+                                && bound.insert(performer.actor)
+                                && self.prepared.actions.get(performer.action).is_some_and(
+                                    |action| matches!(action.execution, ActionExecution::Attack(_))
+                                ),
+                            "invalid Unison combination action"
+                        );
+                        if let Some(placement) = performer.placement {
                             ensure!(
-                                actors.contains(&performer.actor)
-                                    && bound.insert(performer.actor)
-                                    && self.prepared.actions.get(performer.action).is_some_and(
-                                        |action| matches!(
-                                            action.execution,
-                                            ActionExecution::Attack(_)
-                                        )
-                                    ),
-                                "invalid Unison combination action"
+                                placement.distance.is_finite()
+                                    && placement.distance >= 0.
+                                    && placement.direction.iter().all(|value| value.is_finite())
+                                    && placement.direction[1] == 0.
+                                    && placement.direction[0].hypot(placement.direction[2]) > 0.,
+                                "invalid Unison combination placement"
                             );
-                            if let Some(placement) = performer.placement {
-                                ensure!(
-                                    placement.distance.is_finite()
-                                        && placement.distance >= 0.
-                                        && placement
-                                            .direction
-                                            .iter()
-                                            .all(|value| value.is_finite())
-                                        && placement.direction[1] == 0.
-                                        && placement.direction[0].hypot(placement.direction[2])
-                                            > 0.,
-                                    "invalid Unison combination placement"
-                                );
-                            }
                         }
                     }
-                    for &(pair, speaker, _) in &execution.voices {
-                        ensure!(
-                            pair[0] != pair[1]
-                                && pair.contains(&speaker)
-                                && pair
+                }
+                for &(pair, speaker, _) in &execution.voices {
+                    ensure!(
+                        pair[0] != pair[1]
+                            && pair.contains(&speaker)
+                            && pair
+                                .iter()
+                                .enumerate()
+                                .all(|(role, actor)| execution.roles[role]
                                     .iter()
-                                    .enumerate()
-                                    .all(|(role, actor)| execution.roles[role]
-                                        .iter()
-                                        .any(|binding| binding.actor == *actor)),
-                            "invalid Unison combination speaker"
-                        );
-                    }
+                                    .any(|binding| binding.actor == *actor)),
+                        "invalid Unison combination speaker"
+                    );
                 }
             }
         }
@@ -1060,10 +1035,9 @@ impl State {
             }
             UnisonPhase::Combined if run.elapsed > run.deadline => {
                 let combined = run.combined.as_ref().unwrap();
-                let recipe = &definition.recipes.as_ref().unwrap()[combined.recipe];
+                let recipe = &definition.recipes[combined.recipe];
                 run.completion = Some(UnisonCompletion::CombinationExecuted {
                     id: recipe.id,
-                    native_id: recipe.native_id,
                     actors: combined.actors,
                 });
                 run.finish(battle, definition, cues)?;
@@ -1320,18 +1294,14 @@ impl Run {
         definition: &UnisonDefinition,
         cues: &mut Vec<Cue>,
     ) -> bool {
-        let Some(recipes) = &definition.recipes else {
-            self.completion = Some(UnisonCompletion::RecipeCatalogueUnavailable);
-            return false;
-        };
-        let selected = |native| {
+        let selected = |ingredient| {
             self.selections
                 .iter()
-                .filter(move |selection| selection.arte.native_id == native)
+                .filter(move |selection| selection.arte.ingredient == ingredient)
                 .map(|selection| definition.members[selection.member_index].actor)
         };
         let mut pending = None;
-        for (recipe_index, recipe) in recipes.iter().enumerate() {
+        for (recipe_index, recipe) in definition.recipes.iter().enumerate() {
             for &[left, right] in &recipe.ingredients {
                 let pairs = selected(left).flat_map(|first| {
                     selected(right)
@@ -1342,7 +1312,6 @@ impl Run {
                     let Some(roles) = recipe.roles_for(actors) else {
                         pending.get_or_insert(UnisonCompletion::CombinationPending {
                             id: recipe.id,
-                            native_id: recipe.native_id,
                             actors,
                         });
                         continue;
@@ -1370,7 +1339,7 @@ impl Run {
         prelude_x: [f32; 2],
         cues: &mut Vec<Cue>,
     ) {
-        let prelude = definition.combination_prelude.as_ref().unwrap();
+        let prelude = &definition.combination_prelude;
         let combined = self.combined.as_mut().unwrap();
         battle.clear_unison_work(cues);
         battle.clear_unison_scene(cues);
@@ -1429,7 +1398,7 @@ impl Run {
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
         let combined = self.combined.as_mut().unwrap();
-        let recipe = &definition.recipes.as_ref().unwrap()[combined.recipe];
+        let recipe = &definition.recipes[combined.recipe];
         let execution = recipe.execution.as_ref().unwrap();
         let target = self.target.unwrap();
         battle.clear_unison_work(cues);

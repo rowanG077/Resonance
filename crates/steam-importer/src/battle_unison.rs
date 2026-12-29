@@ -5,12 +5,14 @@ use resonance_content::{
     battle_normal::Event,
     battle_scene::document as scene,
     battle_unison::{
-        Callback, Execution, Feedback, Host, NativeCatalogue, NativeCombination, NativeOpener,
-        NativePlacement, Origin, PairVoice, Prelude, Role, RolePlacement, RoleSource,
+        Callback, Execution, Feedback, Host, Origin, PairVoice, Prelude, Role, RolePlacement,
+        RoleSource,
     },
     resources::NativeBindings,
 };
-use resonance_importer::battle_unison::{self, OpenerSource};
+use resonance_importer::battle_unison::{
+    self, NativeCatalogue, NativeCombination, NativeOpener, NativePlacement, OpenerSource,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -44,15 +46,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let menu = source.menu()?;
-    let mut combinations = combinations(&menu)?;
-    for row in &mut combinations {
-        row.execution = match row.native_id {
-            306 => Some(innocent::read(menu.image)?),
-            319..=322 => Some(extra_lower::read(menu.image, row)?),
-            323..=326 => Some(extra_upper::read(menu.image, row.native_id)?),
-            _ => stock::read(row)?,
-        };
-    }
+    let combinations = combinations(&menu)?;
     let mut placements = BTreeMap::new();
     for (index, row) in techniques::technique_rows(menu.image)? {
         let id = techniques::logical_id(index.into());
@@ -75,8 +69,14 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         combinations,
         placements,
     };
-    battle_unison::publish(library, catalogue, techniques::logical_key, |id| {
-        scenes.target(id.into()).cloned()
+    battle_unison::publish(library, catalogue, techniques::logical_key, |row| {
+        let execution = match row.native_id {
+            306 => innocent::read(menu.image)?,
+            319..=322 => extra_lower::read(menu.image, row)?,
+            323..=326 => extra_upper::read(menu.image, row.native_id)?,
+            _ => stock::read(row)?,
+        };
+        Ok((scenes.target(row.native_id.into())?.clone(), execution))
     })?;
     output::json(&library.join(scene::TECHNIQUES), &scenes)
 }
@@ -151,7 +151,7 @@ pub(crate) fn scene_mappings(
     NativeBindings::new(names)
 }
 
-fn openers(image: &pe::Image) -> Result<Vec<NativeOpener>> {
+fn openers(image: &pe::Image) -> Result<[NativeOpener; 9]> {
     let mut extra = [0; 9];
     extra[..4].copy_from_slice(image.slice(0x471266, 4)?);
     let base = u16::from(image.slice(0x4712d5, 1)?[0]);

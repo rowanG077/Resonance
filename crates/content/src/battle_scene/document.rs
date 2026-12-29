@@ -8,26 +8,10 @@ use crate::{
     library::Snapshot,
     media::Reader,
     preparation::{ASSET_LIMIT, JSON_LIMIT},
-    prepared::Files,
 };
 
 pub const TECHNIQUES: &str = "bindings/scenes.jsonc";
 pub const SKILLS: &str = "bindings/skills.jsonc";
-
-#[derive(Debug, Clone, Copy)]
-pub enum Kind {
-    Technique,
-    Skill,
-}
-
-impl Kind {
-    pub fn mapping(self) -> &'static str {
-        match self {
-            Self::Technique => TECHNIQUES,
-            Self::Skill => SKILLS,
-        }
-    }
-}
 
 pub type Definition = Scene<models::WeaponDefinition>;
 
@@ -106,16 +90,25 @@ impl crate::resources::Resource for Definition {
     }
 }
 
+/// Pinned oracle inputs have no library snapshot. Use the same scene key and
+/// preparation as a selected library resource.
 pub fn read(
-    path: &str,
+    key: &Key,
     diagnostics: &Diagnostics,
     mut read: impl Reader,
 ) -> Result<(Scene, Option<SourceBank>)> {
-    let definition = json(path, &mut read)?;
-    prepare_bank(definition, path, diagnostics, read)
+    let path = key.entry_path();
+    let bytes = read.read(&path)?;
+    ensure!(
+        bytes.len() <= JSON_LIMIT,
+        "battle scene document exceeds size limit: {path}"
+    );
+    let definition =
+        crate::library::decode(&bytes).with_context(|| format!("decode scene document {path}"))?;
+    prepare(definition, &path, diagnostics, read)
 }
 
-fn prepare_bank(
+fn prepare(
     definition: Definition,
     path: &str,
     diagnostics: &Diagnostics,
@@ -126,16 +119,8 @@ fn prepare_bank(
         .as_ref()
         .map(|path| effects::read(path, diagnostics, &mut read))
         .transpose()?;
-    Ok((prepare(definition, path, diagnostics, read)?, bank))
-}
-
-fn prepare(
-    definition: Definition,
-    path: &str,
-    diagnostics: &Diagnostics,
-    mut read: impl Reader,
-) -> Result<Scene> {
-    let scene = definition.try_map(|weapon| models::read_weapon(weapon, diagnostics, &mut read))?;
+    let scene =
+        definition.try_map(|weapon| models::read_weapon(weapon, diagnostics, &mut read))?;
     scene.validate().with_context(|| path.to_owned())?;
     if let Some(cutin) = &scene.cutin {
         cutin.sampler.validate()?;
@@ -147,37 +132,19 @@ fn prepare(
             )?;
         }
     }
-    Ok(scene)
+    Ok((scene, bank))
 }
 
 pub fn capture(
-    snapshot: &mut Snapshot,
-    kind: Kind,
-    id: u16,
-    diagnostics: &Diagnostics,
-    cancelled: &impl Fn() -> bool,
-) -> Result<(Scene, SourceBank)> {
-    ensure!(!cancelled(), "battle scene preparation cancelled");
-    let key = snapshot
-        .document::<crate::resources::NativeBindings<Definition>>(kind.mapping())?
-        .target(id.into())?
-        .clone();
-    let (scene, bank) = capture_key(snapshot, &key, diagnostics, cancelled)?;
-    Ok((
-        scene,
-        bank.with_context(|| format!("native scene {key} has no effects bank"))?,
-    ))
-}
-
-pub fn capture_key(
     snapshot: &mut Snapshot,
     key: &Key,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(Scene, Option<SourceBank>)> {
+    ensure!(!cancelled(), "battle scene preparation cancelled");
     let definition = snapshot.capture_resource(key)?;
     let path = key.entry_path();
-    let result = prepare_bank(definition, &path, diagnostics, snapshot.reader(cancelled));
+    let result = prepare(definition, &path, diagnostics, snapshot.reader(cancelled));
     ensure!(!cancelled(), "battle scene preparation cancelled");
     let (scene, bank) = result?;
     for texture in bank
@@ -199,33 +166,4 @@ pub fn capture_key(
     }
     ensure!(!cancelled(), "battle scene preparation cancelled");
     Ok((scene, bank))
-}
-
-/// Runtime consumers read scene rules and cut-ins from the captured view. Effect
-/// preparation owns the bank and its artwork; do not decode it again here.
-pub fn load(files: &Files, kind: Kind, id: u16) -> Result<Scene> {
-    let key = files
-        .document::<crate::resources::NativeBindings<Definition>>(kind.mapping())?
-        .target(id.into())?;
-    load_key(files, key)
-}
-
-pub fn load_key(files: &Files, key: &Key) -> Result<Scene> {
-    let path = key.entry_path();
-    prepare(
-        files.resource(key)?.clone(),
-        &path,
-        files.diagnostics(),
-        files,
-    )
-}
-
-fn json<T: serde::de::DeserializeOwned>(path: &str, read: &mut impl Reader) -> Result<T> {
-    crate::library::validate_path(path)?;
-    let bytes = read.read(path)?;
-    ensure!(
-        bytes.len() <= JSON_LIMIT,
-        "battle scene document exceeds size limit: {path}"
-    );
-    crate::library::decode(&bytes).with_context(|| format!("decode scene document {path}"))
 }

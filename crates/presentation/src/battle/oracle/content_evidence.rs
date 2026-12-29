@@ -146,8 +146,13 @@ impl Evidence {
     }
 
     pub fn scene(&self) -> Result<(battle_scene::Scene, battle_effect::SourceBank)> {
+        let key = battle_scene::document::Key::new(
+            self.entry
+                .strip_suffix("/scene.jsonc")
+                .context("scene evidence must name its scene.jsonc entry")?,
+        )?;
         let (scene, bank) =
-            battle_scene::document::read(&self.entry, &Diagnostics::new(true), self)?;
+            battle_scene::document::read(&key, &Diagnostics::new(true), self)?;
         Ok((
             scene,
             bank.context("native scene evidence requires its declared effects bank")?,
@@ -284,10 +289,6 @@ impl Evidence {
             "wrong current projectile entry"
         );
         let table: resonance_content::battle_projectile::Table = self.json(&self.entry)?;
-        ensure!(
-            table.version == resonance_content::battle_projectile::VERSION,
-            "unsupported observed projectile table"
-        );
         Ok(serde_json::to_value(table)?)
     }
 

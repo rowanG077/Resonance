@@ -6,14 +6,6 @@ use std::collections::BTreeMap;
 
 pub use resonance_content::battle_voice::Sound;
 
-#[derive(Debug, Clone, Copy)]
-pub enum Phase {
-    Chant,
-    SelfChant,
-    Fallback,
-    Release,
-}
-
 /// Select applicable entry lines once; activation only chooses a live speaker and variation.
 pub(crate) fn entry_lines<A>(
     voices: &battle_voice::Voices<A>,
@@ -176,23 +168,16 @@ impl<'a> Resolver<'a> {
             None => Ok(None),
         }
     }
-    pub fn technique(
+    pub fn release(
         &self,
         actor: ModelSource,
         technique: &resonance_content::arte::document::Key,
-        phase: Phase,
         mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
     ) -> Result<Option<Sound>> {
         let Some((sequence, _)) = self.sequence(actor, technique)? else {
             return Ok(None);
         };
-        let key = match phase {
-            Phase::Chant => &sequence.chant,
-            Phase::SelfChant => &sequence.self_chant,
-            Phase::Release => &sequence.release,
-            Phase::Fallback => &sequence.fallback,
-        };
-        match key {
+        match &sequence.release {
             Some(key) => resolve(self.sound(key, resonance_content::sound::Role::ActionVoice)?),
             None => Ok(None),
         }

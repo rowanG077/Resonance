@@ -269,6 +269,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn cooked_scene(id: u16) -> Result<(Files, EncounterScene<EffectResource>)> {
+        use resonance_content::{battle_scene::document, resources::NativeBindings};
         let root = PathBuf::from(
             std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?,
         );
@@ -279,13 +280,11 @@ pub(crate) mod tests {
             resonance_content::preparation::JSON_LIMIT,
         )?;
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-        let (scene, source_bank) = resonance_content::battle_scene::document::capture(
-            &mut snapshot,
-            resonance_content::battle_scene::document::Kind::Technique,
-            id,
-            &diagnostics,
-            &|| false,
-        )?;
+        let key = library
+            .document::<NativeBindings<document::Definition>>(document::TECHNIQUES)?
+            .target(id.into())?;
+        let (scene, source_bank) = document::capture(&mut snapshot, key, &diagnostics, &|| false)?;
+        let source_bank = source_bank.with_context(|| format!("missing effects for {key}"))?;
         let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
         let bank = EffectResource {
             resource: ResourceId(1),

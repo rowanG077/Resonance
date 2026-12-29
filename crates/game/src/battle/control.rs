@@ -31,13 +31,12 @@ pub fn party(
 
 /// Technique metadata shared by player control, companion policy, learning and commands.
 pub fn techniques(
-    files: &resonance_content::prepared::Files,
     catalogue: &resonance_content::arte::Catalogue,
     character: &CharacterKey,
     guard: Option<&resonance_content::arte::document::Key>,
     actions: &std::collections::BTreeMap<u16, resonance_battle::ActionKey>,
 ) -> Result<Vec<resonance_battle::PreparedTechnique>> {
-    let entries = files.catalogue::<resonance_content::arte::document::Entry>()?;
+    let entries = catalogue.entries();
     let mut techniques = Vec::with_capacity(actions.len());
     for key in catalogue.battle_candidates(character)? {
         let id = u16::try_from(entries.resolve(key)?)?;
@@ -103,7 +102,7 @@ pub fn techniques(
 
 #[test]
 fn reassigned_guard_keeps_the_artes_activation_requirements() -> Result<()> {
-    use crate::menu_fixture::{arte, character, files, library_with, write};
+    use crate::menu_fixture::{arte, character, library_with, write};
     let guard = arte(1);
     let (_root, library) = library_with(|root| {
         write(
@@ -117,11 +116,10 @@ fn reassigned_guard_keeps_the_artes_activation_requirements() -> Result<()> {
             }),
         )
     })?;
-    let files = files(&library)?;
-    let catalogue = resonance_content::arte::Catalogue::load(&files)?;
+    let catalogue = resonance_content::arte::Catalogue::from_library(&library)?;
     let id = u16::try_from(catalogue.entries().resolve(&guard)?)?;
     let actions = [(id, resonance_battle::ActionKey(0))].into();
-    let rows = techniques(&files, &catalogue, &character(1), Some(&guard), &actions)?;
+    let rows = techniques(&catalogue, &character(1), Some(&guard), &actions)?;
     let caps = rows[0].capabilities;
     assert_eq!(caps.target, resonance_battle::TechniqueTarget::SelfTarget);
     assert!(caps.requires_overlimit);

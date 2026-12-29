@@ -564,13 +564,8 @@ impl ActorRow<'_> {
             let guard = member.special_guard();
             let actions = actions.as_ref().context("missing party actions")?;
             let techniques = &actions.techniques;
-            setup.techniques = battle::control::techniques(
-                &inputs.files,
-                catalogue,
-                character,
-                guard,
-                techniques,
-            )?;
+            setup.techniques =
+                battle::control::techniques(catalogue, character, guard, techniques)?;
             setup.disabled_techniques = member
                 .disabled_techniques
                 .iter()

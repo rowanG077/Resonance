@@ -1085,12 +1085,6 @@ fn execute_combination(
     let (_, prepared) = fixture.prepare_formation(&party, 1)?;
     let mut effects =
         resonance_battle::Effects::new(prepared.effect_banks, None, 1, Diagnostics::new(true))?;
-    let scene_id = resonance_battle::UnisonArteId(u16::try_from(
-        fixture
-            .files
-            .catalogue::<resonance_content::battle_scene::document::Definition>()?
-            .resolve(&row.scene)?,
-    )?);
     let mut battle = live(prepared.core);
     enter_battle(&mut battle)?;
     let enemy = battle
@@ -1220,7 +1214,12 @@ fn execute_combination(
         }
     }
     anyhow::ensure!(
-        matches!(battle.last_unison_completion(), Some(UnisonCompletion::CombinationExecuted { id, native_id, .. }) if *id == resonance_battle::UnisonRecipeId(recipe_id) && *native_id == scene_id),
+        matches!(
+            battle.last_unison_completion(),
+            Some(UnisonCompletion::CombinationExecuted { id, actors })
+                if *id == resonance_battle::UnisonRecipeId(recipe_id)
+                    && actors.map(ActorId::index) == slots
+        ),
         "completion {:?}",
         battle.last_unison_completion()
     );

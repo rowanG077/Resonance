@@ -104,7 +104,7 @@ impl EncounterScene<Option<Arc<SourceBank>>> {
         diagnostics: &resonance_content::diagnostics::Diagnostics,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
-        let (scene, bank) = resonance_content::battle_scene::document::capture_key(
+        let (scene, bank) = resonance_content::battle_scene::document::capture(
             snapshot,
             key,
             diagnostics,
