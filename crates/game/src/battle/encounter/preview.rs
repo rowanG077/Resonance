@@ -18,6 +18,7 @@ use resonance_battle::{
     Actor, ActorId, Collider, Control, EquipmentAttributes, ModelFrame, ModelSample, ModelSampler,
     ParticleFrame, Playback, ResourceId, Side, TechniqueTarget, WeaponFrame,
 };
+use resonance_content::battle_effect::document::{COMMON, TECHNIQUES};
 use resonance_content::{
     ANIMATION_HZ, animation::FRAME_HZ, appearance, arte, battle_audio, battle_enemy,
     battle_model::Attachment, characters, costumes, items, library::Library, prepared::Files,
@@ -286,8 +287,21 @@ impl Prepared {
             binding.weapons.extend(parts.weapons);
         }
         ensure!(!cancelled(), "menu preview cancelled");
+        let wings = if appearance.winged && source.wings.is_some() {
+            actor.body.center_offset[1] += COLETTE_WING_CENTER_RISE;
+            let (accessory, model) = super::render::wings(
+                &files,
+                source,
+                ActorId::from_index(0)?,
+                handles.resource(),
+                common.banks.get(COMMON).context("missing wing effects")?,
+            )?;
+            models.push(model);
+            Some(accessory)
+        } else {
+            None
+        };
         let mut effects = Vec::new();
-        let mut wings = None;
         let (timeline, audio) = if let Some(key) = arte
             && let Some(mut action) = action::prepare(
                 common,
@@ -298,20 +312,7 @@ impl Prepared {
                 &mut definition,
                 &mut handles,
             )? {
-            use resonance_content::battle_effect::document::{COMMON, TECHNIQUES};
             ensure!(!cancelled(), "menu preview cancelled");
-            if appearance.winged && source.wings.is_some() {
-                actor.body.center_offset[1] += COLETTE_WING_CENTER_RISE;
-                let (accessory, model) = super::render::wings(
-                    &files,
-                    source,
-                    ActorId::from_index(0)?,
-                    handles.resource(),
-                    common.banks.get(COMMON).context("missing wing effects")?,
-                )?;
-                models.push(model);
-                wings = Some(accessory);
-            }
             for bank in action.resources.effects.values() {
                 if let Some(source) = &bank.bank {
                     effects.push(super::render::effects(
@@ -708,7 +709,15 @@ mod tests {
 
         let colette = characters::Key::new("characters/colette")?;
         let before = Appearance::new(&library, &progress, &colette)?;
-        progress.script_globals[usize::from(appearance::ANGEL_PROGRESS / 4)] = 1000;
+        assert!(load(&before)?.wings.is_none());
+        let stage = usize::from(appearance::ANGEL_PROGRESS / 4);
+        progress.script_globals[stage] = ColetteAngelStage::FirstSealReleased.raw() as i32;
+        let angel = load(&Appearance::new(&library, &progress, &colette)?)?;
+        let wings = angel
+            .wings
+            .context("missing idle wings after the first seal")?;
+        assert!(angel.models.iter().any(|m| m.resource == wings.resource));
+        progress.script_globals[stage] = ColetteAngelStage::SoulLost.raw() as i32;
         let after = Appearance::new(&library, &progress, &colette)?;
         assert_ne!(before, after);
         assert_eq!(

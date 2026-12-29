@@ -238,7 +238,7 @@ impl Actor {
         &mut self,
         renderer: &mut Renderer,
         placement: Option<(&Pose, Mat4, Vec2)>,
-        tick: u32,
+        menu_tick: u32,
         order: usize,
         transition: &mut Transition,
     ) -> Result<bool> {
@@ -253,48 +253,50 @@ impl Actor {
         if !self.ready {
             return Ok(false);
         }
-        let (bodies, weapons, particles) = match pose {
-            Pose::Arte { tick, .. } => {
-                if let Some((height, caster_z)) = self.player.spell_framing() {
-                    transform *= Mat4::from_scale(Vec3::splat(ARTE_HEIGHT / height))
-                        * Mat4::from_translation(-Vec3::Z * caster_z);
+        // An arte keeps its script clock even when it falls back to the idle motion.
+        let (tick, is_arte) = match pose {
+            Pose::Arte { tick, .. } => (*tick, true),
+            Pose::Idle | Pose::WeakIdle => (menu_tick, false),
+        };
+        let (bodies, weapons, particles) = if is_arte {
+            if let Some((height, caster_z)) = self.player.spell_framing() {
+                transform *= Mat4::from_scale(Vec3::splat(ARTE_HEIGHT / height))
+                    * Mat4::from_translation(-Vec3::Z * caster_z);
+            }
+            self.player.sample_arte_with(tick, |frame| {
+                // Looping and seeking revisit the first battle update.
+                if frame.update == 1 {
+                    self.stage = stage_color::State::new([64, 64, 64, 255]);
+                    self.appearance = default();
                 }
-                self.player.sample_arte_with(*tick, |frame| {
-                    // Looping and seeking revisit the first battle update.
-                    if frame.update == 1 {
-                        self.stage = stage_color::State::new([64, 64, 64, 255]);
-                        self.appearance = default();
-                    }
-                    self.audio.dispatch(frame, transform, size)?;
-                    self.stage.advance(frame.clock, &frame.cues);
-                    let paused = frame.clock.feedback_paused();
-                    self.appearance.advance(frame, paused, &[], &default());
-                    Ok(())
-                })?
-            }
-            Pose::Idle | Pose::WeakIdle => {
-                let (body, weapons) = self
-                    .player
-                    .sample_idle(matches!(pose, Pose::WeakIdle), tick)?;
-                (vec![body], weapons, Vec::new())
-            }
+                self.audio.dispatch(frame, transform, size)?;
+                self.stage.advance(frame.clock, &frame.cues);
+                let paused = frame.clock.feedback_paused();
+                self.appearance.advance(frame, paused, &[], &default());
+                Ok(())
+            })?
+        } else {
+            let (body, weapons) = self
+                .player
+                .sample_idle(matches!(pose, Pose::WeakIdle), tick)?;
+            (vec![body], weapons, Vec::new())
         };
         // Resource and actor IDs are local to this sampler. Only the draw
         // order is shared with the other actors in this viewport.
         self.order.actors.fill(order * 2);
         let mut accessories = Vec::new();
-        if matches!(pose, Pose::Arte { .. }) {
-            ensure!(!bodies.is_empty(), "missing menu arte performer");
-            if let Some(wings) = &mut self.wings {
-                let frame = self
-                    .player
-                    .battle_frame()
-                    .context("missing wing owner pose")?;
-                for wing in wings.sample_menu(frame)? {
-                    let key = Key::Accessory(wings.source.owner, wing.pass, false);
-                    accessories.push((wings.source.resource, key, wing));
-                }
+        let performer = bodies.first().context("missing menu performer")?;
+        if let Some(wings) = &mut self.wings {
+            let layers = match self.player.battle_frame() {
+                Some(frame) => wings.sample_menu(frame)?,
+                None => wings.sample_idle(performer, tick)?,
+            };
+            for wing in layers {
+                let key = Key::Accessory(wings.source.owner, wing.pass, false);
+                accessories.push((wings.source.resource, key, wing));
             }
+        }
+        if is_arte {
             let feet =
                 |body: &resonance_battle::ModelFrame| Vec4::from_array(body.world[3]).truncate();
             // The stage lives in the menu's paint layer. Darken it without
@@ -324,7 +326,7 @@ impl Actor {
             placement: Some(transform),
             visible_draws: Some(&mut self.draws),
         };
-        if matches!(pose, Pose::Arte { .. }) {
+        if is_arte {
             draw.begin(&bodies, &weapons, &accessories, &mut renderer.commands);
         }
         for body in &bodies {

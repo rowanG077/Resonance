@@ -89,21 +89,28 @@ fn lineup(first: i32, count: i32, w: i32, total: i32, selected: i32) {
         }
         portrait(party::formation_at(slot), party::member(Actor::Formation(slot)).role, x, w);
     }
-    paint::begin_scene("aster", Left, 153, Width, 125);
+    // Let wings extend past the outer cards without shifting the lineup.
+    let margin = 10;
+    paint::begin_scene("aster", Left - margin, 143, Width + margin * 2, 125);
     for slot in 0 .. total {
         let who = party::formation_at(slot);
         if slot >= first && slot < first + count {
             let mut depth = 0;
+            let mut y = 120;
             if slot == selected {
                 depth = 20;
+                // The tilted camera lowers the feet as the actor steps forward.
+                y -= 2;
             }
-            let mut x = center(slot - first, count);
-            // Give the extended blades room in front of the actor.
+            let mut x = margin + center(slot - first, count);
+            // Leave room for extended blades and raised wings.
             let role = party::member(Actor::Formation(slot)).role;
             if role == Lloyd || role == Kratos {
                 x += 15;
+            } else if role == Colette {
+                y += 2;
             }
-            paint::member(who, x, 110, depth, paint::Pose::Idle, paint::Facing::Camera);
+            paint::member(who, x, y, depth, paint::Pose::Idle, paint::Facing::Camera);
         } else {
             paint::preload_member(who);
         }
