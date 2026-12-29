@@ -377,24 +377,6 @@ impl State {
         }
     }
 
-    /// Keep a longer elemental or lucky track alive through its final hit and recovery.
-    pub(crate) fn attack_track(&mut self, action: ActionId, sequence: &crate::action::Sequence) {
-        let (Some(run), ActionExecution::Attack(attack)) =
-            (&mut self.run, &sequence.definition.execution)
-        else {
-            return;
-        };
-        if let Some(selection) = run
-            .selections
-            .iter_mut()
-            .find(|s| s.tracked_action == Some(action))
-            && attack.end_at > selection.arte.duration
-        {
-            selection.arte.duration = attack.end_at;
-            run.schedule_artes(self.definition.as_ref().unwrap().entry_recovery);
-        }
-    }
-
     pub(crate) fn camera_update(&self) -> Option<crate::camera::Update> {
         let run = self.run.as_ref()?;
         match run.phase {
@@ -969,6 +951,9 @@ impl State {
                 break;
             }
         }
+        if run.phase == UnisonPhase::Executing {
+            run.schedule_artes(battle, definition.entry_recovery);
+        }
         match run.phase {
             UnisonPhase::Windup if run.elapsed > u32::from(WINDUP_TICKS) => {
                 let member = definition
@@ -1248,15 +1233,28 @@ impl Run {
         {
             selection.arte.duration = selection.arte.duration.max(duration);
         }
-        self.schedule_artes(definition.entry_recovery);
         Ok(())
     }
 
     // Entry tracks can resolve in actor order. Apply recovery in selection order
     // so an arte ending inside the previous recovery adds no extra time.
-    fn schedule_artes(&mut self, recovery: u16) {
+    fn schedule_artes(&mut self, battle: &Battle, recovery: u16) {
         self.deadline = 0;
-        for selection in &self.selections {
+        for selection in &mut self.selections {
+            // Entry rolls and steals resolve during attack playback. A landing
+            // or open hit window can keep that attack active past its last event.
+            let elapsed = self.elapsed - selection.started_at;
+            if elapsed > 0
+                && let Some(sequence) = selection.tracked_action.and_then(|id| battle.sequence(&id))
+                && matches!(sequence.execution, crate::action::Execution::Attack(_))
+                && let ActionExecution::Attack(attack) = &sequence.definition.execution
+            {
+                selection.arte.duration = selection
+                    .arte
+                    .duration
+                    .max(attack.end_at)
+                    .max(u16::try_from(elapsed).unwrap_or(u16::MAX));
+            }
             let end = selection.started_at + u32::from(selection.arte.duration);
             if end > self.deadline {
                 self.deadline = end + u32::from(recovery);

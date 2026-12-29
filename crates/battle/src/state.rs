@@ -3120,7 +3120,6 @@ impl Battle {
             }
             if run == AttackRun::Starting {
                 self.choose_attack_entry(id, sequence);
-                self.unison.attack_track(id, sequence);
                 if waiting {
                     sequence.execution = Execution::Attack(AttackRun::WaitingToStart);
                 }

@@ -815,6 +815,8 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
         let run = battle.unison.run.as_ref().unwrap();
         assert_eq!(run.camera.unwrap().yaw, orbit.yaw);
         assert_eq!(battle.random, expected);
+        battle.step(Default::default())?;
+        let run = battle.unison.run.as_ref().unwrap();
         assert_eq!(run.deadline, duration + 12);
         let selection = &run.selections[0];
         let sequence = battle.sequence(&selection.tracked_action.unwrap()).unwrap();
@@ -827,6 +829,42 @@ fn elemental_unison_uses_the_chosen_track_before_adding_recovery() -> Result<()>
             assert!(battle.technique_acquisitions().is_empty());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn elemental_unison_waits_for_the_landing_projectile() -> Result<()> {
+    let mut entry = crate::tests::action(30);
+    let shot = crate::tests::contact_projectile(false, false);
+    crate::tests::attack_mut(&mut entry).events = vec![
+        (
+            1,
+            AttackEvent::Land {
+                pose: None,
+                effect: None,
+                settle: None,
+                recovery_pose: None,
+            },
+        ),
+        (1, AttackEvent::projectile(Arc::new(shot))),
+    ];
+    let (mut battle, _) = elemental_unison(entry, 199, false);
+    definition_mut(&mut battle).members[0].artes[0].altitude = 10000.;
+    select_members(&mut battle, &[0]);
+    // The usual deadline is 30 ticks plus 12 for recovery.
+    for _ in 0..45 {
+        battle.step(Default::default())?;
+    }
+    assert!(battle.actors[0].airborne());
+    battle.actors[0].position[1] = 0.;
+    let frame = battle.step(Default::default())?;
+    assert!(
+        frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue, Cue::ProjectileStarted { .. }))
+    );
+    advance_to_phase(&mut battle, UnisonPhase::Restoring, 20);
     Ok(())
 }
 
@@ -861,11 +899,12 @@ fn elemental_unison_keeps_the_successful_steal_timeline() -> Result<()> {
     select_members(&mut battle, &[0]);
     battle.step(Default::default())?;
     let run = battle.unison.run.as_ref().unwrap();
-    assert_eq!(run.deadline, 42);
     let id = run.selections[0].tracked_action.unwrap();
     battle.sequence_mut(&id).unwrap().struck_target = Some(ActorId(2));
     let cues = battle.update(Default::default(), &mut Loot)?;
     assert!(cues.iter().any(|cue| matches!(cue, Cue::Stole { .. })));
+    assert_eq!(battle.unison.run.as_ref().unwrap().deadline, 42);
+    battle.step(Default::default())?;
     assert_eq!(battle.unison.run.as_ref().unwrap().deadline, 92);
     Ok(())
 }
@@ -913,6 +952,7 @@ fn unison_hammer_rolls_once_and_keeps_the_lucky_toss_until_its_last_hit() -> Res
         }
         battle.step(Default::default())?;
         assert_eq!(battle.random, expected_random);
+        battle.step(Default::default())?;
         let run = battle.unison.run.as_ref().unwrap();
         let duration = match (toss, ice_weapon) {
             (true, _) => 40,
