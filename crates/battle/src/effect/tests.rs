@@ -1025,14 +1025,17 @@ fn bone_particles_sample_current_pose_with_explicit_following() -> Result<()> {
             scale: [2., 3., 4.],
         }
         .matrix();
+        // The movement takes effect next tick, but the current drawing is already raised.
         frame.models[0].world[3][0] += 7.;
+        frame.models[0].world[3][1] += 5.;
+        frame.models[0].sole_lift = 5.;
         effects.advance(&frame, false)?;
         let next = &effects.frames()[0];
         assert_eq!(next.id, first.id);
         assert_eq!(
             next.origin,
             if following {
-                [130., 50., 70.]
+                [130., 55., 70.]
             } else {
                 first.origin
             }
@@ -1040,6 +1043,8 @@ fn bone_particles_sample_current_pose_with_explicit_following() -> Result<()> {
         assert_eq!(next.state.offset, first.state.offset);
         assert_eq!(next.state.angles, first.state.angles);
         if following {
+            frame.models[0].sole_lift = 0.;
+            frame.models[0].world[3][1] -= 5.;
             frame.models[0].particle_world = frame.models[0].world;
             effects.advance(&frame, false)?;
             assert_eq!(effects.frames()[0].origin, [137., 50., 70.]);

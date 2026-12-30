@@ -790,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn interpolated_soles_lift_rendered_body_and_weapon() {
+    fn interpolated_soles_lift_body_weapon_and_following_particles() {
         // The sole touches the floor at both ends but swings one unit below it midway.
         let sole = Vec3::NEG_Y * 2.;
         let frame = |angle: f32| {
@@ -817,6 +817,14 @@ mod tests {
             let height = Mat4::from_cols_array_2d(&ankle).transform_point3(sole).y;
             assert!(height.abs() < 0.0001, "sole height {height} at {alpha}");
             assert_eq!(rendered.weapons[0].world, ankle);
+            let attachment = ParticleOriginAttachment {
+                follow: resonance_battle::EffectFollow::Bone {
+                    actor: body.actor,
+                    bone: 0,
+                },
+                model_ground_relative: false,
+            };
+            assert_eq!(attachment.position(rendered).unwrap()[1], ankle[3][1]);
             assert_eq!(body.particle_world, from.models[0].particle_world);
         }
         assert_eq!(from.models[0].world[3][1], 1.);
