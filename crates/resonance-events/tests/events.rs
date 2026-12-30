@@ -8816,7 +8816,7 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
         (Call::YieldCommand, &[0, 6]),
         (Call::SetEventBit, &[91]),
     ]);
-    for delay in [1, 5, 12] {
+    for (delay, replace) in [(1, false), (5, false), (5, true), (12, false)] {
         let mut world = GameWorld::default();
         world.input_enabled = true;
         let mut events = runtime(
@@ -8847,6 +8847,15 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
             steps(&mut events, 7);
             assert!(events.is_active(other));
             assert!(!events.world.event_flags.contains(&90)); // Callback waits for the other owner.
+        }
+        if replace {
+            // The queued callback must never run on a new occupant of the slot.
+            events.world.insert_actor(102, Actor::new(2, [0.; 3]));
+            steps(&mut events, 12);
+            assert!(!events.world.event_flags.contains(&90));
+            assert!(!events.is_active(root));
+            assert!(events.player_has_control());
+            continue;
         }
         for _ in 0..30 {
             if events.world.event_flags.contains(&91) {

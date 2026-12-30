@@ -24,13 +24,14 @@ struct Instance {
 }
 
 enum Callback {
-    Owned(crate::Operation),
+    // A queued interaction keeps its actor handle until the first dispatch.
+    Owned(crate::Operation, Option<i32>),
     Trigger,
 }
 
 impl Instance {
     fn owned_callback(&self) -> bool {
-        matches!(self.callback, Some(Callback::Owned(_)))
+        matches!(self.callback, Some(Callback::Owned(..)))
     }
 
     fn trigger_callback(&self) -> bool {
@@ -65,7 +66,7 @@ impl Instance {
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        if let Some(Callback::Owned(completion)) = &self.callback {
+        if let Some(Callback::Owned(completion, _)) = &self.callback {
             completion.cancel();
         }
         self.operations.cancel();
@@ -118,7 +119,7 @@ impl EventRuntime {
                         registers: i.registers.clone(),
                         background: i.background.clone(),
                         callback: i.callback.as_ref().map(|c| match c {
-                            Callback::Owned(op) => Callback::Owned(fork.fork(op)),
+                            Callback::Owned(op, actor) => Callback::Owned(fork.fork(op), *actor),
                             Callback::Trigger => Callback::Trigger,
                         }),
                     })
@@ -899,7 +900,7 @@ impl EventRuntime {
         let completion = self.world.operations.begin().map_err(anyhow::Error::msg)?;
         let mut instance = Instance::new(&self.program, pc, handle, Some(key))?;
         instance.event_actor = hit.event_actor();
-        instance.callback = Some(Callback::Owned(completion.clone()));
+        instance.callback = Some(Callback::Owned(completion.clone(), None));
         *entry = Some(instance);
         if take_control {
             self.interaction = Some(handle);
@@ -1124,12 +1125,11 @@ impl EventRuntime {
             crate::authored::SpawnTarget::Callback {
                 entry,
                 key,
-                event_actor,
+                actor,
                 completion,
             } => {
                 let mut callback = Instance::new(&self.program, entry, handle, Some(key))?;
-                callback.event_actor = event_actor;
-                callback.callback = Some(Callback::Owned(completion));
+                callback.callback = Some(Callback::Owned(completion, Some(actor)));
                 callback
             }
         });
@@ -1146,7 +1146,7 @@ impl EventRuntime {
     fn remove_cancelled_dialogue(&mut self) {
         for entry in &mut self.instances {
             if let Some(instance) = entry
-                && matches!(&instance.callback, Some(Callback::Owned(op)) if op.progress().outcome == Some(crate::Outcome::Cancelled))
+                && matches!(&instance.callback, Some(Callback::Owned(op, _)) if op.progress().outcome == Some(crate::Outcome::Cancelled))
             {
                 if self.interaction == Some(instance.handle) {
                     self.interaction = None;
@@ -1753,6 +1753,16 @@ impl EventRuntime {
                 self.instances[slot] = Some(instance);
                 continue;
             }
+            if let Some(Callback::Owned(_, pending)) = &mut instance.callback
+                && let Some(actor) = pending.take()
+            {
+                // Another event may have replaced the actor while it held control.
+                let Ok(id) = self.world.actor_id(actor) else {
+                    self.cancel_task(self.tasks.root(instance.handle));
+                    continue;
+                };
+                instance.event_actor = id as i16;
+            }
             if instance.background.as_ref().is_some_and(|b| {
                 // Entry fades and task ownership withhold player control without
                 // pausing the camera and ambient setup scripts.
@@ -1980,7 +1990,7 @@ impl EventRuntime {
                     self.instances[slot] = Some(instance);
                 }
                 RunEvent::Halted => {
-                    if let Some(Callback::Owned(completion)) = instance.callback.take() {
+                    if let Some(Callback::Owned(completion, _)) = instance.callback.take() {
                         completion.complete(None).map_err(anyhow::Error::msg)?;
                         self.tasks.remove(instance.handle);
                     }

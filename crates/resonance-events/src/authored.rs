@@ -181,7 +181,7 @@ pub(crate) enum SpawnTarget {
     Callback {
         entry: u32,
         key: u32,
-        event_actor: i16,
+        actor: i32,
         completion: crate::Operation,
     },
 }
@@ -346,26 +346,6 @@ impl NativeHost<'_> {
             target,
         });
         Ok(handle)
-    }
-
-    fn call_event(
-        &mut self,
-        kind: u32,
-        key: u32,
-        event_actor: i16,
-    ) -> Result<NativeResult, String> {
-        let Some(entry) = self.scenario.event(kind, key) else {
-            return Ok(NativeResult::Continue(None));
-        };
-        let completion = self.world.operations.begin()?;
-        self.queue_child(SpawnTarget::Callback {
-            entry,
-            key,
-            event_actor,
-            completion: completion.clone(),
-        })?;
-        *self.wait = Some(Wait::Complete(completion));
-        Ok(NativeResult::Suspend)
     }
 
     fn notice(&mut self, arguments: &[NativeValue], flags: u16) -> Result<NativeResult, String> {

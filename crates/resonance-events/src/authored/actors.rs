@@ -75,7 +75,20 @@ pub(super) const fn register(
             },
         )
         .function("game::actors::interact", &[ACTOR], None, true, |h, a, _| {
-            let id = h.actor_id(a[0])?;
-            h.call_event(0, id as u32, id as i16)
+            let actor = a[0];
+            let key = h.actor_id(actor)? as u32;
+            let kind = symphonia_constants::EventKind::ActorInteraction;
+            let Some(entry) = h.scenario.event(kind.into(), key) else {
+                return Ok(NativeResult::Continue(None));
+            };
+            let completion = h.world.operations.begin()?;
+            h.queue_child(SpawnTarget::Callback {
+                entry,
+                key,
+                actor,
+                completion: completion.clone(),
+            })?;
+            *h.wait = Some(Wait::Complete(completion));
+            Ok(NativeResult::Suspend)
         })
 }
