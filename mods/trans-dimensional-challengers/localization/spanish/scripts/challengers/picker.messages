@@ -1,0 +1,8 @@
+message desk = "Equipo de exploración Katz";
+message expeditions = "Expediciones";
+message title = "Rivales de otras dimensiones";
+message about = "Sobre los rivales";
+message help = "Rivales de otras dimensiones\nHéroes de otros mundos te retan a duelo.\nLucha contra ellos de uno en uno\ny repite el combate cuando quieras.\n\nAl vencer a un rival por primera vez,\nrecibirás su muñeco Narikiri.\nEquípatelo para imitarlo en combate\nsin cambiar tus atributos ni tu equipo.\n\nCada uno tiene técnicas y habilidades EX.\nTodos los usuarios comparten su progreso.";
+message back = "Volver";
+message prompt = "Elige un luchador.";
+message fighter(name: text::Character, level: i32) = "{name}   Niv. {level}";

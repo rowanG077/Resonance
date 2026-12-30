@@ -1,0 +1,8 @@
+message desk = "Katz-Expeditionsteam";
+message expeditions = "Expeditionen";
+message title = "Herausforderer aus anderen Welten";
+message about = "Über die Herausforderer";
+message help = "Herausforderer aus anderen Welten\nHelden aus anderen Welten fordern dich\nzum Duell. Du kannst jederzeit wieder\ngegen sie antreten.\n\nWenn du einen Gegner erstmals besiegst,\nbekommst du seine Narikiri-Puppe.\nTrägst du sie, nimmst du im Kampf seine\nGestalt an. Werte und Ausrüstung bleiben.\n\nJede hat eigene Techniken und EX-Skills.\nAlle Träger teilen ihren Fortschritt.";
+message back = "Zurück";
+message prompt = "Wähle einen Kämpfer.";
+message fighter(name: text::Character, level: i32) = "{name}   Lv. {level}";

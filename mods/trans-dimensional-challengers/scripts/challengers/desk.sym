@@ -1,0 +1,73 @@
+script field;
+use challengers::roster;
+use challengers::roster::Reply;
+use game::actors;
+use game::audio;
+use game::battle;
+use game::field;
+use game::items;
+use game::party;
+use game::story;
+use game::text;
+use game::ui;
+use field::treasure_types;
+
+asset Picker: ui::Screen<i32, Reply> = "menus/challengers";
+task fight(doll: items::Item) -> battle::Outcome {
+    return battle::Outcome::Escaped;
+}
+
+task duel(doll: items::Item, slot: i32) -> battle::Outcome {
+    let team = party::formation();
+    let leader = party::leader();
+    let fighter = party::formation_at(slot);
+    for entry in team {
+        match entry {
+            party::Slot::Member(who) => { party::remove_member(who); },
+            party::Slot::Empty => {},
+        }
+    }
+    party::add_member(fighter);
+    let mode = battle::control(battle::Slot::Slot1);
+    if mode == battle::Control::Auto {
+        battle::set_control(battle::Slot::Slot1, battle::Control::SemiAuto);
+    }
+    let rules = battle::set_coliseum(true);
+    let result = await fight(doll);
+    battle::set_coliseum(rules);
+    battle::set_control(battle::Slot::Slot1, mode);
+    if result != battle::Outcome::Escaped { party::recover(fighter); }
+    party::remove_member(fighter);
+    for entry in team {
+        match entry {
+            party::Slot::Member(who) => { party::add_member(who); },
+            party::Slot::Empty => {},
+        }
+    }
+    party::set_leader(leader);
+    return result;
+}
+
+pub task interact(actor: actors::Actor) {
+    match await ui::open(Picker, 0) {
+        Reply::Cancelled => { return; },
+        Reply::Expeditions => { await actors::interact(actor); },
+        Reply::Duel(index, slot) => {
+            match roster::get(index) {
+                None => { return; },
+                Some(visitor) => {
+                    let result = await duel(visitor.reward, slot);
+                    if result == battle::Outcome::Defeat {
+                        await field::notice(loss);
+                    } else if result == battle::Outcome::Victory
+                            && !story::named_flag(visitor.flag) && party::give_item(visitor.reward, 1) {
+                        story::set_named_flag(visitor.flag, true);
+                        treasure_types::reward();
+                        await field::instant_notice(reward(text::item(visitor.reward)));
+                    }
+                },
+            }
+        },
+    }
+}
+// localized messages

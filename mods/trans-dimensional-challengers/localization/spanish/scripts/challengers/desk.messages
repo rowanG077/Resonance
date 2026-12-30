@@ -1,0 +1,2 @@
+message loss = "El desafío sigue en pie.\n¡Vuelve cuando estés listo!";
+message reward(item: text::Item) = "¡Has ganado {item}!";

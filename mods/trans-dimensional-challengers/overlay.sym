@@ -1,0 +1,27 @@
+script assets;
+use assets::Library;
+use assets::Field;
+use std;
+
+pub fn patch(original: Library) -> Library {
+    let mut library = original;
+    // The counter handles service when present. The clerk takes over at other times.
+    let desk = Field::Interaction { actors: [48, 46], task: "challengers::desk::interact" };
+    let offices = [
+        "fields/altamira-0017", "fields/asgard-0029", "fields/exire-0187",
+        "fields/flanoir-0319", "fields/heimdall-0287", "fields/heimdall-0291",
+        "fields/hima-0300", "fields/izoold-0353", "fields/katz-village-0419",
+        "fields/luin-0452", "fields/luin-0455", "fields/meltokio-0389",
+        "fields/mizuho-0326", "fields/palmacosta-0054", "fields/sybak-0434",
+        "fields/triet-0485",
+    ];
+    for key in std::map::keys(library.fields) {
+        if !std::list::contains(offices, string(key)) {
+            continue;
+        }
+        let mut office = library.fields[key];
+        office.interactions = std::list::push(office.interactions, desk);
+        library.fields[key] = office;
+    }
+    return library;
+}

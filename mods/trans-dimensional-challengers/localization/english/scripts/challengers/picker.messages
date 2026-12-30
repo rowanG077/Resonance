@@ -1,0 +1,8 @@
+message desk = "Katz Exploration Team";
+message expeditions = "Expedition services";
+message title = "Trans-dimensional Challengers";
+message about = "About Challengers";
+message help = "Trans-dimensional Challengers\nHeroes from other worlds have come to\ntest your strength in one-on-one duels.\nYou can challenge them again anytime.\n\nThe first time you defeat a challenger,\nthey give you their Narikiri Doll.\nEquip it to take their form in battle.\nYou keep your own stats and equipment.\n\nEach doll has its own artes and EX Skills.\nAll wearers share the doll's progress.";
+message back = "Back";
+message prompt = "Choose a fighter.";
+message fighter(name: text::Character, level: i32) = "{name}   Lv. {level}";

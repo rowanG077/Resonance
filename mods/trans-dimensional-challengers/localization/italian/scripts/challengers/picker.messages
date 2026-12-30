@@ -1,0 +1,8 @@
+message desk = "Squadra di esplorazione Katz";
+message expeditions = "Spedizioni";
+message title = "Sfidanti interdimensionali";
+message about = "Info sugli sfidanti";
+message help = "Sfidanti interdimensionali\nEroi di altri mondi ti sfidano a duello.\nAffrontali uno alla volta e sfidali\ndi nuovo quando vuoi.\n\nLa prima volta che batti uno sfidante,\nottieni la sua bambola Narikiri.\nEquipaggiala per imitarlo in battaglia.\nMantieni statistiche ed equipaggiamento.\n\nOgni bambola ha tecniche e abilità EX.\nChi la indossa ne condivide i progressi.";
+message back = "Indietro";
+message prompt = "Scegli un combattente.";
+message fighter(name: text::Character, level: i32) = "{name}   Liv. {level}";
