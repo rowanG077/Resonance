@@ -870,13 +870,16 @@ impl Actor {
     }
     // Let collision resolve the final step as scripted movement, then wake
     // polling tasks in this same update.
-    pub(crate) fn finish_authored_motion(&mut self) {
+    pub(crate) fn finish_authored_motion(&mut self, previous: [f32; 3]) {
         let Some(motion) = &self.motion else { return };
         let finished = match self.motion_control {
             MotionControl::Timed(0) => true,
             MotionControl::Speed => {
-                self.position[..2] == motion.target[..2]
-                    && (self.grounded || self.position[2] == motion.target[2])
+                // Stop when collision prevented the entire step. A slide
+                // along either axis still counts as progress.
+                let axes = if self.grounded { 2 } else { 3 };
+                let position = &self.position[..axes];
+                position == &motion.target[..axes] || position == &previous[..axes]
             }
             _ => false,
         };
@@ -1148,7 +1151,7 @@ pub struct GameWorld {
     pub input: crate::input::Input,
     /// Native event pause, independent of an authored task's input ownership.
     pub mapped_input_disabled: bool,
-    pub(crate) mapped_input_foreground: bool,
+    pub(crate) mapped_input_foreground: Option<i32>,
     pub controlled_actor: i32,
     /// Block retained by the player's grab action, independent of script targets.
     pub grabbed_block: Option<i32>,

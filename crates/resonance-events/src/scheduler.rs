@@ -860,7 +860,7 @@ impl EventRuntime {
         // Radar expiry gets one chance to start its callback. If a foreground
         // event owns the slot, drop the callback instead of retrying it later.
         if self.interaction.is_some()
-            || self.world.mapped_input_disabled && self.world.mapped_input_foreground
+            || self.world.mapped_input_disabled && self.world.mapped_input_foreground.is_some()
         {
             return Ok(None);
         }
@@ -871,9 +871,7 @@ impl EventRuntime {
     }
 
     fn field_control_in_transition(&self) -> bool {
-        self.world.field_exit.is_some()
-            || self.world.field_transition.is_some()
-            || self.world.world_transition.is_some()
+        self.world.transition_pending()
             || self
                 .instances
                 .iter()
@@ -1089,12 +1087,6 @@ impl EventRuntime {
     fn cancel_task(&mut self, handle: i32) {
         self.cancel_task_tree(handle);
         self.remove_cancelled_dialogue();
-        if self.interaction == Some(handle) {
-            self.interaction = None;
-            self.world.input_enabled = true;
-            self.world.mapped_input_disabled = false;
-            self.world.mapped_input_foreground = false;
-        }
     }
     fn cancel_task_tree(&mut self, handle: i32) {
         for child in self.tasks.children(handle) {
@@ -1107,6 +1099,15 @@ impl EventRuntime {
             {
                 *instance = None;
             }
+        }
+        // A cancelled callback cannot run its matching EnableMappedInput.
+        if self.world.mapped_input_foreground == Some(handle) {
+            self.world.mapped_input_foreground = None;
+            self.world.mapped_input_disabled = false;
+        }
+        if self.interaction == Some(handle) {
+            self.interaction = None;
+            self.world.input_enabled = !self.world.mapped_input_disabled;
         }
         self.tasks.remove(handle);
     }
@@ -1149,17 +1150,11 @@ impl EventRuntime {
         self.remove_cancelled_dialogue();
     }
     fn remove_cancelled_dialogue(&mut self) {
-        for entry in &mut self.instances {
-            if let Some(instance) = entry
+        for slot in 0..self.instances.len() {
+            if let Some(instance) = &self.instances[slot]
                 && matches!(&instance.callback, Some(Callback::Owned(op, _)) if op.progress().outcome == Some(crate::Outcome::Cancelled))
             {
-                if self.interaction == Some(instance.handle) {
-                    self.interaction = None;
-                    self.world.input_enabled = true;
-                    self.world.mapped_input_disabled = false;
-                    self.world.mapped_input_foreground = false;
-                }
-                *entry = None;
+                self.cancel_task_tree(instance.handle);
             }
         }
         self.world.reap_authored_resources();
@@ -1261,7 +1256,7 @@ impl EventRuntime {
         self.interaction = None;
         self.world.input_enabled = false;
         self.world.mapped_input_disabled = false;
-        self.world.mapped_input_foreground = false;
+        self.world.mapped_input_foreground = None;
     }
     pub fn step(&mut self) -> Result<()> {
         self.step_with_motion(
@@ -1531,7 +1526,9 @@ impl EventRuntime {
             }
             resolve_motion(&mut self.world, *id, previous, false);
             let actor = self.world.actors.get_mut(id).unwrap();
-            actor.finish_authored_motion();
+            if !ambient.movement_paused {
+                actor.finish_authored_motion(previous);
+            }
             let controlled = self.world.input_enabled && *id == self.world.controlled_actor;
             if controlled
                 && self.world.current_field.is_some()

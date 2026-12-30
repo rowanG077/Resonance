@@ -401,26 +401,27 @@ mod tests {
     }
 
     #[test]
-    fn npc_releases_its_held_heading_at_the_edge_of_the_floor() -> anyhow::Result<()> {
-        let start = [0., 120., 0.];
-        let mut field = walking_from([0.; 3], &[start]);
-        start_move(
-            &mut field,
-            100,
-            "actors::move_relative(actor, 0, -20, Pace::Speed(5), actors::Facing::KeepHeading);",
-        )?;
-        step(&mut field, [0.; 2]);
-        assert!(
-            field.events.world.actors[&100]
-                .appearance
-                .fixed_heading
-                .is_some()
-        );
-        step(&mut field, [0.; 2]);
-        let actor = &field.events.world.actors[&100];
-        assert_eq!(actor.position, start);
-        assert!(actor.motion.is_none());
-        assert!(actor.appearance.fixed_heading.is_none());
+    fn a_blocked_npc_releases_its_facing_and_waiting_script() -> anyhow::Result<()> {
+        // The first step hits the floor edge or the stationary player's cylinder.
+        for start in [[0., 120., 0.], [0., -92., 0.]] {
+            let mut field = walking_from([0.; 3], &[start]);
+            let task = start_move(
+                &mut field,
+                100,
+                r#"
+                actors::move_relative(actor, 0, -20, Pace::Speed(5), actors::Facing::KeepHeading);
+                while actors::is_moving(actor) { await field::next_update(); }
+            "#,
+            )?;
+            step(&mut field, [0.; 2]);
+            let actor = &field.events.world.actors[&100];
+            assert!(actor.appearance.fixed_heading.is_some());
+            step(&mut field, [0.; 2]);
+            let actor = &field.events.world.actors[&100];
+            assert_eq!(actor.position, start);
+            assert!(actor.appearance.fixed_heading.is_none());
+            assert!(!field.events.is_active(task));
+        }
         Ok(())
     }
 

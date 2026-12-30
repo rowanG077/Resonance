@@ -8747,15 +8747,11 @@ fn field_interaction_wraps_only_the_first_present_actor() {
     }
 }
 
-fn start_authored_interaction(events: &mut EventRuntime) -> i32 {
+fn start_authored_interaction(events: &mut EventRuntime, entry: &str) -> i32 {
     events.world.insert_actor(102, Actor::new(1, [0.; 3]));
     let actor = events.world.authored_actor(102).unwrap();
     events
-        .start_authored(
-            interaction_task(),
-            "test::main",
-            &[NativeValue::Scalar(actor)],
-        )
+        .start_authored(interaction_task(), entry, &[NativeValue::Scalar(actor)])
         .unwrap()
 }
 
@@ -8773,7 +8769,7 @@ fn authored_interaction_waits_for_the_scenario_callback_without_releasing_contro
         Default::default(),
         world,
     );
-    start_authored_interaction(&mut events);
+    start_authored_interaction(&mut events, "test::main");
     events.step().unwrap();
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 102);
     assert!(!events.world.input_enabled);
@@ -8883,7 +8879,7 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
 }
 
 #[test]
-fn cancelling_an_interaction_task_cancels_its_legacy_dialogue_and_callback() {
+fn cancelled_and_unjoined_interactions_release_dialogue_and_input() {
     let child = script(&[
         (Call::DisableMappedInput, &[]),
         (Call::ConfigureDialogue, &[0, 4, -2, 4, 0, 0, 0, 1]),
@@ -8897,19 +8893,25 @@ fn cancelling_an_interaction_task_cancels_its_legacy_dialogue_and_callback() {
         102,
         r#"empty = j"\0"; body = j"The seal opens.\0";"#,
     );
-    let mut events = runtime(program, Default::default(), controlled_world());
-    let handle = start_authored_interaction(&mut events);
-    events.step().unwrap();
-    let dialogue = events.world.dialogue[&0].operation.clone();
-    assert!(events.world.mapped_input_disabled);
-    events.cancel_authored(handle).unwrap();
-    assert!(!events.world.mapped_input_disabled);
-    assert_eq!(dialogue.progress().outcome, Some(Outcome::Cancelled));
-    assert!(events.world.dialogue.is_empty());
-    assert_eq!(events.active_instances(), 0);
-    events.step().unwrap();
-    assert!(events.world.event_flags.is_empty());
-    assert!(events.player_has_control());
+    for entry in ["test::main", "test::detached"] {
+        let mut events = runtime(program.clone(), Default::default(), controlled_world());
+        let handle = start_authored_interaction(&mut events, entry);
+        events.step().unwrap();
+        let dialogue = events.world.dialogue[&0].operation.clone();
+        assert!(events.world.mapped_input_disabled);
+        if entry == "test::main" {
+            events.cancel_authored(handle).unwrap();
+        } else {
+            events.step().unwrap(); // Parent returns without joining the callback's owner.
+        }
+        assert!(!events.world.mapped_input_disabled);
+        assert_eq!(dialogue.progress().outcome, Some(Outcome::Cancelled));
+        assert!(events.world.dialogue.is_empty());
+        assert_eq!(events.active_instances(), 0);
+        events.step().unwrap();
+        assert!(events.world.event_flags.is_empty());
+        assert!(events.player_has_control());
+    }
 }
 
 #[test]
@@ -8921,7 +8923,7 @@ fn cancelling_a_scenario_menu_retires_the_authored_interaction() {
     let session = resources.session_data.as_ref().unwrap();
     world.party = Some(party::Party::new(session, Default::default()).unwrap());
     let mut events = runtime(program_record(&[0x20ff], &child, 0, 102), resources, world);
-    start_authored_interaction(&mut events);
+    start_authored_interaction(&mut events, "test::main");
     events.step().unwrap();
     let menu = events.world.menu_request.take().unwrap();
     events.cancel_screen(&menu.operation);
@@ -8940,7 +8942,7 @@ fn interaction_errors_retire_the_authored_parent() {
         Default::default(),
         world,
     );
-    start_authored_interaction(&mut events);
+    start_authored_interaction(&mut events, "test::main");
     let error = format!("{:#}", events.step().unwrap_err());
     assert!(error.contains("unsupported native 0x76"), "{error}");
     assert_eq!(events.active_instances(), 0);
@@ -8954,6 +8956,10 @@ fn interaction_task() -> Arc<Program> {
         use game::actors;
         use game::story;
         use game::field;
+        pub task detached(actor: actors::Actor) {
+            let child = spawn main(actor);
+            await field::next_update();
+        }
         pub task main(actor: actors::Actor) {
             await actors::interact(actor);
             story::set_flag(43, true);
