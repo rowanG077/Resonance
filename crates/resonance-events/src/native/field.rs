@@ -2170,25 +2170,22 @@ fn adjust_bone(
 
 fn camera_property(rig: &mut CameraRig, prop: i32, v: i32) -> Result<i32, String> {
     let prop = CameraProperty::try_from(prop).map_err(|_| "camera property is not implemented")?;
-    match prop {
-        CameraProperty::Follow
-        | CameraProperty::AnchorToActor
-        | CameraProperty::TargetMaxX
-        | CameraProperty::TargetMinY
-        | CameraProperty::TargetMaxY
-        | CameraProperty::TargetMinZ
-        | CameraProperty::TargetMaxZ => rig.target_settled = false,
-        CameraProperty::AxisX
-        | CameraProperty::AxisY
-        | CameraProperty::AxisZ
-        | CameraProperty::PositionMinX
-        | CameraProperty::PositionMaxX
-        | CameraProperty::PositionMinY
-        | CameraProperty::PositionMaxY
-        | CameraProperty::PositionMinZ
-        | CameraProperty::PositionMaxZ
-        | CameraProperty::TargetMinX => rig.position_settled = false,
-        _ => {}
+    if (CameraProperty::PositionMinX..=CameraProperty::TargetMaxZ).contains(&prop) {
+        let (bounds, first) = if prop < CameraProperty::TargetMinX {
+            rig.position_settled = false;
+            (
+                &mut rig.command_camera().position_bounds,
+                CameraProperty::PositionMinX,
+            )
+        } else {
+            rig.target_settled = false;
+            (
+                &mut rig.command_camera().target_bounds,
+                CameraProperty::TargetMinX,
+            )
+        };
+        let index = usize::from(prop.raw() - first.raw());
+        return Ok(std::mem::replace(&mut bounds[index / 2][index % 2], v as f32) as i32);
     }
     Ok(match prop {
         CameraProperty::PositionRate | CameraProperty::TargetRate => {
@@ -2209,57 +2206,32 @@ fn camera_property(rig: &mut CameraRig, prop: i32, v: i32) -> Result<i32, String
             let previous = std::mem::replace(rate, (v as f32).max(1.));
             old.unwrap_or(previous) as i32
         }
-        prop => {
+        CameraProperty::Follow | CameraProperty::AnchorToActor => {
+            rig.target_settled = false;
             let camera = rig.command_camera();
-            match prop {
-                CameraProperty::Follow
-                | CameraProperty::AnchorToActor
-                | CameraProperty::AxisX
-                | CameraProperty::AxisY
-                | CameraProperty::AxisZ => {
-                    let flag = match prop {
-                        CameraProperty::Follow => &mut camera.follow,
-                        CameraProperty::AnchorToActor => &mut camera.anchor_to_actor,
-                        _ => &mut camera.axes[(prop.raw() - CameraProperty::AxisX.raw()) as usize],
-                    };
-                    i32::from(std::mem::replace(flag, v & 1 != 0))
-                }
-                CameraProperty::FovHundredths => {
-                    let old = camera.fov_degrees as i32 * 100;
-                    require((100..17900).contains(&v), "invalid camera field of view")?;
-                    camera.fov_degrees = v as f32 / 100.;
-                    old
-                }
-                CameraProperty::PositionMinX
-                | CameraProperty::PositionMaxX
-                | CameraProperty::PositionMinY
-                | CameraProperty::PositionMaxY
-                | CameraProperty::PositionMinZ
-                | CameraProperty::PositionMaxZ
-                | CameraProperty::TargetMinX
-                | CameraProperty::TargetMaxX
-                | CameraProperty::TargetMinY
-                | CameraProperty::TargetMaxY
-                | CameraProperty::TargetMinZ
-                | CameraProperty::TargetMaxZ => {
-                    let (bounds, index) = if prop < CameraProperty::TargetMinX {
-                        (
-                            &mut camera.position_bounds,
-                            (prop.raw() - CameraProperty::PositionMinX.raw()) as usize,
-                        )
-                    } else {
-                        (
-                            &mut camera.target_bounds,
-                            (prop.raw() - CameraProperty::TargetMinX.raw()) as usize,
-                        )
-                    };
-                    let old = bounds[index / 2][index % 2];
-                    bounds[index / 2][index % 2] = v as f32;
-                    old as i32
-                }
-                _ => return Err("camera property is not implemented".into()),
-            }
+            let flag = if prop == CameraProperty::Follow {
+                &mut camera.follow
+            } else {
+                &mut camera.anchor_to_actor
+            };
+            i32::from(std::mem::replace(flag, v & 1 != 0))
         }
+        CameraProperty::AxisX | CameraProperty::AxisY | CameraProperty::AxisZ => {
+            rig.position_settled = false;
+            let axis = usize::from(prop.raw() - CameraProperty::AxisX.raw());
+            i32::from(std::mem::replace(
+                &mut rig.command_camera().axes[axis],
+                v & 1 != 0,
+            ))
+        }
+        CameraProperty::FovHundredths => {
+            let camera = rig.command_camera();
+            let old = camera.fov_degrees as i32 * 100;
+            require((100..17900).contains(&v), "invalid camera field of view")?;
+            camera.fov_degrees = v as f32 / 100.;
+            old
+        }
+        _ => return Err("camera property is not implemented".into()),
     })
 }
 

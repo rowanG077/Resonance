@@ -673,6 +673,10 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
             story::set_flag(43, previous == 3201 && camera::get(camera::Property::FovHundredths) == 3250
                 && camera::flag(camera::Flag::Follow)
                 && camera::measure(camera::Measurement::Distance) == 700);
+            camera::set(camera::Property::TargetRate, 8);
+            camera::set_bound(camera::Bound::TargetMinX, 84);
+            await camera::wait();
+            story::set_flag(44, true);
         }
     "#,
     );
@@ -696,6 +700,18 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     assert!(!runtime.world.event_flags.contains(&43));
     runtime.step().unwrap();
     assert!(runtime.world.event_flags.contains(&43));
+    runtime.step().unwrap();
+    // Increasing the target's lower bound eases from 4 toward 84 at rate 8.
+    assert_eq!(runtime.world.field_camera.as_ref().unwrap().target[0], 14.);
+    assert!(!runtime.world.event_flags.contains(&44));
+    for _ in 0..60 {
+        runtime.step().unwrap();
+        if runtime.world.event_flags.contains(&44) {
+            break;
+        }
+    }
+    assert!(runtime.world.event_flags.contains(&44));
+    assert_eq!(runtime.world.field_camera.as_ref().unwrap().target[0], 84.);
 }
 
 #[test]
