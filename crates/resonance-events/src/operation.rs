@@ -325,6 +325,7 @@ impl Wait {
                 window.track(scope)
             }
             Self::Signal { operation: op, .. }
+            | Self::CostumeChange { operation: op, .. }
             | Self::Complete(op)
             | Self::Transfer(op)
             | Self::ReturnZero(op)

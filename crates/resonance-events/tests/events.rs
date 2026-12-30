@@ -1561,8 +1561,9 @@ fn costume_change_selects_a_body_and_survives_save() {
         models: [(base_handle, base_model)].into(),
         ..Default::default()
     };
-    let start = |resources: &ResourceLibrary| {
-        let mut world = GameWorld::default();
+    let change_script = script(&[(Call::SetCharacterCostume, &[4, 255])]);
+    let start = |resources: &ResourceLibrary, scenario| {
+        let mut world = controlled_world();
         world.party = Some(party::Party::new(&data, Default::default()).unwrap());
         let mut actor = Actor::new(base_handle, [0.; 3]);
         actor.character = Some(owner.clone());
@@ -1571,15 +1572,9 @@ fn costume_change_selects_a_body_and_survives_save() {
         cameo.party_member = false;
         world.insert_actor(40, cameo);
         world.insert_actor(4, actor);
-        runtime(
-            program(
-                &script(&[(Call::SetCharacterCostume, &[4, 255])]),
-                &[0x20ff],
-            ),
-            resources.clone(),
-            world,
-        )
+        runtime(scenario, resources.clone(), world)
     };
+    let direct = program(&change_script, &[0x20ff]);
     let current_costume = |events: &EventRuntime| {
         events
             .world
@@ -1591,7 +1586,7 @@ fn costume_change_selects_a_body_and_survives_save() {
             .costume
             .clone()
     };
-    let mut events = start(&resources);
+    let mut events = start(&resources, direct.clone());
     let request = events.world.resource_requests.first().unwrap().clone();
     assert_eq!(request.action, ResourceAction::Prepare);
     assert_eq!(
@@ -1630,7 +1625,7 @@ fn costume_change_selects_a_body_and_survives_save() {
             key: key.as_str().into(),
         })
     };
-    let resident = start(events.resources());
+    let resident = start(events.resources(), direct.clone());
     assert!(resident.main_finished());
     assert!(resident.world.resource_requests.is_empty());
     for events in [&events, &resident] {
@@ -1722,29 +1717,41 @@ fn costume_change_selects_a_body_and_survives_save() {
         asset(&selected)
     );
     assert_eq!(current_costume(&restored), selected);
-    let mut cancelled = start(&resources);
-    let pending = cancelled.world.resource_requests[0].operation.clone();
-    let tick = cancelled.tick();
-    cancelled.cancel();
-    assert_eq!(pending.progress().outcome, Some(Outcome::Cancelled));
-    assert!(cancelled.world.resource_requests.is_empty());
-    cancelled.step().unwrap();
-    assert_eq!(
-        cancelled.tick(),
-        tick + 1,
-        "cancelled preparation releases its clock gate"
-    );
-    assert_eq!(current_costume(&cancelled), original);
-    assert_eq!(
-        cancelled.world.actors[&4].model_resource(),
-        Some(base_handle)
-    );
-    assert!(
-        cancelled.world.actors[&4]
-            .appearance
-            .hidden_nodes
-            .is_empty()
-    );
+    let wrapped = program_record(&[0x20ff], &change_script, 0, 102);
+    for (scenario, interaction) in [(direct, false), (wrapped, true)] {
+        let mut cancelled = start(&resources, scenario);
+        let handle = interaction.then(|| {
+            let handle = start_authored_interaction(&mut cancelled, "test::main");
+            cancelled.step().unwrap();
+            handle
+        });
+        let pending = cancelled.world.resource_requests[0].operation.clone();
+        let tick = cancelled.tick();
+        if let Some(handle) = handle {
+            cancelled.cancel_authored(handle).unwrap();
+        } else {
+            cancelled.cancel();
+        }
+        assert_eq!(pending.progress().outcome, Some(Outcome::Cancelled));
+        assert!(cancelled.world.resource_requests.is_empty());
+        cancelled.step().unwrap();
+        assert_eq!(
+            cancelled.tick(),
+            tick + 1,
+            "cancelled preparation releases its clock gate"
+        );
+        assert_eq!(current_costume(&cancelled), original);
+        assert_eq!(
+            cancelled.world.actors[&4].model_resource(),
+            Some(base_handle)
+        );
+        assert!(
+            cancelled.world.actors[&4]
+                .appearance
+                .hidden_nodes
+                .is_empty()
+        );
+    }
 }
 
 #[test]
