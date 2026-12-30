@@ -153,7 +153,13 @@ field_api! {
         Ok(NativeResult::Continue(Some(h.member(&a[0])?.affinity)))
     };
     party::adjust_affinity(character: CHARACTER, delta: I32) -> I32 => AdjustCharacterAffinity;
-    party::raise_level(character: CHARACTER, level: I32) => RaisePartyMemberLevel;
+    party::raise_level(character: CHARACTER, level: I32) => |h, a, m| {
+        // Imported scenarios use -1 to request the party average.
+        if a[1].as_scalar()? <= 0 {
+            return Err("invalid target level".into());
+        }
+        h.scenario(NativeCall::RaisePartyMemberLevel, a, m)
+    };
 
     story::synopsis(index: I32) -> I32 => GetSynopsisStatus;
     story::set_synopsis(index: I32, status: I32, extra: I32) => |h, a, m| {

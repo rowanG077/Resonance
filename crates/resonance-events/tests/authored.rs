@@ -630,6 +630,13 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
         );
     }
 }
+
+fn basic_party_runtime() -> anyhow::Result<(tempfile::TempDir, EventRuntime)> {
+    let (root, library) = source::library_with(|_| Ok(()))?;
+    let data = SessionData::load(source::files(&library)?.as_ref())?;
+    Ok((root, party_runtime(library, data)?))
+}
+
 fn party_runtime(library: Library, data: SessionData) -> anyhow::Result<EventRuntime> {
     let party = resonance_events::party::Party::new(&data, Default::default())?;
     let mut runtime = runtime_with(ResourceLibrary {
@@ -692,6 +699,28 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
 }
 
 #[test]
+fn typed_levels_do_not_interpret_negative_targets_as_party_averages() -> anyhow::Result<()> {
+    let program = compile(
+        r#"
+        use game::party;
+        asset Other: game::characters::Character = "characters/test-2";
+        pub task main() {
+            party::raise_level(party::leader(), 2);
+            if party::add_member(Other) { party::raise_level(Other, -1); }
+        }
+        "#,
+    );
+    let (_root, mut runtime) = basic_party_runtime()?;
+    runtime.start_authored(program, "test::main", &[])?;
+    let error = format!("{:#}", runtime.step().unwrap_err());
+    assert!(error.contains("invalid target level"), "{error}");
+    let party = runtime.world.party.unwrap();
+    assert_eq!(party.member(&source::character(1)).unwrap().level, 2);
+    assert_eq!(party.member(&source::character(2)).unwrap().level, 1);
+    Ok(())
+}
+
+#[test]
 fn replacing_the_last_member_requires_another_leader() -> anyhow::Result<()> {
     let program = compile(
         r#"
@@ -707,9 +736,7 @@ fn replacing_the_last_member_requires_another_leader() -> anyhow::Result<()> {
         }
     "#,
     );
-    let (_root, library) = source::library_with(|_| Ok(()))?;
-    let data = SessionData::load(source::files(&library)?.as_ref())?;
-    let mut runtime = party_runtime(library, data)?;
+    let (_root, mut runtime) = basic_party_runtime()?;
     runtime.start_authored(program, "test::main", &[])?;
     runtime.step()?;
     assert!(runtime.world.event_flags.contains(&1));
@@ -905,7 +932,7 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
             let actor = actors::controlled();
             actors::set(actor, actors::Property::TintRed, 201);
             actors::set_position(actor, 10, 4, 0);
-            actors::move_to(actor, 20, 4, 0, Pace::Duration(2ticks));
+            actors::move_to(actor, 12, 4, 40, Pace::Duration(4ticks));
             while actors::is_moving(actor) {
                 await field::next_update();
             }
@@ -926,7 +953,8 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
         .world
         .insert_actor(71, resonance_events::Actor::new(1, [0.; 3]));
     runtime.start_authored(program, "test::main", &[]).unwrap();
-    for x in [10., 15., 20.] {
+    // Grounded movement ignores destination Z and still covers the last half unit.
+    for x in [10., 10.5, 11., 11.5, 12.] {
         runtime.step().unwrap();
         assert_eq!(runtime.world.actors[&71].position, [x, 4., 0.]);
         assert!(runtime.world.emotes.is_empty());
@@ -1252,9 +1280,7 @@ fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::
         }
     "#,
     );
-    let (_root, library) = source::library_with(|_| Ok(()))?;
-    let data = SessionData::load(source::files(&library)?.as_ref())?;
-    let mut runtime = party_runtime(library, data)?;
+    let (_root, mut runtime) = basic_party_runtime()?;
     let handle = runtime.start_authored(program.clone(), "test::main", &[])?;
     runtime.step()?;
     assert!(runtime.world.menu_request.is_some());

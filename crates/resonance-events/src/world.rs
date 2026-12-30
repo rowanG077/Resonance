@@ -792,7 +792,9 @@ impl Actor {
             delta[if battle_space { 1 } else { 2 }] = 0.;
         }
         let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if distance < 1. {
+        // A slow scripted move can still have several steps inside a single unit.
+        let subunit = motion.speed > 0. && motion.speed < 1.;
+        if distance < f32::EPSILON || (!subunit && distance < 1.) {
             if self.movement_rotation_lock {
                 // A backwards move ends in the held pose, ready for the next turn.
                 self.face(self.model_heading());
