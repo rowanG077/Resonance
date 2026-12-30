@@ -6,7 +6,7 @@ use crate::authored::{self, Resources};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     diagnostics::Diagnostics,
-    font::{BitmapFont, DialogueArt},
+    font::{BitmapFont, DialogueArt, Spacing},
     library::{DESCRIPTOR, Descriptor, GAME, Library, Source, VERSION},
     menu::MenuArt,
     menu_screen::{self, Key, Screen},
@@ -155,6 +155,7 @@ impl Catalog {
         let mut resources = ScreenResources {
             library,
             font: font.as_deref(),
+            spacing: Spacing::Menu,
         };
         let painters = super::paint::native_declarations();
         // Keep the two host capability sets separate even if a manifest names
@@ -352,6 +353,7 @@ pub fn check(library: &Library) -> Result<()> {
 struct ScreenResources<'a> {
     library: &'a Library,
     font: Option<&'a BitmapFont>,
+    spacing: Spacing,
 }
 
 impl Resources for ScreenResources<'_> {
@@ -365,9 +367,7 @@ impl Resources for ScreenResources<'_> {
 
     fn message(&mut self, text: &str) -> Result<()> {
         if let Some(font) = self.font {
-            for line in text.split('\n').filter(|line| !line.is_empty()) {
-                font.validate_text(line)?;
-            }
+            font.validate_message(text, self.spacing)?;
         }
         Ok(())
     }

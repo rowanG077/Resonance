@@ -404,14 +404,10 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
             )?;
             self.font = Some(font.clone());
         }
-        let font = self.font.as_ref().unwrap();
-        for character in text.chars().filter(|character| *character != '\n') {
-            ensure!(
-                font.glyphs.contains_key(&character),
-                "authored message requires an uncooked glyph {character:?}"
-            );
-        }
-        Ok(())
+        self.font
+            .as_ref()
+            .unwrap()
+            .validate_message(text, resonance_content::font::Spacing::Font)
     }
     fn substitution(&mut self, ty: symphonia_script::authored::Type) -> Result<()> {
         use symphonia_script::authored::{TextReferenceKind, Type};

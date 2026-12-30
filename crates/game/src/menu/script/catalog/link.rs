@@ -50,6 +50,7 @@ impl Catalog {
         let mut resources = ScreenResources {
             library: self.library.as_ref().context("missing script library")?,
             font: self.font.as_deref(),
+            spacing: super::Spacing::Font,
         };
         let mut programs = BTreeMap::new();
         for (name, source) in sources {
