@@ -222,6 +222,7 @@ pub(crate) enum Wait {
     ControlReleased,
     Camera {
         after: u32,
+        live_view: bool,
     },
     CameraPath {
         after: u32,
@@ -445,12 +446,22 @@ impl Wait {
             Self::Tick(wake) | Self::ControlHandoff(wake) => {
                 return Ok(world.tick >= *wake);
             }
-            Self::Camera { after } => {
-                return Ok(world.tick > *after
-                    && world
-                        .field_camera
-                        .as_ref()
-                        .is_none_or(|camera| camera.settled()));
+            Self::Camera { after, live_view } => {
+                // Scenario scripts wait on individual cameras. Typed scripts
+                // wait for whichever source is actually driving the view.
+                let Some(rig) = &world.field_camera else {
+                    return Ok(world.tick > *after);
+                };
+                let settled = match (*live_view, &rig.motion, &world.camera) {
+                    (true, Some(path), _) => {
+                        path.settled(symphonia_constants::WaitCondition::CameraPathComplete.raw())
+                    }
+                    (true, _, Some(track)) => {
+                        !track.playing || track.rate <= 0. || track.finished()
+                    }
+                    _ => rig.settled(),
+                };
+                return Ok(world.tick > *after && settled);
             }
             Self::CameraPath { after, channel } => {
                 return Ok(world.tick > *after

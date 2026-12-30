@@ -29,7 +29,7 @@ impl NativeHost<'_> {
         }
     }
 
-    pub(super) fn yield_command(
+    pub(crate) fn yield_command(
         &mut self,
         command: WaitCondition,
         operand: &NativeValue,
@@ -122,6 +122,7 @@ impl NativeHost<'_> {
                 }
                 Camera if !skit => Wait::Camera {
                     after: self.world.tick,
+                    live_view: self.program.authored().is_some(),
                 },
                 CameraPathComplete | CameraPathPosition | CameraPathOffset | CameraPathAngles
                 | CameraPathFov

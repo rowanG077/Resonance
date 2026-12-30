@@ -8279,7 +8279,14 @@ fn camera_paths_take_over_tracks_and_new_tracks_restore_playback() {
         bindings: [(555, (ResourceKind::Camera, 22))].into(),
         camera_tracks: [(
             22,
-            resonance_content::camera_motion::CameraMotion::from_keys(&[key.clone()]).unwrap(),
+            resonance_content::camera_motion::CameraMotion::from_keys(&[
+                key.clone(),
+                resonance_content::CameraKey {
+                    time: 4.,
+                    ..key.clone()
+                },
+            ])
+            .unwrap(),
         )]
         .into(),
         ..Default::default()
@@ -8316,6 +8323,14 @@ fn camera_paths_take_over_tracks_and_new_tracks_restore_playback() {
             .abs()
             > 0.999999
     );
+    // Wait for the one-shot track, independent of the follow camera.
+    let task =
+        field_task("script field; use game::camera; pub task main() { await camera::wait(); }");
+    let handle = events.start_authored(task, "test::main", &[]).unwrap();
+    steps(&mut events, 3);
+    assert!(events.is_active(handle));
+    steps(&mut events, 8);
+    assert!(!events.is_active(handle));
 }
 
 #[test]

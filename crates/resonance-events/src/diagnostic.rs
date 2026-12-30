@@ -168,7 +168,7 @@ pub(crate) fn wait(wait: &Wait, world: &GameWorld) -> WaitObservation {
         Wait::ControlHandoff(wake) => O::ControlHandoff { wake: *wake },
         Wait::ControlReleased => O::ControlReleased,
         Wait::StartTransfer(_) => O::AwaitTransferControl,
-        Wait::Camera { after } => O::Camera { after: *after },
+        Wait::Camera { after, .. } => O::Camera { after: *after },
         Wait::CameraPath { after, channel } => O::CameraPath {
             after: *after,
             channel: *channel,
