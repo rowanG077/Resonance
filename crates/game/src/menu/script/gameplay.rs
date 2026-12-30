@@ -130,7 +130,7 @@ pub(super) fn member(
         (role == Some(PartyCharacter::Lloyd)).into(),
         m.battle_form().is_some().into(),
         party.member_index(&m.character)? as i32,
-        m.can_lead_field().into(),
+        (position.is_some() && m.can_lead_field()).into(),
     ]))
 }
 
@@ -455,6 +455,7 @@ mod tests {
                 let summary = party::summary();
                 if summary.members != 8 || summary.inventory != 2 { return; }
                 let member = party::member(party::Actor::Formation(party::position(hero)));
+                if !member.can_lead || party::member(party::Actor::Member(8)).can_lead { return; }
                 let pos = member.position;
                 let id = items::id(sword);
                 let wear = Operation::Wear(id);

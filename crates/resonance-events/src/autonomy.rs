@@ -195,10 +195,10 @@ impl crate::GameWorld {
         }
         let player = self.actors.get(&self.controlled_actor).map(|a| a.position);
         let actor = self.actors.get_mut(&id).unwrap();
-        // A field animation change immediately updates the actor. Complete this
-        // walking step before a subsequent command can change its activity.
+        // Imported scenarios can advance walking during an animation change.
+        // Authored and player movement advance only on the field clock.
         if actor.motion.is_some() {
-            if actor.motion_control != crate::world::MotionControl::Input
+            if actor.motion_control == crate::world::MotionControl::Scenario
                 && actor
                     .enemy
                     .as_ref()

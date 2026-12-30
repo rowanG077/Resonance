@@ -933,6 +933,7 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
             actors::set(actor, actors::Property::TintRed, 201);
             actors::set_position(actor, 10, 4, 0);
             actors::move_to(actor, 12, 4, 40, Pace::Duration(4ticks));
+            actors::automatic_animation(actor, 0ticks);
             while actors::is_moving(actor) {
                 await field::next_update();
             }

@@ -106,8 +106,8 @@ pub(crate) enum CostumeOverride {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MotionControl {
-    Input,
-    Script,
+    PerTick,
+    Scenario,
     Timed(u32),
 }
 
@@ -674,7 +674,7 @@ impl Actor {
             field_weapon: None,
             field_weapon_owner: None,
             motion: None,
-            motion_control: MotionControl::Script,
+            motion_control: MotionControl::Scenario,
             movement_speed: 0.,
             autonomy: None,
             scripted_animation: false,
@@ -691,11 +691,11 @@ impl Actor {
         self.face(heading);
     }
     pub fn set_input_motion(&mut self, motion: Option<ActorMotion>) {
-        self.motion_control = MotionControl::Input;
+        self.motion_control = MotionControl::PerTick;
         self.motion = motion;
     }
     pub(crate) fn set_script_motion(&mut self, motion: ActorMotion) {
-        self.motion_control = MotionControl::Script;
+        self.motion_control = MotionControl::Scenario;
         self.motion = Some(motion);
     }
     pub(crate) fn move_toward(
@@ -712,8 +712,12 @@ impl Actor {
         let motion = ActorMotion::toward(from, target, pace)?;
         self.set_movement_speed(motion.speed);
         self.set_script_motion(motion);
-        if authored && pace < 0 {
-            self.motion_control = MotionControl::Timed(ActorMotion::duration(pace));
+        if authored {
+            self.motion_control = if pace < 0 {
+                MotionControl::Timed(ActorMotion::duration(pace))
+            } else {
+                MotionControl::PerTick
+            };
         }
         Ok(())
     }
