@@ -44,6 +44,114 @@ fn choose_load(menu: &mut Menu) {
 }
 
 #[test]
+fn challenger_picker_returns_pack_index_and_reserve_slot_after_filtering() -> Result<()> {
+    use crate::menu_fixture::{character, fixture, item, library_with};
+    use resonance_content::library::{Library, Source};
+    use resonance_events::input::Button::{Accept, Down};
+    use std::{collections::BTreeMap, path::Path};
+
+    let (base, _) = library_with(|_| Ok(()))?;
+    let mods = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods");
+    let picker = Source::directory(&mods.join("trans-dimensional-challengers"))?;
+    let mut files: BTreeMap<_, _> = resonance_script_content::menu_files()
+        .map(|(path, src)| (path, Arc::from(src.as_bytes())))
+        .collect();
+    let scripts = resonance_script_content::files();
+    for path in ["std/story.sym", "field/treasure_types.sym"] {
+        files.insert(
+            format!("scripts/{path}"),
+            Arc::from(scripts[path].as_bytes()),
+        );
+    }
+    let opponent = |name: &str, id: u16, minimum: u32| {
+        let roster = format!(
+            r#"--- a/scripts/challengers/roster.sym
++++ b/scripts/challengers/roster.sym
+@@ -10,1 +10,4 @@
++pub asset {name}: items::Item = "items/test-{id:03}";
++message {name}_label = "{name}";
++message {name}_again = "{name} rematch";
+ pub struct Visitor {{
+@@ -21,1 +24,6 @@
++    if row == index {{
++        return Some(Visitor {{ reward: {name}, flag: "test/{name}", minimum: {minimum},
++            title: {name}_label, rematch: {name}_again }});
++    }}
++    row += 1;
+     return None;
+"#
+        );
+        let desk = format!(
+            r#"--- a/scripts/challengers/desk.sym
++++ b/scripts/challengers/desk.sym
+@@ -16,1 +16,4 @@
++asset {name}Foe: battle::Formation = "battle/formations/test-{id}";
++asset {name}Arena: battle::Arena = "battle/arenas/test";
++asset {name}Theme: audio::Music = "audio/music/test";
+ struct Encounter {{
+@@ -23,1 +26,4 @@
++    if doll == roster::{name} {{
++        return Some(Encounter {{ formation: {name}Foe, arena: {name}Arena, music: {name}Theme }});
++    }}
+     return None;
+"#
+        );
+        let patches = [("roster", roster), ("desk", desk)].map(|(module, source)| {
+            (
+                format!("scripts/challengers/{module}.sym.patch"),
+                Arc::from(source.into_bytes()),
+            )
+        });
+        Source::memory(name, patches.into())
+    };
+    let layers = [
+        ("menus".into(), Source::memory("menus", files)?),
+        ("picker".into(), picker),
+        ("locked".into(), opponent("Locked", 1, 100)?),
+        ("open".into(), opponent("Open", 2, 0)?),
+    ];
+    let library = Library::from_sources(Source::directory(base.path())?, &layers)?;
+    let catalog = Arc::new(prepare(&library)?);
+    let key = Key::new("menus/challengers")?;
+    let sources = resonance_content::preparation::scripts(&mut library.snapshot(), &|| false)?;
+    let desk = crate::authored::compile_field("challengers::desk", &sources)?;
+    catalog.check_event_links(&desk)?;
+    let caller = desk.authored().unwrap();
+    let request = super::ScreenRequest {
+        interface: caller.screen_assets.values().next().unwrap().clone(),
+        values: vec![0.into()],
+    };
+
+    let (mut session, data, mut party) = fixture();
+    let items = &mut Arc::make_mut(&mut session).items;
+    for id in [1, 2] {
+        let doll = items.get_mut(&item(id)).unwrap();
+        doll.equipment_kind = Some(resonance_content::session::NARIKIRI_KIND);
+        doll.allowed_characters =
+            resonance_content::items::Characters::Named(vec![character(2), character(7)]);
+    }
+    party.travel.named_flags.insert("test/Open".into());
+    party.formation.swap(5, 6);
+    let mut menu = super::field_menu(Page::Main, (session, data, party), Some(catalog));
+    menu.open_root(key, Caller::Event, Some(&request))?;
+    menu.prime()?;
+    menu.step_with_caller(press(Down), None)?;
+    menu.step_with_caller(press(Accept), None)?;
+    let rows = &menu.script_frame().unwrap().commands;
+    assert!(
+        rows.iter()
+            .any(|row| matches!(row, super::Draw::Text { text, .. } if text == "Open rematch"))
+    );
+    for button in [Accept, Down, Accept] {
+        menu.step_with_caller(press(button), None)?;
+    }
+    // Reply::Duel(1, 5) selects the first visible visitor and second eligible fighter.
+    let reply = menu.script_reply().unwrap();
+    assert_eq!(reply, &[2, 1, 5].map(super::NativeValue::from));
+    Ok(())
+}
+
+#[test]
 fn system_event_returns_only_after_its_approved_destination_closes() -> Result<()> {
     let base = super::field_menu(Page::Main, crate::menu_fixture::fixture(), None);
     let system = Key::new(Page::System.screen())?;
