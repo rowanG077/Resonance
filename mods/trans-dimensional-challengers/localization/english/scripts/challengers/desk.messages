@@ -1,2 +1,3 @@
 message loss = "The challenge is still open.\nCome back when you're ready!";
 message reward(item: text::Item) = "You won the {item}!";
+message missing(item: text::Item) = "No duel is registered for\n{item}.";

@@ -86,3 +86,12 @@ The [field overlay](overlay.sym) lists the offices. The [picker](scripts/challen
 filters the [roster](scripts/challengers/roster.sym) by story progress and
 eligible wearers. The [desk](scripts/challengers/desk.sym) runs the selected
 battle or passes control back to the original expedition service.
+
+## Test a pack
+
+* Before the unlock, the desk should still open expeditions directly.
+* Load a locked pack before an unlocked one. Pick the first visible visitor
+  and a reserve fighter. Check that the right opponent and fighter appear.
+* Lose once. The fighter should recover and the party order should stay intact.
+* Win and check that the visitor’s label changes to Rematch. Equip the doll
+  and win again. The doll should stay equipped with no copy in inventory.

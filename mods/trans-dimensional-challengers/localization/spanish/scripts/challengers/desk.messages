@@ -1,2 +1,3 @@
 message loss = "El desafío sigue en pie.\n¡Vuelve cuando estés listo!";
 message reward(item: text::Item) = "¡Has ganado {item}!";
+message missing(item: text::Item) = "No hay ningún duelo registrado para\n{item}.";
