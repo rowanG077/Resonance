@@ -1585,9 +1585,10 @@ impl EventRuntime {
                         .is_some_and(|position| !camera.animates(position))
                 });
             if let Some(animation) = &mut actor.animation {
-                // Offscreen scripted clips must still advance so their events can finish.
+                // An event can await a clip on an offscreen actor or a paused patrol.
                 animation.set_paused(
-                    ambient.animation_paused || actor.animation_culled && !actor.scripted_animation,
+                    !actor.scripted_animation
+                        && (ambient.animation_paused || actor.animation_culled),
                     self.world.tick,
                 );
             }

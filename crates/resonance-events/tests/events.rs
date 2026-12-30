@@ -4550,13 +4550,18 @@ fn model(slots: impl IntoIterator<Item = u16>, duration_ticks: u32) -> ModelReso
 }
 
 #[test]
-fn stopping_a_repeating_clip_holds_the_visible_frame_after_wraparound() {
+fn scripted_clips_advance_and_hold_the_wrapped_frame_while_patrol_is_paused() {
     let source = r#"
         script field;
         use game::actors;
         use game::field;
-        pub task main() {
-            let actor = actors::controlled();
+        pub task main(actor: actors::Actor) {
+            actors::move_to(actor, 10, 0, 0, actors::Pace::Duration(1ticks));
+            await field::next_update();
+            actors::play_animation(actor, actors::Clip::Talk, 0ticks, false);
+            while !actors::animation_finished(actor) {
+                await field::next_update();
+            }
             actors::play_animation(actor, actors::Clip::Idle, 0ticks, true);
             await field::wait_ticks(15ticks);
             if !actors::animation_finished(actor) {
@@ -4565,20 +4570,31 @@ fn stopping_a_repeating_clip_holds_the_visible_frame_after_wraparound() {
         }
     "#;
     let mut world = controlled_world();
-    world.controlled_actor = 1;
+    world.controlled_actor = 2;
     world.current_field =
         Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
-    world.insert_actor(1, Actor::new(1, [0.; 3]));
+    let mut npc = Actor::new(1, [0.; 3]);
+    npc.autonomy = Some(resonance_events::Autonomy::new(
+        resonance_events::Behavior::FollowPath,
+        2.,
+        npc.position,
+    ));
+    npc.path.count = 1;
+    npc.path.points[0] = [100., 0., 0.];
+    world.insert_actor(1, npc);
+    let actor = world.authored_actor(1).unwrap();
     let resources = ResourceLibrary {
-        models: [(1, model([animation::slot::IDLE], 10))].into(),
+        models: [(1, model([animation::slot::IDLE, animation::slot::TALK], 10))].into(),
         ..Default::default()
     };
     let mut events = runtime(program(&[0x20ff], &[0x20ff]), resources, world);
-    let handle = events
-        .start_authored(field_task(source), "test::main", &[])
+    events
+        .start_authored(field_task(source), "test::main", &[actor.into()])
         .unwrap();
-    steps(&mut events, 19);
-    assert!(!events.is_active(handle));
+    steps(&mut events, 14);
+    assert_eq!(events.world.actors[&1].position, [10., 0., 0.]);
+    steps(&mut events, 16);
+    assert!(events.player_has_control());
     let clip = events.world.actors[&1].field_model_animation().unwrap();
     assert_eq!(clip.sample(events.world.tick, 0, 10.), 5.);
     assert_eq!(clip.rate, 0.);
