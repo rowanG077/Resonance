@@ -227,7 +227,7 @@ impl<'a> NativeHost<'a> {
         args: &[NativeValue],
         memory: &mut Memory,
     ) -> Result<NativeResult, String> {
-        // Typed framing commands control the live view even after a scenario camera path.
+        // A scenario path or track would otherwise overwrite the requested view each tick.
         if matches!(
             call,
             NativeCall::SetCameraOrbit
@@ -236,9 +236,9 @@ impl<'a> NativeHost<'a> {
                 | NativeCall::SetCameraTargetOffset
                 | NativeCall::SetCameraProperty
                 | NativeCall::ResetCameraBounds
-        ) && let Some(rig) = &mut self.world.field_camera
-        {
-            rig.stop_path();
+        ) {
+            self.world.camera = None;
+            self.world.field_camera.get_or_insert_default().stop_path();
         }
         Self::SCENARIO_NATIVES.invoke_values(call as u8, self, args, memory)
     }

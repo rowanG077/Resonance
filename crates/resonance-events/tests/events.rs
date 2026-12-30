@@ -8368,6 +8368,21 @@ fn camera_tracks_hold_mapped_positions_then_resume_and_loop() {
     );
     assert_eq!(events.world.camera.as_ref().unwrap().frame(), 15.);
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 1);
+
+    // A mod can take over a looping scenario track without knowing its resource.
+    let task = field_task(
+        "script field; use game::camera; pub task main() {
+            camera::set_orbit(0, 0, 0, 500);
+            await camera::wait();
+        }",
+    );
+    let handle = events.start_authored(task, "test::main", &[]).unwrap();
+    steps(&mut events, 6);
+    assert!(!events.is_active(handle));
+    assert_eq!(
+        events.world.field_camera.as_ref().unwrap().position,
+        [0., -500., 0.]
+    );
 }
 
 #[test]
