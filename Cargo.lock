@@ -4648,7 +4648,6 @@ dependencies = [
  "resonance-game",
  "resonance-persistence",
  "resonance-presentation",
- "rustix 1.1.6",
  "scroll",
  "tempfile",
  "time",

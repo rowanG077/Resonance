@@ -33,5 +33,4 @@ scroll = "0.12"
 object = { version = "0.40", default-features = false, features = ["read_core", "elf", "std"] }
 minidump-common = "0.26"
 procfs-core = { version = "0.18", default-features = false }
-rustix = { version = "1", features = ["thread"] }
 scroll = "0.12"
