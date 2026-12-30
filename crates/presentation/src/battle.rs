@@ -61,7 +61,8 @@ impl Entry {
         resident: &super::loading::Resident,
     ) -> Result<Self> {
         let events = session.events();
-        let party = events.world.party.clone().context("battle has no party")?;
+        let party =
+            request.battle_party(events.world.party.as_ref().context("battle has no party")?);
         let mut gameplay_random = events.world.gameplay_random;
         let files = session.files();
         let library = files

@@ -538,12 +538,23 @@ impl EventRuntime {
         ) {
             return;
         }
-        if let Some(handle) = self.screen_caller(operation).map(|caller| caller.handle) {
-            self.cancel_task(self.tasks.root(handle));
-        } else if self.instances.iter().flatten().any(|instance| {
-            matches!(&instance.wait, Some(Wait::Menu(op) | Wait::ReturnZero(op)) if op.same_token(operation))
-        }) {
-            operation.cancel();
+        let caller = self
+            .instances
+            .iter()
+            .flatten()
+            .find(|instance| match &instance.wait {
+                Some(Wait::Result(op)) => {
+                    instance.program.authored().is_some() && op.same_token(operation)
+                }
+                Some(Wait::Menu(op) | Wait::ReturnZero(op)) => op.same_token(operation),
+                _ => false,
+            });
+        if let Some(caller) = caller {
+            if caller.program.authored().is_some() {
+                self.cancel_task(self.tasks.root(caller.handle));
+            } else {
+                operation.cancel();
+            }
         }
     }
 
@@ -1684,13 +1695,14 @@ impl EventRuntime {
         result
     }
     /// Authored roots request control until released; their callbacks keep the
-    /// lease while running. Foreground scenario interactions retain priority.
+    /// lease while running, as do pending transfers from any child task.
     fn reconcile_control(&mut self) {
         let needs_control = |instance: &Instance| {
             instance.owned_callback()
                 || (instance.program.authored().is_some()
-                    && self.tasks.root(instance.handle) == instance.handle
-                    && !self.tasks.control_released(instance.handle))
+                    && (matches!(instance.wait, Some(Wait::Transfer(_)))
+                        || self.tasks.root(instance.handle) == instance.handle
+                            && !self.tasks.control_released(instance.handle)))
         };
         if let Some(owner) = self.interaction {
             let authored = self.instances.iter().flatten().any(|i| {
@@ -1817,7 +1829,9 @@ impl EventRuntime {
                         value
                     } else if let Wait::ReturnZero(_) = wait {
                         Some(0)
-                    } else if let Wait::Menu(operation) = wait {
+                    } else if let Wait::Menu(ref operation) = wait
+                        && instance.program.authored().is_none()
+                    {
                         ensure!(
                             operation.progress().outcome
                                 == Some(crate::Outcome::Completed(Some(0))),
@@ -1900,6 +1914,7 @@ impl EventRuntime {
             };
             let result = {
                 let mut host = NativeHost {
+                    interaction: self.interaction,
                     resolve_motion,
                     world: &mut self.world,
                     resources: &self.resources,
@@ -1952,6 +1967,11 @@ impl EventRuntime {
                     let wait = wait.with_context(|| {
                         format!("native {opcode:#04x} suspended without a completion condition")
                     })?;
+                    if matches!(wait, Wait::Transfer(_)) && instance.program.authored().is_some() {
+                        // The service already disabled input. A released caller reclaims
+                        // the foreground until this transfer completes or is cancelled.
+                        self.interaction = Some(self.tasks.root(instance.handle));
+                    }
                     if instance.owned_callback() {
                         wait.track(&mut instance.operations)
                             .map_err(anyhow::Error::msg)?;

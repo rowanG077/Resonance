@@ -142,6 +142,7 @@ pub(super) const fn register(
             None,
             true,
             |h, a, _| {
+                h.check_transfer_control()?;
                 let key = h
                     .key::<resonance_content::overworld::document::cinematics::Presentation>(
                         &a[0],
@@ -173,7 +174,7 @@ pub(super) const fn register(
                     h.resources,
                 )?;
                 h.operations.track(&operation)?;
-                *h.wait = Some(Wait::Complete(operation));
+                *h.wait = Some(Wait::Transfer(operation));
                 Ok(NativeResult::Suspend)
             },
         )

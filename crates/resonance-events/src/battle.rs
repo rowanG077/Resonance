@@ -1,6 +1,7 @@
 //! Field-to-battle handoff. The field keeps its VM and clocks while the game
 //! prepares and runs the encounter, then resumes the original caller once.
-use crate::{ACTOR_CONTACT_HEIGHT, Operation};
+use crate::{ACTOR_CONTACT_HEIGHT, Operation, party::Party};
+use resonance_content::characters::Key as CharacterKey;
 
 /// Distance from the player for additional encounters within actor contact height.
 pub const COMBINED_BATTLE_RADIUS: f32 = 500.;
@@ -95,6 +96,12 @@ pub enum HuntingSymbol {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct Lineup {
+    pub members: Vec<CharacterKey>,
+    pub controls: [u8; 4],
+}
+
+#[derive(Debug, Clone)]
 pub struct Request {
     pub setup: Setup,
     pub additional_encounters: Vec<Encounter>,
@@ -102,12 +109,41 @@ pub struct Request {
     /// Additional field symbols, paired with their instance to avoid retiring replacements.
     joined_symbols: Vec<(i32, u64)>,
     pub rules: Rules,
+    pub(crate) lineup: Option<Lineup>,
     /// Mode 5 overrides the next scene's initial black/white clear.
     pub transition_white: Option<bool>,
     pub(crate) operation: Operation,
 }
 
 impl Request {
+    /// Asset loading and skipped encounters use the same participants as combat.
+    pub fn selected_members(&self) -> Option<&[CharacterKey]> {
+        self.lineup.as_ref().map(|lineup| lineup.members.as_slice())
+    }
+
+    /// Apply encounter-only settings to the battle owner's private copy.
+    pub fn battle_party(&self, field: &Party) -> Party {
+        let mut party = field.clone();
+        party.battle_rules.coliseum = self.rules.coliseum;
+        if let Some(lineup) = &self.lineup {
+            party.formation.clone_from(&lineup.members);
+            party.settings.battle_controls = lineup.controls;
+            party.restore_field_leader();
+        }
+        party
+    }
+
+    /// Retain the battle's changes to members, inventory and progression.
+    /// The field remains authoritative for settings overridden by this request.
+    pub fn restore_field_settings(&self, party: &mut Party, field: &Party) {
+        party.battle_rules.coliseum = field.battle_rules.coliseum;
+        if self.lineup.is_some() {
+            party.formation.clone_from(&field.formation);
+            party.field_leader.clone_from(&field.field_leader);
+            party.settings.battle_controls = field.settings.battle_controls;
+        }
+    }
+
     pub fn formation_count(&self) -> usize {
         match &self.setup.encounter {
             Encounter::Combined(ids) => ids.len(),
@@ -166,6 +202,7 @@ impl crate::GameWorld {
             hunting_symbol: None,
             joined_symbols: Vec::new(),
             rules,
+            lineup: None,
             transition_white: self.next_transition_white.take(),
             operation: self.operations.begin()?,
         };
@@ -310,8 +347,9 @@ impl crate::EventRuntime {
         };
         let mut candidate = self.world.party.clone();
         if let Some(party) = &mut candidate {
-            let active: Vec<_> = party
-                .formation
+            let active: Vec<_> = request
+                .selected_members()
+                .unwrap_or(&party.formation)
                 .iter()
                 .take(4)
                 .map(|id| {

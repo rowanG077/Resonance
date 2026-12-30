@@ -127,7 +127,7 @@ field_api! {
             Radius if a[2].as_scalar()? < 0 => return Err("negative actor radius".into()),
             _ => {}
         }
-        h.forward(NativeCall::SetActorProperty, &[ACTOR, PROPERTY, I32], a, m)
+        h.forward(NativeCall::SetActorProperty, a, m)
     };
     actors::flag(actor: ACTOR, flag: FLAG) -> Bool => GetActorProperty;
     actors::set_flag(actor: ACTOR, flag: FLAG, enabled: Bool) -> Bool => SetActorProperty;
@@ -143,11 +143,11 @@ field_api! {
     actors::is_moving(actor: ACTOR) -> Bool => IsActorMoving;
     actors::move_to(actor: ACTOR, x: I32, y: I32, z: I32, pace: PACE) => |h, a, m| {
         let args = [a[0].clone(), a[1].clone(), a[2].clone(), a[3].clone(), pace(&a[4..])?];
-        h.forward(NativeCall::MoveActor, &[ACTOR, I32, I32, I32, I32], &args, m)
+        h.forward(NativeCall::MoveActor, &args, m)
     };
     actors::move_relative(actor: ACTOR, degrees: I32, distance: I32, pace: PACE, facing: FACING) => |h, a, m| {
         let args = [a[0].clone(), a[1].clone(), a[2].clone(), pace(&a[3..])?, a[5].clone()];
-        h.forward(NativeCall::MoveActorRelative, &[ACTOR, I32, I32, I32, FACING], &args, m)
+        h.forward(NativeCall::MoveActorRelative, &args, m)
     };
 
     actors::play_animation(actor: ACTOR, clip: CLIP, blend: Type::Ticks, repeat: Bool) => |h, a, m| {

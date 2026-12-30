@@ -237,6 +237,8 @@ pub(crate) enum Wait {
     ActorAnimation(i32),
     ActorAnimationFrame(i32, i32),
     Complete(Operation),
+    /// A pending scene transfer holds field control for its owning task tree.
+    Transfer(Operation),
     /// Session commands push zero after a void service finishes.
     ReturnZero(Operation),
     Signal {
@@ -289,6 +291,7 @@ impl Wait {
                 selected: selected.clone(),
             },
             Self::Complete(op) => Self::Complete(fork.fork(op)),
+            Self::Transfer(op) => Self::Transfer(fork.fork(op)),
             Self::ReturnZero(op) => Self::ReturnZero(fork.fork(op)),
             Self::Result(op) => Self::Result(fork.fork(op)),
             Self::Menu(op) => Self::Menu(fork.fork(op)),
@@ -320,6 +323,7 @@ impl Wait {
             }
             Self::Signal { operation: op, .. }
             | Self::Complete(op)
+            | Self::Transfer(op)
             | Self::ReturnZero(op)
             | Self::Result(op)
             | Self::Battle(op)
@@ -462,6 +466,7 @@ impl Wait {
             Self::Choice { result, .. } => result,
             Self::CostumeChange { operation: op, .. }
             | Self::Complete(op)
+            | Self::Transfer(op)
             | Self::ReturnZero(op)
             | Self::Result(op)
             | Self::Battle(op)
@@ -480,6 +485,7 @@ impl Wait {
                 Self::Signal { .. }
                 | Self::CostumeChange { .. }
                 | Self::Complete(_)
+                | Self::Transfer(_)
                 | Self::ReturnZero(_)
                 | Self::Result(_)
                 | Self::Choice { .. }

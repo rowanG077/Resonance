@@ -1,40 +1,7 @@
-//! Field events can keep a party snapshot in local variables across an encounter.
-//! This leaves the story's saved party and result registers alone.
+//! Field interactions and persistent party and story operations.
 use super::*;
 use resonance_content::session::MAX_FORMATION_SIZE;
-use symphonia_constants::{BattleControlMode, BattleRule};
 
-const OUTCOME: Type = field_enum!(
-    "game::battle::Outcome",
-    BattleOutcome,
-    Escaped,
-    Victory,
-    Defeat
-);
-const DEFEAT: Type = field_enum!(
-    "game::battle::DefeatPolicy",
-    BattleDefeatPolicy,
-    GameOver,
-    ResumeEvent
-);
-const CONTROL: Type = field_enum!(
-    "game::battle::Control",
-    BattleControlMode,
-    Manual,
-    SemiAuto,
-    Auto
-);
-const SLOT: Type = field_enum!(
-    "game::battle::Slot",
-    BattleControlSlot,
-    Slot1,
-    Slot2,
-    Slot3,
-    Slot4
-);
-const FORMATION: Type = Type::Asset("game::battle::Formation");
-const ARENA: Type = Type::Asset("game::battle::Arena");
-const MUSIC: Type = Type::Asset("game::audio::Music");
 const TEAM: Type = Type::Array {
     element: &Type::Enum {
         name: "game::party::Slot",
@@ -71,7 +38,7 @@ const VITALS: Type = field_enum!(
 );
 
 impl NativeHost<'_> {
-    fn member(&self, character: &NativeValue) -> Result<&crate::party::Member, String> {
+    pub(super) fn member(&self, character: &NativeValue) -> Result<&crate::party::Member, String> {
         self.active_party()?
             .member(&self.character(character)?)
             .ok_or_else(|| "unknown party member".into())
@@ -120,24 +87,6 @@ field_api! {
     ui::shop(shop: Type::Asset("game::ui::Shop")) => |h, a, m| h.scenario(NativeCall::OpenMenu, a, m);
     #[suspends]
     ui::crafting(vendor: Type::Asset("game::ui::Vendor")) => |h, a, m| h.scenario(NativeCall::OpenMenu, a, m);
-
-    #[suspends]
-    battle::start(formation: FORMATION, arena: ARENA, defeat: DEFEAT) -> OUTCOME => StartBattleSimple;
-    #[suspends]
-    battle::start_with_music(formation: FORMATION, arena: ARENA, defeat: DEFEAT, music: MUSIC) -> OUTCOME => |h, a, m| {
-        let mut args = [const { NativeValue::Scalar(0) }; NativeCall::StartBattle.procedure().arguments.len()];
-        args[..a.len()].clone_from_slice(a);
-        h.scenario(NativeCall::StartBattle, &args, m)
-    };
-    #[suspends]
-    battle::start_enemy(actor: ACTOR, defeat: DEFEAT) -> OUTCOME => StartEnemyBattle;
-    battle::set_coliseum(enabled: Bool) -> Bool => |h, a, m| {
-        h.scenario(NativeCall::ConfigureBattleRules, &[(BattleRule::Coliseum as i32).into(), a[0].clone()], m)
-    };
-    battle::control(slot: SLOT) -> CONTROL => |h, a, m| {
-        h.scenario(NativeCall::ConfigureBattleControl, &[a[0].clone(), BattleControlMode::Query.raw().into()], m)
-    };
-    battle::set_control(slot: SLOT, mode: CONTROL) -> CONTROL => ConfigureBattleControl;
 
     // The formation leader and the visible actor can differ during a cutscene.
     actors::show_member(character: CHARACTER) => |h, a, m| {

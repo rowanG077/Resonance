@@ -1,24 +1,66 @@
 //! Party inventory and learning. Asset keys carry their full identity, including a title's owner.
 use super::*;
-use symphonia_constants::TitleLookup;
+use crate::party::EquipmentInventoryFull;
+use resonance_content::{items, session::NARIKIRI_SLOT};
+use symphonia_constants::{EquipmentSlot, TitleLookup};
 
 const ARTE: Type = Type::Asset("game::artes::Arte");
 const TITLE: Type = Type::Asset("game::titles::Title");
 const RECIPE: Type = Type::Asset("game::recipes::Recipe");
-const SLOT: Type = field_enum!(
-    "game::party::EquipmentSlot",
-    EquipmentSlot,
-    Weapon,
-    Body,
-    Head,
-    Accessory1,
-    Accessory2,
-    Arm
-);
+const SLOT: Type = Type::Enum {
+    name: "game::party::EquipmentSlot",
+    variants: &[
+        variant("Weapon", EquipmentSlot::Weapon as i32, &[]),
+        variant("Body", EquipmentSlot::Body as i32, &[]),
+        variant("Head", EquipmentSlot::Head as i32, &[]),
+        variant("Accessory1", EquipmentSlot::Accessory1 as i32, &[]),
+        variant("Accessory2", EquipmentSlot::Accessory2 as i32, &[]),
+        variant("Arm", EquipmentSlot::Arm as i32, &[]),
+        variant("Narikiri", NARIKIRI_SLOT as i32, &[]),
+    ],
+};
 const EQUIPPED_ITEM: Type = Type::Enum {
     name: "game::party::EquippedItem",
     variants: &[variant("Empty", 0, &[]), variant("Item", 1, &[ITEM])],
 };
+
+enum EquipmentChange {
+    Equip(items::Key),
+    Unequip(usize),
+}
+
+// The imported calls discard the transaction result. Authored scripts can branch
+// on a refused swap while missing definitions still fail the event.
+fn change_equipment(
+    host: &mut NativeHost<'_>,
+    character: &NativeValue,
+    change: EquipmentChange,
+) -> Result<NativeResult, String> {
+    let data = host
+        .resources
+        .session_data
+        .as_deref()
+        .ok_or("item definitions missing")?;
+    let character = host.character(character)?;
+    let party = host.party_mut()?;
+    let member = party.member_index(&character)?;
+    let (slot, item) = match &change {
+        EquipmentChange::Equip(key) => {
+            let Some(kind) = data.items.get(key).ok_or("unknown item")?.equipment_kind else {
+                return Ok(NativeResult::Continue(Some(0)));
+            };
+            let slot = party.members[member].preferred_equipment_slot(kind);
+            (slot, Some(key))
+        }
+        EquipmentChange::Unequip(slot) => (*slot, None),
+    };
+    let changed = match party.equip_slot(data, member, slot, item) {
+        Ok(changed) => changed,
+        Err(error) if error.is::<EquipmentInventoryFull>() => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    Ok(NativeResult::Continue(Some(changed.into())))
+}
 
 fn title_args(host: &NativeHost<'_>, title: &NativeValue) -> Result<[NativeValue; 2], String> {
     let key = host.key::<resonance_content::titles::Entry>(title)?;
@@ -56,13 +98,18 @@ field_api! {
         Ok(NativeResult::Continue(Some(1)))
     };
 
-    party::equip_item(character: CHARACTER, item: ITEM) => EquipItem;
-    party::unequip_item(character: CHARACTER, slot: SLOT) => UnequipItem;
-    party::equipped_item(character: CHARACTER, slot: SLOT) -> EQUIPPED_ITEM => |h, a, m| {
-        Ok(NativeResult::TypedValues(match h.scenario(NativeCall::GetEquippedItem, a, m)? {
-            NativeResult::Resource(NativeValue::Scalar(0)) => vec![0.into(), 0.into()],
-            NativeResult::Resource(item @ NativeValue::Asset(_)) => vec![1.into(), item],
-            _ => return Err("invalid equipment result".into()),
+    party::equip_item(character: CHARACTER, item: ITEM) -> Bool => |h, a, _| {
+        let item = h.resources.item(&a[1])?;
+        change_equipment(h, &a[0], EquipmentChange::Equip(item))
+    };
+    party::unequip_item(character: CHARACTER, slot: SLOT) -> Bool => |h, a, _| {
+        change_equipment(h, &a[0], EquipmentChange::Unequip(a[1].as_scalar()? as usize))
+    };
+    party::equipped_item(character: CHARACTER, slot: SLOT) -> EQUIPPED_ITEM => |h, a, _| {
+        let slot = a[1].as_scalar()? as usize;
+        Ok(NativeResult::TypedValues(match h.member(&a[0])?.equipped(slot) {
+            None => vec![0.into(), 0.into()],
+            Some(item) => vec![1.into(), ResourceLibrary::asset(item)],
         }))
     };
 

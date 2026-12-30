@@ -330,7 +330,12 @@ impl Completed {
         } else {
             None
         };
-        let previous_party = world.party.replace(self.party);
+        let mut party = self.party;
+        request.restore_field_settings(
+            &mut party,
+            world.party.as_ref().context("battle has no field party")?,
+        );
+        let previous_party = world.party.replace(party);
         let previous_gameplay_random =
             std::mem::replace(&mut world.gameplay_random, self.gameplay_random);
         if let Err(error) = world.complete_battle(request, outcome) {

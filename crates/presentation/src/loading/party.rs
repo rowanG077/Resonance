@@ -124,11 +124,15 @@ fn selected<'a>(
     }
     Ok(selected)
 }
-fn required(
-    party: &Party,
-    data: &resonance_content::session::SessionData,
-) -> Result<BTreeSet<Key>> {
-    selected(party, data, party.formation.iter())
+fn required(party: &Party, session: &crate::new_game::Session) -> Result<BTreeSet<Key>> {
+    let members = session
+        .events()
+        .world
+        .battle_request
+        .as_ref()
+        .and_then(|request| request.selected_members())
+        .unwrap_or(&party.formation);
+    selected(party, session.data(), members.iter())
 }
 
 impl Selected {
@@ -165,7 +169,7 @@ pub(crate) fn battle_ready(world: &World) -> Result<bool> {
     let Some(party) = session.events().world.party.as_ref() else {
         return Ok(true);
     };
-    state.ready(&required(party, session.data())?)
+    state.ready(&required(party, session)?)
 }
 
 pub(super) fn install(app: &mut App) {
@@ -203,7 +207,7 @@ pub(crate) fn update(world: &mut World) {
                     party.members.iter().map(|member| &member.character),
                 )?,
                 if session.events().battle_pending() {
-                    required(party, session.data())?
+                    required(party, session)?
                 } else {
                     BTreeSet::new()
                 },

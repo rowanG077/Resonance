@@ -4215,6 +4215,53 @@ fn world_exits_decode_landmarks_separately_from_field_positions() {
 }
 
 #[test]
+fn cancelled_child_world_transfer_releases_the_foreground() {
+    let source = r#"
+        script field;
+        use game::field;
+        use game::world;
+        asset Place: world::Location = "world/locations/scene-257";
+        pub task main() {
+            field::release_control();
+            await field::next_update();
+            let child = spawn travel();
+            await child;
+        }
+        task travel() { await world::enter(Place, 6); }
+    "#;
+    let task = symphonia_script_compiler::compile(
+        "test",
+        &std::collections::BTreeMap::from([("test".into(), source.into())]),
+        &authored::native_declarations(),
+    )
+    .unwrap()
+    .program;
+    let mut events = runtime(
+        program(&[0x20ff], &[0x20ff]),
+        scene_resources(),
+        controlled_world(),
+    );
+    let root = events
+        .start_authored(Arc::new(task), "test::main", &[])
+        .unwrap();
+    events.step().unwrap();
+    assert!(events.player_has_control());
+    events.step().unwrap();
+    let transfer = events
+        .world
+        .world_transition
+        .as_ref()
+        .unwrap()
+        .operation
+        .clone();
+    assert!(!events.player_has_control());
+    events.cancel_authored(root).unwrap();
+    assert_eq!(transfer.progress().outcome, Some(Outcome::Cancelled));
+    assert!(events.world.world_transition.is_none());
+    assert!(events.player_has_control());
+}
+
+#[test]
 fn landmark_entry_is_exclusive_and_supplies_the_native_direction_word() {
     let child = script(&[(Call::YieldCommand, &[0, 1])]);
     let world = controlled_world();

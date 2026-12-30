@@ -199,7 +199,7 @@ impl NativeHost<'_> {
                         self.resources,
                     )?,
                 };
-                *self.wait = Some(crate::operation::Wait::Complete(operation));
+                *self.wait = Some(Wait::Transfer(operation));
                 return Ok(NativeResult::Suspend);
             }
             NativeCall::ChangeField => {
@@ -229,7 +229,7 @@ impl NativeHost<'_> {
                             self.resources,
                         )?,
                     };
-                    *self.wait = Some(crate::operation::Wait::Complete(operation));
+                    *self.wait = Some(Wait::Transfer(operation));
                 } else {
                     let map = self.resources.key::<Field>(&a[0])?;
                     let operation = self.world.operations.begin()?;
@@ -245,7 +245,7 @@ impl NativeHost<'_> {
                         operation: operation.clone(),
                     };
                     self.world.begin_field_exit(request, self.resources)?;
-                    *self.wait = Some(crate::operation::Wait::Complete(operation));
+                    *self.wait = Some(Wait::Transfer(operation));
                     self.world.input_enabled = false;
                 }
                 return Ok(NativeResult::Suspend);

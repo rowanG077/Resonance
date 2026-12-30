@@ -68,18 +68,15 @@ impl NativeHost<'_> {
         // A cancelled authored task should dismiss its screen. Original menus
         // belong to the scene and resume with the original menu register ABI.
         let operation = if self.program.authored().is_some() {
-            let operation = self.operations.begin()?;
-            *self.wait = Some(if matches!(target, crate::menu::Target::Script { .. }) {
-                Wait::Result(operation.clone())
-            } else {
-                Wait::Complete(operation.clone())
-            });
-            operation
+            self.operations.begin()?
         } else {
-            let operation = self.world.operations.begin()?;
-            *self.wait = Some(Wait::Menu(operation.clone()));
-            operation
+            self.world.operations.begin()?
         };
+        *self.wait = Some(if matches!(target, crate::menu::Target::Script { .. }) {
+            Wait::Result(operation.clone())
+        } else {
+            Wait::Menu(operation.clone())
+        });
         self.world.menu_request = Some(crate::menu::Request { target, operation });
         Ok(NativeResult::Suspend)
     }

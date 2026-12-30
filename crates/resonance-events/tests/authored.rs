@@ -687,13 +687,14 @@ fn authored_inventory_handles_empty_slots_and_unbound_rewards() -> anyhow::Resul
         asset Knight: game::titles::Title = "titles/knight";
         asset Soup: game::recipes::Recipe = "cooking/recipes/soup";
         pub task main() {
-            party::unequip_item(Hero, EquipmentSlot::Weapon);
+            if !party::unequip_item(Hero, EquipmentSlot::Weapon) { return; }
+            if party::unequip_item(Hero, EquipmentSlot::Weapon) { return; }
             match party::equipped_item(Hero, EquipmentSlot::Weapon) {
                 EquippedItem::Empty => { story::set_flag(1, true); },
                 EquippedItem::Item(_) => { return; },
             }
             if party::take_item(Sword, 2) || party::item_count(Sword) != 1 { return; }
-            party::equip_item(Hero, Sword);
+            if !party::equip_item(Hero, Sword) { return; }
             match party::equipped_item(Hero, EquipmentSlot::Weapon) {
                 EquippedItem::Empty => { return; },
                 EquippedItem::Item(item) => { story::set_flag(2, item == Sword); },
@@ -748,6 +749,123 @@ fn authored_inventory_handles_empty_slots_and_unbound_rewards() -> anyhow::Resul
     assert_eq!(runtime.world.party.as_ref().unwrap().spent_gald, 10);
     Ok(())
 }
+
+#[test]
+fn authored_equipment_refuses_swaps_without_spending_stock() -> anyhow::Result<()> {
+    let program = compile(
+        r#"
+        use game::party;
+        use game::story;
+        use game::party::EquipmentSlot;
+        asset Hero: game::characters::Character = "characters/test-1";
+        asset Other: game::characters::Character = "characters/test-2";
+        asset Sword: game::items::Item = "items/test-001";
+        asset Blade: game::items::Item = "items/blade";
+        asset Gel: game::items::Item = "items/gel";
+        pub task main() {
+            story::set_flag(1, !party::equip_item(Hero, Blade));
+            story::set_flag(2, party::give_item(Gel, 1) && !party::equip_item(Hero, Gel));
+            story::set_flag(3, party::give_item(Blade, 1) && !party::equip_item(Other, Blade));
+            let limit = party::item_stack_limit();
+            story::set_flag(4, party::give_item(Sword, limit) && !party::equip_item(Hero, Sword));
+            story::set_flag(5, !party::unequip_item(Hero, EquipmentSlot::Weapon));
+            story::set_flag(6, !party::equip_item(Hero, Blade));
+            story::set_flag(7, party::item_count(Sword) == limit && party::item_count(Blade) == 1);
+            story::set_flag(8, party::take_item(Sword, 1) && party::equip_item(Hero, Blade));
+            story::set_flag(9, party::item_count(Sword) == limit && party::item_count(Blade) == 0
+                && party::item_count(Gel) == 1);
+        }
+        "#,
+    );
+    let (_root, library) = source::library_with(|root| {
+        source::write(
+            root,
+            "items/blade/item.jsonc",
+            &serde_json::json!({
+                "category":"dual_blades", "characters":[source::character(1)],
+                "text":{"name":"Blade","description":"","details":""}
+            }),
+        )?;
+        source::write(
+            root,
+            "items/gel/item.jsonc",
+            &serde_json::json!({
+                "category":"gel", "characters":"all",
+                "text":{"name":"Gel","description":"","details":""}
+            }),
+        )
+    })?;
+    let files = source::files(&library)?;
+    let data = resonance_content::session::SessionData::load(&files)?;
+    let party = resonance_events::party::Party::new(&data, Default::default())?;
+    let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        session_data: Some(Arc::new(data)),
+        ..Default::default()
+    });
+    runtime.world.party = Some(party);
+    runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    assert_eq!(runtime.world.event_flags, (1..=9).collect());
+    Ok(())
+}
+
+#[test]
+fn authored_equipment_round_trips_the_narikiri_slot() -> anyhow::Result<()> {
+    let program = compile(
+        r#"
+        use game::party;
+        use game::story;
+        use game::party::EquipmentSlot;
+        use game::party::EquippedItem;
+        asset Hero: game::characters::Character = "characters/test-1";
+        asset Doll: game::items::Item = "items/test-004";
+        pub task main() {
+            if !party::equip_item(Hero, Doll) { return; }
+            match party::equipped_item(Hero, EquipmentSlot::Narikiri) {
+                EquippedItem::Item(item) => { if item != Doll { return; } },
+                EquippedItem::Empty => { return; },
+            }
+            if !party::unequip_item(Hero, EquipmentSlot::Narikiri) { return; }
+            match party::equipped_item(Hero, EquipmentSlot::Narikiri) {
+                EquippedItem::Item(_) => { return; },
+                EquippedItem::Empty => { story::set_flag(1, party::item_count(Doll) == 1); },
+            }
+        }
+        "#,
+    );
+    let (_root, library) = source::library_with(|_| Ok(()))?;
+    let files = source::files(&library)?;
+    let mut data = resonance_content::session::SessionData::load(&files)?;
+    let doll = source::item(4);
+    let definition = data.items.get_mut(&doll).unwrap();
+    definition.equipment_kind = Some(resonance_content::session::NARIKIRI_KIND);
+    definition.stack_limit = 1;
+    let menu = Arc::make_mut(data.rules.as_mut().unwrap());
+    let skills = ["ex-skills/test"; 4];
+    let levels = [skills; 4];
+    menu.items[&doll].properties.battle_form = Some(serde_json::from_value(serde_json::json!({
+        "model":"battle/party/test", "profile":"battle/profiles/test",
+        "artes":[source::arte(1)], "guard":source::arte(1), "normal_combo_limit":3,
+        "shortcuts":[null,null,null,null],
+        "ex_skills":{"name":"Test","initial":skills,"board":{"levels":levels,"compounds":{}}}
+    }))?);
+    data.initial.items.insert(doll.clone(), 1);
+    let party = resonance_events::party::Party::new(&data, Default::default())?;
+    let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        session_data: Some(Arc::new(data)),
+        ..Default::default()
+    });
+    runtime.world.party = Some(party);
+    runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    assert!(runtime.world.event_flags.contains(&1));
+    let party = runtime.world.party.as_ref().unwrap();
+    assert!(party.stored_dolls.contains_key(&doll));
+    Ok(())
+}
+
 #[test]
 fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
     let program = compile(
@@ -1001,11 +1119,65 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
 }
 
 #[test]
+fn released_field_transfer_reclaims_only_available_control_until_cancelled() -> anyhow::Result<()> {
+    let program = compile(
+        r#"
+        use game::field;
+        asset Map: field::Field = "fields/test";
+        pub task main() {
+            field::release_control();
+            await field::next_update();
+            await field::change(Map, 0, 0, 0, 0);
+        }
+        pub task other() { await field::wait_ticks(5ticks); }
+    "#,
+    );
+    let (_root, library) = source::library_with(|_| Ok(()))?;
+    let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        ..Default::default()
+    });
+    let handle = runtime.start_authored(program.clone(), "test::main", &[])?;
+    runtime.step()?;
+    assert!(runtime.player_has_control());
+    runtime.step()?;
+    assert!(!runtime.player_has_control());
+    let operation = runtime
+        .world
+        .field_transition
+        .as_ref()
+        .unwrap()
+        .operation
+        .clone();
+    runtime.cancel_authored(handle)?;
+    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
+    assert!(runtime.world.field_transition.is_none());
+    assert!(runtime.player_has_control());
+
+    runtime.start_authored(program.clone(), "test::main", &[])?;
+    runtime.step()?;
+    let other = runtime.start_authored(program, "test::other", &[])?;
+    let error = format!("{:#}", runtime.step().unwrap_err());
+    assert!(
+        error.contains("another event owns field control"),
+        "{error}"
+    );
+    assert!(runtime.is_active(other));
+    assert!(!runtime.world.input_enabled);
+    assert!(runtime.world.field_transition.is_none());
+    Ok(())
+}
+
+#[test]
 fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::Result<()> {
     let program = compile(
         r#"
         use game::story;
         use game::ui;
+        pub task nested() {
+            let child = spawn main();
+            await child;
+        }
         pub task main() {
             await ui::main_menu();
             story::set_synopsis(25, 2, 0);
@@ -1028,6 +1200,23 @@ fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::
     assert!(runtime.world.menu_request.is_some());
     runtime.cancel_authored(handle)?;
     assert!(runtime.world.menu_request.is_none());
+
+    // A screen can fail to open, or close after cancelling its own operation.
+    for already_cancelled in [false, true] {
+        let handle = runtime.start_authored(program.clone(), "test::nested", &[])?;
+        runtime.step()?;
+        let menu = runtime.world.menu_request.take().unwrap();
+        if already_cancelled {
+            menu.operation.cancel();
+        }
+        runtime.cancel_screen(&menu.operation);
+        assert_eq!(menu.operation.progress().outcome, Some(Outcome::Cancelled));
+        assert!(!runtime.is_active(handle));
+        assert!(runtime.player_has_control());
+        runtime.step()?;
+        assert!(!runtime.world.event_flags.contains(&41));
+    }
+
     runtime.start_authored(program, "test::main", &[])?;
     runtime.step()?;
     assert!(!runtime.world.event_flags.contains(&41));

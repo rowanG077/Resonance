@@ -253,9 +253,10 @@ library.fields["fields/flanoir-0319"] = office;
 
 Look up the `ActorInteraction` callbacks in the field's scenario. Each listed
 actor must have one and can belong to only one binding in the field.
-The first available actor in the list offers the new service. In Flanoir
-the counter takes priority over the clerk. The other actor keeps its
-original interaction.
+The first actor present in the scene takes priority, even if it is invisible
+or interaction is disabled. In Flanoir the counter takes priority over the
+clerk. The other actor keeps its original interaction. Run `--check-mods`
+to check the task signature and the listed callbacks before playing.
 
 Create `scripts/visitors/desk.sym` with a task taking one `actors::Actor`.
 Call `await actors::interact(actor)` to run the original scenario callback.
@@ -291,9 +292,34 @@ pub task interact(actor: actors::Actor) {
 ```
 
 Replace the example keys with the formation and arena from your library.
-Use `battle::start_with_music` for a specific track. The outcome can be
-`Victory`, `Defeat` or `Escaped`. The `GameOver` policy ends the game on
+The outcome can be `Victory`, `Defeat` or `Escaped`.
+The `GameOver` policy ends the game on
 defeat. Choose `ResumeEvent` to handle a loss in the script.
+
+## Change a single encounter
+
+Use `battle::start_with` for temporary battle settings. This example lets the
+first party member fight alone. Import `game::party` alongside `game::battle`.
+
+```text
+let fighter = battle::Fighter::Member(party::formation_at(0), battle::Control::SemiAuto);
+let empty = battle::Fighter::Empty;
+let options = battle::Options {
+    coliseum: true,
+    music: battle::Theme::Default,
+    lineup: battle::Lineup::Selected([fighter, empty, empty, empty]),
+};
+let result = await battle::start_with(Visitors, Forest, battle::DefeatPolicy::ResumeEvent, options);
+```
+
+- Select one to four distinct current party members, including reserves.
+  Empty slots are skipped. Use `battle::Lineup::Party` to keep the usual party
+  and controls.
+- Coliseum rules disable items and escape. Use `battle::Theme::Track(theme)`
+  for a specific `audio::Music` asset.
+- The lineup and its controls exist only in the battle. Cancelling leaves
+  the field party intact. A completed battle still applies its normal results,
+  including changes to vitals, progression and inventory.
 
 ## Work with the party
 
@@ -305,14 +331,22 @@ defeat. Choose `ResumeEvent` to handle a loss in the script.
   They return whether the operation succeeded. `party::leader()` and
   `party::set_leader` read and change the saved leader. During a scene,
   `actors::show_member` and `actors::show_leader` control the visible model.
-- `battle::set_coliseum` and `battle::set_control` return the previous
-  settings. Restore these and any temporary party changes on every return
-  path. A cancelled task skips script cleanup. Keep these changes in the
-  foreground task that owns the encounter.
+- `battle::set_control` changes the saved setting and returns its old value.
+  Read it without changing it using `battle::control`.
+- `party::equip_item` and `party::unequip_item` return true only when the
+  equipment changes. If an item is unavailable, incompatible or cannot be
+  returned to a full stack, the operation returns false and leaves inventory
+  unchanged. Use `party::EquipmentSlot::Narikiri` to inspect or remove a doll.
 - `party::recover(character)` restores that character's HP and TP and clears
   ailments. Use `party::adjust_vitals` to affect the whole party.
 - Use a unique key for `story::named_flag` and `story::set_named_flag`.
   Menu scripts can read the same saved flag.
+
+## Leave the scene
+
+A successful `field::change` or `world::enter` replaces the source scene and
+ends its tasks. Finish persistent work before requesting the transfer.
+A transfer requires field control. A released task can reclaim it if free.
 
 Run `cargo run -p resonance-script -- api field` to list the signatures,
 including camera controls, actor motion, travel, skits, audio, timers,

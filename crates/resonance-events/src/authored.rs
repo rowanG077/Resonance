@@ -43,8 +43,14 @@ macro_rules! field_api {
         const {
             assert!(CALL.procedure().arguments.len() == PARAMS.len());
             assert!(CALL.procedure().returns_value.unwrap() == $result.is_some());
+            // forward indexes one VM value per argument. Compound layouts
+            // and mixed returns need an explicit adapter.
+            $(assert!($ty.slots() == 1);)*
+            if let Some(result) = $result {
+                assert!(result.slots() == 1);
+            }
         }
-        |h, a, m| h.forward(CALL, PARAMS, a, m)
+        |h, a, m| h.forward(CALL, a, m)
     }};
     (@bind $types:tt $result:expr; |$h:tt, $a:tt, $m:tt| $body:expr) => {
         |$h, $a, $m| $body
@@ -66,6 +72,7 @@ macro_rules! field_api {
 }
 
 mod actors;
+mod battle;
 mod camera;
 mod exploration;
 mod inventory;
@@ -227,15 +234,12 @@ impl<'a> NativeHost<'a> {
     fn forward(
         &mut self,
         call: NativeCall,
-        types: &[Type],
         args: &[NativeValue],
         memory: &mut Memory,
     ) -> Result<NativeResult, String> {
         let mut values = std::borrow::Cow::Borrowed(args);
-        for (index, ty) in types.iter().enumerate() {
-            if *ty == ACTOR {
-                values.to_mut()[index] = self.actor_id(args[index].as_scalar()?)?.into();
-            }
+        for &index in call.procedure().actors {
+            values.to_mut()[index] = self.actor_id(args[index].as_scalar()?)?.into();
         }
         self.scenario(call, &values, memory)
     }
@@ -305,6 +309,7 @@ impl Host for NativeHost<'_> {
         let bindings = media::register(bindings);
         let bindings = skits::register(bindings);
         let bindings = services::register(bindings);
+        let bindings = battle::register(bindings);
         let bindings = camera::register(bindings);
         let bindings = world::register(bindings);
         let bindings = motion::register(bindings);

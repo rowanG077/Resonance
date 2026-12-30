@@ -33,6 +33,16 @@ const TRANSITION: Type = field_enum!(
     Dissolve
 );
 
+impl NativeHost<'_> {
+    pub(super) fn check_transfer_control(&self) -> Result<(), String> {
+        match self.interaction {
+            Some(owner) if owner == self.tasks.root(self.handle) => Ok(()),
+            None if self.world.input_enabled => Ok(()),
+            _ => Err("another event owns field control".into()),
+        }
+    }
+}
+
 // Transfers and skit requests originate in the scene's operation scope.
 // Keep cancellation ownership in the authored task as well.
 fn request(
@@ -41,6 +51,9 @@ fn request(
     args: &[NativeValue],
     memory: &mut Memory,
 ) -> Result<NativeResult, String> {
+    if call == NativeCall::ChangeField {
+        host.check_transfer_control()?;
+    }
     let result = host.scenario(call, args, memory)?;
     if let Some(wait) = host.wait.as_ref() {
         wait.track(host.operations)?;
