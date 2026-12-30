@@ -1149,17 +1149,9 @@ impl NativeHost<'_> {
                             actor.position[1] - angle.cos() * distance,
                             actor.position[2],
                         ];
-                        let speed = if a[3] < 0 {
-                            distance / (a[3] as u32 & 0x7fff_ffff).max(1) as f32
-                        } else {
-                            a[3] as f32
-                        };
-                        require(
-                            speed > 0. || distance.abs() < 1.,
-                            "actor movement has zero speed",
-                        )?;
-                        actor.set_script_motion(crate::world::ActorMotion { target, speed });
-                        actor.set_movement_speed(speed);
+                        let motion = crate::ActorMotion::toward(actor.position, target, a[3])?;
+                        actor.set_movement_speed(motion.speed);
+                        actor.set_script_motion(motion);
                         actor.movement_rotation_lock = a[4] != 0;
                         actor.update_rotation_lock(self.world.tick);
                     }

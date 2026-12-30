@@ -907,6 +907,30 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
 }
 
 #[test]
+fn negative_relative_distance_reverses_direction_for_both_paces() {
+    for pace in ["Speed(5)", "Duration(2ticks)"] {
+        let program = compile(&format!(
+            r#"
+            use game::actors;
+            pub task main() {{
+                actors::move_relative(actors::controlled(), 0, -10, actors::Pace::{pace}, actors::Facing::KeepHeading);
+            }}
+        "#
+        ));
+        let mut runtime = runtime();
+        runtime.world.controlled_actor = 71;
+        runtime
+            .world
+            .insert_actor(71, resonance_events::Actor::new(1, [0.; 3]));
+        runtime.start_authored(program, "test::main", &[]).unwrap();
+        for y in [0., 5., 10.] {
+            runtime.step().unwrap();
+            assert_eq!(runtime.world.actors[&71].position, [0., y, 0.], "{pace}");
+        }
+    }
+}
+
+#[test]
 fn field_choice_returns_the_selected_line_or_zero_after_the_window_closes() {
     use resonance_events::dialogue::{ChoiceExit, TextToken};
 
