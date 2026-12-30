@@ -180,21 +180,12 @@ impl WeaponDefinition {
                 WeaponPlayback::Rigid => continue,
                 WeaponPlayback::Local(initial) | WeaponPlayback::Body { initial, .. } => initial,
                 WeaponPlayback::Owner {
-                    offset,
-                    fallback,
-                    initial,
+                    fallback, initial, ..
                 } => {
                     ensure!(
                         layer.motions.contains_key(&fallback),
                         "missing fallback weapon motion"
                     );
-                    // Each available mapping overrides the fallback at playback.
-                    for (&clip, motion) in layer.motions.range(offset..) {
-                        ensure!(
-                            Playback::valid_duration(motion.duration_frames),
-                            "invalid duration for mapped weapon motion {clip}"
-                        );
-                    }
                     initial
                 }
             };
@@ -641,10 +632,13 @@ impl Weapon {
                 else {
                     return Ok(None);
                 };
-                let mapped = body
-                    .clip
-                    .checked_add(offset)
-                    .filter(|clip| layer.motions.contains_key(clip));
+                // Optional string clips with no playable interval use the authored fallback.
+                let mapped = body.clip.checked_add(offset).filter(|clip| {
+                    layer
+                        .motions
+                        .get(clip)
+                        .is_some_and(|motion| Playback::valid_duration(motion.duration_frames))
+                });
                 let clip = mapped.unwrap_or(fallback);
                 let motion = &layer.motions[&clip];
                 // The owner validated this playback before staging its attachments.
@@ -913,14 +907,23 @@ mod tests {
     }
 
     #[test]
-    fn owner_mapping_may_be_absent_but_must_be_playable_if_present() -> Result<()> {
+    fn static_owner_mapping_uses_the_linked_weapons_fallback() -> Result<()> {
         let mut layer = definition().layers.remove(0);
-        let mut mapped = layer.motions.remove(&90).unwrap();
-        let prepare = |layer| WeaponDefinition::new(WeaponSlot(0), 0, vec![layer], vec![]);
-        prepare(layer.clone())?;
-        Arc::make_mut(&mut mapped).duration_frames = 0.;
-        layer.motions.insert(90, mapped);
-        assert!(prepare(layer).is_err());
+        Arc::make_mut(layer.motions.get_mut(&90).unwrap()).duration_frames = 0.;
+        let definition = WeaponDefinition::new(WeaponSlot(0), 0, vec![layer], vec![])?;
+        let mut weapon = Weapon::new(Arc::new(definition), &owner())?;
+        weapon.play(
+            Playback {
+                clip: 30,
+                frame: 2.,
+                rate: 1.,
+                repeat: true,
+            },
+            10.,
+            0,
+        )?;
+        weapon.step(&owner(), true)?;
+        assert_eq!(weapon.frames().next().unwrap().clip, Some(60));
         Ok(())
     }
 

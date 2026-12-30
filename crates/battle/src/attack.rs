@@ -1787,7 +1787,17 @@ pub(crate) fn step(
                 scale,
                 follow,
             } => {
-                let (position, attachment) = origin.resolve(battle, actor, sequence.target)?;
+                let (position, attachment) = match origin {
+                    AttackOrigin::Bone(anchor) => (
+                        battle
+                            .models
+                            .as_ref()
+                            .context("action effect has no model")?
+                            .effect_anchor_at(actor, *anchor, None)?,
+                        None,
+                    ),
+                    _ => origin.resolve(battle, actor, sequence.target)?,
+                };
                 cues.push(Cue::Effect(crate::EffectRequest {
                     owner: actor,
                     target: sequence.target,

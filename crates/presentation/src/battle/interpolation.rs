@@ -790,7 +790,7 @@ mod tests {
     }
 
     #[test]
-    fn interpolated_soles_lift_body_weapon_and_following_particles() {
+    fn interpolated_soles_lift_body_weapon_and_following_particles() -> Result<()> {
         // The sole touches the floor at both ends but swings one unit below it midway.
         let sole = Vec3::NEG_Y * 2.;
         let frame = |angle: f32| {
@@ -808,27 +808,32 @@ mod tests {
             }
         };
         let from = frame(-std::f32::consts::FRAC_PI_3);
-        let to = endpoint(frame(std::f32::consts::FRAC_PI_3));
+        let mut to = endpoint(frame(std::f32::consts::FRAC_PI_3));
+        let mut glow = particles()?.remove(0);
+        glow.origin = [0., 1., 0.];
+        glow.origin_attachment = Some(ParticleOriginAttachment {
+            follow: resonance_battle::EffectFollow::Bone {
+                actor: from.models[0].actor,
+                bone: 0,
+            },
+            model_ground_relative: false,
+        });
+        to.particles = vec![glow.clone()];
         let mut cache = Cache::default();
         for alpha in [0., 0.25, 0.5, 0.75, 1., 0.5] {
-            let (rendered, _) = cache.sample((1, 1), &from, &[], &to, alpha);
+            let (rendered, output) =
+                cache.sample((1, 1), &from, std::slice::from_ref(&glow), &to, alpha);
             let body = &rendered.models[0];
             let ankle = resonance_battle::WeaponAttachment::Bone(0).world(body);
             let height = Mat4::from_cols_array_2d(&ankle).transform_point3(sole).y;
             assert!(height.abs() < 0.0001, "sole height {height} at {alpha}");
             assert_eq!(rendered.weapons[0].world, ankle);
-            let attachment = ParticleOriginAttachment {
-                follow: resonance_battle::EffectFollow::Bone {
-                    actor: body.actor,
-                    bone: 0,
-                },
-                model_ground_relative: false,
-            };
-            assert_eq!(attachment.position(rendered).unwrap()[1], ankle[3][1]);
+            assert_eq!(output[0].origin[1], ankle[3][1]);
             assert_eq!(body.particle_world, from.models[0].particle_world);
         }
         assert_eq!(from.models[0].world[3][1], 1.);
         assert_eq!(to.frame.models[0].world[3][1], 1.);
+        Ok(())
     }
 
     #[test]

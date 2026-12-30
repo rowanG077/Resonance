@@ -2263,7 +2263,7 @@ impl Battle {
                     .models
                     .as_ref()
                     .context("carried effect has no model")?
-                    .anchor_at(
+                    .effect_anchor_at(
                         request.owner,
                         *anchor,
                         body_placements

@@ -702,9 +702,22 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
     actor.body.scale = 2.;
     for (height, offset, expected) in [(0., 0., 10.), (13., -13., 10.), (25., 0., 25.)] {
         actor.position[1] = height;
-        let model = Model::new(definition.clone(), ActorId(0), &actor)?;
+        let bank = models(std::slice::from_ref(&actor), [Some(definition.clone())])?;
+        let model = bank.models[0].as_ref().unwrap();
         let mut drawn = model.render_frame(&actor);
+        let mut placement = drawn.world;
+        placement[3][1] += offset;
         drawn.place_for_draw([0., offset, 0.]);
+        let hand = MeleeAnchor {
+            resource: definition.resource,
+            bone: 1,
+            group: None,
+        };
+        assert_eq!(bank.anchor(ActorId(0), hand)?[1], height + 6.);
+        assert_eq!(
+            bank.effect_anchor_at(ActorId(0), hand, Some(placement))?[1],
+            expected + 6.
+        );
         assert_eq!(drawn.world[3][1], expected);
         assert_eq!(model.shown.world[3][1], height);
         assert_eq!(drawn.bones, model.shown.bones);

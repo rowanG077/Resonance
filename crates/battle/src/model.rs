@@ -249,6 +249,22 @@ impl Models {
         self.anchor_at(actor, anchor, None)
     }
 
+    /// One-shot effects sample the drawing. Hit boxes and projectiles use anchor_at.
+    pub(crate) fn effect_anchor_at(
+        &self,
+        actor: ActorId,
+        anchor: MeleeAnchor,
+        mut placement: Option<Matrix>,
+    ) -> Result<[f32; 3]> {
+        if let Some(model) = self.models.get(actor.index()).and_then(Option::as_ref)
+            && model.shown.sole_points.is_some()
+        {
+            let world = placement.get_or_insert(model.shown.world);
+            world[3][1] += model.shown.floor_lift(*world);
+        }
+        self.anchor_at(actor, anchor, placement)
+    }
+
     pub(crate) fn replacement_markers(
         &self,
         actor: ActorId,
@@ -1093,18 +1109,19 @@ impl ModelFrame {
     /// Raise only the drawing before placing attached equipment. A straightening
     /// leg can cross the floor even between two grounded animation samples.
     pub fn ground_soles(&mut self) {
-        let Some(sole_points) = self.sole_points.as_deref() else {
-            return;
-        };
+        self.sole_lift = self.floor_lift(self.world);
+        self.world[3][1] += self.sole_lift;
+    }
+
+    fn floor_lift(&self, world: Matrix) -> f32 {
         let mut lift = 0_f32;
-        for &(bone, point) in sole_points {
+        for &(bone, point) in self.sole_points.as_deref().unwrap_or_default() {
             use resonance_content::animation::transform_point;
             let local = transform_point(self.bones[usize::from(bone)], point);
-            let height = transform_point(self.world, local)[1];
+            let height = transform_point(world, local)[1];
             lift = lift.max(-height);
         }
-        self.sole_lift = lift;
-        self.world[3][1] += lift;
+        lift
     }
 }
 
