@@ -6,9 +6,11 @@ use resonance_content::{
     field::document::Definition,
     library::Snapshot,
     overworld::{Landmark, landmarks::LocationEvent},
+    preparation::JSON_LIMIT,
     scenario,
+    skit::document::Definition as Skit,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Catalog {
     /// Gameplay already compiled the selected field and services. Link those
@@ -109,6 +111,22 @@ impl Catalog {
                     .with_context(|| format!("check task {function} in {}", key.entry_path()))?;
             }
         }
+        let skits = snapshot.catalogue::<Skit>()?.clone();
+        let mut checked = BTreeSet::new();
+        for skit in skits.values() {
+            let path = skit.script.as_str();
+            if !checked.insert(path) {
+                continue;
+            }
+            let bytes = snapshot.read(path, JSON_LIMIT)?;
+            let source =
+                std::str::from_utf8(&bytes).with_context(|| format!("read skit {path}"))?;
+            if script_kind(path, source)? != ScriptKind::Scenario {
+                authored::prepare_skit(path, source, sources, &mut resources)
+                    .and_then(|program| authored::check_skit(&program))
+                    .with_context(|| format!("check skit {path}"))?;
+            }
+        }
         Ok(())
     }
 }
@@ -132,6 +150,33 @@ mod tests {
         ]);
         sources.extend(preparation::scripts(&mut snapshot, &|| false)?);
         prepare(files)?.check_field_links(&sources, &mut snapshot)
+    }
+
+    #[test]
+    fn checker_follows_authored_skit_imports_outside_the_scripts_directory() -> Result<()> {
+        let path = "skits/lookout/scene.sym";
+        let files = library(&[
+            ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
+            ("scripts/screen.sym", "script menu; pub task run() {}"),
+            (
+                "skits/lookout/skit.jsonc",
+                r#"{"script":"skits/lookout/scene.sym"}"#,
+            ),
+            (
+                path,
+                "script field; use shared; pub task entry() { await shared::show(); }",
+            ),
+            (
+                "scripts/shared.sym",
+                "script library; use game::ui; pub task show() { await ui::main_menu(); }",
+            ),
+        ])?;
+        let error = format!("{:#}", check(&files).unwrap_err());
+        assert!(
+            error.contains(path) && error.contains("game::ui::main_menu is unavailable in skit"),
+            "{error}"
+        );
+        Ok(())
     }
 
     #[test]

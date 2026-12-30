@@ -77,7 +77,7 @@ impl PreparedEvent {
 
 /// Field events and authored skits share the field language and resource checks.
 /// The scene owner checks the selected entry against its own services.
-pub fn prepare_program(
+pub(crate) fn prepare_program(
     module: &str,
     sources: &impl SourceResolver,
     resources: &mut impl Resources,
@@ -85,6 +85,41 @@ pub fn prepare_program(
     let program = compile_field(module, sources)?;
     prepare_resources(&program, resources)?;
     Ok(program)
+}
+
+/// Bind the selected skit file alongside the shared scripts without copying them.
+pub fn prepare_skit(
+    path: &str,
+    source: &str,
+    scripts: &BTreeMap<String, String>,
+    resources: &mut impl Resources,
+) -> Result<Arc<Program>> {
+    use std::fmt::Write;
+    struct Sources<'a> {
+        module: &'a str,
+        source: &'a str,
+        scripts: &'a BTreeMap<String, String>,
+    }
+    impl SourceResolver for Sources<'_> {
+        fn source(&self, name: &str) -> Option<&str> {
+            if name == self.module {
+                Some(self.source)
+            } else {
+                self.scripts.source(name)
+            }
+        }
+    }
+    // Identifier escaping keeps each skit's persistent namespace distinct.
+    let mut module = String::from("scene");
+    for byte in path.bytes() {
+        write!(module, "_{byte:02x}")?;
+    }
+    let sources = Sources {
+        module: &module,
+        source,
+        scripts,
+    };
+    prepare_program(&module, &sources, resources)
 }
 
 pub(crate) fn compile_field(module: &str, sources: &impl SourceResolver) -> Result<Arc<Program>> {

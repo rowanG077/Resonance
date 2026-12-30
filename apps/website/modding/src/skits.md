@@ -300,8 +300,9 @@ pub task entry() {
 Put the entry task first, with no arguments or return value. A skit can
 show subtitles, play audio, move portraits and ask a question with
 `field::choose`. Start battles, open menus or change maps in the calling
-event after the skit finishes. Preview and gameplay both check the entry
-and its helpers for unavailable operations before playback.
+event after the skit finishes. Run `--check-mods` to catch unavailable
+operations in the entry task and its helpers. Preview and gameplay run
+the same check before playback.
 
 Reload `skits/an-assassin` in the preview. Look for two blinks
 in 400 ticks. Remove the `skit.script` assignment to restore
