@@ -113,7 +113,7 @@ field_api! {
         Ok(NativeResult::Continue(Some(h.world.authored_actor(id)?)))
     };
     actors::exists(actor: ACTOR) -> Bool => |h, a, _| {
-        let live = h.actor_id(a[0].as_scalar()?).is_ok_and(|id| !h.world.actors[&id].retiring);
+        let live = h.actor_id(a[0].as_scalar()?).is_ok();
         Ok(NativeResult::Continue(Some(i32::from(live))))
     };
 

@@ -20,7 +20,7 @@ impl GameWorld {
             .filter(|id| {
                 self.actors
                     .get(id)
-                    .is_some_and(|actor| actor.authored_handle == Some(handle))
+                    .is_some_and(|actor| !actor.retiring && actor.authored_handle == Some(handle))
             })
             .ok_or_else(|| "actor handle is stale".into())
     }

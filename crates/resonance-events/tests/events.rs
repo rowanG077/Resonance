@@ -4214,6 +4214,15 @@ fn world_exits_decode_landmarks_separately_from_field_positions() {
     }
 }
 
+fn field_task(source: &str) -> Arc<Program> {
+    let sources = std::collections::BTreeMap::from([("test".into(), source.into())]);
+    Arc::new(
+        symphonia_script_compiler::compile("test", &sources, &authored::native_declarations())
+            .unwrap()
+            .program,
+    )
+}
+
 #[test]
 fn cancelled_child_world_transfer_releases_the_foreground() {
     let source = r#"
@@ -4229,20 +4238,13 @@ fn cancelled_child_world_transfer_releases_the_foreground() {
         }
         task travel() { await world::enter(Place, 6); }
     "#;
-    let task = symphonia_script_compiler::compile(
-        "test",
-        &std::collections::BTreeMap::from([("test".into(), source.into())]),
-        &authored::native_declarations(),
-    )
-    .unwrap()
-    .program;
     let mut events = runtime(
         program(&[0x20ff], &[0x20ff]),
         scene_resources(),
         controlled_world(),
     );
     let root = events
-        .start_authored(Arc::new(task), "test::main", &[])
+        .start_authored(field_task(source), "test::main", &[])
         .unwrap();
     events.step().unwrap();
     assert!(events.player_has_control());
@@ -4839,6 +4841,34 @@ fn explicit_party_selection_recreates_the_actor_but_alias_and_query_preserve_it(
             assert_eq!(actor.appearance.eyes.unwrap().tick, 10);
         }
     }
+}
+
+#[test]
+fn switching_party_members_immediately_retires_the_previous_camera_target() {
+    let task = field_task(
+        r#"
+        script field;
+        use game::actors;
+        use game::camera;
+        asset Other: game::characters::Character = "characters/test-3";
+        pub task main() {
+            let previous = actors::controlled();
+            actors::show_member(Other);
+            camera::set_target_actor(previous);
+        }
+        "#,
+    );
+    let resources = modeled_party_resources();
+    let base = resources.resolve(1, ResourceKind::Model).unwrap();
+    let mut world = world_with_player(&resources, base, [0.; 3]);
+    world.input_enabled = true;
+    world.field_camera = Some(resonance_events::camera::CameraRig::following(1));
+    let mut events = runtime(program(&[0x20ff], &[0x20ff]), resources, world);
+    events.start_authored(task, "test::main", &[]).unwrap();
+    let error = format!("{:#}", events.step().unwrap_err());
+    assert!(error.contains("actor handle is stale"), "{error}");
+    assert_eq!(events.world.controlled_actor, 3);
+    assert_eq!(events.world.field_camera.unwrap().current().actor, 3);
 }
 
 #[test]
@@ -8761,8 +8791,7 @@ fn authored_interaction_waits_for_the_scenario_callback_without_releasing_contro
 
 #[test]
 fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
-    let sources = [(
-        "test".into(),
+    let authored = field_task(
         r#"
         script field;
         use game::field;
@@ -8779,15 +8808,7 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
             await field::wait_ticks(20ticks);
         }
         pub task other() { await field::wait_ticks(8ticks); }
-    "#
-        .into(),
-    )]
-    .into_iter()
-    .collect::<std::collections::BTreeMap<_, _>>();
-    let authored = Arc::new(
-        symphonia_script_compiler::compile("test", &sources, &authored::native_declarations())
-            .unwrap()
-            .program,
+    "#,
     );
     let callback = script(&[
         (Call::SetEventBit, &[90]),
@@ -8918,8 +8939,7 @@ fn interaction_errors_retire_the_authored_parent() {
 }
 
 fn interaction_task() -> Arc<Program> {
-    let sources = [(
-        "test".into(),
+    field_task(
         r#"
         script field;
         use game::actors;
@@ -8931,15 +8951,7 @@ fn interaction_task() -> Arc<Program> {
             await field::wait_ticks(2ticks);
             story::set_flag(44, true);
         }
-    "#
-        .into(),
-    )]
-    .into_iter()
-    .collect::<std::collections::BTreeMap<_, _>>();
-    Arc::new(
-        symphonia_script_compiler::compile("test", &sources, &authored::native_declarations())
-            .unwrap()
-            .program,
+    "#,
     )
 }
 
