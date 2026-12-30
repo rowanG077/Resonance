@@ -1,7 +1,13 @@
-//! Validate field callers against the final set of installed screen controllers.
+//! Validate field callers and their bindings against the installed scripts.
 use super::Catalog;
 use crate::authored::{self, ScriptKind, script_kind};
 use anyhow::{Context, Result};
+use resonance_content::{
+    field::document::Definition,
+    library::Snapshot,
+    overworld::{Landmark, landmarks::LocationEvent},
+    scenario,
+};
 use std::collections::BTreeMap;
 
 impl Catalog {
@@ -34,16 +40,64 @@ impl Catalog {
 
     /// The mod checker has no active field. Compile each event root so assets
     /// declared by imported libraries are checked in their caller's context.
-    pub(super) fn check_field_links(&self, sources: &BTreeMap<String, String>) -> Result<()> {
+    pub(super) fn check_field_links(
+        &self,
+        sources: &BTreeMap<String, String>,
+        snapshot: &mut Snapshot,
+    ) -> Result<()> {
+        let mut programs = BTreeMap::new();
         for (name, source) in sources {
-            // Overworld rules use the field header with their own host. Landmark
-            // events, on the other hand, run on the ordinary event host.
+            // Overworld rules have their own compiler host. Landmark tasks
+            // use field declarations with restrictions checked at their entry.
             if name == "world::rules" || script_kind(name, source)? != ScriptKind::Field {
                 continue;
             }
             let program = authored::compile_field(name, sources)?;
             self.check_event_links(&program)
                 .with_context(|| format!("check menu links in field script {name}"))?;
+            programs.insert(name.as_str(), program);
+        }
+        let resolve = |module: &str| {
+            programs
+                .get(module)
+                .with_context(|| format!("expected field script {module}"))
+        };
+        let fields = snapshot.catalogue::<Definition>()?.clone();
+        for (key, field) in fields.iter() {
+            if let Some(entry) = &field.entry {
+                let task = format!("{}::{}", entry.module, entry.task);
+                resolve(&entry.module)
+                    .and_then(|program| {
+                        authored::check_field_entry(program, &task, &entry.arguments)
+                    })
+                    .with_context(|| format!("check entry {task} in {}", key.entry_path()))?;
+            }
+            // Only interaction bindings depend on the scenario's event registry.
+            if !field.interactions.is_empty() {
+                authored::FieldServices::bind_interactions(&field.interactions, |module| {
+                    resolve(module).cloned()
+                })
+                .with_context(|| format!("check interactions in {}", key.entry_path()))?;
+                scenario::capture_program(snapshot, &field.script, &|| false)
+                    .and_then(|scenario| {
+                        crate::field::PreparedProgram::check_callbacks(&scenario, field)
+                    })
+                    .with_context(|| format!("check {} for {}", field.script, key.entry_path()))?;
+            }
+        }
+        if !fields.is_empty() {
+            authored::FieldServices::bind_services(|name| resolve(name).cloned(), Vec::new())
+                .context("check built-in field services")?;
+        }
+        for (key, landmark) in snapshot.catalogue::<Landmark>()?.iter() {
+            if let Some(LocationEvent::Task { function }) = &landmark.event {
+                let (module, _) = function
+                    .rsplit_once("::")
+                    .context("missing landmark task module")?;
+                resolve(module)
+                    .and_then(|program| authored::check_landmark_task(program, function))
+                    .with_context(|| format!("check task {function} in {}", key.entry_path()))?;
+            }
         }
         Ok(())
     }
@@ -56,7 +110,121 @@ mod tests {
         tests::{library, prepare, rejected},
     };
     use anyhow::Result;
-    use resonance_content::menu_screen::Key;
+    use resonance_content::{library::Library, menu_screen::Key, preparation};
+
+    fn check_field_links(files: &Library) -> Result<()> {
+        let mut snapshot = files.snapshot();
+        let mut sources = resonance_script_content::modules();
+        sources.extend(preparation::scripts(&mut snapshot, &|| false)?);
+        prepare(files)?.check_field_links(&sources, &mut snapshot)
+    }
+
+    #[test]
+    fn checker_links_interaction_tasks_and_every_scenario_callback() -> Result<()> {
+        let path = "fields/inn/field.jsonc";
+        let build = |task: &str, actors: &[i32]| {
+            let field = serde_json::json!({
+                "script": "fields/inn/scenario.sym",
+                "scene": "fields/inn/scene.jsonc",
+                "actors": "fields/inn/actors.jsonc",
+                "interactions": [{"actors": actors, "task": task}]
+            });
+            library(&[
+                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
+                ("scripts/screen.sym", "script menu; pub task run() {}"),
+                (path, &field.to_string()),
+                (
+                    "fields/inn/scenario.sym",
+                    "script scenario;
+                    events { entry entry; on 0(42) => talk; on 1(43) => talk; }
+                    task entry() { end; } task talk() { end; }",
+                ),
+                (
+                    "scripts/visitors/desk.sym",
+                    "script field; use game::actors;
+                    pub task greet(actor: actors::Actor) {}
+                    pub task wrong(actor: i32) {}",
+                ),
+            ])
+        };
+        let greet = "visitors::desk::greet";
+        check_field_links(&build(greet, &[42])?)?;
+        for (task, actors, reason) in [
+            ("other::greet", &[42][..], "expected field script other"),
+            (
+                "visitors::desk::typo",
+                &[42],
+                "visitors::desk::typo was not found",
+            ),
+            (
+                "visitors::desk::wrong",
+                &[42],
+                "must take one actors::Actor",
+            ),
+            (greet, &[42, 43], "no scenario callback for actor 43"),
+        ] {
+            let error = format!("{:#}", check(&build(task, actors)?).unwrap_err());
+            assert!(error.contains(path) && error.contains(reason), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checker_rejects_an_invalid_replacement_for_a_builtin_field_service() -> Result<()> {
+        let files = library(&[
+            ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
+            ("scripts/screen.sym", "script menu; pub task run() {}"),
+            (
+                "fields/inn/field.jsonc",
+                r#"{"script":"fields/inn/scenario.sym",
+                "scene":"fields/inn/scene.jsonc","actors":"fields/inn/actors.jsonc"}"#,
+            ),
+            (
+                "scripts/field/treasure.sym",
+                "script field; pub task misspelled() {}",
+            ),
+        ])?;
+        let message = format!("{:#}", check_field_links(&files).unwrap_err());
+        assert!(message.contains("field::treasure::open"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn checker_validates_the_task_selected_by_each_scene() -> Result<()> {
+        let entry = r#"{
+            "script":"fields/inn/scenario.sym","scene":"fields/inn/scene.jsonc",
+            "actors":"fields/inn/actors.jsonc","entry":{"module":"camp","task":"arrive"}
+        }"#;
+        let landmark = r#"{
+            "world":"sylvarant","name":"Camp","position":[5,5],"radius":1,
+            "event":{"kind":"task","function":"camp::visit"}
+        }"#;
+        let script = r#"script field;
+            use game::field;
+            use game::world;
+            pub task arrive(flag: i32) {}
+            pub task visit(place: world::Location, direction: i32) {
+                let choice = await field::choose("Yes\nNo", 1, 2);
+            }"#;
+        for (path, document, reason) in [
+            ("fields/inn/field.jsonc", entry, "invalid arguments"),
+            (
+                "world/locations/camp/location.jsonc",
+                landmark,
+                "field::choose",
+            ),
+        ] {
+            let files = library(&[
+                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
+                ("scripts/screen.sym", "script menu; pub task run() {}"),
+                ("scripts/camp.sym", script),
+                (path, document),
+            ])?;
+            let error = format!("{:#}", check(&files).unwrap_err());
+            assert!(error.contains(path) && error.contains(reason), "{error}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn editor_replacements_must_match_access_and_both_types() -> Result<()> {
@@ -106,8 +274,7 @@ mod tests {
                 ("scripts/caller.sym", caller),
             ])
         };
-        prepare(&build("script", plain, caller)?)?
-            .check_field_links(&[("caller".into(), caller.into())].into())?;
+        check_field_links(&build("script", plain, caller)?)?;
         let key = Key::new("menus/gear")?;
         for access in ["equip", "system"] {
             rejected(&build(access, plain, caller)?, "screen interface mismatch");

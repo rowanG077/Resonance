@@ -392,8 +392,11 @@ impl Programs {
     ) -> Result<Self> {
         use resonance_content::overworld::landmarks::LocationEvent;
         let mut landmark_modules = BTreeMap::new();
+        let mut checked = BTreeSet::new();
         for location in landmarks.worlds.iter().flatten() {
-            if let Some(LocationEvent::Task { function }) = &location.event {
+            if let Some(LocationEvent::Task { function }) = &location.event
+                && checked.insert(function)
+            {
                 let (module, _) = function
                     .rsplit_once("::")
                     .context("missing landmark task module")?;
@@ -403,6 +406,7 @@ impl Programs {
                         crate::authored::compile_field(module, sources)?,
                     );
                 }
+                crate::authored::check_landmark_task(&landmark_modules[module], function)?;
             }
         }
         Ok(Self {
@@ -612,4 +616,52 @@ pub(crate) fn fixture() -> Arc<Rules> {
             Rules::prepare(&sources).unwrap()
         })
         .clone()
+}
+
+#[test]
+fn landmark_preparation_checks_each_contact_in_a_shared_module() -> Result<()> {
+    use resonance_content::overworld::landmarks::LocationEvent;
+    let mut landmarks = super::landmarks::tests::definitions();
+    let contact = |name| {
+        Some(LocationEvent::Task {
+            function: format!("camp::{name}"),
+        })
+    };
+    landmarks.worlds[0][0].event = contact("enter");
+    let mut sources = resonance_script_content::modules();
+    sources.insert(
+        "camp".into(),
+        r#"script field;
+        use game::world;
+        use game::ui;
+        use game::field;
+        use game::movies;
+        asset Clip: movies::Movie = "movies/camp";
+        pub task enter(place: world::Location, direction: i32) { await ui::main_menu(); }
+        pub task ask(place: world::Location, direction: i32) {
+            if direction == 0 { let answer = await field::choose("Yes\nNo", 1, 2); }
+        }
+        pub task show(place: world::Location, direction: i32) { await movies::play(Clip); }
+        pub task wrong(place: i32, direction: i32) {}
+    "#
+        .into(),
+    );
+    let scenario = Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff])?;
+    Programs::prepare(scenario.clone(), &landmarks, &sources)?;
+    for (task, reason) in [
+        ("ask", "game::field::choose"),
+        ("show", "game::movies::play"),
+        ("wrong", "world::Location"),
+    ] {
+        landmarks.worlds[0][1].event = contact(task);
+        let error = Programs::prepare(scenario.clone(), &landmarks, &sources)
+            .err()
+            .unwrap();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(reason) && message.contains(&format!("camp::{task}")),
+            "{message}"
+        );
+    }
+    Ok(())
 }

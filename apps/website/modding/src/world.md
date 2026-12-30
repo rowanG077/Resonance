@@ -176,9 +176,15 @@ pub task enter(location: world::Location, direction: i32) {
 }
 ```
 
-The task receives the location key and approach direction. It uses
-[field operations](symphonia-script.md#find-the-next-operation). Re-enter
+The task receives the location key and approach direction. Re-enter
 the world to load the handler and the audio it declares.
+
+Landmark tasks can use [field operations](symphonia-script.md#find-the-next-operation)
+to play audio or skits, start battles and change maps. For a choice on the
+world map, open a [script screen](interface.md#call-a-typed-submenu) with
+`ui::open`. The world map has no field dialogue windows, actors, shops or
+movie player. Both `--check-mods` and world loading flag unavailable calls
+in the task and its helpers.
 
 ## Change travel music
 

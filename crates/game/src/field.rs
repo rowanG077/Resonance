@@ -51,6 +51,13 @@ impl PreparedProgram {
         program: Program,
         definition: &resonance_content::field::document::Definition,
     ) -> Result<Self> {
+        Self::check_callbacks(&program, definition)?;
+        Ok(Self::new(program))
+    }
+    pub(crate) fn check_callbacks(
+        program: &Program,
+        definition: &resonance_content::field::document::Definition,
+    ) -> Result<()> {
         for binding in &definition.interactions {
             for &actor in &binding.actors {
                 ensure!(
@@ -62,7 +69,7 @@ impl PreparedProgram {
                 );
             }
         }
-        Ok(Self::new(program))
+        Ok(())
     }
 }
 

@@ -56,6 +56,8 @@ impl Prepared {
         }
         catalog.validate()?;
         let definition = catalog.definitions.get(key)?;
+        crate::authored::check_skit(&program)
+            .with_context(|| format!("prepare skit {}", definition.script))?;
         files
             .read(&definition.script)
             .context("selected skit source was not captured")?;
@@ -314,6 +316,8 @@ mod tests {
         source: &str,
         resources: &ResourceLibrary,
     ) -> Result<(tempfile::TempDir, BTreeMap<u16, Prepared>)> {
+        use crate::authored::{ScriptKind, compile_field, script_kind};
+        use resonance_content::skit::document;
         let root = tempfile::tempdir()?;
         let write = |path: &str, bytes: &[u8]| -> Result<()> {
             let path = root.path().join(path);
@@ -343,10 +347,19 @@ mod tests {
         for id in [472, 450] {
             let key = resonance_content::skit::document::Key::new(format!("skits/test-{id}"))?;
             let mut snapshot = library.snapshot();
-            let (catalog, program) =
-                resonance_content::skit::document::capture_scenario(&mut snapshot, &key, &|| {
-                    false
-                })?;
+            let (catalog, program) = if script_kind("scene", source)? == ScriptKind::Scenario {
+                document::capture_scenario(&mut snapshot, &key, &|| false)?
+            } else {
+                snapshot.read(
+                    "skits/shared/scenario.sym",
+                    resonance_content::preparation::JSON_LIMIT,
+                )?;
+                let sources = BTreeMap::from([("scene".into(), source.into())]);
+                (
+                    document::capture_selected(&mut snapshot, &key, &|| false)?,
+                    compile_field("scene", &sources)?,
+                )
+            };
             let files = Files::from_snapshot(
                 snapshot,
                 || false,
@@ -358,6 +371,55 @@ mod tests {
             );
         }
         Ok((root, prepared))
+    }
+
+    #[test]
+    fn skit_preparation_rejects_reachable_scene_requests() -> Result<()> {
+        let source = r#"script field;
+            use game::battle;
+            use game::field;
+            use game::skits;
+            use game::ui;
+            asset Foes: battle::Formation = "battle/formations/bridge";
+            asset Arena: battle::Arena = "battle/arenas/bridge";
+            asset Details: ui::Screen<i32, i32> = "menus/details";
+            pub task entry() {
+                skits::subtitle("Wait");
+                let answer = await field::choose("Yes\nNo", 1, 2);
+                if answer == 1 { return; }
+                await field::next_update();
+            }
+            task fight() {
+                let outcome = await battle::start(Foes, Arena, battle::DefeatPolicy::ResumeEvent);
+            }
+            task menu() { let answer = await ui::open(Details, 1); }
+        "#;
+        // Unused helpers in the same program do not constrain this entry.
+        let (_root, skits) = prepare_skits(source, &ResourceLibrary::default())?;
+        let program = &skits[&472].program;
+        crate::authored::check_field_entry(program, "scene::fight", &[])?;
+        let field = crate::authored::check_field_entry(program, "scene::entry", &[]).unwrap_err();
+        assert!(
+            field.to_string().contains("game::skits::subtitle"),
+            "{field}"
+        );
+        for (request, operation) in [
+            ("spawn fight();", "game::battle::start"),
+            ("await menu();", "game::ui::open"),
+        ] {
+            let edited = source.replace("await field::next_update();", request);
+            let error = prepare_skits(&edited, &ResourceLibrary::default())
+                .err()
+                .unwrap();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(operation)
+                    && message.contains("skit")
+                    && message.contains("scene:"),
+                "{message}"
+            );
+        }
+        Ok(())
     }
 
     const CALLER_DATA: [(u16, i32); 4] = [(0x20, 1234), (0x24, 91), (0x40, 23500), (0x800, 789)];

@@ -333,7 +333,7 @@ pub fn check(library: &Library) -> Result<()> {
     menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
     let sources = preparation::scripts(&mut snapshot, &|| false)?;
     let catalog = Catalog::from_sources(library, &sources)?;
-    catalog.check_field_links(&sources)?;
+    catalog.check_field_links(&sources, &mut snapshot)?;
     // Only the game checker needs a complete library.
     for &root in ENGINE_ROOTS {
         ensure!(
