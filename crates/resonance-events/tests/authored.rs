@@ -703,6 +703,10 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
             camera::set_bound(camera::Bound::TargetMinX, 84);
             await camera::wait();
             story::set_flag(44, true);
+            camera::set(camera::Property::PositionRate, 16);
+            camera::set_orbit(320, 0, 15, 710);
+            await camera::wait();
+            story::set_flag(45, true);
         }
     "#,
     );
@@ -742,14 +746,19 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     // Increasing the target's lower bound eases from 4 toward 84 at rate 8.
     assert_eq!(runtime.world.field_camera.as_ref().unwrap().target[0], 14.);
     assert!(!runtime.world.event_flags.contains(&44));
-    for _ in 0..60 {
-        runtime.step().unwrap();
-        if runtime.world.event_flags.contains(&44) {
-            break;
+    let mut at_resume = |flag| {
+        for _ in 0..80 {
+            runtime.step().unwrap();
+            if runtime.world.event_flags.contains(&flag) {
+                let rig = runtime.world.field_camera.as_ref().unwrap();
+                return (rig.target[0], rig.distance);
+            }
         }
-    }
-    assert!(runtime.world.event_flags.contains(&44));
-    assert_eq!(runtime.world.field_camera.as_ref().unwrap().target[0], 84.);
+        panic!("camera never resumed at flag {flag}");
+    };
+    assert_eq!(at_resume(44).0, 84.);
+    // The radius changes by less than one unit per update from the very start.
+    assert!(at_resume(45).1 > 709.);
 }
 
 #[test]
