@@ -716,6 +716,7 @@ impl Actor {
         self.set_motion(motion, MotionControl::Input);
     }
     pub(crate) fn set_script_motion(&mut self, motion: ActorMotion) {
+        self.set_movement_speed(motion.speed);
         self.set_motion(Some(motion), MotionControl::Scenario);
     }
     pub(crate) fn move_toward(
@@ -730,13 +731,17 @@ impl Actor {
             from[2] = target[2];
         }
         let motion = ActorMotion::toward(from, target, pace)?;
-        self.set_movement_speed(motion.speed);
-        let control = match (authored, pace < 0) {
-            (false, _) => MotionControl::Scenario,
-            (true, false) => MotionControl::Speed,
-            (true, true) => MotionControl::Timed(ActorMotion::duration(pace)),
-        };
-        self.set_motion(Some(motion), control);
+        // A typed move has its own pace. Only scenario commands change patrol speed.
+        if !authored {
+            self.set_script_motion(motion);
+        } else if pace < 0 {
+            self.set_motion(
+                Some(motion),
+                MotionControl::Timed(ActorMotion::duration(pace)),
+            );
+        } else {
+            self.set_motion(Some(motion), MotionControl::Speed);
+        }
         Ok(())
     }
     pub fn movement_speed(&self) -> f32 {
@@ -830,8 +835,6 @@ impl Actor {
         if delta == 0. { 0. } else { delta.signum() }
     }
     pub(crate) fn step_motion(&mut self, battle_space: bool) {
-        let speed = self.movement_speed();
-        self.set_movement_speed(speed);
         let Some(motion) = &self.motion else {
             return;
         };

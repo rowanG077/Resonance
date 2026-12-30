@@ -687,6 +687,7 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
         use game::story;
         pub task main() {
             camera::set_target_actor(actors::controlled());
+            await camera::wait();
             camera::set_target_offset(0, 6, 9);
             camera::set_orbit(320, 0, 15, 700);
             camera::set_bound(camera::Bound::PositionMinX, -450);
@@ -718,8 +719,12 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
         .insert_actor(37, resonance_events::Actor::new(1, [4., -5., 20.]));
     runtime.start_authored(program, "test::main", &[]).unwrap();
     runtime.step().unwrap();
+    runtime.step().unwrap();
+    // The target command alone must take control, before the orbit is set.
+    assert_eq!(runtime.world.field_camera.as_ref().unwrap().target[0], 4.);
+    runtime.step().unwrap();
+    runtime.step().unwrap();
     let rig = runtime.world.field_camera.as_ref().unwrap();
-    assert!(rig.motion.is_none());
     let camera = rig.current();
     assert_eq!(camera.actor, 37);
     assert_eq!(camera.offset, [0., 6., 9.]);

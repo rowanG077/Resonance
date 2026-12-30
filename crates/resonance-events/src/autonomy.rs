@@ -460,6 +460,11 @@ mod path_tests {
         assert_eq!(actor.position[0], 2.);
         actor.step_autonomy(false, true, None, &mut random, &mut |_| true, 1.);
         assert_eq!(actor.position[0], 2.);
+        // A timed hold in an interaction must not set the patrol speed to zero.
+        let position = actor.position;
+        actor.move_toward(position, i32::MIN | 1, true).unwrap();
+        actor.step_motion(false);
+        actor.finish_authored_motion(position);
         for _ in 0..8 {
             actor.step_autonomy(true, false, None, &mut random, &mut |_| true, 1.);
         }

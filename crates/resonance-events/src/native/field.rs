@@ -2027,9 +2027,6 @@ impl NativeHost<'_> {
             }
             NativeCall::SetCameraOrbit => {
                 let rig = self.world.field_camera.get_or_insert_default();
-                if self.program.authored().is_some() {
-                    rig.stop_path();
-                }
                 rig.position_settled = false;
                 if !rig.command_camera().follow {
                     rig.target_settled = false;
@@ -2041,9 +2038,6 @@ impl NativeHost<'_> {
             }
             NativeCall::SetCameraEye => {
                 let rig = self.world.field_camera.get_or_insert_default();
-                if self.program.authored().is_some() {
-                    rig.stop_path();
-                }
                 rig.set_eye(
                     a[0],
                     [a[1] as f32, a[2] as f32, a[3] as f32],

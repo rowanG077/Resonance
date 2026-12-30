@@ -227,6 +227,19 @@ impl<'a> NativeHost<'a> {
         args: &[NativeValue],
         memory: &mut Memory,
     ) -> Result<NativeResult, String> {
+        // Typed framing commands control the live view even after a scenario camera path.
+        if matches!(
+            call,
+            NativeCall::SetCameraOrbit
+                | NativeCall::SetCameraEye
+                | NativeCall::SetCameraTargetActor
+                | NativeCall::SetCameraTargetOffset
+                | NativeCall::SetCameraProperty
+                | NativeCall::ResetCameraBounds
+        ) && let Some(rig) = &mut self.world.field_camera
+        {
+            rig.stop_path();
+        }
         Self::SCENARIO_NATIVES.invoke_values(call as u8, self, args, memory)
     }
 
