@@ -74,9 +74,13 @@ field_api! {
     };
     #[suspends]
     camera::wait() => |h, _, m| {
+        let condition = match &h.world.field_camera {
+            Some(rig) if rig.motion.is_some() => WaitCondition::CameraPathComplete,
+            _ => WaitCondition::Camera,
+        };
         h.scenario(
             NativeCall::YieldCommand,
-            &[NativeValue::Scalar(WaitCondition::Camera.into()), NativeValue::Scalar(0)],
+            &[NativeValue::Scalar(condition.into()), NativeValue::Scalar(0)],
             m,
         )
     };

@@ -706,13 +706,21 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     "#,
     );
     let mut runtime = runtime();
+    // A previous scenario can leave its path selected even after its last tween.
+    runtime
+        .world
+        .field_camera
+        .get_or_insert_default()
+        .start_path();
     runtime.world.controlled_actor = 37;
     runtime
         .world
         .insert_actor(37, resonance_events::Actor::new(1, [4., -5., 20.]));
     runtime.start_authored(program, "test::main", &[]).unwrap();
     runtime.step().unwrap();
-    let camera = runtime.world.field_camera.as_ref().unwrap().current();
+    let rig = runtime.world.field_camera.as_ref().unwrap();
+    assert!(rig.motion.is_none());
+    let camera = rig.current();
     assert_eq!(camera.actor, 37);
     assert_eq!(camera.offset, [0., 6., 9.]);
     assert_eq!(camera.position_bounds[0][0], -450.);
