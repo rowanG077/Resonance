@@ -5,8 +5,8 @@ use resonance_content::field::document::Interaction;
 use resonance_events::EventRuntime;
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
+use symphonia_script::authored::AssetReference;
 use symphonia_script::authored::{MessagePart, Type, ValueLayout};
-pub use symphonia_script_compiler::AssetReference;
 pub use symphonia_script_compiler::{ScriptKind, script_kind};
 use symphonia_script_compiler::{SourceResolver, compile};
 mod field;
@@ -25,7 +25,7 @@ pub struct Entry<'a> {
 /// Message validation must check the scene's available glyphs, including text
 /// resources that are not reached along the current execution branch.
 pub trait Resources {
-    fn asset(&mut self, reference: &AssetReference) -> Result<()>;
+    fn asset(&mut self, kind: &str, path: &str) -> Result<AssetReference>;
     fn message(&mut self, text: &str) -> Result<()>;
     /// Validate every possible label/number glyph for a typed substitution.
     fn substitution(&mut self, ty: Type) -> Result<()>;
@@ -47,8 +47,8 @@ impl PreparedEvent {
     ) -> Result<Self> {
         let program = prepare_program(entry.module, sources, resources)?;
         let task = format!("{}::{}", entry.module, entry.task);
-        check_field_entry(&program, &task, entry.arguments, |asset| {
-            resources.asset(asset)
+        check_field_entry(&program, &task, entry.arguments, |kind, path| {
+            resources.asset(kind, path)
         })?;
         Ok(Self {
             program,
@@ -102,7 +102,7 @@ pub(crate) fn compile_field(module: &str, sources: &impl SourceResolver) -> Resu
 
 pub fn prepare_resources(program: &Program, resources: &mut impl Resources) -> Result<()> {
     for asset in program.assets() {
-        resources.asset(asset)?;
+        resources.asset(&asset.kind, &asset.path)?;
     }
     let Some(authored) = program.authored() else {
         return Ok(());

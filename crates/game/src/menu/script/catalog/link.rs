@@ -73,9 +73,12 @@ impl Catalog {
                 let task = format!("{}::{}", entry.module, entry.task);
                 resolve(&entry.module)
                     .and_then(|program| {
-                        authored::check_field_entry(program, &task, &entry.arguments, |asset| {
-                            resources.asset(asset)
-                        })
+                        authored::check_field_entry(
+                            program,
+                            &task,
+                            &entry.arguments,
+                            |kind, path| resources.asset(kind, path),
+                        )
                     })
                     .with_context(|| format!("check entry {task} in {}", key.entry_path()))?;
             }
@@ -220,31 +223,54 @@ mod tests {
 
     #[test]
     fn checker_resolves_field_assets_and_the_declared_types_of_entry_arguments() -> Result<()> {
-        for (script, reason) in [
+        use serde_json::json;
+        let build = |script: &str, arguments| {
+            let field = json!({
+                "script":"fields/inn/scenario.sym","scene":"fields/inn/scene.jsonc",
+                "actors":"fields/inn/actors.jsonc",
+                "entry":{"module":"camp", "task":"arrive", "arguments":arguments}
+            });
+            library(&[
+                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
+                ("scripts/screen.sym", "script menu; pub task run() {}"),
+                ("scripts/camp.sym", &format!("script field; {script}")),
+                ("fields/inn/field.jsonc", &field.to_string()),
+            ])
+        };
+        let inn = json!([{"family":"field","key":"fields/inn"}]);
+        let valid = r#"use game::field; asset Inn: field::Field = "fields/inn";
+            pub task arrive(place: field::Field) {}"#;
+        check_field_links(&build(valid, inn.clone())?)?;
+        for (script, args, reason) in [
             (
                 r#"use game::battle; asset Foes: battle::Formation = "battle/formations/typo";
                 pub task arrive() {}"#,
+                json!([]),
                 "battle/formations/typo",
             ),
             (
                 "use game::world; pub task arrive(place: world::Location) {}",
+                inn,
                 "game::world::Location",
             ),
+            (valid, json!([0]), "invalid arguments"),
+            (
+                valid,
+                json!([{"family":"flag","key":"fields/inn"}]),
+                "requires family field",
+            ),
+            (
+                "use game::ui; pub task arrive(s: ui::Screen<i32,i32>) { let r = await ui::open(s, 1); }",
+                json!([{"family":"menu-screen","key":"menus/main"}]),
+                "declare the screen asset",
+            ),
+            (
+                "use game::actors; pub task arrive(actor: actors::Actor) {}",
+                json!([999]),
+                "game::actors::Actor",
+            ),
         ] {
-            let files = library(&[
-                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-                ("scripts/screen.sym", "script menu; pub task run() {}"),
-                ("scripts/camp.sym", &format!("script field; {script}")),
-                (
-                    "fields/inn/field.jsonc",
-                    r#"{
-                    "script":"fields/inn/scenario.sym","scene":"fields/inn/scene.jsonc",
-                    "actors":"fields/inn/actors.jsonc","entry":{"module":"camp","task":"arrive",
-                    "arguments":[{"family":"field","key":"fields/inn"}]}
-                }"#,
-                ),
-            ])?;
-            let error = format!("{:#}", check(&files).unwrap_err());
+            let error = format!("{:#}", check(&build(script, args)?).unwrap_err());
             assert!(error.contains(reason), "{error}");
         }
         Ok(())

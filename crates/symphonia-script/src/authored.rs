@@ -557,6 +557,7 @@ pub struct Function {
     pub locals: u16,
     pub results: u16,
     pub is_task: bool,
+    pub public: bool,
 }
 
 /// The name distinguishes public types with identical storage, while the

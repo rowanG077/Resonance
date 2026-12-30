@@ -355,10 +355,12 @@ struct ScreenResources<'a> {
 }
 
 impl Resources for ScreenResources<'_> {
-    fn asset(&mut self, reference: &authored::AssetReference) -> Result<()> {
-        self.library
-            .asset_reference(&reference.kind, &reference.path)
-            .map(drop)
+    fn asset(
+        &mut self,
+        kind: &str,
+        path: &str,
+    ) -> Result<symphonia_script::authored::AssetReference> {
+        self.library.asset_reference(kind, path)
     }
 
     fn message(&mut self, text: &str) -> Result<()> {

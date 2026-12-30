@@ -612,15 +612,13 @@ impl Vm {
         if value.is_some() != expected {
             return Err(Fault::NativeResult);
         }
-        if let Some(mut value) = value {
+        if let Some(value) = value {
             let mut is_text = false;
             if let Some(ty) = result_type {
                 if ty.slots() != 1 {
                     return Err(Fault::NativeResult);
                 }
-                self.check_values(std::slice::from_mut(&mut value), ty, check, |_| {
-                    is_text = true
-                })?;
+                self.check_values(std::slice::from_ref(&value), ty, check, |_| is_text = true)?;
             }
             let mut slot = Value::native(value.clone());
             slot.is_text = is_text;
@@ -640,9 +638,9 @@ impl Vm {
         let ty = result_type
             .filter(|ty| self.program.authored().is_some() && ty.slots() == values.len())
             .ok_or(Fault::NativeResult)?;
-        let mut values: Vec<_> = values.collect();
+        let values: Vec<_> = values.collect();
         let mut texts = Vec::new();
-        self.check_values(&mut values, ty, check, |i| texts.push(i))?;
+        self.check_values(&values, ty, check, |i| texts.push(i))?;
         let start = self.values.len();
         self.push_results(values.into_iter())?;
         for i in texts {
@@ -773,7 +771,7 @@ impl Vm {
             for &ty in declaration.parameters {
                 let end = offset + ty.slots();
                 self.check_values(
-                    &mut arguments[offset..end],
+                    &arguments[offset..end],
                     ty,
                     Some(&|asset, kind| host.validate_asset(asset, kind)),
                     |_| {},
@@ -948,7 +946,7 @@ impl Vm {
                     .authored()
                     .and_then(|m| m.states.get(usize::from(index)))
                     .ok_or(Fault::Pc)?;
-                let mut value = match stored {
+                let value = match stored {
                     Some(value) => value,
                     None if state.scope != StateScope::Persistent => {
                         let slot = host.load_menu_state(state);
@@ -982,7 +980,7 @@ impl Vm {
                     &state.layout
                 {
                     self.check_values(
-                        std::slice::from_mut(&mut value),
+                        std::slice::from_ref(&value),
                         Type::Asset(kind),
                         Some(&|asset, kind| host.validate_asset(asset, kind)),
                         |_| {},

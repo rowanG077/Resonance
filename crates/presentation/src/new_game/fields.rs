@@ -376,18 +376,20 @@ impl<'a, R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<'a, R> {
 impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
     for ScriptResources<'_, R>
 {
-    fn asset(&mut self, reference: &resonance_game::authored::AssetReference) -> Result<()> {
-        let reference = self
-            .namespace
-            .asset_reference(&reference.kind, &reference.path)?;
+    fn asset(
+        &mut self,
+        kind: &str,
+        path: &str,
+    ) -> Result<symphonia_script::authored::AssetReference> {
+        let reference = self.namespace.asset_reference(kind, path)?;
         let path = self
             .namespace
             .resource_entry(&reference.family, &reference.key)?;
         (self.read)(&path)?;
         if !self.assets.contains(&reference) {
-            self.assets.push(reference);
+            self.assets.push(reference.clone());
         }
-        Ok(())
+        Ok(reference)
     }
     fn message(&mut self, text: &str) -> Result<()> {
         if self.font.is_none() {

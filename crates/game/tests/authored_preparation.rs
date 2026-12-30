@@ -3,7 +3,7 @@ use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
 use resonance_game::authored::{Entry, PreparedEvent, Resources};
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
-use symphonia_script_compiler::AssetReference;
+use symphonia_script::authored::AssetReference;
 use symphonia_script_vm::NativeValue;
 
 #[path = "common/menu_fixture.rs"]
@@ -11,8 +11,8 @@ pub mod label_source;
 
 struct Available;
 impl Resources for Available {
-    fn asset(&mut self, reference: &AssetReference) -> Result<()> {
-        anyhow::bail!("unprepared asset {}", reference.path)
+    fn asset(&mut self, _: &str, path: &str) -> Result<AssetReference> {
+        anyhow::bail!("unprepared asset {path}")
     }
     fn message(&mut self, text: &str) -> Result<()> {
         ensure!(text.is_ascii(), "font does not contain required glyphs");
@@ -78,22 +78,22 @@ fn prepare_edit_and_activate_use_immutable_programs_without_recooking() {
 }
 
 #[test]
-fn invalid_entry_or_missing_message_glyph_blocks_preparation() {
+fn field_entries_require_a_public_task_in_a_field_module() {
     let sources = BTreeMap::from([(
         "notice".into(),
-        "script field; use game::field; pub task run() { await field::notice(\"Café\"); }".into(),
+        "script field; pub task run() { await helper(); } task helper() {}".into(),
     )]);
     let entry = |task, arguments| Entry {
         module: "notice",
         task,
         arguments,
     };
-    for bad in [
-        entry("missing", &[]),
-        entry("run", &[NativeValue::Scalar(1)]),
-        entry("run", &[]),
-    ] {
-        assert!(PreparedEvent::prepare(&sources, bad, &mut Available).is_err());
+    PreparedEvent::prepare(&sources, entry("run", &[]), &mut Available).unwrap();
+    for (task, reason) in [("missing", "was not found"), ("helper", "public task")] {
+        let error = PreparedEvent::prepare(&sources, entry(task, &[]), &mut Available)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(reason), "{error}");
     }
     for kind in ["model", "library"] {
         let sources = BTreeMap::from([(
@@ -141,9 +141,8 @@ fn external_entry_arguments_are_validated_before_activation() {
 fn message_preparation_checks_literals_and_typed_label_banks() {
     struct Labels(resonance_content::library::Library);
     impl Resources for Labels {
-        fn asset(&mut self, reference: &AssetReference) -> Result<()> {
-            self.0.asset_reference(&reference.kind, &reference.path)?;
-            Ok(())
+        fn asset(&mut self, kind: &str, path: &str) -> Result<AssetReference> {
+            self.0.asset_reference(kind, path)
         }
         fn message(&mut self, text: &str) -> Result<()> {
             Available.message(text)

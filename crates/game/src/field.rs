@@ -2007,6 +2007,88 @@ mod tests {
         .unwrap()
     }
 
+    pub(super) fn service_runtime(
+        world: resonance_events::GameWorld,
+    ) -> (Arc<crate::authored::FieldServices>, EventRuntime) {
+        use crate::{authored::FieldServices, menu_fixture as source};
+        use resonance_content::{
+            library::Library,
+            session::{GameText, SessionData},
+        };
+        use std::sync::LazyLock;
+        use symphonia_script::authored::{AssetReference, Type};
+
+        struct Assets<'a>(&'a Library);
+        impl crate::authored::Resources for Assets<'_> {
+            fn asset(&mut self, kind: &str, path: &str) -> Result<AssetReference> {
+                self.0.asset_reference(kind, path)
+            }
+            fn message(&mut self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn substitution(&mut self, _: Type) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        static STOCK: LazyLock<(Arc<FieldServices>, Arc<ResourceLibrary>)> = LazyLock::new(|| {
+            let (_root, library) = source::library_with(|root| {
+                for (path, name) in [
+                    (source::item(3).entry_path(), "Apple Gel"),
+                    ("items/memory-gem/item.jsonc".into(), "Memory Gem"),
+                ] {
+                    source::write(
+                        root,
+                        &path,
+                        &serde_json::json!({
+                            "category":"article", "characters":"all", "stack_limit":20,
+                            "text":{"name":name,"description":"","details":""}
+                        }),
+                    )?;
+                }
+                for name in ["treasure-reward", "treasure-open", "treasure-bag"] {
+                    source::write(
+                        root,
+                        &format!("audio/sounds/effects/{name}/sound.jsonc"),
+                        &serde_json::json!({
+                            "kind":"effect", "file":format!("audio/sounds/effects/{name}/recipe.jsonc")
+                        }),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let services = FieldServices::prepare(
+                &resonance_script_content::modules(),
+                &mut Assets(&library),
+                &[],
+            )
+            .unwrap();
+            let files = source::files(&library).unwrap();
+            let resources = ResourceLibrary {
+                library: Some(library),
+                session_data: Some(Arc::new(SessionData::load(&files).unwrap())),
+                text: Arc::new(GameText::load(&files).unwrap()),
+                memory_circle_text: resonance_events::MemoryCircleText {
+                    tutorial: serde_json::from_str::<resonance_content::font::SystemText>(
+                        r#"["Press ",{"button":"a_pressed"}," to save."]"#,
+                    )
+                    .unwrap()
+                    .0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            (Arc::new(services), Arc::new(resources))
+        });
+        let (services, resources) = &*STOCK;
+        let program = Arc::new(Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap());
+        let events =
+            EventRuntime::with_state(program, resources.clone(), world, Default::default())
+                .unwrap();
+        (services.clone(), events)
+    }
+
     pub(super) fn empty_session() -> FieldSession {
         session(runtime(
             vec![4, 0, 0, 0, 0x20ff],

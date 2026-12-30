@@ -38,9 +38,15 @@ This gives the pass a new key and its own script. Its scene, actors,
 collision and audio choices still point at resources from `0351`.
 When copying another field, also check its optional `battle_music`
 and `movies` list.
+
 The field's optional `entry` task runs independently of the scenario's
 `entry` event. Clearing the copied task keeps the [supply quest](story.md)
 reward in `0351` even if you load that mod before Moonlit Pass.
+
+Use public tasks for field entry points. Pass assets by family and key, for
+example `{"family":"field","key":"fields/inn"}`. Declare screens inside
+the script so the checker can verify their input and return types. The engine
+supplies live actor handles when an interaction starts.
 
 Ask Resonance for the document, even though there is no physical
 `field.jsonc` at that path in the mod.

@@ -38,8 +38,8 @@ impl Scene {
             .find(|function| function.name == task)
             .with_context(|| format!("event entry {task} was not found"))?;
         ensure!(
-            function.is_task && function.results == 0,
-            "event entry {task} must be a task without a return value"
+            function.public && function.is_task && function.results == 0,
+            "event entry {task} must be a public task without a return value"
         );
         // A shared module can contain helpers for other scenes. Follow both
         // branches, including calls and spawned children, from this entry only.
@@ -90,21 +90,30 @@ pub(crate) fn check_field_entry(
     program: &Program,
     task: &str,
     arguments: &[NativeValue],
-    mut asset: impl FnMut(&super::AssetReference) -> Result<()>,
+    mut asset: impl FnMut(&str, &str) -> Result<super::AssetReference>,
 ) -> Result<()> {
     let function = Scene::Field.task(program, task)?;
-    Vm::validate_values(program, function.entry, arguments, |reference, kind| {
-        asset(&super::AssetReference {
-            index: 0,
-            kind: kind.into(),
-            path: reference.key.clone(),
-        })
-        .map_err(|error| {
-            format!(
-                "expected {kind} for {} ({}): {error:#}",
-                reference.key, reference.family
-            )
-        })
+    Vm::validate_values(program, function.entry, arguments, |ty, value| {
+        let Type::Asset(kind) = ty else {
+            return Err(format!(
+                "field metadata cannot supply a live or module-local {ty:?}"
+            ));
+        };
+        if kind == symphonia_script::authored::SCREEN_KIND {
+            return Err(
+                "declare the screen asset in the script so its interface can be linked".into(),
+            );
+        }
+        let reference = value.asset_ref().ok_or("expected an asset key")?;
+        let resolved = asset(kind, &reference.key)
+            .map_err(|error| format!("expected {kind} for {}: {error:#}", reference.key))?;
+        if resolved != *reference {
+            return Err(format!(
+                "{} requires family {}, got {}",
+                reference.key, resolved.family, reference.family
+            ));
+        }
+        Ok(())
     })
     .with_context(|| format!("invalid arguments for event entry {task}"))
 }

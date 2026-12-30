@@ -372,6 +372,7 @@ fn compile_profile(
             locals,
             results,
             is_task: function.ast.task,
+            public: function.ast.public,
         });
     }
     for function in &functions {

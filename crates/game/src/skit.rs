@@ -389,7 +389,7 @@ mod tests {
                 if answer == 1 { return; }
                 await field::next_update();
             }
-            task fight() {
+            pub task fight() {
                 let outcome = await battle::start(Foes, Arena, battle::DefeatPolicy::ResumeEvent);
             }
             task menu() { let answer = await ui::open(Details, 1); }
@@ -397,9 +397,10 @@ mod tests {
         // Unused helpers in the same program do not constrain this entry.
         let (_root, skits) = prepare_skits(source, &ResourceLibrary::default())?;
         let program = &skits[&472].program;
-        crate::authored::check_field_entry(program, "scene::fight", &[], |_| Ok(()))?;
-        let field = crate::authored::check_field_entry(program, "scene::entry", &[], |_| Ok(()))
-            .unwrap_err();
+        crate::authored::check_field_entry(program, "scene::fight", &[], |_, _| unreachable!())?;
+        let field =
+            crate::authored::check_field_entry(program, "scene::entry", &[], |_, _| unreachable!())
+                .unwrap_err();
         assert!(
             field.to_string().contains("game::skits::subtitle"),
             "{field}"
