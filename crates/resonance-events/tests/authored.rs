@@ -1020,8 +1020,11 @@ fn timed_motion_finishes_even_when_one_step_rounds_to_zero() {
     let program = compile(
         r#"
         use game::actors;
+        use game::field;
         pub task main() {
-            actors::move_to(actors::controlled(), 8193, 0, 0, actors::Pace::Duration(2048ticks));
+            let actor = actors::controlled();
+            actors::move_to(actor, 8193, 0, 0, actors::Pace::Duration(2048ticks));
+            while actors::is_moving(actor) { await field::next_update(); }
         }
         "#,
     );
@@ -1038,30 +1041,6 @@ fn timed_motion_finishes_even_when_one_step_rounds_to_zero() {
     }
     assert_eq!(runtime.world.actors[&1].position[0], 8193.);
     assert!(runtime.world.actors[&1].motion.is_none());
-}
-
-#[test]
-fn negative_relative_distance_reverses_direction_for_both_paces() {
-    for pace in ["Speed(5)", "Duration(2ticks)"] {
-        let program = compile(&format!(
-            r#"
-            use game::actors;
-            pub task main() {{
-                actors::move_relative(actors::controlled(), 0, -10, actors::Pace::{pace}, actors::Facing::KeepHeading);
-            }}
-        "#
-        ));
-        let mut runtime = runtime();
-        runtime.world.controlled_actor = 71;
-        runtime
-            .world
-            .insert_actor(71, resonance_events::Actor::new(1, [0.; 3]));
-        runtime.start_authored(program, "test::main", &[]).unwrap();
-        for y in [0., 5., 10.] {
-            runtime.step().unwrap();
-            assert_eq!(runtime.world.actors[&71].position, [0., y, 0.], "{pace}");
-        }
-    }
 }
 
 #[test]

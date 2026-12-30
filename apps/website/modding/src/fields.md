@@ -353,6 +353,20 @@ let result = await battle::start_with(Visitors, Forest, battle::DefeatPolicy::Re
 - Use a unique key for `story::named_flag` and `story::set_named_flag`.
   Menu scripts can read the same saved flag.
 
+## Move the player
+
+Keep field control until the move finishes. Returning from the task or calling
+`field::release_control()` hands movement back to the player, even with no stick input.
+
+```text
+let actor = actors::controlled();
+actors::move_to(actor, 120, 40, 0, actors::Pace::Speed(5));
+while actors::is_moving(actor) { await field::next_update(); }
+```
+
+A fully blocked speed move stops. Check the actor’s position if reaching the
+destination matters to the next step.
+
 ## Leave the scene
 
 A successful `field::change` or `world::enter` replaces the source scene and

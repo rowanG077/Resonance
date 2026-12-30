@@ -273,6 +273,7 @@ impl Playback {
             parent.copy_script_globals(&self.events)?;
             parent.world.party = self.events.world.party.take();
             parent.world.gameplay_random = self.events.world.gameplay_random;
+            parent.world.random_state = self.events.world.random_state;
             parent.world.event_flags = std::mem::take(&mut self.events.world.event_flags);
             parent.world.event_records = std::mem::take(&mut self.events.world.event_records);
             parent.world.script_state = std::mem::take(&mut self.events.world.script_state);
@@ -288,7 +289,6 @@ impl Playback {
         if let Some(operation) = &self.completion {
             operation.complete(None).map_err(anyhow::Error::msg)?;
         }
-        parent.world.random_state = self.events.world.random_state;
         Ok(true)
     }
 
@@ -461,6 +461,11 @@ mod tests {
             let mut parent = with_input_context(crate::field::skit::tests::events())?;
             // Automatic playback has no completion operation to reset the parent.
             let mut playback = Playback::start(skit, &mut parent, true, preview, None)?;
+            let seeds =
+                |events: &EventRuntime| (events.world.random_state, events.world.gameplay_random);
+            let before = seeds(&parent);
+            playback.events.world.random();
+            playback.events.world.gameplay_random.next_u32();
             assert_eq!(input_context(&playback.events)?, 7);
             assert_eq!(input_context(&parent)?, 5);
             let input = Input {
@@ -473,6 +478,12 @@ mod tests {
                 }
             }
             assert!(playback.finished);
+            let expected = if preview {
+                before
+            } else {
+                seeds(&playback.events)
+            };
+            assert_eq!(seeds(&parent), expected);
             assert_eq!(input_context(&parent)?, 0);
             for (offset, value) in CALLER_DATA {
                 assert_eq!(parent.memory().read(offset, Width::S32)?, value);
@@ -517,8 +528,6 @@ mod tests {
                 Playback::start(&prepared[&id], &mut parent, caller_permission, true, None)?;
             assert_eq!(playback.skippable, expected);
             assert_eq!(playback.events.world.event_records[&7].value, 2);
-            let before_preview = parent.world.gameplay_random;
-            playback.events.world.gameplay_random.next_u32();
             let input = Input {
                 skip: true,
                 ..Default::default()
@@ -527,7 +536,6 @@ mod tests {
                 assert!(!playback.step(&mut parent, input)?);
             }
             assert_eq!(playback.step(&mut parent, input)?, expected);
-            assert_eq!(parent.world.gameplay_random, before_preview);
             assert_eq!(parent.world.event_records[&7].value, 1);
             if expected {
                 let commands = parent.world.audio_commands.len();

@@ -372,6 +372,28 @@ mod tests {
     }
 
     #[test]
+    fn negative_distance_steps_backwards_for_both_paces() -> anyhow::Result<()> {
+        for pace in ["Speed(5)", "Duration(2ticks)"] {
+            let mut field = walking_from([0.; 3], &[]);
+            let task = start_move(
+                &mut field,
+                1,
+                &format!(
+                    r#"
+                actors::move_relative(actor, 0, -10, Pace::{pace}, actors::Facing::KeepHeading);
+                while actors::is_moving(actor) {{ await field::next_update(); }}
+            "#
+                ),
+            )?;
+            for y in [0., 5., 10.] {
+                assert_eq!(step(&mut field, [0.; 2]), [0., y, 0.], "{pace}");
+            }
+            assert!(!field.events.is_active(task));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn slope_steps_reach_the_target_and_release_facing_on_input() -> anyhow::Result<()> {
         let mut field = walking_from([0., 0., 100.], &[]);
         field.walkmesh = super::WalkMesh::new(&[CollisionGroup {
