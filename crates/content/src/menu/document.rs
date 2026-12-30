@@ -132,6 +132,15 @@ struct Source {
 }
 
 impl MenuArt {
+    // Keep catalogue bindings distinct from the menu's fixed slots, including absent sheets.
+    const FIRST_CATALOGUE_TEXTURE: usize = casino::FIRST_TEXTURE + casino::SHEETS.len();
+
+    /// Status portraits, casino and catalogue art are checked when their page is
+    /// drawn. Never drop window, atlas or world map bindings with a doll.
+    pub fn optional_image(slot: usize) -> bool {
+        Self::PORTRAIT_TEXTURES.contains(&slot) || slot >= casino::FIRST_TEXTURE
+    }
+
     pub fn decode(bytes: &[u8], diagnostics: &Diagnostics) -> Result<Self> {
         let raw: Source = serde_json::from_slice(bytes)?;
         let patterns: Vec<serde_json::Value> =
@@ -291,6 +300,9 @@ impl MenuArt {
         mut read: impl FnMut(&str) -> Result<B>,
         library: &crate::library::Library,
     ) -> Result<()> {
+        self.textures
+            .retain(|slot, _| *slot < Self::FIRST_CATALOGUE_TEXTURE);
+        self.sprites.doll_portraits.clear();
         let images = self.sprites.prepare_catalogues(library)?;
         let screens = library.catalogue::<crate::menu_screen::Screen>()?;
         let font = if library.contains_key(Self::FONT_PATH) {
@@ -338,41 +350,111 @@ impl MenuArt {
                     .or_insert(index);
             }
         }
-        let mut next = self.textures.keys().next_back().copied().unwrap_or(0) + 1;
-        let mut bind = |path: String, size: [u32; 2]| {
-            *slots
-                .entry(path.clone())
-                .or_default()
-                .entry(size)
-                .or_insert_with(|| {
-                    let index = next;
-                    next += 1;
-                    self.textures.insert(
-                        index,
-                        MenuTexture {
-                            path,
-                            width: size[0],
-                            height: size[1],
-                            repeat: false,
-                            opaque: false,
-                        },
-                    );
-                    index
-                })
-        };
         // Keep the stock bindings stable even when screens add new art.
         for (slot, image) in images {
-            let index = bind(image.path, [image.width, image.height]);
+            let index = self.bind_image(image.path, [image.width, image.height]);
             self.sprites.texture_slots.insert(slot, index);
         }
         for image in screen_images {
-            bind(image.image.clone(), image.size);
+            self.bind_image(image.image.clone(), image.size);
         }
         self.font = font.map(|font| {
-            let slot = bind(font.texture.clone(), [font.width, font.height]);
+            let slot = self.bind_image(font.texture.clone(), [font.width, font.height]);
             (slot, std::sync::Arc::new(font.clone()))
         });
     }
+
+    fn bind_image(&mut self, path: String, size: [u32; 2]) -> usize {
+        *self
+            .sprites
+            .image_slots
+            .entry(path.clone())
+            .or_default()
+            .entry(size)
+            .or_insert_with(|| {
+                let index = (self.textures.keys().next_back().copied().unwrap_or(0) + 1)
+                    .max(Self::FIRST_CATALOGUE_TEXTURE);
+                self.textures.insert(
+                    index,
+                    MenuTexture {
+                        path,
+                        width: size[0],
+                        height: size[1],
+                        repeat: false,
+                        opaque: false,
+                    },
+                );
+                index
+            })
+    }
+
+    /// Prepare both menu uses of a doll. The inventory always draws its icon,
+    /// even when the neutral face wins the badge. Share each decoded sheet
+    /// across these uses, including after a language change.
+    pub fn prepare_doll_portraits<'a>(
+        &mut self,
+        items: impl Iterator<Item = (&'a crate::items::Key, &'a crate::items::Entry)>,
+        diagnostics: &Diagnostics,
+        mut prepare: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let mut sheets = BTreeMap::new();
+        for (key, item) in items {
+            let Some(form) = &item.properties.battle_form else {
+                continue;
+            };
+            let scope = format!("doll portrait {key}");
+            let portrait = if let Some(face) = &form.portrait
+                && diagnostics
+                    .attempt(&scope, crate::battle_ui::validate_portrait(face))?
+                    .is_some()
+            {
+                Some((&face.path, [face.width, face.height], [0, 0, 64, 64]))
+            } else {
+                None
+            };
+            let icon = item
+                .icon
+                .as_ref()
+                .map(|icon| (&icon.image, icon.size, icon.rect));
+            let mut selected = None;
+            for (path, size, rect) in portrait.into_iter().chain(icon) {
+                let slot = self.bind_image(path.clone(), size);
+                // The main atlas is already required to draw the wearer.
+                if slot != Self::ATLAS_TEXTURE
+                    && let Err(error) = sheets.entry(path.as_str()).or_insert_with(|| {
+                        crate::validate_asset_path(path).and_then(|_| prepare(path))
+                    })
+                {
+                    if selected.is_none() {
+                        diagnostics.report(&scope, anyhow::anyhow!("{path}: {error:#}"))?;
+                    }
+                    continue;
+                }
+                if selected.is_none() {
+                    let region = self.texture(slot).and_then(|texture| {
+                        ensure!(texture.contains(rect), "invalid portrait region: {path}");
+                        Ok((rect, slot))
+                    });
+                    selected = diagnostics.attempt(&scope, region)?;
+                }
+            }
+            if let Some(tile) = selected {
+                self.sprites.doll_portraits.insert(key.clone(), tile);
+            }
+        }
+        // A failed decode affects every use of a file, even at different
+        // logical sizes. A bad crop only affects the individual portrait.
+        self.textures.retain(|slot, texture| {
+            !Self::optional_image(*slot)
+                || !sheets
+                    .get(texture.path.as_str())
+                    .is_some_and(Result::is_err)
+        });
+        self.font
+            .take_if(|(slot, _)| !self.textures.contains_key(slot));
+        Ok(())
+    }
+
     fn validate_images<B: AsRef<[u8]>>(&mut self, read: &mut impl FnMut(&str) -> Result<B>) {
         for texture in self.textures.values_mut() {
             let result = (|| {

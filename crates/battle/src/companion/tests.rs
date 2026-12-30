@@ -1487,6 +1487,68 @@ fn rejected_automatic_combo_checks_wait_for_the_authored_retry() -> Result<()> {
 }
 
 #[test]
+fn auto_doll_uses_the_last_legal_normal_to_link_its_arte() -> Result<()> {
+    use crate::{action_selection::BufferedAction, control::NormalState::Attack};
+    let owner = ActorId(2);
+    let mut prepared = prepared_combo_arte(true)?;
+    let advanced = prepared.resources.actions.insert(crate::tests::action(6));
+    let setup = &mut prepared.resources.actor_setup[2];
+    setup.battle_form = true;
+    setup.arte_chain_limit = Some(3);
+    setup.companion.as_mut().unwrap().initial_policy = [1, 1, 1];
+    setup.techniques[0].capabilities.family = Some(crate::ArteFamily::Basic);
+    let basic = setup.techniques[0];
+    setup.techniques.push(technique(
+        advanced,
+        11,
+        crate::TechniqueCapabilities {
+            family: Some(crate::ArteFamily::Advanced),
+            ..basic.capabilities
+        },
+    ));
+    let actor = &mut prepared.actors[2];
+    actor.equipment.normal_combo_limit = 6;
+    actor.equipment.stats.level = 30;
+    actor.tp = actor.equipment.max_tp;
+    let mut battle = prepared.finish()?;
+    battle.runtime[2].target = ActorId(3);
+    for (super_blast, hit, use_arte) in [
+        (false, 2, false),
+        (false, 3, true),
+        (true, 3, false),
+        (true, 6, true),
+    ] {
+        battle.actors[2].equipment.combo_traits.super_blast = super_blast;
+        battle.runtime[2].combo = Default::default();
+        battle.runtime[2].combo.normal_links = hit - 1;
+        let mut random = battle.random;
+        let next =
+            selector(&battle, owner, &mut random, None).combo(Some(Attack(NormalAttack::Neutral)));
+        if use_arte {
+            assert!(
+                matches!(next, Some(BufferedAction::Technique(_))),
+                "hit {hit}"
+            );
+            // An arte keeps the preceding normal count. A legal Basic to
+            // Advanced link should still be considered at that count.
+            battle.runtime[2]
+                .combo
+                .record(basic.action, Some(basic.capabilities));
+            battle.confirm_actor_contact(owner);
+            let follow = selector(&battle, owner, &mut random, None).combo(None);
+            assert_eq!(
+                follow,
+                Some(BufferedAction::Technique(advanced)),
+                "hit {hit}"
+            );
+        } else {
+            assert!(matches!(next, Some(BufferedAction::Normal(_))), "hit {hit}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn neutral_combo_preference_precedes_the_automatic_finisher_fallback() -> Result<()> {
     use crate::{action_selection::BufferedAction, control::NormalState::Attack};
     use NormalAttack::{Finisher, Low, Neutral, Thrust};
@@ -1514,6 +1576,7 @@ fn automatic_normal_requests_use_the_authored_fallback_after_sampling() -> Resul
     control.normals[NormalAttack::Neutral as usize].continuation = crate::NormalContinuation {
         directions: 1 << NormalAttack::Thrust as u8,
         fallback: Some(NormalAttack::Low),
+        buffer_aerial_input: false,
     };
     let mut battle = prepared.finish()?;
     let owner = ActorId(2);

@@ -125,6 +125,15 @@ A Narikiri Doll adds a separate slot to the field **Equip** menu. The
 wearer keeps their field appearance, gear and stats. Each encounter uses
 the form equipped at the start of the fight.
 
+The upper-right corner of a wearer's menu portrait shows the neutral
+64×64 tile from the form's battle portrait. When no usable portrait is
+available, the menu uses the item icon if supplied. **EX Skills** uses
+the same image at full size.
+
+Slasher sets the base combo to six normals. With Slasher, a doll needs
+Super Blast to link an arte past the third normal unless the profile
+specifies a different `combat.arte_chain_limit`.
+
 Create `items/<name>/item.jsonc` with `"category": "doll"`, `"stack_limit": 1`
 and `characters` listing the allowed wearers. Build `properties.battle_form`
 using full resource keys.
@@ -132,6 +141,7 @@ using full resource keys.
 | Setting | What to provide |
 | --- | --- |
 | `model`, `profile` | A battle party model and a matching [combat profile](characters.md#adjust-a-battle-profile). Optional `weapon` selects the displayed equipment model. |
+| `portrait` | Optional battle portrait, e.g. `{"image":"items/example/face.ktx2","size":[64,256]}`. Stack four 64×64 expressions vertically in neutral, attacking, hurt, and victory order. Keep the declared size even for higher-resolution art. |
 | `normal_combo_limit` | A positive number of normal attacks. This overrides the profile’s baseline. |
 | `cutins` | Optional portraits by arte key. Each form keeps its own portrait and timing even when two forms share an attack. |
 | `artes`, `guard`, `shortcuts` | List each arte once. Include the guard and each starting shortcut as base artes. Provide four shortcut slots with `null` for empty slots. |

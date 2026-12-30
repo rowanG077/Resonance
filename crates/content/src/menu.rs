@@ -194,6 +194,8 @@ pub enum Sprite {
 #[derive(Debug, Clone, Default)]
 pub struct MenuSprites {
     pub rects: BTreeMap<Sprite, Vec<[u32; 4]>>,
+    /// Neutral form tile or item icon, shared by wearer badges and EX Skills.
+    pub doll_portraits: BTreeMap<crate::items::Key, ([u32; 4], usize)>,
     /// Natural menu size when item category icons use denser atlas cells.
     pub item_category_size: Option<[u32; 2]>,
     pub number_colors: Vec<[[u8; 4]; 2]>,

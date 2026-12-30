@@ -161,7 +161,9 @@ profile.
 - `continuation` controls the next normal. Grounded up, down and side
   request rising, thrust and low. In the air, down requests aerial-thrust
   and other directions request aerial-slash. Omitting the continuation
-  ends the normal combo.
+  ends the normal combo. Set `normal_attacks.rising.buffer_aerial_input`
+  to `true` for a rising strike that reads buffered follow-ups as aerial
+  inputs before lift-off.
 - Put any `chain_retry_at` between the action's `chain_at` and its end.
   Omitting `chain_at` leaves no opening for a follow-up.
 

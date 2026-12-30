@@ -1031,3 +1031,223 @@ fn item_statistics_panel_switches_equipment_and_preserves_non_equipment_descript
     assert!(panel(&fixture, &consumable, false)? == panel(&fixture, &consumable, true)?);
     Ok(())
 }
+
+const DOLL_FACE: &str = "items/test-doll/face.ktx2";
+const DOLL_ICON: &str = "items/test-doll/icon.ktx2";
+
+fn doll_definition(levels: &[[impl serde::Serialize; 4]; 4]) -> serde_json::Value {
+    use serde_json::json;
+    json!({
+        "category":"doll", "characters":"all", "stack_limit":1,
+        "icon":{"image":DOLL_ICON,"size":[64,256],"rect":[0,64,64,64]},
+        "text":{"name":"Duelist", "description":"", "details":""},
+        "properties":{"battle_form":{
+            "profile":"battle/profiles/lloyd", "model":"battle/party/lloyd/default",
+            "portrait":{"image":DOLL_FACE,"size":[64,256]},
+            "artes":["battle/artes/guardian"], "guard":"battle/artes/guardian",
+            "shortcuts":[null,null,null,null], "normal_combo_limit":3,
+            "ex_skills":{"name":"Duelist", "board":{"levels":levels,"compounds":{}},
+                "initial":levels.each_ref().map(|row| &row[0])}
+        }}
+    })
+}
+
+fn doll_pixels() -> Result<(Vec<u8>, Vec<u8>)> {
+    let pixels = resonance_asset_writer::ktx2::encode_rgba8(64, 256, &vec![255; 64 * 256 * 4])?;
+    // Damage the first compressed KTX2 level without changing its header.
+    let mut broken = pixels.clone();
+    let offset = u64::from_le_bytes(broken[80..88].try_into()?);
+    broken[offset as usize] ^= 0xff;
+    Ok((pixels, broken))
+}
+
+#[test]
+fn menu_redirects_share_pixels_but_validate_required_bindings() -> Result<()> {
+    let doll = resonance_content::items::Key::new("items/test-doll")?;
+    let item = serde_json::from_value(doll_definition(&[["ex-skills/test"; 4]; 4]))?;
+    let (pixels, broken) = doll_pixels()?;
+    let map = MenuArt::WORLD_MAP_TEXTURES.start;
+    let portrait = MenuArt::PORTRAIT_TEXTURES.start;
+    let sheet = MenuTexture {
+        path: DOLL_FACE.into(),
+        width: 64,
+        height: 64,
+        repeat: false,
+        opaque: false,
+    };
+    let prepare = |width: Option<u32>, retained, bytes: &[u8]| -> Result<_> {
+        let mut menu = MenuArt {
+            textures: [(portrait, sheet.clone())].into(),
+            palette: vec![[0; 4]; 11],
+            fill: [0; 4],
+            popup_fill: [0; 4],
+            shade: [[0; 4]; 2],
+            font: None,
+            windows: default(),
+            labels: default(),
+            sprites: default(),
+        };
+        if let Some(width) = width {
+            menu.textures.insert(
+                map,
+                MenuTexture {
+                    width,
+                    ..sheet.clone()
+                },
+            );
+        }
+        let images = MenuImages::prepare(
+            &mut menu,
+            std::iter::once((&doll, &item)),
+            &default(),
+            bevy::image::CompressedImageFormats::NONE,
+            Some(retained),
+            |path| Ok(if path == DOLL_FACE { bytes } else { &pixels }.to_vec()),
+        )?;
+        let (_, slot) = menu.sprites.doll_portraits[&doll];
+        Ok((menu.texture(slot)?.path.clone(), images))
+    };
+    let mut assets = Assets::<Image>::default();
+    let (selected, images) = prepare(Some(256), default(), &pixels)?;
+    assert_eq!(selected, DOLL_FACE);
+    let images = images.upload(|image| assets.add(image));
+    assert_eq!(assets.len(), 2); // One shared sheet plus the separate inventory icon.
+    let handle = &images[DOLL_FACE];
+    let previous = |slot| [(slot, (sheet.clone(), handle.clone()))].into();
+    let (_, moved) = prepare(Some(256), previous(portrait + 1), &pixels)?;
+    assert_eq!(&moved.upload(|image| assets.add(image))[DOLL_FACE], handle);
+    assert!(prepare(Some(5000), previous(map), &pixels).is_err());
+    // A bad face can yield to the icon unless the map requires that file too.
+    assert!(prepare(Some(256), default(), &broken).is_err());
+    assert_eq!(prepare(None, default(), &broken)?.0, DOLL_ICON);
+    assert_eq!(prepare(None, default(), &pixels)?.0, DOLL_FACE);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires locally cooked menus; checks portrait overlay geometry"]
+fn doll_badge_leaves_ailments_visible() -> Result<()> {
+    use resonance_content::session::NARIKIRI_SLOT;
+    let stock = Fixture::load()?;
+    let levels = &stock.data.ex_skills.characters[&stock.party.members[0].character].levels;
+    let layer = tempfile::tempdir()?;
+    resonance_content::library::init_mod(layer.path())?;
+    let doll = resonance_content::items::Key::new("items/test-doll")?;
+    std::fs::create_dir_all(layer.path().join(doll.as_str()))?;
+    std::fs::write(
+        layer.path().join(doll.entry_path()),
+        doll_definition(levels).to_string(),
+    )?;
+    let (pixels, broken) = doll_pixels()?;
+    let (sheet, icon) = (DOLL_FACE, DOLL_ICON);
+    std::fs::write(layer.path().join(sheet), &pixels)?;
+    std::fs::write(layer.path().join(icon), &pixels)?;
+    let mut fixture = Fixture::load_with_mods(&[layer.path().to_owned()])?;
+    // The EX owner is in formation slot zero but at roster index one.
+    fixture.party.formation.swap(0, 1);
+    fixture.party.items.insert(doll.clone(), 1);
+    assert!(
+        fixture
+            .party
+            .equip_slot(&fixture.session, 1, NARIKIRI_SLOT, Some(&doll))?
+    );
+    let (rect, slot) = fixture.art.sprites.doll_portraits[&doll];
+    assert_eq!(rect, [0, 0, 64, 64]);
+    assert_eq!(fixture.art.texture(slot)?.path, sheet);
+    let mut world = World::new();
+    // The status page references the same file with different logical dimensions.
+    let mut document: resonance_content::menu::document::Definition =
+        fixture.files.json("ui/menu.jsonc")?;
+    document.images.get_mut("lloyd_portrait").unwrap().image = sheet.into();
+    let mut artwork = fixture.artwork_with(&mut world, Some(&document))?;
+    let status = MaterialKey::Texture(MenuArt::PORTRAIT_TEXTURES.start);
+    let face = MaterialKey::Texture(slot);
+    assert_ne!(
+        artwork.materials[&status].size,
+        artwork.materials[&face].size
+    );
+    assert_eq!(
+        artwork.materials[&status].image,
+        artwork.materials[&face].image
+    );
+    let original = artwork.spec.clone();
+    let mut menu = fixture.menu(Page::ExSkills);
+    menu.prime_page()?;
+    // Audio only, broken localized face, then a repaired face at the same path.
+    for (changed, damaged, selected, uploads) in [
+        (false, false, sheet, vec![]),
+        (true, true, icon, vec![]),
+        (true, false, sheet, vec![sheet]),
+    ] {
+        let media = changed.then(|| sheet.to_owned()).into_iter().collect();
+        let mut art = original.clone();
+        let images = prepare_menu_art(
+            &mut art,
+            fixture.library(),
+            &resonance_content::diagnostics::Diagnostics::default(),
+            bevy::image::CompressedImageFormats::NONE,
+            Some(artwork.retained_images(&media)),
+            |path| {
+                if damaged && path == sheet {
+                    Ok(Arc::from(broken.as_slice()))
+                } else {
+                    fixture.files.read(path)
+                }
+            },
+        )?;
+        assert_eq!(
+            images
+                .decoded
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            uploads
+        );
+        artwork.change_language(
+            &mut world,
+            fixture.library(),
+            art,
+            images,
+            (
+                &fixture.font,
+                &fixture.dialogue.cursor,
+                artwork.input_atlas.clone(),
+            ),
+            &BTreeMap::new(),
+        );
+        if damaged {
+            assert!(!artwork.materials.contains_key(&status));
+        } else {
+            assert_eq!(
+                artwork.materials[&status].image,
+                artwork.materials[&face].image
+            );
+        }
+        let active = artwork.spec.sprites.doll_portraits[&doll].1;
+        assert_eq!(artwork.spec.texture(active)?.path, selected);
+        let image = &artwork.materials[&MaterialKey::Texture(active)].image;
+        assert!(world.resource::<Assets<Image>>().contains(image));
+        fixture.art.clone_from(&artwork.spec);
+        let key = (1, DrawRole::PortraitBadge, MaterialKey::Texture(active));
+        let ex = fixture.paint(&menu)?;
+        let full = &ex.batches[&key];
+        assert_eq!(full.positions[2][0] - full.positions[0][0], 64.);
+        assert_eq!(full.uv[0], [0., if damaged { 64. } else { 0. }]);
+        let mut member = fixture.party.members[1].clone();
+        member.ailments.poison = resonance_events::party::Poison::Mild;
+        for paralysis in [false, true] {
+            member.ailments.paralysis = paralysis;
+            let mut drawing = fixture.drawing(0);
+            drawing.portrait(&member, [0., 0.])?;
+            let badge = &drawing.batches[&key].positions;
+            assert_eq!(badge[2][0] - badge[0][0], 24.);
+            assert_eq!(drawing.batches[&key].uv, full.uv);
+            let content = &drawing.batches[&(1, DrawRole::Content, ATLAS)].positions;
+            let ailment = content.as_chunks::<4>().0.last().unwrap();
+            // The right corners are reserved for the badge and equipment marker.
+            assert!(ailment[2][0] <= badge[0][0]);
+            assert!(ailment[0][1] < badge[2][1]);
+        }
+    }
+    Ok(())
+}

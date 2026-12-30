@@ -94,6 +94,7 @@ pub(super) enum DrawRole {
     Text,
     MenuGlyph,
     Content,
+    PortraitBadge,
     Script(u16),
     Cursor,
 }
@@ -107,6 +108,7 @@ impl DrawRole {
             // Text also contains solid panels. Keep the second atlas above them.
             Self::MenuGlyph => 18.5,
             Self::Content => 19.,
+            Self::PortraitBadge => 19.5,
             Self::Script(step) => 20. + f32::from(step) / 8192.,
             Self::Cursor => 31.,
         }
@@ -522,23 +524,128 @@ impl MenuAnimation {
         }
     }
 }
-impl MenuArtwork {
-    pub(super) fn changed_images(
-        &self,
-        menu: &MenuArt,
-        localized: impl Fn(&str) -> bool,
-    ) -> Vec<usize> {
-        menu.textures
+// A sheet can have several logical coordinate systems, but only one upload.
+// Material slots own the crop dimensions and samplers.
+pub(super) struct MenuImages {
+    retained: BTreeMap<String, Handle<Image>>,
+    decoded: BTreeMap<String, Image>,
+}
+
+impl MenuImages {
+    fn prepare<'a, B: AsRef<[u8]>>(
+        art: &mut MenuArt,
+        items: impl Iterator<
+            Item = (
+                &'a resonance_content::items::Key,
+                &'a resonance_content::items::Entry,
+            ),
+        >,
+        diagnostics: &resonance_content::diagnostics::Diagnostics,
+        formats: bevy::image::CompressedImageFormats,
+        retained: Option<RetainedImages>,
+        read: impl Fn(&str) -> Result<B>,
+    ) -> Result<Self> {
+        let loaded: BTreeMap<_, _> = retained
             .iter()
-            .filter_map(|(&index, texture)| {
-                let old = self.spec.textures.get(&index);
-                let material = self.materials.get(&MaterialKey::Texture(index));
-                // The language switch already refreshes path-bound images. An
-                // image decoded on a previous switch has no AssetServer path.
-                (old.is_none_or(|old| old.path != texture.path)
-                    || material
-                        .is_none_or(|m| m.image.path().is_none() && localized(&texture.path)))
-                .then_some(index)
+            .flat_map(|slots| slots.values())
+            .filter(|(_, image)| image.path().is_none())
+            .map(|(texture, image)| (texture.path.clone(), image.clone()))
+            .collect();
+        let mut decoded = BTreeMap::new();
+        let mut decode = |path: &str| -> Result<()> {
+            if !loaded.contains_key(path) && !decoded.contains_key(path) {
+                let bytes = read(path)?.as_ref().to_vec();
+                decoded.insert(
+                    path.to_owned(),
+                    crate::texture::decode(path, &default(), formats, bytes)
+                        .with_context(|| format!("UI image {path}"))?,
+                );
+            }
+            Ok(())
+        };
+        art.prepare_doll_portraits(items, diagnostics, &mut decode)?;
+        // At startup the AssetServer loads the remaining sheets. Redirects need
+        // the same optional-page policy even when a doll no longer uses a sheet.
+        if let Some(retained) = retained {
+            let mut failed = Vec::new();
+            for (&slot, texture) in &art.textures {
+                let prior = retained
+                    .get(&slot)
+                    .filter(|(old, _)| old.path == texture.path);
+                if !MenuArt::optional_image(slot) {
+                    if prior.is_none_or(|(old, _)| {
+                        old.width != texture.width || old.height != texture.height
+                    }) {
+                        validate_ui_size(&texture.path, [texture.width, texture.height])?;
+                    }
+                    if prior.is_none() {
+                        decode(&texture.path)?;
+                    }
+                } else if prior.is_none()
+                    && let Err(error) = art.texture(slot).and_then(|_| decode(&texture.path))
+                {
+                    diagnostics.report("menu texture", error)?;
+                    failed.push(slot);
+                }
+            }
+            for slot in failed {
+                art.textures.remove(&slot);
+                art.font.take_if(|(index, _)| *index == slot);
+            }
+        }
+        Ok(MenuImages {
+            retained: loaded,
+            decoded,
+        })
+    }
+
+    fn upload(
+        mut self,
+        mut add: impl FnMut(Image) -> Handle<Image>,
+    ) -> BTreeMap<String, Handle<Image>> {
+        self.retained.extend(
+            self.decoded
+                .into_iter()
+                .map(|(path, image)| (path, add(image))),
+        );
+        self.retained
+    }
+}
+
+// Only a matching slot can keep an asynchronous AssetServer binding.
+// A path by itself is no guarantee that another slot has loaded it.
+type RetainedImages = BTreeMap<usize, (MenuTexture, Handle<Image>)>;
+
+pub(super) fn prepare_menu_art<B: AsRef<[u8]>>(
+    art: &mut MenuArt,
+    library: &resonance_content::library::Library,
+    diagnostics: &resonance_content::diagnostics::Diagnostics,
+    formats: bevy::image::CompressedImageFormats,
+    retained: Option<RetainedImages>,
+    read: impl Fn(&str) -> Result<B>,
+) -> Result<MenuImages> {
+    art.prepare_resources(&read, library)?;
+    art.validate_structure()?;
+    let items = library.catalogue::<resonance_content::items::Entry>()?;
+    MenuImages::prepare(art, items.iter(), diagnostics, formats, retained, read)
+}
+
+impl MenuArtwork {
+    pub(super) fn retained_images(&self, changed_media: &BTreeSet<String>) -> RetainedImages {
+        self.spec
+            .textures
+            .iter()
+            .filter_map(|(&slot, texture)| {
+                let material = self.materials.get(&MaterialKey::Texture(slot))?;
+                // Preserve pending and live path-bound images for the language loader.
+                let image = &material.image;
+                (!changed_media.contains(&texture.path)
+                    || (image.path().is_some()
+                        && !matches!(
+                            self.server.get_load_state(image.id()),
+                            Some(bevy::asset::LoadState::Failed(_))
+                        )))
+                .then(|| (slot, (texture.clone(), image.clone())))
             })
             .collect()
     }
@@ -548,7 +655,7 @@ impl MenuArtwork {
         world: &mut World,
         library: &resonance_content::library::Library,
         menu: MenuArt,
-        mut images: BTreeMap<usize, Image>,
+        images: MenuImages,
         (font, cursor, input_atlas): (
             &BitmapFont,
             &resonance_content::font::UiTexture,
@@ -592,26 +699,26 @@ impl MenuArtwork {
                 }
             }
         }
+        let images = images.upload(|image| world.resource_mut::<Assets<Image>>().add(image));
         for (&index, texture) in &menu.textures {
             let key = MaterialKey::Texture(index);
-            let prior = self.materials.get_mut(&key);
+            let mut prior = self.materials.get_mut(&key);
             let previous = self.spec.textures.get(&index);
             let repeat = menu_repeat(&menu, index, texture.repeat);
             let same_sampler =
                 previous.is_some_and(|old| menu_repeat(&self.spec, index, old.repeat) == repeat);
-            let replacement = images.remove(&index);
-            if replacement.is_none()
-                && same_sampler
+            let replacement = images.get(&texture.path);
+            if same_sampler
                 && previous.is_some_and(|old| old.opaque == texture.opaque)
-                && let Some(material) = prior
+                && let Some(material) = prior.as_mut()
+                && replacement.is_none_or(|image| *image == material.image)
             {
                 material.size = [texture.width, texture.height];
                 continue;
             }
+            let image =
+                replacement.unwrap_or_else(|| &prior.as_ref().expect("new image prepared").image);
             let mut assets = world.resource_mut::<Assets<Image>>();
-            let image = replacement
-                .map(|image| assets.add(image))
-                .unwrap_or_else(|| prior.as_ref().expect("new image prepared").image.clone());
             let sampling = prior.as_ref().filter(|_| same_sampler).map_or_else(
                 || assets.add(menu_sampler(repeat)),
                 |old| old.sampling.clone(),
@@ -619,7 +726,7 @@ impl MenuArtwork {
             let material = MenuMaterial::texture(
                 &mut world.resource_mut::<Assets<Surface>>(),
                 texture,
-                image,
+                image.clone(),
                 sampling,
                 prior.as_deref(),
             );
@@ -889,12 +996,16 @@ impl MenuArtwork {
             resident,
         }: MenuAssets<'_>,
     ) -> Result<Self> {
-        if let Some(common) = &resident.0.lock().unwrap().menu {
-            return Ok(common.fresh(experience));
-        }
+        let formats = {
+            let inventory = resident.0.lock().unwrap();
+            if let Some(common) = &inventory.menu {
+                return Ok(common.fresh(experience));
+            }
+            inventory.texture_formats
+        };
         let mut spec = MenuArt::selected(read("ui/menu.jsonc")?, library, diagnostics)?;
-        spec.prepare_resources(&read, library)?;
-        spec.validate_structure()?;
+        let portraits = prepare_menu_art(&mut spec, library, diagnostics, formats, None, &read)?
+            .upload(|image| server.add(image));
         let mut samplers = BTreeMap::new();
         let mut sampler = |repeat| {
             samplers
@@ -904,7 +1015,10 @@ impl MenuArtwork {
         };
         let mut prepared = BTreeMap::new();
         for (&index, texture) in &spec.textures {
-            let image = menu_image(server, texture.path.clone(), texture.repeat);
+            let image = portraits
+                .get(&texture.path)
+                .cloned()
+                .unwrap_or_else(|| menu_image(server, texture.path.clone(), texture.repeat));
             let sampling = sampler(menu_repeat(&spec, index, texture.repeat));
             prepared.insert(
                 MaterialKey::Texture(index),
@@ -2190,6 +2304,20 @@ impl<'a> Drawing<'a> {
     fn sprite_color(&mut self, rect: [u32; 4], [x, y]: [f32; 2], color: [f32; 4]) {
         self.sprite_rect(rect, [x, y, x + rect[2] as f32, y + rect[3] as f32], color);
     }
+    fn doll_portrait(&mut self, key: &resonance_content::items::Key, rect: [f32; 4]) -> bool {
+        // A save preview can refer to a mod that is no longer installed.
+        let Some(&(sprite, texture)) = self.spec.sprites.doll_portraits.get(key) else {
+            return false;
+        };
+        self.quad_role(
+            DrawRole::PortraitBadge,
+            MaterialKey::Texture(texture),
+            rect,
+            glyph_uv(sprite),
+            [1.; 4],
+        );
+        true
+    }
     fn portrait(
         &mut self,
         status: &resonance_events::party::Member,
@@ -2219,6 +2347,11 @@ impl<'a> Drawing<'a> {
             };
             self.sprite_color(self.spec.sprite(group, role.index())?, [x, y], tint);
         }
+        // Keep the wearer visible, even with separate portrait textures.
+        let badged = status
+            .narikiri_doll
+            .as_ref()
+            .is_some_and(|key| self.doll_portrait(key, [x + 40., y, x + 64., y + 24.]));
         if knockout || petrified {
             return Ok(());
         }
@@ -2229,25 +2362,30 @@ impl<'a> Drawing<'a> {
                 [x, y],
                 [1., 1., 1., blink_opacity(self.tick, 40, 15)],
             );
-        } else if status.ailments.paralysis {
+            return Ok(());
+        }
+        let (frame, offset) = if status.ailments.paralysis {
             let frame = if self.tick % 40 < 20 { 8 } else { 10 };
             self.sprite(self.spec.sprite(Sprite::ConditionIcons, frame)?, [x, y]);
-            self.sprite(
-                self.spec.sprite(Sprite::ConditionIcons, frame + 1)?,
-                [x + 40., y],
-            );
+            (frame + 1, 40.)
         } else if poisoned {
             let frame_ticks = if status.ailments.poison.has_severe() {
                 4
             } else {
                 8
             };
-            let frame = (self.tick / frame_ticks % 4) as usize;
-            self.sprite(
-                self.spec.sprite(Sprite::ConditionIcons, frame)?,
-                [x + 48., y],
-            );
-        }
+            ((self.tick / frame_ticks % 4) as usize, 48.)
+        } else {
+            return Ok(());
+        };
+        let icon = self.spec.sprite(Sprite::ConditionIcons, frame)?;
+        // The badge and equipment marker occupy the two right corners.
+        let at = if badged {
+            [x, y + 64. - icon[3] as f32]
+        } else {
+            [x + offset, y]
+        };
+        self.sprite(icon, at);
         Ok(())
     }
     fn text_width(&self, text: &str, width: f32) -> Result<f32> {

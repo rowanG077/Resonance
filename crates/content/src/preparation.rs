@@ -117,20 +117,29 @@ pub fn ui(
             .with_context(|| format!("ui/dialogue.jsonc refers to {path}"))
     })?;
     let menu = snapshot.document_arc::<MenuArt>("ui/menu.jsonc")?;
-    let icons: Vec<_> = snapshot
+    let icons: std::collections::BTreeSet<_> = snapshot
         .catalogue::<crate::items::Entry>()?
         .values()
-        .filter_map(|item| item.icon.clone())
+        .flat_map(|item| {
+            let icon = item.icon.as_ref().map(|icon| &icon.image);
+            let portrait = item
+                .properties
+                .battle_form
+                .as_ref()
+                .and_then(|form| form.portrait.as_ref());
+            icon.into_iter().chain(portrait.map(|image| &image.path))
+        })
         .chain(
             snapshot
                 .catalogue::<crate::cooking::Recipe>()?
                 .values()
-                .filter_map(|recipe| recipe.icon.clone()),
+                .filter_map(|recipe| recipe.icon.as_ref().map(|icon| &icon.image)),
         )
+        .cloned()
         .collect();
     for icon in icons {
         ensure!(!cancelled(), "UI preparation cancelled");
-        diagnostics.attempt("item icon", snapshot.read(&icon.image, ASSET_LIMIT))?;
+        diagnostics.attempt("item icon", snapshot.read(&icon, ASSET_LIMIT))?;
     }
     for texture in menu.textures.values() {
         ensure!(!cancelled(), "UI preparation cancelled");

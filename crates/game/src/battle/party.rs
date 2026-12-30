@@ -205,6 +205,7 @@ pub(super) fn profile_loadout(
     }
     // S. Guard protects against both physical and magical ailments.
     let s_guard = compound(ex::PHYSICAL_AILMENT_GUARD_COMPOUND);
+    let (normal_combo_limit, arte_chain_limit) = combo_limits(member, combat);
     Ok(Loadout {
         conditions: resonance_battle::conditions::Traits {
             physical_ailment_guard: s_guard || compound(ex::PHYSICAL_AILMENT_GUARD),
@@ -370,7 +371,7 @@ pub(super) fn profile_loadout(
             taunt_enabled: member.has_ex_effect(ex::TAUNT),
             speed_multiplier: 1.0
                 + (gear.movement_bonus + i32::from(member.has_ex_effect(ex::DASH))) as f32 * 0.1,
-            normal_combo_limit: normal_combo_limit(member, combat.normal_combo_limit),
+            normal_combo_limit,
             stun_ex_bonus: member.has_ex_effect(ex::STUN_BONUS),
             free_arte_chance: member
                 .equipment
@@ -393,7 +394,7 @@ pub(super) fn profile_loadout(
             0
         },
 
-        arte_chain_limit: combat.arte_chain_limit,
+        arte_chain_limit,
         spell_charge: member.has_ex_effect(ex::SPELL_CHARGE).then_some(
             resonance_battle::SpellChargeDefinition {
                 automatic: combat.automatic_spell_charge,
@@ -513,17 +514,23 @@ fn affinity(value: i16) -> Affinity {
     }
 }
 
-/// Normal combo capacity starts with the character baseline, then applies equipped skills.
-fn normal_combo_limit(member: &Member, baseline: u8) -> u8 {
-    let base = if let Some(form) = member.battle_form() {
-        form.normal_combo_limit
-    } else if member.has_ex_effect(ex::SIX_HIT_COMBO) {
+/// Slasher overrides the normal count. For dolls it also requires Super Blast
+/// to link past the third normal unless the profile sets its own limit.
+fn combo_limits(member: &Member, combat: Combat) -> (u8, Option<u8>) {
+    let form = member.battle_form();
+    let slasher = member.has_ex_effect(ex::SIX_HIT_COMBO);
+    let base = if slasher {
         6
     } else {
-        baseline
+        form.map_or(combat.normal_combo_limit, |form| form.normal_combo_limit)
     };
-    base.saturating_add(u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO)))
-        .saturating_add(u8::from(member.has_ex_effect(ex::ADD_COMBO_2)))
+    let normals = base
+        .saturating_add(u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO)))
+        .saturating_add(u8::from(member.has_ex_effect(ex::ADD_COMBO_2)));
+    let links = combat
+        .arte_chain_limit
+        .or((slasher && form.is_some()).then_some(3));
+    (normals, links)
 }
 
 #[cfg(test)]

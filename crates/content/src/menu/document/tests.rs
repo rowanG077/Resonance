@@ -194,7 +194,7 @@ fn screen_images_reuse_compatible_atlases_and_preserve_sprite_slots() -> Result<
             "images": {
                 "badge": {"image":"mod/art.ktx2","size":[16,8],"rect":[0,0,8,8]},
                 "stamp": {"image":"mod/art.ktx2","size":[16,8],"rect":[8,0,8,8]},
-                "banner": {"image":"mod/art.ktx2","size":[32,16],"rect":[0,0,32,16]},
+                "banner": {"image":"mod/art.ktx2","size":[8192,64],"rect":[5000,0,64,64]},
                 "gel": {"image":"mod/gel.ktx2","size":[32,16],"rect":[8,0,8,8]},
                 "icon": {"image":"ui/icons.ktx2","size":[32,16],"rect":[0,0,8,8]}
             }
@@ -235,6 +235,78 @@ fn screen_images_reuse_compatible_atlases_and_preserve_sprite_slots() -> Result<
     assert_eq!(art.textures.len(), stock.textures.len() + 2);
     assert!(art.image_texture(&images["badge"]).is_err());
     assert_eq!(art.image_texture(&images["icon"])?, MenuArt::ATLAS_TEXTURE);
+    Ok(())
+}
+
+#[test]
+fn broken_doll_sheets_are_optional_except_in_strict_mode() -> Result<()> {
+    use serde_json::json;
+    let fixture = crate::library::tests::Fixture::new();
+    let key = crate::items::Key::new("items/doll")?;
+    let skills = ["ex-skills/test"; 4];
+    let item: crate::items::Entry = serde_json::from_value(json!({
+        "category": "doll", "stack_limit": 1,
+        "icon": {"image":"ui/item.ktx2","size":[32,16],"rect":[0,0,8,8]},
+        "properties": {"battle_form": {
+            "portrait": {"image":"ui/face.ktx2","size":[64,256]},
+            "model":"battle/party/test", "profile":"battle/profiles/test",
+            "artes":["battle/artes/guard"], "guard":"battle/artes/guard",
+            "normal_combo_limit":3, "shortcuts":[null,null,null,null],
+            "ex_skills":{"name":"Test","initial":skills,
+                "board":{"levels":[skills,skills,skills,skills],"compounds":{}}}
+        }}
+    }))?;
+    // The fallback belongs to the item catalogue even when the face wins.
+    fixture.publish(
+        "base",
+        "items/shared/item.jsonc",
+        json!({"category":"gel","icon":item.icon}),
+    );
+    fixture.publish(
+        "base",
+        MenuArt::FONT_PATH,
+        json!({
+            "texture":"ui/item.ktx2","width":32,"height":16,
+            "line_height":4,"glyph_size":[4,4],"advance":3,
+            "glyphs":[{"characters":"A","position":[0,0]}]
+        }),
+    );
+    let sheet = resonance_asset_writer::ktx2::encode_rgba8(32, 16, &[255; 32 * 16 * 4])?;
+    let library = fixture.open(&[])?;
+    let strict = Diagnostics::new(true);
+    let mut source = document();
+    source["images"]["lloyd_portrait"] = image("ui/item.ktx2");
+    source["images"]["kratos_portrait"] = image("ui/face.ktx2");
+    let prepare = |diagnostics: &Diagnostics, available: &str| -> Result<MenuArt> {
+        let mut menu = MenuArt::decode(&serde_json::to_vec(&source)?, &strict)?;
+        menu.prepare_resources(|_| Ok(&sheet), &library)?;
+        menu.prepare_doll_portraits(std::iter::once((&key, &item)), diagnostics, |path| {
+            anyhow::ensure!(path == available, "bad image {path}");
+            Ok(())
+        })?;
+        Ok(menu)
+    };
+    assert!(prepare(&strict, "").is_err());
+    let menu = prepare(&Diagnostics::default(), "")?;
+    assert!(menu.sprites.doll_portraits.is_empty());
+    assert!(!menu.textures.values().any(|t| t.path == "ui/face.ktx2"));
+    assert!(menu.sprite_with_texture(Sprite::ItemImages, 1).is_err());
+    let menu = prepare(&Diagnostics::default(), "ui/item.ktx2")?;
+    let (rect, slot) = menu.sprites.doll_portraits[&key];
+    assert_eq!(rect, [0, 0, 8, 8]);
+    assert_eq!(menu.font.as_ref().map(|(index, _)| *index), Some(slot));
+    assert_eq!(slot, MenuArt::PORTRAIT_TEXTURES.start);
+    assert_eq!(
+        menu.sprite_with_texture(Sprite::ItemImages, 1)?,
+        Some((rect, slot))
+    );
+    // A repaired face must work even when its unused fallback is still broken.
+    let menu = prepare(&strict, "ui/face.ktx2")?;
+    let (rect, slot) = menu.sprites.doll_portraits[&key];
+    assert_eq!(rect, [0, 0, 64, 64]);
+    assert_eq!(menu.texture(slot)?.path, "ui/face.ktx2");
+    assert!(menu.font.is_none());
+    assert!(!menu.textures.values().any(|t| t.path == "ui/item.ktx2"));
     Ok(())
 }
 

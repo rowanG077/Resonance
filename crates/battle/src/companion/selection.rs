@@ -482,9 +482,15 @@ impl Selection<'_, '_> {
         if throwing && (!low_tp || self.random.next_u16() % 100 < 50) {
             return true;
         }
-        let last_normal = self.battle.runtime[self.owner.index()].combo.normal_links
-            >= actor.equipment.normal_combo_limit.saturating_sub(1);
-        let ordinary = if last_normal {
+        let links = self.battle.runtime[owner.index()].combo.normal_links;
+        let last_normal = links >= actor.equipment.normal_combo_limit.saturating_sub(1);
+        // A form can run out of legal arte links before it runs out of normals.
+        let last_link = self.battle_form()
+            && self.battle.chain_count_available(owner, links)
+            && !self
+                .battle
+                .chain_count_available(owner, links.saturating_add(1));
+        let ordinary = if last_normal || last_link {
             !low_tp || self.random.next_u16() % 100 < 25
         } else {
             let level = actor.equipment.stats.level;
