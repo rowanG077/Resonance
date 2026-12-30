@@ -411,44 +411,69 @@ fn parent_completion_cancels_queued_and_running_unjoined_children() {
 }
 
 #[test]
-fn a_child_fault_retires_its_parent_and_sibling_operations() {
+fn a_child_fault_retires_its_parent_and_sibling_operations() -> anyhow::Result<()> {
     let program = compile(
         r#"
         use game::field;
         use game::story;
-        pub task main() {
+        asset Map: field::Field = "fields/test";
+        pub task main(travel: bool) {
             let sibling = spawn prompt();
-            let broken = spawn fail();
+            let broken = spawn fail(travel);
             await broken;
             await sibling;
             story::set_flag(42, true);
         }
         task prompt() { await field::notice("Waiting."); }
-        task fail() {
+        task fail(travel: bool) {
             await field::next_update();
+            if travel { await field::change(Map, 0, 0, 0, 0); }
             let zero = 0;
             let result = 1 / zero;
         }
     "#,
     );
-    let mut runtime = runtime();
-    runtime.start_authored(program, "test::main", &[]).unwrap();
-    runtime.step().unwrap();
-    let operation = runtime
-        .world
-        .dialogue
-        .values()
-        .next()
-        .unwrap()
-        .operation
-        .clone();
-    let error = runtime.step().unwrap_err();
-    assert!(format!("{error:#}").contains("division by zero"));
-    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
-    assert!(operation.complete(None).is_err());
-    assert!(runtime.world.dialogue.is_empty());
-    assert!(!runtime.world.event_flags.contains(&42));
-    assert_eq!(runtime.active_instances(), 1);
+    let (_root, library) = source::library_with(|_| Ok(()))?;
+    // Both VM errors and transfers that fail after suspension retire the tree.
+    for (travel, expected) in [
+        (0, "division by zero"),
+        (1, "door actor has no prepared model"),
+    ] {
+        let mut runtime = runtime_with(ResourceLibrary {
+            library: Some(library.clone()),
+            doors: vec![resonance_content::field::Door {
+                bone: 1,
+                position: [0.; 3],
+                approach: [0.; 3],
+                heading: 0.,
+                pull: false,
+                angle: 90.,
+            }],
+            ..Default::default()
+        });
+        runtime.world.controlled_actor = 1;
+        runtime
+            .world
+            .insert_actor(1, resonance_events::Actor::new(1, [0.; 3]));
+        runtime.start_authored(program.clone(), "test::main", &[travel.into()])?;
+        runtime.step().unwrap();
+        let operation = runtime
+            .world
+            .dialogue
+            .values()
+            .next()
+            .unwrap()
+            .operation
+            .clone();
+        let error = runtime.step().unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
+        assert!(operation.complete(None).is_err());
+        assert!(runtime.world.dialogue.is_empty());
+        assert!(!runtime.world.event_flags.contains(&42));
+        assert_eq!(runtime.active_instances(), 1);
+    }
+    Ok(())
 }
 
 #[test]

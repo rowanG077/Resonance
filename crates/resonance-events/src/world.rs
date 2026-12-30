@@ -691,13 +691,26 @@ impl Actor {
         self.rendered_heading = Some(self.model_heading());
         self.face(heading);
     }
-    pub fn set_input_motion(&mut self, motion: Option<ActorMotion>) {
-        self.motion_control = MotionControl::Input;
+    pub fn has_authored_motion(&self) -> bool {
+        self.motion.is_some()
+            && matches!(
+                self.motion_control,
+                MotionControl::Speed | MotionControl::Timed(_)
+            )
+    }
+    fn set_motion(&mut self, motion: Option<ActorMotion>, control: MotionControl) {
+        // A held facing belongs to the old move, even if input interrupts it.
+        if self.movement_rotation_lock {
+            self.finish_motion();
+        }
+        self.motion_control = control;
         self.motion = motion;
     }
+    pub fn set_input_motion(&mut self, motion: Option<ActorMotion>) {
+        self.set_motion(motion, MotionControl::Input);
+    }
     pub(crate) fn set_script_motion(&mut self, motion: ActorMotion) {
-        self.motion_control = MotionControl::Scenario;
-        self.motion = Some(motion);
+        self.set_motion(Some(motion), MotionControl::Scenario);
     }
     pub(crate) fn move_toward(
         &mut self,
@@ -712,12 +725,12 @@ impl Actor {
         }
         let motion = ActorMotion::toward(from, target, pace)?;
         self.set_movement_speed(motion.speed);
-        self.motion = Some(motion);
-        self.motion_control = match (authored, pace < 0) {
+        let control = match (authored, pace < 0) {
             (false, _) => MotionControl::Scenario,
             (true, false) => MotionControl::Speed,
             (true, true) => MotionControl::Timed(ActorMotion::duration(pace)),
         };
+        self.set_motion(Some(motion), control);
         Ok(())
     }
     pub fn movement_speed(&self) -> f32 {
@@ -866,7 +879,7 @@ impl Actor {
         }
     }
 
-    fn finish_motion(&mut self) {
+    pub(crate) fn finish_motion(&mut self) {
         if self.movement_rotation_lock {
             // A backwards move ends in the held pose, ready for the next turn.
             self.face(self.model_heading());

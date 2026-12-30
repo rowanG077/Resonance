@@ -100,9 +100,11 @@ pub(super) fn resolve_motion(
                 }
             }
         }
-        let position = if id == controlled_actor && grabbing {
-            // Grip already moves both bodies together. Projecting along a
-            // ramp normal would push the player into the block on release.
+        let position = if (id == controlled_actor && grabbing)
+            || (actor.enemy.is_none() && actor.has_authored_motion())
+        {
+            // Grip and authored steps specify horizontal displacement. Projecting
+            // along the ramp normal can make their XY target unreachable.
             walkmesh.resolve_motion(actor.position)
         } else if id == controlled_actor && (!scripted_control || actor.motion.is_none()) {
             walkmesh
@@ -341,6 +343,46 @@ mod tests {
             })
             .unwrap();
         field.events.world.actors[&1].position
+    }
+
+    #[test]
+    fn scripted_steps_reach_their_xy_on_a_slope_and_release_facing_on_interruption()
+    -> anyhow::Result<()> {
+        let mut field = walking_from([0., 0., 100.], &[]);
+        field.walkmesh = super::WalkMesh::new(&[CollisionGroup {
+            surface: 0,
+            vertices: vec![[-100., -100., 0.], [100., -100., 200.], [0., 100., 100.]],
+            triangles: vec![[0, 1, 2]],
+        }])?;
+        let mut sources = resonance_script_content::modules();
+        sources.insert(
+            "walk".into(),
+            r#"
+            script field;
+            use game::actors;
+            use game::actors::Pace;
+            use game::field;
+            pub task run() {
+                let actor = actors::controlled();
+                actors::move_relative(actor, 0, -20, Pace::Speed(1), actors::Facing::KeepHeading);
+                actors::move_to(actor, 1, 0, 0, Pace::Speed(1));
+                while actors::is_moving(actor) { await field::next_update(); }
+                actors::move_relative(actor, 0, -20, Pace::Speed(1), actors::Facing::KeepHeading);
+            }
+        "#
+            .into(),
+        );
+        let program = crate::authored::compile_field("walk", &sources)?;
+        let task = field.events.start_authored(program, "walk::run", &[])?;
+        step(&mut field, [0.; 2]);
+        let held = |field: &FieldSession| field.events.world.actors[&1].appearance.fixed_heading;
+        assert!(held(&field).is_none());
+        assert_eq!(step(&mut field, [0.; 2]), [1., 0., 101.]);
+        assert!(!field.events.is_active(task));
+        assert!(held(&field).is_some());
+        step(&mut field, [0., -12.]);
+        assert!(held(&field).is_none());
+        Ok(())
     }
 
     #[test]

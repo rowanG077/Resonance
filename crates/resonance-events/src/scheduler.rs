@@ -1025,7 +1025,7 @@ impl EventRuntime {
         if kind == 0 {
             self.world.input_enabled = false;
             if let Some(controlled) = self.world.actors.get_mut(&self.world.controlled_actor) {
-                controlled.motion = None;
+                controlled.finish_motion();
             }
         }
         Ok(true)
@@ -1064,7 +1064,7 @@ impl EventRuntime {
         self.interaction = Some(handle);
         self.world.input_enabled = false;
         if let Some(actor) = self.world.actors.get_mut(&self.world.controlled_actor) {
-            actor.motion = None;
+            actor.finish_motion();
         }
         Ok(handle)
     }
@@ -1215,7 +1215,7 @@ impl EventRuntime {
         for (&id, actor) in &mut self.world.actors {
             actor.sampled_field_model = None;
             actor.rendered_eye_frame = None;
-            actor.motion = None;
+            actor.finish_motion();
             actor.attachment = None;
             actor.enemy = None;
             // Incomplete setup may leave NPCs or puzzle props overlapping the
@@ -1753,13 +1753,26 @@ impl EventRuntime {
             let Some(Wait::StartTransfer(transfer)) = instance.wait.take() else {
                 unreachable!()
             };
-            let operation = transfer
+            let result = transfer
                 .start(&mut self.world, &self.resources)
-                .map_err(anyhow::Error::msg)?;
-            instance
-                .operations
-                .track(&operation)
-                .map_err(anyhow::Error::msg)?;
+                .and_then(|op| {
+                    instance
+                        .operations
+                        .track(&op)
+                        .inspect_err(|_| op.cancel())?;
+                    Ok(op)
+                });
+            let operation = match result {
+                Ok(operation) => operation,
+                Err(error) => {
+                    // The authored VM advanced past the call before suspending.
+                    let source = instance.vm.source_trace(instance.vm.pc() - 1);
+                    self.cancel_task(root);
+                    return Err(
+                        anyhow::Error::msg(error).context(format!("start transfer at {source:?}"))
+                    );
+                }
+            };
             instance.wait = Some(Wait::Transfer(operation));
             self.interaction = Some(root);
             break;
