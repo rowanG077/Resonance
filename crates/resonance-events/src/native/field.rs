@@ -2017,6 +2017,9 @@ impl NativeHost<'_> {
                     Ok(
                         CameraProperty::AngleX | CameraProperty::AngleY | CameraProperty::AngleZ,
                     ) => rig.angles[(a[0] - i32::from(CameraProperty::AngleX)) as usize] as i32,
+                    Ok(CameraProperty::Distance) if self.program.authored().is_some() => {
+                        rig.distance as i32
+                    }
                     Ok(CameraProperty::Distance) => camera.distance as i32,
                     _ => return Err("camera property query is not implemented".into()),
                 });

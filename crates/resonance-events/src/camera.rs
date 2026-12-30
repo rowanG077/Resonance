@@ -462,7 +462,8 @@ impl CameraRig {
         // rounded step as playback so a sub-degree remainder cannot strand a wait.
         let (angles, distance) = self.next_orbit();
         self.settled()
-            && angles == self.angles
+            && angles[0] == self.angles[0]
+            && angles[2] == self.angles[2]
             && (distance == self.distance || (self.current().distance - self.distance).abs() < 1.)
     }
     pub fn settled(&self) -> bool {

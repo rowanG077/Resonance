@@ -8429,7 +8429,7 @@ fn camera_tracks_hold_mapped_positions_then_resume_and_loop() {
     // A mod can take over a looping scenario track without knowing its resource.
     let task = field_task(
         "script field; use game::camera; pub task main() {
-            camera::set_orbit(0, 0, 0, 500);
+            camera::set_orbit(0, 0, 500);
             await camera::wait();
         }",
     );

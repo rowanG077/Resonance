@@ -683,13 +683,14 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     let program = compile(
         r#"
         use game::actors;
+        use game::field;
         use game::camera;
         use game::story;
         pub task main() {
             camera::set_target_actor(actors::controlled());
             await camera::wait();
             camera::set_target_offset(0, 6, 9);
-            camera::set_orbit(320, 0, 15, 700);
+            camera::set_orbit(320, 15, 700);
             camera::set_bound(camera::Bound::PositionMinX, -450);
             camera::set_flag(camera::Flag::AnchorToActor, true);
             camera::set(camera::Property::FovHundredths, 3201);
@@ -704,7 +705,10 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
             await camera::wait();
             story::set_flag(44, true);
             camera::set(camera::Property::PositionRate, 16);
-            camera::set_orbit(320, 0, 15, 710);
+            camera::set_orbit(320, 15, 710);
+            await field::wait_ticks(4ticks);
+            let midway = camera::measure(camera::Measurement::Distance);
+            story::set_flag(46, midway > 700 && midway < 710);
             await camera::wait();
             story::set_flag(45, true);
         }
@@ -763,6 +767,7 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     assert_eq!(at_resume(44).0, 84.);
     // The radius changes by less than one unit per update from the very start.
     assert!(at_resume(45).1 > 709.);
+    assert!(runtime.world.event_flags.contains(&46));
 }
 
 #[test]
