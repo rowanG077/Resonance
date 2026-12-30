@@ -443,6 +443,18 @@ pub enum AttackOrigin {
 }
 
 impl AttackOrigin {
+    fn effect_cue(self, request: crate::EffectRequest, initialized: bool) -> Cue {
+        match self {
+            Self::Bone(anchor) => Cue::BoneEffect {
+                request,
+                anchor,
+                initialized,
+            },
+            _ if initialized => Cue::InitializedEffect(request),
+            _ => Cue::Effect(request),
+        }
+    }
+
     fn resolve(
         self,
         battle: &Battle,
@@ -1320,14 +1332,7 @@ pub(crate) fn step(
                     tint: Default::default(),
                 };
                 cues.push(if matches!(event, AttackEvent::InitializedEffect { .. }) {
-                    if let AttackOrigin::Bone(anchor) = origin {
-                        Cue::InitializedBoneEffect {
-                            request,
-                            anchor: *anchor,
-                        }
-                    } else {
-                        Cue::InitializedEffect(request)
-                    }
+                    origin.effect_cue(request, true)
                 } else if matches!(event, AttackEvent::InitializedActionEffect { .. }) {
                     Cue::InitializedActionEffect {
                         action: id,
@@ -1787,18 +1792,8 @@ pub(crate) fn step(
                 scale,
                 follow,
             } => {
-                let (position, attachment) = match origin {
-                    AttackOrigin::Bone(anchor) => (
-                        battle
-                            .models
-                            .as_ref()
-                            .context("action effect has no model")?
-                            .draw_anchor_at(actor, *anchor, None)?,
-                        None,
-                    ),
-                    _ => origin.resolve(battle, actor, sequence.target)?,
-                };
-                cues.push(Cue::Effect(crate::EffectRequest {
+                let (position, attachment) = origin.resolve(battle, actor, sequence.target)?;
+                let request = crate::EffectRequest {
                     owner: actor,
                     target: sequence.target,
                     appearance: *appearance,
@@ -1807,7 +1802,8 @@ pub(crate) fn step(
                     scale: scale.unwrap_or(battle.actors[index].effect_scale),
                     follow: if *follow { attachment } else { None },
                     tint: Default::default(),
-                }));
+                };
+                cues.push(origin.effect_cue(request, false));
             }
             AttackEvent::Notice { duration } => cues.push(Cue::Notice {
                 actor,

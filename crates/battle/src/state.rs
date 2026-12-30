@@ -447,9 +447,10 @@ pub enum Cue {
     /// Initialize at creation, before the ordinary emitter update.
     InitializedEffect(crate::EffectRequest),
     /// Resolve a detached emission after the current model pose is ready.
-    InitializedBoneEffect {
+    BoneEffect {
         request: crate::EffectRequest,
         anchor: crate::MeleeAnchor,
+        initialized: bool,
     },
     InitializedActionEffect {
         action: ActionId,
@@ -2258,7 +2259,12 @@ impl Battle {
             },
         )?;
         for cue in cues.iter_mut() {
-            if let Cue::InitializedBoneEffect { request, anchor } = cue {
+            if let Cue::BoneEffect {
+                request,
+                anchor,
+                initialized,
+            } = cue
+            {
                 request.origin = self
                     .models
                     .as_ref()
@@ -2271,7 +2277,11 @@ impl Battle {
                             .copied()
                             .flatten(),
                     )?;
-                *cue = Cue::InitializedEffect(request.clone());
+                *cue = if *initialized {
+                    Cue::InitializedEffect(request.clone())
+                } else {
+                    Cue::Effect(request.clone())
+                };
             }
         }
         // Carried creatures consume the current pose before the host's placement
@@ -2394,7 +2404,7 @@ impl Battle {
                 }
             }
         }
-        self.advance_action_weapons(cues)?;
+        self.advance_action_weapons(cues, &body_placements)?;
         if resolve_contacts {
             self.advance_volleys(cues, volleys)?;
         }

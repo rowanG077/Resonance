@@ -441,7 +441,11 @@ impl Battle {
         Ok(())
     }
 
-    pub(crate) fn advance_action_weapons(&mut self, cues: &mut Vec<crate::Cue>) -> Result<()> {
+    pub(crate) fn advance_action_weapons(
+        &mut self,
+        cues: &mut Vec<crate::Cue>,
+        body_placements: &[Option<Matrix>],
+    ) -> Result<()> {
         for (index, setup) in self.prepared.actor_setup.iter().enumerate() {
             let Some(decision) = &setup.enemy_decision else {
                 continue;
@@ -486,9 +490,10 @@ impl Battle {
             let origins = if group.is_some() && group == *idle_group {
                 Vec::new()
             } else {
+                let placement = body_placements.get(index).copied().flatten();
                 anchors
                     .iter()
-                    .map(|&anchor| models.draw_anchor_at(owner, anchor, None))
+                    .map(|&anchor| models.draw_anchor_at(owner, anchor, placement))
                     .collect::<Result<Vec<_>>>()?
             };
             models.select_primary_weapons(

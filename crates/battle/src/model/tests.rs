@@ -729,6 +729,64 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
 }
 
 #[test]
+fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
+    use crate::{AttackEvent, Cue};
+    let mut body = definition();
+    let model = Arc::make_mut(&mut body);
+    model.initial.rate = 1.;
+    model.sole_points = Some(Arc::from([(1, [0., 0., -8.])]));
+    // Raise the contact bone one unit per tick under a stationary root.
+    let track = &mut Arc::make_mut(model.motions.get_mut(&0).unwrap()).tracks[0];
+    Arc::make_mut(&mut track.nodes[0])
+        .translation
+        .as_mut()
+        .unwrap()
+        .values[1][2] = 13.;
+    let origin = crate::AttackOrigin::Bone(MeleeAnchor {
+        resource: model.resource,
+        bone: 0,
+        group: None,
+    });
+    let mut prepared = crate::tests::prepared(vec![actor(), crate::tests::actor(Side::Enemy)], 10);
+    let attack =
+        crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+    let appearance = crate::EffectAppearance {
+        resource: ResourceId(12),
+        member: 0,
+    };
+    let flash = AttackEvent::EffectAt {
+        appearance,
+        origin,
+        heading: None,
+        scale: None,
+        follow: false,
+    };
+    let immediate = AttackEvent::InitializedEffect { appearance, origin };
+    attack.events = vec![(2, flash), (2, immediate)];
+    let mut battle = prepared.finish()?;
+    battle.set_models(models(battle.actors(), [Some(body), None])?);
+    let mut input = crate::BattleInput::from(crate::ActionRequest {
+        actor: ActorId(0),
+        target: ActorId(1),
+        action: crate::ActionKey(0),
+    });
+    for _ in 0..5 {
+        let mut frame = battle.step(std::mem::take(&mut input))?;
+        battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
+        for pair in frame.cues.windows(2) {
+            if let [Cue::Effect(first), Cue::InitializedEffect(second)] = pair {
+                let height = frame.models[0].world[3][1];
+                assert!(height > 0. && height < 5.);
+                assert_eq!(first.origin[1], height);
+                assert_eq!(second.origin[1], height);
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("missing attack effects")
+}
+
+#[test]
 fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
     for (lift, child_lift) in [(0., 0.), (0., 20.), (5., 20.)] {
         let mut host = definition();
