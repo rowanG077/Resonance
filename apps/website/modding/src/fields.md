@@ -334,11 +334,16 @@ let result = await battle::start_with(Visitors, Forest, battle::DefeatPolicy::Re
   local variable survives an awaited battle. `party::formation_at(i)` takes
   a zero-based occupied slot.
 - `party::remove_member` and `party::add_member` change the active formation.
-  They return whether the operation succeeded. `party::leader()` and
+  Both return whether the formation changed. Removing the last member
+  returns `false`. Add their replacement first. `party::leader()` and
   `party::set_leader` read and change the saved leader. During a scene,
   `actors::show_member` and `actors::show_leader` control the visible model.
 - `battle::set_control` changes the saved setting and returns its old value.
   Read it without changing it using `battle::control`.
+- `party::item_stack_limit(item)` includes the item's own limit and New Game
+  Plus benefits. `party::give_item` and `party::take_item` require a positive
+  count and return `false` without changing stock if the full amount won't fit
+  or isn't available.
 - `party::equip_item` and `party::unequip_item` return true only when the
   equipment changes. If an item is unavailable, incompatible or cannot be
   returned to a full stack, the operation returns false and leaves inventory

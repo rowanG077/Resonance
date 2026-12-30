@@ -690,6 +690,35 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     runtime.step().unwrap();
     assert!(runtime.world.event_flags.contains(&43));
 }
+
+#[test]
+fn replacing_the_last_member_requires_another_leader() -> anyhow::Result<()> {
+    let program = compile(
+        r#"
+        use game::party;
+        use game::story;
+        asset Other: game::characters::Character = "characters/test-2";
+        pub task main() {
+            let hero = party::leader();
+            if party::remove_member(hero) || party::leader() != hero { return; }
+            if !party::add_member(Other) || !party::remove_member(hero) { return; }
+            story::set_flag(1, party::leader() == Other && !party::remove_member(Other));
+        }
+    "#,
+    );
+    let (_root, library) = source::library_with(|_| Ok(()))?;
+    let data = SessionData::load(source::files(&library)?.as_ref())?;
+    let mut runtime = party_runtime(library, data)?;
+    runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    assert!(runtime.world.event_flags.contains(&1));
+    assert_eq!(
+        runtime.world.party.unwrap().formation,
+        [source::character(2)]
+    );
+    Ok(())
+}
+
 #[test]
 fn authored_inventory_handles_empty_slots_and_unbound_rewards() -> anyhow::Result<()> {
     let program = compile(
@@ -774,16 +803,17 @@ fn authored_equipment_refuses_swaps_without_spending_stock() -> anyhow::Result<(
         asset Gel: game::items::Item = "items/gel";
         pub task main() {
             story::set_flag(1, !party::equip_item(Hero, Blade));
-            story::set_flag(2, party::give_item(Gel, 1) && !party::equip_item(Hero, Gel));
+            story::set_flag(2, party::item_stack_limit(Gel) == 5 && party::give_item(Gel, 4)
+                && !party::give_item(Gel, 2) && !party::equip_item(Hero, Gel));
             story::set_flag(3, party::give_item(Blade, 1) && !party::equip_item(Other, Blade));
-            let limit = party::item_stack_limit();
+            let limit = party::item_stack_limit(Sword);
             story::set_flag(4, party::give_item(Sword, limit) && !party::equip_item(Hero, Sword));
             story::set_flag(5, !party::unequip_item(Hero, EquipmentSlot::Weapon));
             story::set_flag(6, !party::equip_item(Hero, Blade));
             story::set_flag(7, party::item_count(Sword) == limit && party::item_count(Blade) == 1);
             story::set_flag(8, party::take_item(Sword, 1) && party::equip_item(Hero, Blade));
             story::set_flag(9, party::item_count(Sword) == limit && party::item_count(Blade) == 0
-                && party::item_count(Gel) == 1);
+                && party::item_count(Gel) == 4);
         }
         "#,
     );
@@ -800,7 +830,7 @@ fn authored_equipment_refuses_swaps_without_spending_stock() -> anyhow::Result<(
             root,
             "items/gel/item.jsonc",
             &serde_json::json!({
-                "category":"gel", "characters":"all",
+                "category":"gel", "characters":"all", "stack_limit":5,
                 "text":{"name":"Gel","description":"","details":""}
             }),
         )

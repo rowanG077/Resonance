@@ -113,6 +113,9 @@ field_api! {
         membership(h.scenario(NativeCall::AddPartyMember, a, m)?)
     };
     party::remove_member(character: CHARACTER) -> Bool => |h, a, m| {
+        if h.active_party()?.formation.len() <= 1 {
+            return Ok(NativeResult::Continue(Some(0)));
+        }
         membership(h.scenario(NativeCall::RemovePartyMember, a, m)?)
     };
     party::leader() -> CHARACTER => |h, _, _| {

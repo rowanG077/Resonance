@@ -291,7 +291,7 @@ impl CameraRig {
         {
             return Err("checkpoint requires the ordinary player-follow camera".into());
         }
-        Ok(CameraSettings {
+        let settings = CameraSettings {
             fog: camera.fog.clone(),
             axes: camera.axes,
             fixed_position: std::array::from_fn(|i| {
@@ -309,7 +309,10 @@ impl CameraRig {
             target_bounds: camera.target_bounds,
             position_rate: self.position_rate,
             target_rate: self.target_rate,
-        })
+        };
+        // A scripted orbit can be valid for playback but impossible to restore.
+        settings.validate()?;
+        Ok(settings)
     }
     pub fn current(&self) -> &FieldCamera {
         &self.cameras[self.selected]
@@ -697,6 +700,9 @@ mod tests {
         assert_eq!(restored.position, original.position);
         assert_eq!(restored.target, original.target);
         assert_eq!(restored.settings(1).unwrap(), settings);
+        restored.position_rate = 1001.;
+        assert!(restored.settings(1).is_err());
+        restored.position_rate = settings.position_rate;
         restored.start_path();
         assert!(restored.settings(1).is_err());
         let mut invalid = settings;

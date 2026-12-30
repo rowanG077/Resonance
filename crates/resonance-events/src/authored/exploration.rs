@@ -159,28 +159,6 @@ pub(super) const fn register(
                 Ok(NativeResult::Continue(None))
             },
         )
-        .function_values(
-            "game::party::give_item",
-            &[ITEM, Type::I32],
-            Some(Type::Bool),
-            false,
-            |h, a, _| {
-                let id = h.key::<resonance_content::items::Entry>(&a[0])?;
-                let data = h
-                    .resources
-                    .session_data
-                    .as_ref()
-                    .ok_or("item definitions missing")?;
-                let count = u8::try_from(a[1].as_scalar()?).map_err(|_| "invalid item count")?;
-                let received = h
-                    .world
-                    .party
-                    .as_mut()
-                    .ok_or("party is missing")?
-                    .change_item(data, &id, i32::from(count))?;
-                Ok(NativeResult::Continue(Some(i32::from(received))))
-            },
-        )
         .function(
             "game::party::give_gald",
             &[Type::I32],

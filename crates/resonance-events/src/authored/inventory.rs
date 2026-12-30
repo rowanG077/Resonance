@@ -68,21 +68,54 @@ fn title_args(host: &NativeHost<'_>, title: &NativeValue) -> Result<[NativeValue
     Ok([ResourceLibrary::asset(owner), title.clone()])
 }
 
+fn item_limit(host: &NativeHost<'_>, key: &items::Key) -> Result<u8, String> {
+    let data = host
+        .resources
+        .session_data
+        .as_deref()
+        .ok_or("item definitions missing")?;
+    Ok(host
+        .active_party()?
+        .item_limit(data.items.get(key).ok_or("unknown item")?))
+}
+
+// The scenario primitive clamps. A typed transaction must move the entire quantity.
+fn transfer_item(
+    host: &mut NativeHost<'_>,
+    args: &[NativeValue],
+    memory: &mut Memory,
+    give: bool,
+) -> Result<NativeResult, String> {
+    let count = args[1].as_scalar()?;
+    if count <= 0 {
+        return Err("item count must be positive".into());
+    }
+    let item = host.resources.item(&args[0])?;
+    let stock = host.active_party()?.items.get(&item).copied().unwrap_or(0);
+    let available = if give {
+        item_limit(host, &item)?.saturating_sub(stock)
+    } else {
+        stock
+    };
+    if count > i32::from(available) {
+        return Ok(NativeResult::Continue(Some(0)));
+    }
+    let delta = if give { count } else { -count };
+    host.scenario(
+        NativeCall::ChangeItemCount,
+        &[args[0].clone(), delta.into()],
+        memory,
+    )
+}
+
 field_api! {
     party::item_count(item: ITEM) -> I32 => GetItemCount;
-    party::item_stack_limit() -> I32 => GetItemStackLimit;
-    // Native deductions clamp to zero. A purchase must either pay in full or leave stock intact.
-    party::take_item(item: ITEM, count: I32) -> Bool => |h, a, m| {
-        let count = a[1].as_scalar()?;
-        if count <= 0 {
-            return Err("item count must be positive".into());
-        }
-        let item = h.resources.item(&a[0])?;
-        if i32::from(h.active_party()?.items.get(&item).copied().unwrap_or(0)) < count {
-            return Ok(NativeResult::Continue(Some(0)));
-        }
-        h.scenario(NativeCall::ChangeItemCount, &[a[0].clone(), (-count).into()], m)
+    party::item_stack_limit(item: ITEM) -> I32 => |h, a, _| {
+        let limit = item_limit(h, &h.resources.item(&a[0])?)?;
+        Ok(NativeResult::Continue(Some(limit.into())))
     };
+    party::give_item(item: ITEM, count: I32) -> Bool => |h, a, m| transfer_item(h, a, m, true);
+    party::take_item(item: ITEM, count: I32) -> Bool => |h, a, m| transfer_item(h, a, m, false);
     party::gald() -> I32 => |h, _a, _m| {
         Ok(NativeResult::Continue(Some(h.active_party()?.gald as i32)))
     };
