@@ -6,20 +6,21 @@ mod aerial_spell;
 
 #[test]
 fn normal_combo_uses_the_actors_authored_direction_and_fallback() -> Result<()> {
-    use NormalAttack::{AerialThrust, Low, Thrust};
-    let both = (1 << Thrust as u8) | (1 << AerialThrust as u8);
-    for (directions, fallback, buffer_aerial_input, expected) in [
-        (both, Some(Low), false, Some(Thrust)),
-        (both, Some(Low), true, Some(AerialThrust)),
-        (0, Some(Low), false, Some(Low)),
-        (0, None, false, None),
+    for (directions, fallback, expected) in [
+        (
+            1 << NormalAttack::Thrust as u8,
+            Some(NormalAttack::Low),
+            Some(NormalAttack::Thrust),
+        ),
+        (0, Some(NormalAttack::Low), Some(NormalAttack::Low)),
+        (0, None, None),
     ] {
         let mut prepared = prepared(Control::Manual);
         let control = Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap());
         control.normals[NormalAttack::Neutral as usize].continuation = NormalContinuation {
             directions,
             fallback,
-            buffer_aerial_input,
+            ..Default::default()
         };
         let mut battle = prepared.finish()?;
         normal(&mut battle)?;
@@ -906,6 +907,77 @@ fn buffered_normal_chain_starts_once_without_payment() -> Result<()> {
     assert!(battle.technique_acquisitions().is_empty());
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
     assert_eq!(battle.actors[0].tp, 40);
+    Ok(())
+}
+
+#[test]
+fn slasher_needs_super_blast_to_link_an_arte_past_the_third_normal() -> Result<()> {
+    use NormalAttack::{Low, Neutral};
+    for (count, super_blast, linked) in [
+        (3, false, true),
+        (3, true, true),
+        (4, false, false),
+        (4, true, true),
+    ] {
+        let mut prepared = shortcuts_prepared(Control::Manual);
+        prepared.resources.actor_setup[0].battle_form = true;
+        prepared.resources.actor_setup[0].arte_chain_limit = Some(3);
+        prepared.actors[0].equipment.normal_combo_limit = 6;
+        prepared.actors[0].equipment.combo_traits.super_blast = super_blast;
+        let mut battle = prepared.finish()?;
+        let normals = [(0, Neutral), (80, Low), (0, Neutral), (80, Low)];
+        for (x, kind) in normals.into_iter().take(count) {
+            battle.step(input([x, 0], true))?;
+            wait_for_action(&mut battle, crate::ActionKey(kind as usize))?;
+        }
+        let before = battle.actors[0].tp;
+        until_age(&mut battle, 15)?;
+        let frame = battle.step(player_arte(Some(TechniqueId(1)), [0; 2]))?;
+        let link = Cue::TechniqueLinked {
+            actor: ActorId(0),
+            action: crate::ActionKey(7),
+        };
+        assert_eq!(frame.cues.contains(&link), linked, "{count}, {super_blast}");
+        step_idle(&mut battle, 1)?;
+        assert_eq!(battle.actors[0].tp, before - if linked { 4 } else { 0 });
+    }
+    Ok(())
+}
+
+#[test]
+fn rising_normal_buffers_a_grounded_press_until_the_airborne_link() -> Result<()> {
+    use NormalAttack::{AerialSlash, AerialThrust, Rising};
+    use serde_json::json;
+    for (enabled, expected) in [(false, AerialSlash), (true, AerialThrust)] {
+        let mut rule = json!({
+            "action":"battle/artes/rising", "reach":[120,0],
+            "continuation":{"directions":["aerial-thrust"],"fallback":"aerial-slash"}
+        });
+        if enabled {
+            rule["buffer_aerial_input"] = json!(true);
+        }
+        let mut prepared = prepared(Control::Manual);
+        let control = Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap());
+        let rising = &mut control.normals[Rising as usize];
+        *rising = NormalControl::bind(&serde_json::from_value(rule)?, rising.action);
+        let attack = crate::tests::attack_mut(Arc::make_mut(
+            &mut prepared.resources.actions.entries[Rising as usize],
+        ));
+        attack.events.push((
+            12,
+            crate::AttackEvent::Move {
+                forward: None,
+                vertical: Some(20.),
+            },
+        ));
+        let mut battle = prepared.finish()?;
+        battle.step(player_buttons(true, false, false, [0, 80]))?;
+        wait_for_action(&mut battle, crate::ActionKey(Rising as usize))?;
+        assert!(!battle.actors[0].airborne());
+        battle.step(player_buttons(true, false, false, [0, -80]))?;
+        wait_for_action(&mut battle, crate::ActionKey(expected as usize))?;
+        assert!(battle.actors[0].airborne());
+    }
     Ok(())
 }
 

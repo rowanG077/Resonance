@@ -205,11 +205,7 @@ pub(super) fn profile_loadout(
     }
     // S. Guard protects against both physical and magical ailments.
     let s_guard = compound(ex::PHYSICAL_AILMENT_GUARD_COMPOUND);
-    let (normal_base, arte_chain_limit) = combo_limits(
-        combat,
-        member.battle_form().map(|form| form.normal_combo_limit),
-        member.has_ex_effect(ex::SIX_HIT_COMBO),
-    );
+    let (normal_combo_limit, arte_chain_limit) = combo_limits(member, combat);
     Ok(Loadout {
         conditions: resonance_battle::conditions::Traits {
             physical_ailment_guard: s_guard || compound(ex::PHYSICAL_AILMENT_GUARD),
@@ -375,9 +371,7 @@ pub(super) fn profile_loadout(
             taunt_enabled: member.has_ex_effect(ex::TAUNT),
             speed_multiplier: 1.0
                 + (gear.movement_bonus + i32::from(member.has_ex_effect(ex::DASH))) as f32 * 0.1,
-            normal_combo_limit: normal_base
-                .saturating_add(u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO)))
-                .saturating_add(u8::from(member.has_ex_effect(ex::ADD_COMBO_2))),
+            normal_combo_limit,
             stun_ex_bonus: member.has_ex_effect(ex::STUN_BONUS),
             free_arte_chance: member
                 .equipment
@@ -522,36 +516,26 @@ fn affinity(value: i16) -> Affinity {
 
 /// Slasher overrides the normal count. For dolls it also requires Super Blast
 /// to link past the third normal unless the profile sets its own limit.
-fn combo_limits(combat: Combat, form_limit: Option<u8>, slasher: bool) -> (u8, Option<u8>) {
-    let normals = if slasher {
+fn combo_limits(member: &Member, combat: Combat) -> (u8, Option<u8>) {
+    let form = member.battle_form();
+    let slasher = member.has_ex_effect(ex::SIX_HIT_COMBO);
+    let base = if slasher {
         6
     } else {
-        form_limit.unwrap_or(combat.normal_combo_limit)
+        form.map_or(combat.normal_combo_limit, |form| form.normal_combo_limit)
     };
+    let normals = base
+        .saturating_add(u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO)))
+        .saturating_add(u8::from(member.has_ex_effect(ex::ADD_COMBO_2)));
     let links = combat
         .arte_chain_limit
-        .or((slasher && form_limit.is_some()).then_some(3));
+        .or((slasher && form.is_some()).then_some(3));
     (normals, links)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slasher_respects_explicit_arte_link_limits_on_dolls() {
-        let combat = Combat::default();
-        assert_eq!(combo_limits(combat, Some(4), false), (4, None));
-        assert_eq!(combo_limits(combat, Some(4), true), (6, Some(3)));
-        assert_eq!(combo_limits(combat, None, true), (6, None));
-        for limit in [2, 5] {
-            let custom = Combat {
-                arte_chain_limit: Some(limit),
-                ..combat
-            };
-            assert_eq!(combo_limits(custom, Some(4), true), (6, Some(limit)));
-        }
-    }
 
     #[test]
     #[ignore = "requires current cooked encounter and equipment assets; CPU only"]

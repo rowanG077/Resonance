@@ -293,6 +293,65 @@ fn equipped_compounds_supply_critical_and_cost_traits_without_learned_history() 
 }
 
 #[test]
+fn slasher_uses_the_equipped_dolls_skills_and_respects_profile_limits() -> Result<()> {
+    use resonance_content::session::{NARIKIRI_KIND, NARIKIRI_SLOT, SessionData};
+    let files = source::files(library())?;
+    let mut data = SessionData::load(&files)?;
+    let doll = item(7);
+    data.items.get_mut(&doll).unwrap().equipment_kind = Some(NARIKIRI_KIND);
+    let menus = Arc::make_mut(data.rules.as_mut().unwrap());
+    for (id, effect) in [(1, ex::SIX_HIT_COMBO), (100, ex::SUPER_BLAST)] {
+        let row = menus.ex_skills.skills.get_mut(&skill(id)).unwrap();
+        row.effects.insert(effect);
+    }
+    let mut board = menus.ex_skills.characters[&character(1)].clone();
+    board.compounds.insert(
+        skill(100),
+        CompoundExSkill {
+            required: vec![skill(1), skill(103)],
+        },
+    );
+    let form = serde_json::from_value(serde_json::json!({
+        "model":"battle/party/test", "profile":"battle/profiles/test",
+        "artes":[arte(1)], "guard":arte(1), "shortcuts":[null,null,null,null],
+        "normal_combo_limit":4,
+        "ex_skills":{"name":"Test", "board":board,
+            "initial":[skill(2),skill(75),skill(101),skill(102)]}
+    }))?;
+    let item = menus.items.get_mut(&doll).unwrap();
+    item.category = ItemCategory::Doll;
+    item.properties.battle_form = Some(form);
+    let mut party = Party::new(&data, Default::default())?;
+    party.items.insert(doll.clone(), 1);
+    let project = |party: &Party, arte_chain_limit| -> Result<_> {
+        let combat = Combat {
+            arte_chain_limit,
+            ..Default::default()
+        };
+        let loadout = profile_loadout(data.rules.as_ref().unwrap(), &party.members[0], combat)?;
+        let gear = loadout.attributes;
+        Ok((
+            gear.normal_combo_limit,
+            loadout.arte_chain_limit,
+            gear.combo_traits.super_blast,
+        ))
+    };
+    party.members[0].ex_gems = [1, 0, 0, 0];
+    party.members[0].ex_skills = equipped([1, 0, 0, 0]);
+    assert_eq!(project(&party, None)?, (6, None, false));
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+    assert_eq!(project(&party, None)?, (4, None, false));
+    party.set_ex_skill(&data, 0, 0, &skill(1)).unwrap();
+    assert_eq!(project(&party, None)?, (6, Some(3), false));
+    for limit in [2, 5] {
+        assert_eq!(project(&party, Some(limit))?, (6, Some(limit), false));
+    }
+    party.set_ex_skill(&data, 0, 3, &skill(103)).unwrap();
+    assert_eq!(project(&party, None)?, (6, Some(3), true));
+    Ok(())
+}
+
+#[test]
 fn spell_charge_is_available_to_each_character_that_equips_it() -> Result<()> {
     let (mut menus, mut member) = fixture()?;
     menus.ex_skills.skills.insert(effect(ex::SPELL_CHARGE), {
