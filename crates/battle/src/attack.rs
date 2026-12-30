@@ -1793,7 +1793,7 @@ pub(crate) fn step(
                             .models
                             .as_ref()
                             .context("action effect has no model")?
-                            .effect_anchor_at(actor, *anchor, None)?,
+                            .draw_anchor_at(actor, *anchor, None)?,
                         None,
                     ),
                     _ => origin.resolve(battle, actor, sequence.target)?,

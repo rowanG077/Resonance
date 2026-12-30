@@ -705,8 +705,11 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
         let bank = models(std::slice::from_ref(&actor), [Some(definition.clone())])?;
         let model = bank.models[0].as_ref().unwrap();
         let mut drawn = model.render_frame(&actor);
-        let mut placement = drawn.world;
-        placement[3][1] += offset;
+        let placement = (offset != 0.).then(|| {
+            let mut world = drawn.world;
+            world[3][1] += offset;
+            world
+        });
         drawn.place_for_draw([0., offset, 0.]);
         let hand = MeleeAnchor {
             resource: definition.resource,
@@ -715,7 +718,7 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
         };
         assert_eq!(bank.anchor(ActorId(0), hand)?[1], height + 6.);
         assert_eq!(
-            bank.effect_anchor_at(ActorId(0), hand, Some(placement))?[1],
+            bank.draw_anchor_at(ActorId(0), hand, placement)?[1],
             expected + 6.
         );
         assert_eq!(drawn.world[3][1], expected);

@@ -249,8 +249,8 @@ impl Models {
         self.anchor_at(actor, anchor, None)
     }
 
-    /// One-shot effects sample the drawing. Hit boxes and projectiles use anchor_at.
-    pub(crate) fn effect_anchor_at(
+    /// Visuals emitted from a joint use the drawing. Contacts and projectiles use anchor_at.
+    pub(crate) fn draw_anchor_at(
         &self,
         actor: ActorId,
         anchor: MeleeAnchor,
