@@ -1107,6 +1107,74 @@ fn field_choice_rejects_invalid_input_before_opening_a_window() {
     }
 }
 
+fn scene_runtime() -> anyhow::Result<(tempfile::TempDir, EventRuntime)> {
+    let (root, library) = source::library_with(|root| {
+        use serde_json::json;
+        source::write(
+            root,
+            "skits/test/skit.jsonc",
+            &json!({"script":"skits/test/scenario.sym","replay_order":7}),
+        )?;
+        source::write(
+            root,
+            "battle/formations/test/formation.jsonc",
+            &json!({"actors":[]}),
+        )?;
+        source::write(
+            root,
+            "battle/arenas/test/arena.jsonc",
+            &json!({"light_position":[0,1,0],"layers":[{"name":"fixture","model":{"mesh":"fixture/arena.glb"}}]}),
+        )
+    })?;
+    let data = SessionData::load(source::files(&library)?.as_ref())?;
+    Ok((root, party_runtime(library, data)?))
+}
+
+#[test]
+fn sibling_tasks_cannot_start_a_skit_and_battle_in_the_same_update() -> anyhow::Result<()> {
+    let program = compile(
+        r#"
+        use game::battle;
+        use game::skits;
+        asset Scene: skits::Skit = "skits/test";
+        asset Foes: battle::Formation = "battle/formations/test";
+        asset Arena: battle::Arena = "battle/arenas/test";
+        task run(battle: bool) {
+            if battle {
+                let result = await battle::start(Foes, Arena, battle::DefeatPolicy::ResumeEvent);
+            } else {
+                await skits::play(Scene, false);
+            }
+        }
+        pub task main(battle_first: bool) {
+            let child = spawn run(!battle_first);
+            await run(battle_first);
+            await child;
+        }
+    "#,
+    );
+    let (_root, mut runtime) = scene_runtime()?;
+    for battle_first in [true, false] {
+        let handle = runtime.start_authored(
+            program.clone(),
+            "test::main",
+            &[i32::from(battle_first).into()],
+        )?;
+        for battle in [battle_first, !battle_first] {
+            runtime.step()?;
+            let world = &mut runtime.world;
+            match (world.battle_request.take(), world.skit_request.take()) {
+                (Some(r), None) if battle => r.complete(resonance_events::battle::Outcome::Victory),
+                (None, Some(r)) if !battle => r.operation.complete(None),
+                _ => panic!("expected exactly one scene request, battle={battle}"),
+            }
+            .map_err(anyhow::Error::msg)?;
+        }
+        runtime.cancel_authored(handle)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
     let program = compile(
@@ -1135,15 +1203,7 @@ fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
         }
     "#,
     );
-    let (_root, library) = source::library_with(|root| {
-        source::write(
-            root,
-            "skits/test/skit.jsonc",
-            &serde_json::json!({"script":"skits/test/scenario.sym", "replay_order":7}),
-        )
-    })?;
-    let data = SessionData::load(source::files(&library)?.as_ref())?;
-    let mut runtime = party_runtime(library, data)?;
+    let (_root, mut runtime) = scene_runtime()?;
     let key = document::Key::new("skits/test")?;
     runtime
         .world

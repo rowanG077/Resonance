@@ -680,10 +680,22 @@ impl EventRuntime {
             })
     }
     fn field_suspended(&self) -> bool {
+        self.scene_requested() || self.battle_pending()
+    }
+    fn scene_requested(&self) -> bool {
         self.world.blocked_by_movie()
-            || self.battle_pending()
             || !self.world.resource_requests.is_empty()
             || self.world.screen_request.is_some()
+            || self
+                .world
+                .skit_request
+                .as_ref()
+                .is_some_and(|r| r.operation.is_pending())
+            || self
+                .world
+                .menu_request
+                .as_ref()
+                .is_some_and(|r| r.operation.is_pending())
     }
     pub fn save_progress(&self) -> Result<crate::SavedProgress> {
         ensure!(!self.failed, "cannot save a failed event runtime");
@@ -2085,7 +2097,11 @@ impl EventRuntime {
                 }
             }
             self.reconcile_control();
-            if self.world.blocked_by_movie() || !self.world.resource_requests.is_empty() {
+            // Original scenarios finish their foreground pass on battle entry.
+            // Concurrent authored tasks must not open another scene on that tick.
+            if self.scene_requested()
+                || self.world.battle_request.is_some() && self.authored_task_active()
+            {
                 break;
             }
         }
