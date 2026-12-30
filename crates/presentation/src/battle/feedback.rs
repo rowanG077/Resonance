@@ -1080,7 +1080,7 @@ fn attached_effect(
 mod tests {
     use super::*;
     use resonance_battle::{
-        ActorId, BattleResult, CameraDefinition, DefenderVoice, PreparedBattle, Sound, VoiceTiming,
+        ActorId, BattleResult, CameraDefinition, DefenderVoice, Sound, VoiceTiming,
     };
 
     #[test]
@@ -1396,49 +1396,21 @@ mod tests {
     }
 
     fn contact_battle() -> anyhow::Result<(resonance_battle::Battle, BattleFrame)> {
-        use resonance_battle::{
-            ActionDefinition, ActionExecution, ActionRequest, BattleInput, PreparedAttack,
-        };
+        use resonance_battle::{ActionRequest, BattleInput, PreparedAttack};
 
-        let mut battle = PreparedBattle::new(
-            vec![
-                (
-                    crate::test_support::actor(Side::Party, 100, 20),
-                    resonance_battle::ActorSetup {
-                        techniques: vec![resonance_battle::PreparedTechnique {
-                            action: resonance_battle::ActionKey(0),
-                            catalogue: resonance_battle::TechniqueId(1),
-                            player_range: [0., 120.],
-                            ai_range: [0., 120.],
-                            capabilities: Default::default(),
-                            element: None,
-                        }],
-                        ..Default::default()
-                    },
-                ),
-                (
-                    crate::test_support::actor(Side::Enemy, 100, 20),
-                    Default::default(),
-                ),
-            ],
-            (vec![ActionDefinition {
-                normal: None,
-                tp_cost: 0,
-                execution: ActionExecution::Attack(PreparedAttack {
-                    events: vec![(
-                        0,
-                        resonance_battle::AttackEvent::Projectile(std::sync::Arc::new(
-                            resonance_battle::ProjectileDefinition {
-                                lifetime: Some(30),
-                                ..Default::default()
-                            },
-                        )),
-                    )],
-                    ..PreparedAttack::new(10)
-                }),
-            }])
-            .into(),
-            1,
+        let mut attack = PreparedAttack::new(10);
+        attack.events.push((
+            0,
+            resonance_battle::AttackEvent::Projectile(std::sync::Arc::new(
+                resonance_battle::ProjectileDefinition {
+                    lifetime: Some(30),
+                    ..Default::default()
+                },
+            )),
+        ));
+        let mut battle = crate::test_support::prepare_attack(
+            crate::test_support::actor(Side::Party, 100, 20),
+            attack,
         )?
         .finish()?;
         let ids: Vec<_> = battle.actor_ids().collect();

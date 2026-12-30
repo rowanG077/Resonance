@@ -874,7 +874,8 @@ impl PreparedAttack {
                 AttackEvent::BattlePause(duration) => ensure!(*duration != 0, "empty battle pause"),
                 AttackEvent::UnisonFeedback { .. } => {}
                 AttackEvent::CameraShot(shot) => {
-                    crate::camera::AttackShot::validate(shot, self.end_at.saturating_sub(*at))?;
+                    shot.validate()?;
+                    shot.validate_end(*at, self.end_at)?;
                 }
                 AttackEvent::CameraDistance {
                     distance,

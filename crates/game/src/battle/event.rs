@@ -373,5 +373,6 @@ fn apply_view(events: &EventRuntime, frame: &mut resonance_battle::BattleFrame) 
         radius: horizontal.hypot(direction[1]),
     });
     frame.camera_fov_degrees = Some(view.vertical_fov_degrees);
+    frame.camera_shot = None;
     Ok(())
 }

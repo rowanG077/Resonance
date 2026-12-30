@@ -214,7 +214,7 @@ impl CameraPose {
     }
 
     /// Rebuild all Cartesian coordinates from one current spherical pose.
-    fn place_eye(&mut self) {
+    pub fn place_eye(&mut self) {
         let (pitch_sin, pitch_cos) = self.pitch.to_radians().sin_cos();
         let (yaw_sin, yaw_cos) = self.yaw.to_radians().sin_cos();
         self.eye = add(

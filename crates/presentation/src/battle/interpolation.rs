@@ -27,7 +27,11 @@ pub(crate) fn continuous_camera(
     let (a, b) = (from.camera?, to.camera?);
     // World-space rounding can hide a reversal that passes directly over the focus.
     let yaw_delta = (b.yaw - a.yaw).rem_euclid(360.);
-    (nearby(a.eye, b.eye) && nearby(a.focus, b.focus) && (yaw_delta - 180.).abs() > 0.0001)
+    // A small turn in an authored orbit can move the eye hundreds of units.
+    (from.camera_shot == to.camera_shot
+        && (from.camera_shot.is_some() || nearby(a.eye, b.eye))
+        && nearby(a.focus, b.focus)
+        && (yaw_delta - 180.).abs() > 0.0001)
         .then_some((a, b))
 }
 struct Skeleton {
@@ -167,13 +171,16 @@ impl Cache {
         self.frame.camera = from.camera;
         self.frame.camera_fov_degrees = from.camera_fov_degrees;
         if let Some((a, b)) = continuous_camera(from, &to.frame) {
-            let camera = resonance_battle::CameraPose {
+            let mut camera = resonance_battle::CameraPose {
                 eye: vector(a.eye, b.eye, t),
                 focus: vector(a.focus, b.focus, t),
                 pitch: angle(a.pitch, b.pitch, t),
                 yaw: angle(a.yaw, b.yaw, t),
                 radius: scalar(a.radius, b.radius, t),
             };
+            if from.camera_shot.is_some() {
+                camera.place_eye();
+            }
             if camera.is_projectable() {
                 self.frame.camera = Some(camera);
                 self.frame.camera_fov_degrees = Some(scalar(
@@ -768,6 +775,74 @@ mod tests {
         to.frame.models[0].world[3][0] = 1000.;
         let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.9);
         assert_eq!(frame.models, from.models);
+    }
+
+    #[test]
+    fn orbit_follows_a_turning_attacker_between_ticks() -> Result<()> {
+        use resonance_battle::{
+            ActionKey, ActionRequest, AttackEvent, CameraDefinition, PreparedAttack, Side,
+        };
+        use resonance_content::battle_normal::{CameraKey, CameraShot};
+        let key = |tick, distance, yaw, pitch| CameraKey {
+            tick,
+            distance,
+            yaw,
+            pitch,
+            focus_offset: [2., 60., 20.],
+        };
+        let shot = CameraShot {
+            vertical_fov_degrees: 40.,
+            keys: vec![
+                key(0, 1700., 0., 0.),
+                key(1, 1500., 30., 30.),
+                key(3, 1700., 30., 0.),
+            ],
+        };
+        let mut attack = PreparedAttack::new(5);
+        attack.events = vec![
+            (0, AttackEvent::CameraShot(shot.into())),
+            (2, AttackEvent::Turn(15.)),
+        ];
+        let mut owner = crate::test_support::actor(Side::Party, 100, 20);
+        owner.position = [-80., 0., 0.];
+        owner.heading = 90.;
+        owner.body.scale = 1.5;
+        let actor = ActorId::from_index(0)?;
+        let mut battle = crate::test_support::prepare_attack(owner, attack)?
+            .with_camera(CameraDefinition {
+                leader: actor,
+                stage_pitch: 0.,
+                auto_zoom: true,
+                yaw_limits: None,
+            })?
+            .finish()?;
+        battle.step(
+            ActionRequest {
+                actor,
+                target: ActorId::from_index(1)?,
+                action: ActionKey(0),
+            }
+            .into(),
+        )?;
+        let from = battle.step(Default::default())?;
+        let a = from.camera.unwrap();
+        assert!(
+            Vec3::from(a.focus).abs_diff_eq(Vec3::new(-50., 90., -3.), 0.001),
+            "{a:?}"
+        );
+        assert!(
+            Vec3::from(a.eye).abs_diff_eq(Vec3::new(599.519, 840., 1122.), 0.002),
+            "{a:?}"
+        );
+        let to = endpoint(battle.step(Default::default())?);
+        // Ghost Wolf turns quickly enough to exceed the ordinary camera cut threshold.
+        assert!(Vec3::from(a.eye).distance(to.frame.camera.unwrap().eye.into()) > 300.);
+        let mut cache = Cache::default();
+        let (shown, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
+        let middle = shown.camera.unwrap();
+        assert_eq!((middle.yaw, middle.pitch), (52.5, 22.5));
+        assert!((Vec3::from(middle.eye).distance(middle.focus.into()) - 1550.).abs() < 0.001);
+        Ok(())
     }
 
     #[test]

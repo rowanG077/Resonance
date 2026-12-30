@@ -1,14 +1,13 @@
 //! Cinematic shots follow the attack clock. The ordinary camera keeps tracking
 //! underneath so control directions and the return to play stay independent.
 use super::CameraPose;
-use crate::{Battle, BattlePhase, action::Sequence};
-use anyhow::{Result, ensure};
+use crate::{ActionId, Battle, BattlePhase, action::Sequence};
 use resonance_content::battle_normal::CameraShot;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct AttackShot {
-    shot: Arc<CameraShot>,
+    track: Arc<CameraShot>,
     start: u32,
     side: f32,
 }
@@ -20,7 +19,7 @@ impl Sequence {
         let heading = battle.actors[self.actor.index()].heading;
         let side = (camera.pose.yaw + heading - 90.).to_radians().sin();
         self.camera_shot = Some(AttackShot {
-            shot: Arc::clone(shot),
+            track: Arc::clone(shot),
             start: self.age,
             side: if side < 0. { -1. } else { 1. },
         });
@@ -28,35 +27,15 @@ impl Sequence {
 }
 
 impl AttackShot {
-    pub fn validate(shot: &CameraShot, remaining: u16) -> Result<()> {
-        let keys = &shot.keys;
-        ensure!(
-            (1.0..179.).contains(&shot.vertical_fov_degrees)
-                && keys.len() >= 2
-                && keys[0].tick == 0
-                && keys.last().unwrap().tick <= remaining
-                && keys.windows(2).all(|pair| pair[0].tick < pair[1].tick)
-                && keys.iter().all(|key| {
-                    key.focus_offset.into_iter().all(f32::is_finite)
-                        && key.distance.is_finite()
-                        && key.distance > 0.
-                        && key.yaw.is_finite()
-                        && key.pitch.abs() < 90.
-                }),
-            "invalid attack camera track"
-        );
-        Ok(())
-    }
-
     fn sample(
         &self,
         battle: &Battle,
         action: &Sequence,
         camera: &super::CameraDefinition,
-    ) -> Option<(CameraPose, f32)> {
+    ) -> Option<CameraPose> {
         // Sequence age has already advanced past the displayed tick.
         let tick = action.age.checked_sub(self.start + 1)?;
-        let keys = &self.shot.keys;
+        let keys = &self.track.keys;
         let next = keys.partition_point(|key| u32::from(key.tick) <= tick);
         let b = keys.get(next)?;
         let a = &keys[next - 1];
@@ -77,13 +56,12 @@ impl AttackShot {
             radius: lerp(a.distance, b.distance),
         };
         pose.place_eye();
-        pose.is_projectable()
-            .then_some((pose, self.shot.vertical_fov_degrees))
+        pose.is_projectable().then_some(pose)
     }
 }
 
 impl Battle {
-    pub(crate) fn attack_camera(&self) -> Option<(CameraPose, f32)> {
+    pub(crate) fn attack_camera(&self) -> Option<(CameraPose, f32, (ActionId, u32))> {
         let camera = self.camera.as_ref()?;
         if self.phase() != BattlePhase::Combat
             || self.unison.active()
@@ -115,7 +93,8 @@ impl Battle {
             if !owns_view {
                 return None;
             }
-            shot.sample(self, action, &camera.definition)
+            let pose = shot.sample(self, action, &camera.definition)?;
+            Some((pose, shot.track.vertical_fov_degrees, (*id, shot.start)))
         })
     }
 }

@@ -65,6 +65,33 @@ fn timeline_feedback_must_start_by_the_last_update() -> Result<()> {
 }
 
 #[test]
+fn camera_shot_errors_identify_the_key_in_the_authored_action() -> Result<()> {
+    let fixture = Fixture::new();
+    let key = |tick, pitch| json!({"tick":tick,"focus_offset":[0,85,0],"distance":950,"yaw":20,"pitch":pitch});
+    let publish = |kind, tick, pitch| {
+        let shot =
+            json!({"camera_shot":{"vertical_fov_degrees":40,"keys":[key(0,10),key(tick,pitch)]}});
+        fixture.action("base", TEST, track(kind, json!([[2, shot]])));
+    };
+    publish("normal", 8, 5);
+    fixture.open(&[])?;
+    publish("opener", 8, 5);
+    fixture.rejects(&[], &[ACTION, "Unison", "camera_shot"]);
+    for (tick, pitch, reason) in [
+        (0, 5, "keys[1].tick"),
+        (8, 90, "keys[1].pitch"),
+        (9, 5, "tick 10"),
+    ] {
+        publish("normal", tick, pitch);
+        fixture.rejects(
+            &[],
+            &[ACTION, "execution.track.events[0]", "camera_shot", reason],
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn local_pose_sequence_checks_explicit_starts() -> Result<()> {
     let fixture = Fixture::new();
     let martial = |at| {

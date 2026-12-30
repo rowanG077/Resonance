@@ -929,6 +929,8 @@ pub struct BattleFrame {
     pub camera: Option<crate::CameraPose>,
     /// An attack or event can override the ordinary combat lens.
     pub camera_fov_degrees: Option<f32>,
+    /// Action and start tick distinguish continuous orbits from cuts between shots.
+    pub camera_shot: Option<(ActionId, u32)>,
     /// Entry or event cover rendered through the shared battle transition layer.
     pub event_fade: Option<crate::TransitionFrame>,
     /// Captured outgoing scene blended over an event camera/formation change.
@@ -3291,17 +3293,21 @@ impl Battle {
     }
 
     pub(crate) fn frame(&self, cues: Vec<Cue>, outcome: Option<BattleOutcome>) -> BattleFrame {
-        let (camera, camera_fov_degrees) = if let Some(pose) = self
+        let (camera, camera_fov_degrees, camera_shot) = if let Some(pose) = self
             .enemy_presentation
             .camera()
             .or_else(|| self.summon_entry.camera())
             .or_else(|| self.unison.camera())
         {
-            (Some(pose), None)
-        } else if let Some((pose, fov)) = self.attack_camera() {
-            (Some(pose), Some(fov))
+            (Some(pose), None, None)
+        } else if let Some((pose, fov, shot)) = self.attack_camera() {
+            (Some(pose), Some(fov), Some(shot))
         } else {
-            (self.camera.as_ref().map(|camera| camera.frame()), None)
+            (
+                self.camera.as_ref().map(|camera| camera.frame()),
+                None,
+                None,
+            )
         };
         BattleFrame {
             clock: self.clock,
@@ -3433,6 +3439,7 @@ impl Battle {
                 .collect(),
             camera,
             camera_fov_degrees,
+            camera_shot,
             event_fade: None,
             event_dissolve: 0,
             projectiles: self.projectiles.values().map(|p| p.frame.clone()).collect(),

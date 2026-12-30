@@ -171,7 +171,9 @@ root. The offset scales and turns with the actor, with Y pointing up.
 Yaw starts at the side view and increases toward the actor's front.
 Positive pitch raises the camera. Use degrees, a pitch strictly between
 −90 and 90, a vertical field of view from 1 to under 179 and a positive
-distance. Unison and spell scenes take priority.
+distance. Keys in one shot interpolate through turns and zooms. Start
+a new `camera_shot` event for a cut. Spell scenes and Unison take priority.
+Dedicated Unison tracks and openers use the Unison camera.
 
 ## Change a normal attack
 

@@ -297,6 +297,8 @@ fn scene_shot_has_priority_until_interrupted() -> Result<()> {
         (start_shot(0), 40.),
         (start_shot(1), 25.),
         (Default::default(), 25.),
+        // The one-tick bounds have expired. The action scene still owns the view.
+        (Default::default(), 25.),
     ] {
         assert_eq!(battle.step(input)?.camera_fov_degrees, Some(fov));
     }
