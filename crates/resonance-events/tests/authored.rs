@@ -1260,6 +1260,10 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
         use game::story;
         asset Map: field::Field = "fields/test";
         asset Chime: audio::Sound = "audio/sounds/chime";
+        task delayed() {
+            await field::next_update();
+            story::set_flag(2, true);
+        }
         pub task main() {
             if field::is_current(Map) { return; }
             environment::set_texture_animation(false);
@@ -1269,7 +1273,9 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
             audio::sound_with_pan(Chime, -20, 72);
             effects::transition(Transition::FadeToWhite, 12ticks);
             effects::rumble(0, 3ticks, true);
+            let child = spawn delayed();
             await field::change(Map, -4, 2, 1, -90);
+            await child;
             story::set_flag(1, true);
         }
     "#,
@@ -1314,8 +1320,9 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
     assert_eq!(transfer.position, [-4., 2., 1.]);
     assert_eq!(transfer.heading, 270.);
     assert!(transfer.operation.is_pending());
-    assert!(world.event_flags.is_empty());
     let operation = transfer.operation.clone();
+    runtime.step()?;
+    assert!(runtime.world.event_flags.is_empty()); // The source scene is retiring.
     runtime.cancel_authored(handle)?;
     assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
     assert!(runtime.world.field_transition.is_none());

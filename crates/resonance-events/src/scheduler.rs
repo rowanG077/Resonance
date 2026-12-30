@@ -1794,8 +1794,12 @@ impl EventRuntime {
             let Some(mut instance) = self.instances[slot].take() else {
                 continue;
             };
-            if instance.owned_callback()
-                && self.interaction != Some(self.tasks.root(instance.handle))
+            // The door continues to animate outside the VM. Do not let a
+            // sibling open a second scene while the source field is exiting.
+            let callback = instance.owned_callback();
+            if (self.world.transition_pending()
+                && (callback || instance.program.authored().is_some()))
+                || (callback && self.interaction != Some(self.tasks.root(instance.handle)))
             {
                 self.instances[slot] = Some(instance);
                 continue;
