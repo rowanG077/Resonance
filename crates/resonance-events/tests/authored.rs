@@ -966,11 +966,9 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
     }
     // A diagonal speed step leaves a fraction of a unit on both axes.
     runtime.step().unwrap();
-    runtime.step().unwrap();
     assert!((12.7..12.71).contains(&runtime.world.actors[&71].position[0]));
     runtime.step().unwrap();
     assert_eq!(runtime.world.actors[&71].position, [13., 5., 0.]);
-    runtime.step().unwrap();
     let emote = &runtime.world.emotes[&0];
     assert_eq!((emote.actor, emote.duration), (71, Some(12)));
     assert_eq!(emote.kind, resonance_events::emote::Kind::Question);
@@ -998,7 +996,6 @@ fn timed_motion_finishes_even_when_one_step_rounds_to_zero() {
         runtime.step().unwrap();
     }
     assert_eq!(runtime.world.actors[&1].position[0], 8193.);
-    runtime.step().unwrap();
     assert!(runtime.world.actors[&1].motion.is_none());
 }
 

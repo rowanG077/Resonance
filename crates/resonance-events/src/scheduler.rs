@@ -1529,6 +1529,7 @@ impl EventRuntime {
             }
             resolve_motion(&mut self.world, *id, previous, false);
             let actor = self.world.actors.get_mut(id).unwrap();
+            actor.finish_authored_motion();
             let controlled = self.world.input_enabled && *id == self.world.controlled_actor;
             if controlled
                 && self.world.current_field.is_some()

@@ -824,34 +824,20 @@ impl Actor {
         // Timed moves consume a tick even if a fractional step rounds back to
         // the same position. The last tick covers the remaining displacement.
         let fraction = match &mut self.motion_control {
-            MotionControl::Timed(0) => None,
             MotionControl::Timed(remaining) => {
                 let fraction = 1. / *remaining as f32;
                 *remaining -= 1;
                 if distance == 0. {
                     return;
                 }
-                Some(fraction)
+                fraction
             }
-            MotionControl::Input | MotionControl::Scenario if distance < 1. => None,
-            _ if distance == 0. => None,
-            _ => Some((motion.speed / distance).min(1.)),
-        };
-        let Some(fraction) = fraction else {
-            if self.movement_rotation_lock {
-                // A backwards move ends in the held pose, ready for the next turn.
-                self.face(self.model_heading());
-                if !self.grounded {
-                    self.tilt = self.rendered_tilt.unwrap_or(self.tilt);
-                }
-                self.movement_rotation_lock = false;
-                if self.heading_lock == 0 {
-                    self.appearance.fixed_heading = None;
-                    self.rendered_tilt = None;
-                }
+            MotionControl::Input | MotionControl::Scenario if distance < 1. => {
+                self.finish_motion();
+                return;
             }
-            self.motion = None;
-            return;
+            _ if distance == 0. => return,
+            _ => (motion.speed / distance).min(1.),
         };
         let heading = if battle_space {
             delta[2].atan2(delta[0])
@@ -862,6 +848,38 @@ impl Actor {
         for (i, delta) in delta.into_iter().enumerate() {
             self.position[i] += delta * fraction;
         }
+    }
+    // Let collision resolve the final step as scripted movement, then wake
+    // polling tasks in this same update.
+    pub(crate) fn finish_authored_motion(&mut self) {
+        let Some(motion) = &self.motion else { return };
+        let finished = match self.motion_control {
+            MotionControl::Timed(0) => true,
+            MotionControl::Speed => {
+                self.position[..2] == motion.target[..2]
+                    && (self.grounded || self.position[2] == motion.target[2])
+            }
+            _ => false,
+        };
+        if finished {
+            self.finish_motion();
+        }
+    }
+
+    fn finish_motion(&mut self) {
+        if self.movement_rotation_lock {
+            // A backwards move ends in the held pose, ready for the next turn.
+            self.face(self.model_heading());
+            if !self.grounded {
+                self.tilt = self.rendered_tilt.unwrap_or(self.tilt);
+            }
+            self.movement_rotation_lock = false;
+            if self.heading_lock == 0 {
+                self.appearance.fixed_heading = None;
+                self.rendered_tilt = None;
+            }
+        }
+        self.motion = None;
     }
 }
 #[derive(Debug, Clone)]
