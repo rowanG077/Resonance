@@ -164,6 +164,11 @@ impl GameWorld {
     pub(crate) fn reap_authored_resources(&mut self) {
         // A cancelled request must release its slot before the next task runs.
         let cancelled = |op: &Operation| op.progress().outcome == Some(Outcome::Cancelled);
+        self.dialogue.retain(|_, d| !cancelled(&d.operation));
+        self.choices.retain(|_, c| !cancelled(&c.operation));
+        self.menu_request.take_if(|r| cancelled(&r.operation));
+        self.screen_request.take_if(|r| cancelled(&r.operation));
+        self.movie.take_if(|r| cancelled(&r.operation));
         self.battle_request.take_if(|r| cancelled(&r.operation));
         self.skit_request.take_if(|r| cancelled(&r.operation));
         self.world_transition.take_if(|r| cancelled(&r.operation));
@@ -186,16 +191,10 @@ impl GameWorld {
             .retain(|transfer| transfer.operation.is_pending());
         self.model_particles
             .retain(|_, p| p.operation.as_ref().is_none_or(Operation::is_pending));
-        self.billboards.retain(|_, p| {
-            p.operation
-                .as_ref()
-                .is_none_or(|op| op.progress().outcome != Some(Outcome::Cancelled))
-        });
-        self.refractions.retain(|_, p| {
-            p.operation
-                .as_ref()
-                .is_none_or(|op| op.progress().outcome != Some(Outcome::Cancelled))
-        });
+        self.billboards
+            .retain(|_, p| p.operation.as_ref().is_none_or(|op| !cancelled(op)));
+        self.refractions
+            .retain(|_, p| p.operation.as_ref().is_none_or(|op| !cancelled(op)));
         for actor in self.actors.values_mut() {
             if actor
                 .visual_lift
@@ -206,7 +205,7 @@ impl GameWorld {
             }
             actor.chain_impulses.retain(|tick, impulse| {
                 self.tick.saturating_sub(*tick) < CHAIN_HISTORY_TICKS
-                    && impulse.operation.progress().outcome != Some(Outcome::Cancelled)
+                    && !cancelled(&impulse.operation)
             });
         }
     }

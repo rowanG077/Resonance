@@ -8914,17 +8914,22 @@ fn cancelled_and_unjoined_interactions_release_dialogue_and_input() {
     }
 }
 
-#[test]
-fn cancelling_a_scenario_menu_retires_the_authored_interaction() {
-    use symphonia_constants::MenuCommand;
-    let child = script(&[(Call::OpenMenu, &[MenuCommand::Main as i32])]);
+fn interaction_with_screen(child: &[u16]) -> (EventRuntime, i32) {
     let resources = modeled_party_resources();
     let mut world = controlled_world();
     let session = resources.session_data.as_ref().unwrap();
     world.party = Some(party::Party::new(session, Default::default()).unwrap());
-    let mut events = runtime(program_record(&[0x20ff], &child, 0, 102), resources, world);
-    start_authored_interaction(&mut events, "test::main");
+    let mut events = runtime(program_record(&[0x20ff], child, 0, 102), resources, world);
+    let handle = start_authored_interaction(&mut events, "test::main");
     events.step().unwrap();
+    (events, handle)
+}
+
+#[test]
+fn cancelling_a_scenario_menu_retires_the_authored_interaction() {
+    use symphonia_constants::MenuCommand;
+    let child = script(&[(Call::OpenMenu, &[MenuCommand::Main as i32])]);
+    let (mut events, _) = interaction_with_screen(&child);
     let menu = events.world.menu_request.take().unwrap();
     events.cancel_screen(&menu.operation);
     assert_eq!(menu.operation.progress().outcome, Some(Outcome::Cancelled));
@@ -8932,6 +8937,27 @@ fn cancelling_a_scenario_menu_retires_the_authored_interaction() {
     assert!(events.player_has_control());
     events.step().unwrap();
     assert!(!events.world.event_flags.contains(&43));
+}
+
+#[test]
+fn cancelling_the_interaction_withdraws_its_game_over_request() {
+    use symphonia_constants::SessionCommand;
+    let child = script(&[(
+        Call::ConfigureSession,
+        &[SessionCommand::GameOver as i32, 0],
+    )]);
+    let (mut events, handle) = interaction_with_screen(&child);
+    let operation = events
+        .world
+        .screen_request
+        .as_ref()
+        .unwrap()
+        .operation
+        .clone();
+    events.cancel_authored(handle).unwrap();
+    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
+    assert!(events.world.screen_request.is_none());
+    assert!(events.player_has_control());
 }
 
 #[test]

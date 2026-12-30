@@ -1086,7 +1086,7 @@ impl EventRuntime {
     }
     fn cancel_task(&mut self, handle: i32) {
         self.cancel_task_tree(handle);
-        self.remove_cancelled_dialogue();
+        self.reap_cancelled_tasks();
     }
     fn cancel_task_tree(&mut self, handle: i32) {
         for child in self.tasks.children(handle) {
@@ -1147,9 +1147,9 @@ impl EventRuntime {
             self.cancel_task_tree(child);
         }
         self.tasks.finish(handle, result);
-        self.remove_cancelled_dialogue();
+        self.reap_cancelled_tasks();
     }
-    fn remove_cancelled_dialogue(&mut self) {
+    fn reap_cancelled_tasks(&mut self) {
         for slot in 0..self.instances.len() {
             if let Some(instance) = &self.instances[slot]
                 && matches!(&instance.callback, Some(Callback::Owned(op, _)) if op.progress().outcome == Some(crate::Outcome::Cancelled))
@@ -1158,15 +1158,6 @@ impl EventRuntime {
             }
         }
         self.world.reap_authored_resources();
-        self.world.dialogue.retain(|_, dialogue| {
-            dialogue.operation.progress().outcome != Some(crate::Outcome::Cancelled)
-        });
-        self.world.choices.retain(|_, choice| {
-            choice.operation.progress().outcome != Some(crate::Outcome::Cancelled)
-        });
-        self.world.menu_request.take_if(|request| {
-            request.operation.progress().outcome == Some(crate::Outcome::Cancelled)
-        });
     }
     fn task_error(&mut self, instance: &mut Instance, error: anyhow::Error) -> anyhow::Error {
         if instance.program.authored().is_some()
@@ -1176,7 +1167,7 @@ impl EventRuntime {
             let root = self.tasks.root(instance.handle);
             self.cancel_task_tree(root);
             instance.operations.cancel();
-            self.remove_cancelled_dialogue();
+            self.reap_cancelled_tasks();
         }
         error
     }
@@ -1682,7 +1673,7 @@ impl EventRuntime {
                 party.travel.ring_timer = party.travel.ring_timer.saturating_sub(1);
             }
         }
-        self.remove_cancelled_dialogue();
+        self.reap_cancelled_tasks();
         if result.is_ok() && std::mem::take(&mut self.world.restore_battle_music) {
             self.world
                 .audio_commands
