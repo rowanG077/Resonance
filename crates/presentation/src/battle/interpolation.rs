@@ -798,10 +798,15 @@ mod tests {
                 key(3, 1700., 30., 0.),
             ],
         };
+        let cut = CameraShot {
+            vertical_fov_degrees: 70.,
+            keys: vec![key(0, 1595., 30., 15.), key(2, 1700., 30., 0.)],
+        };
         let mut attack = PreparedAttack::new(5);
         attack.events = vec![
             (0, AttackEvent::CameraShot(shot.into())),
             (2, AttackEvent::Turn(15.)),
+            (3, AttackEvent::CameraShot(cut.into())),
         ];
         let mut owner = crate::test_support::actor(Side::Party, 100, 20);
         owner.position = [-80., 0., 0.];
@@ -842,6 +847,12 @@ mod tests {
         let middle = shown.camera.unwrap();
         assert_eq!((middle.yaw, middle.pitch), (52.5, 22.5));
         assert!((Vec3::from(middle.eye).distance(middle.focus.into()) - 1550.).abs() < 0.001);
+        // The next shot is close enough to blend, but starts a new cut on the same action.
+        let cut = endpoint(battle.step(Default::default())?);
+        assert_eq!(cut.frame.camera_fov_degrees, Some(70.));
+        let (shown, _) = cache.sample((2, 2), &to.frame, &[], &cut, 0.5);
+        assert_eq!(shown.camera, to.frame.camera);
+        assert_eq!(shown.camera_fov_degrees, Some(40.));
         Ok(())
     }
 

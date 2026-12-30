@@ -260,7 +260,7 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
                 | Self::Effect(_),
             ) => {
                 bail!(
-                    "enemy authored_callback supports only voice, emit_projectile and movement commands"
+                    "enemy authored_callback supports only voice, emit_projectile, camera_shot and movement commands"
                 )
             }
             _ => self.validate_parameters(),
@@ -296,9 +296,17 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
         Ok(())
     }
 
+    fn validate_timing(&self, at: u16, duration: u16) -> Result<()> {
+        if let Self::CameraShot(shot) = self {
+            shot.validate_end(at, duration)?;
+        }
+        Ok(())
+    }
+
     fn validate_track(
         path: &str,
         duration: u16,
+        blend_timing: bool,
         events: &[(u16, Self)],
         validate: impl Fn(&Self) -> Result<()>,
     ) -> Result<()> {
@@ -309,8 +317,10 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
                 *at <= duration,
                 "{path}[{index}] starts at tick {at} after the final tick {duration}"
             );
-            if let Self::CameraShot(shot) = event {
-                shot.validate_end(*at, duration)
+            // Blends change elapsed time. PreparedAttack checks the resolved clock.
+            if !blend_timing {
+                event
+                    .validate_timing(*at, duration)
                     .with_context(|| format!("{path}[{index}]"))?;
             }
         }
@@ -458,12 +468,14 @@ impl Resource for Definition {
             Execution::Normal { track } => AttackEvent::validate_track(
                 "execution.track.events",
                 track.duration,
+                false,
                 &track.events,
                 model_event,
             )?,
             Execution::Opener { track } => AttackEvent::validate_track(
                 "execution.track.events",
                 track.duration,
+                false,
                 &track.events,
                 AttackEvent::validate_unison,
             )?,
@@ -527,6 +539,7 @@ impl Resource for Definition {
                     AttackEvent::validate_track(
                         &format!("{path}.events"),
                         row.duration,
+                        row.blend_timing,
                         &row.events,
                         technique_event,
                     )?;
@@ -534,6 +547,7 @@ impl Resource for Definition {
                         AttackEvent::validate_track(
                             &format!("{path}.steal.success_events"),
                             steal.success_duration,
+                            row.blend_timing,
                             &steal.success_events,
                             technique_event,
                         )?;
@@ -556,10 +570,13 @@ impl Resource for Definition {
                 }
             }
             Execution::Enemy { track } => {
-                track.validate()?;
-                for (index, (_, event)) in track.events().iter().enumerate() {
+                let Some(attack) = track.validated_attack()? else {
+                    return Ok(());
+                };
+                for (index, (at, event)) in attack.events.iter().enumerate() {
                     match event {
-                        EnemyEvent::AuthoredCallback { event, .. } => model_event(event),
+                        EnemyEvent::AuthoredCallback { event, .. } => model_event(event)
+                            .and_then(|_| event.validate_timing(*at, attack.duration)),
                         EnemyEvent::AnimationRate(rate) if !valid_animation_rate(*rate) => {
                             Err(anyhow::anyhow!("invalid animation_rate {rate}"))
                         }
@@ -577,6 +594,7 @@ impl Resource for Definition {
                 AttackEvent::validate_track(
                     "execution.events",
                     action.duration,
+                    false,
                     &action.events,
                     |event| {
                         if let Event::Pose(value) = event {

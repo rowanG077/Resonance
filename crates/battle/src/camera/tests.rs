@@ -231,6 +231,22 @@ fn attack_shot_tracks_the_drawn_root_until_the_last_key() -> Result<()> {
 }
 
 #[test]
+fn attack_turn_stays_on_the_same_side_of_the_arena_wall() -> Result<()> {
+    let mut battle = shot_battle(vec![camera_shot(6, 40.)], vec![])?;
+    let camera = battle.camera.as_mut().unwrap();
+    camera.definition.yaw_limits = Some([102., 256.]);
+    camera.pose.yaw = 102.;
+    battle.actors[0].heading = 90.;
+    let start = battle.step(start_shot(0))?.camera.unwrap();
+    assert_eq!(start.yaw, 102.);
+    for heading in [172., -175., -130.] {
+        battle.actors[0].heading = heading;
+        assert_eq!(battle.snapshot().camera.unwrap().yaw, start.yaw);
+    }
+    Ok(())
+}
+
+#[test]
 fn command_strip_reframes_the_leader_without_spending_attack_shot_ticks() -> Result<()> {
     let mut battle = shot_battle(vec![camera_shot(10, 40.)], vec![])?;
     let start = battle.step(start_shot(0))?;

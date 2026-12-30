@@ -68,12 +68,23 @@ fn timeline_feedback_must_start_by_the_last_update() -> Result<()> {
 fn camera_shot_errors_identify_the_key_in_the_authored_action() -> Result<()> {
     let fixture = Fixture::new();
     let key = |tick, pitch| json!({"tick":tick,"focus_offset":[0,85,0],"distance":950,"yaw":20,"pitch":pitch});
+    let shot = |tick, pitch| json!({"camera_shot":{"vertical_fov_degrees":40,"keys":[key(0,10),key(tick,pitch)]}});
     let publish = |kind, tick, pitch| {
-        let shot =
-            json!({"camera_shot":{"vertical_fov_degrees":40,"keys":[key(0,10),key(tick,pitch)]}});
-        fixture.action("base", TEST, track(kind, json!([[2, shot]])));
+        fixture.action("base", TEST, track(kind, json!([[2, shot(tick, pitch)]])));
     };
     publish("normal", 8, 5);
+    fixture.open(&[])?;
+    let callback = |tick| enemy_event(json!({"authored_callback":{"event":shot(tick,5)}}));
+    fixture.action("base", TEST, callback(9));
+    fixture.open(&[])?;
+    fixture.action("base", TEST, callback(10));
+    fixture.rejects(&[], &[ACTION, r#"["attack"]["events"][1]"#, "camera_shot"]);
+    // The blend extends the ten-tick source track to thirteen gameplay ticks.
+    let mut blended = track("technique", json!([[0, shot(12, 5)]]));
+    blended["track"]["blend_timing"] = true.into();
+    blended["track"]["pose_sequence"] =
+        json!([{"start":{"at":2}, "pose":{"clip":"slot-34", "blend":4, "rate":0.5}}]);
+    fixture.action("base", TEST, blended);
     fixture.open(&[])?;
     publish("opener", 8, 5);
     fixture.rejects(&[], &[ACTION, "Unison", "camera_shot"]);

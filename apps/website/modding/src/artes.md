@@ -169,6 +169,8 @@ increase through the last key, which ends the shot. Keep that key within
 the remaining action duration. The focus follows the attacker's movement
 root. The offset scales and turns with the actor, with Y pointing up.
 Yaw starts at the side view and increases toward the actor's front.
+In arenas with a camera wall, yaw turns from the normal tracking view
+and stops at the wall even when the attacker turns around.
 Positive pitch raises the camera. Use degrees, a pitch strictly between
 −90 and 90, a vertical field of view from 1 to under 179 and a positive
 distance. Keys in one shot interpolate through turns and zooms. Start

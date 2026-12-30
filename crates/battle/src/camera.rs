@@ -228,21 +228,13 @@ impl CameraPose {
     }
 }
 
-impl CameraDefinition {
-    fn constrained_yaw(&self, yaw: f32) -> f32 {
-        if let Some([minimum, maximum]) = self.yaw_limits {
-            let center = (minimum + maximum) * 0.5;
-            let yaw = center + (yaw - center + 180.).rem_euclid(360.) - 180.;
-            yaw.clamp(minimum, maximum)
-        } else {
-            yaw
-        }
-    }
-}
-
 impl Camera {
     fn constrain_yaw(&mut self) {
-        self.pose.yaw = self.definition.constrained_yaw(self.pose.yaw);
+        if let Some([minimum, maximum]) = self.definition.yaw_limits {
+            let center = (minimum + maximum) * 0.5;
+            let yaw = center + (self.pose.yaw - center + 180.).rem_euclid(360.) - 180.;
+            self.pose.yaw = yaw.clamp(minimum, maximum);
+        }
     }
 
     pub(crate) fn frame(&self) -> CameraPose {

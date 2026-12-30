@@ -31,7 +31,7 @@ impl AttackShot {
         &self,
         battle: &Battle,
         action: &Sequence,
-        camera: &super::CameraDefinition,
+        camera: &super::Camera,
     ) -> Option<CameraPose> {
         // Sequence age has already advanced past the displayed tick.
         let tick = action.age.checked_sub(self.start + 1)?;
@@ -47,11 +47,18 @@ impl AttackShot {
             .models()
             .and_then(|models| models.draw_root_offset(action.actor, actor.position))
             .unwrap_or_default();
-        let yaw = 90. - actor.heading + self.side * (90. - lerp(a.yaw, b.yaw));
+        let turn = self.side * lerp(a.yaw, b.yaw);
+        let yaw = if let Some([min, max]) = camera.definition.yaw_limits {
+            // A turn through the wall would snap between opposite ends of the arc.
+            // Orbit from the arena's tracking view instead.
+            (camera.pose.yaw - turn).clamp(min, max)
+        } else {
+            90. - actor.heading + self.side * 90. - turn
+        };
         let mut pose = CameraPose {
             eye: [0.; 3],
             focus: super::add(actor.local_point(offset), draw_offset),
-            yaw: camera.constrained_yaw(yaw),
+            yaw,
             pitch: lerp(a.pitch, b.pitch),
             radius: lerp(a.distance, b.distance),
         };
@@ -93,7 +100,7 @@ impl Battle {
             if !owns_view {
                 return None;
             }
-            let pose = shot.sample(self, action, &camera.definition)?;
+            let pose = shot.sample(self, action, camera)?;
             Some((pose, shot.track.vertical_fov_degrees, (*id, shot.start)))
         })
     }
