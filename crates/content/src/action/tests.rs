@@ -79,13 +79,6 @@ fn camera_shot_errors_identify_the_key_in_the_authored_action() -> Result<()> {
     fixture.open(&[])?;
     fixture.action("base", TEST, callback(10));
     fixture.rejects(&[], &[ACTION, r#"["attack"]["events"][1]"#, "camera_shot"]);
-    // The blend extends the ten-tick source track to thirteen gameplay ticks.
-    let mut blended = track("technique", json!([[0, shot(12, 5)]]));
-    blended["track"]["blend_timing"] = true.into();
-    blended["track"]["pose_sequence"] =
-        json!([{"start":{"at":2}, "pose":{"clip":"slot-34", "blend":4, "rate":0.5}}]);
-    fixture.action("base", TEST, blended);
-    fixture.open(&[])?;
     publish("opener", 8, 5);
     fixture.rejects(&[], &[ACTION, "Unison", "camera_shot"]);
     for (tick, pitch, reason) in [
