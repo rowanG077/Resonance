@@ -57,8 +57,8 @@ opponent. A lower-level fighter can still enter.
      return None;
 ```
 
-The field task saves the party, switches to the selected fighter and enables
-Coliseum rules. After the battle it restores the party and controls.
+The desk sets the fighter, controller and Coliseum rules for one battle.
+The field party stays intact even if the request is cancelled.
 Add `scripts/challengers/desk.sym.patch` to connect the same doll to its opponent, arena and music.
 
 ```diff
@@ -69,12 +69,12 @@ Add `scripts/challengers/desk.sym.patch` to connect the same doll to its opponen
 +asset VisitorArena: battle::Arena = "battle/arenas/tethealla-forest";
 +asset VisitorTheme: audio::Music = "audio/music/fatalize";
 +
- task fight(doll: items::Item) -> battle::Outcome {
-@@ -17,1 +21,4 @@
+ struct Encounter {
+@@ -23,1 +27,4 @@
 +    if doll == roster::VisitorDoll {
-+        return await battle::start_with_music(VisitorOpponent, VisitorArena, battle::DefeatPolicy::ResumeEvent, VisitorTheme);
++        return Some(Encounter { formation: VisitorOpponent, arena: VisitorArena, music: VisitorTheme });
 +    }
-     return battle::Outcome::Escaped;
+     return None;
 ```
 
 Use distinct names for each pack. Keep the unchanged context lines with

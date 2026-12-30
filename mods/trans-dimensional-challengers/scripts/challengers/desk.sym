@@ -13,39 +13,36 @@ use game::ui;
 use field::treasure_types;
 
 asset Picker: ui::Screen<i32, Reply> = "menus/challengers";
-task fight(doll: items::Item) -> battle::Outcome {
-    return battle::Outcome::Escaped;
+struct Encounter {
+    formation: battle::Formation,
+    arena: battle::Arena,
+    music: audio::Music,
+}
+
+fn encounter(doll: items::Item) -> Option<Encounter> {
+    return None;
 }
 
 task duel(doll: items::Item, slot: i32) -> battle::Outcome {
-    let team = party::formation();
-    let leader = party::leader();
     let fighter = party::formation_at(slot);
-    for entry in team {
-        match entry {
-            party::Slot::Member(who) => { party::remove_member(who); },
-            party::Slot::Empty => {},
-        }
+    let mut mode = battle::control(battle::Slot::Slot1);
+    if mode == battle::Control::Auto { mode = battle::Control::SemiAuto; }
+    match encounter(doll) {
+        None => { return battle::Outcome::Escaped; },
+        Some(fight) => {
+            let member = battle::Fighter::Member(fighter, mode);
+            let empty = battle::Fighter::Empty;
+            let options = battle::Options {
+                coliseum: true,
+                music: battle::Theme::Track(fight.music),
+                lineup: battle::Lineup::Selected([member, empty, empty, empty]),
+            };
+            let result = await battle::start_with(fight.formation, fight.arena,
+                battle::DefeatPolicy::ResumeEvent, options);
+            if result != battle::Outcome::Escaped { party::recover(fighter); }
+            return result;
+        },
     }
-    party::add_member(fighter);
-    let mode = battle::control(battle::Slot::Slot1);
-    if mode == battle::Control::Auto {
-        battle::set_control(battle::Slot::Slot1, battle::Control::SemiAuto);
-    }
-    let rules = battle::set_coliseum(true);
-    let result = await fight(doll);
-    battle::set_coliseum(rules);
-    battle::set_control(battle::Slot::Slot1, mode);
-    if result != battle::Outcome::Escaped { party::recover(fighter); }
-    party::remove_member(fighter);
-    for entry in team {
-        match entry {
-            party::Slot::Member(who) => { party::add_member(who); },
-            party::Slot::Empty => {},
-        }
-    }
-    party::set_leader(leader);
-    return result;
 }
 
 pub task interact(actor: actors::Actor) {
