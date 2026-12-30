@@ -42,6 +42,7 @@ Loading a save does not give the player new items or techniques.
 | [Character Manager](character-manager) | Choose Characters after Status in the field or press Down on the battle command strip | Change equipment, toggle AI artes and edit strategy on one sheet. |
 | [Sidequests](journal) | Choose Synopsis → Sidequests in the field or overworld menu | Reads saved Sword Dancer, Luin and Glass Choir event progress. |
 | [Animated Party](animated-party) | Open the player menu and page to the reserves | Four animated members appear in front of their Status portraits with current costumes and weapons. |
+| [Trans-dimensional Challengers](trans-dimensional-challengers) | Talk to the Katz Exploration Team with an eligible opponent pack loaded | Choose a solo fighter, win a Narikiri Doll and return for rematches. |
 | [Ossa Duel](ossa-duel) | First Sheena battle | Selects a new track for this encounter only. |
 | [Moonlit Pass](moonlit-pass) | Take the Ossa Trail side path from the Sheena battle area (`0350`) toward `0351` | Adds a field, a textured beacon and a Moon Wolf encounter. |
 | [The Glass Choir](martel-chamber) | Use the altar teleporter in Martel Temple after opening the ring door | Transfer four bands of light and defeat the Glass Golem for the Momentum Ring. It adds 0.3% damage per prior combo hit, capped at 15%. |

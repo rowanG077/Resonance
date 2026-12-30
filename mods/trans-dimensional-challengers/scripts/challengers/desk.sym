@@ -1,0 +1,67 @@
+script field;
+use challengers::roster;
+use challengers::roster::Reply;
+use game::actors;
+use game::audio;
+use game::battle;
+use game::field;
+use game::items;
+use game::party;
+use game::story;
+use game::text;
+use game::ui;
+use field::treasure_types;
+
+asset Picker: ui::Screen<i32, Reply> = "menus/challengers";
+struct Encounter {
+    formation: battle::Formation,
+    arena: battle::Arena,
+    music: audio::Music,
+}
+
+fn encounter(doll: items::Item) -> Option<Encounter> {
+    return None;
+}
+
+task duel(visitor: roster::Visitor, slot: i32) {
+    match encounter(visitor.reward) {
+        None => { await field::notice(missing(text::item(visitor.reward))); },
+        Some(fight) => {
+            let fighter = party::formation_at(slot);
+            let mut mode = battle::control(battle::Slot::Slot1);
+            if mode == battle::Control::Auto { mode = battle::Control::SemiAuto; }
+            let member = battle::Fighter::Member(fighter, mode);
+            let empty = battle::Fighter::Empty;
+            let options = battle::Options {
+                coliseum: true,
+                music: battle::Theme::Track(fight.music),
+                lineup: battle::Lineup::Selected([member, empty, empty, empty]),
+            };
+            let result = await battle::start_with(fight.formation, fight.arena,
+                battle::DefeatPolicy::ResumeEvent, options);
+            if result == battle::Outcome::Escaped { return; }
+            party::recover(fighter);
+            if result == battle::Outcome::Defeat {
+                await field::notice(loss);
+            } else if !story::named_flag(visitor.flag) && party::give_item(visitor.reward, 1) {
+                story::set_named_flag(visitor.flag, true);
+                treasure_types::reward();
+                await field::instant_notice(reward(text::item(visitor.reward)));
+            }
+        },
+    }
+}
+
+pub task interact(actor: actors::Actor) {
+    match await ui::open(Picker, 0) {
+        Reply::Cancelled => { return; },
+        Reply::Expeditions => { await actors::interact(actor); },
+        Reply::Duel(index, slot) => {
+            match roster::get(index) {
+                None => { return; },
+                Some(visitor) => { await duel(visitor, slot); },
+            }
+        },
+    }
+}
+// localized messages

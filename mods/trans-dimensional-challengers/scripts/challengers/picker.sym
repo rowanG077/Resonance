@@ -1,0 +1,144 @@
+script menu;
+use challengers::roster;
+use challengers::roster::Reply;
+use game::items;
+use game::paint;
+use game::party;
+use game::story;
+use game::text;
+use game::ui;
+use game::ui::Action;
+use menu::inventory_controls;
+use menu::inventory_controls::Cursor;
+use menu::pixels;
+use menu::widgets;
+use std;
+use std::story::GlobalId;
+
+const Rows: i32 = 8;
+const Start: Cursor = Cursor { row: 0, first: 0, scroll: 0 };
+enum Page { Desk, Visitors, Help, Fighters(i32, i32, i32), Done(Reply) }
+struct List { cursor: Cursor, top: i32, count: i32, selected: Page }
+struct Offer { label: Message, target: Page, next: i32 }
+
+fn panel(heading: Message, rows: i32, cursor: Cursor) -> List {
+    let body = text::resolve(heading);
+    let lines = std::text::lines(body);
+    let height = 48 + lines * 24 + std::math::min(rows, Rows) * 32;
+    let top = (448 - height) / 2;
+    pixels::frame(52, top, 536, height);
+    for line in 0 .. lines {
+        let mut color = 9;
+        if line == 0 { color = 8; }
+        paint::text(std::text::line(body, line), 80.0, f32(top + 16 + line * 24), 18.0, 22.0, color);
+    }
+    return List { cursor: cursor, top: top + 32 + lines * 24, count: 0, selected: Page::Desk };
+}
+fn add(before: List, label: Message, target: Page) -> List {
+    let mut list = before;
+    let line = list.count - list.cursor.first;
+    if line >= 0 && line < Rows {
+        let y = list.top + line * 32;
+        if list.count == list.cursor.row {
+            list.selected = target;
+            pixels::highlight(88, y, 464, 24);
+            widgets::cursor(88.0, f32(y - 4), paint::Cursor::Animated);
+        }
+        paint::clip(104.0, f32(y), 440.0, 28.0);
+        pixels::message(label, 104, y, 20, 9);
+        paint::end_clip();
+    }
+    list.count += 1;
+    return list;
+}
+fn eligible(id: i32, slot: i32) -> bool {
+    let fit = items::fit(id, items::Wearer::Formation(slot));
+    return fit.kind == items::Kind::Narikiri && fit.allowed && party::member(party::Actor::Formation(slot)).can_lead;
+}
+// Scan by pack index, skipping locked visitors. Help always ends the list.
+fn offer(start: i32, progress: i32) -> Offer {
+    let mut index = start;
+    while true {
+        match roster::get(index) {
+            None => { return Offer { label: about, target: Page::Help, next: 0 }; },
+            Some(visitor) => {
+                if progress >= visitor.minimum {
+                    let id = items::id(visitor.reward);
+                    let mut count = 0;
+                    for slot in 0 .. party::summary().members {
+                        if eligible(id, slot) { count += 1; }
+                    }
+                    if count > 0 {
+                        let mut label = visitor.title;
+                        if story::named_flag(visitor.flag) { label = visitor.rematch; }
+                        return Offer { label: label, target: Page::Fighters(index, id, count), next: index + 1 };
+                    }
+                }
+            },
+        }
+        index += 1;
+    }
+}
+pub task run(input: i32) -> roster::Reply {
+    let progress = story::global(i32(GlobalId::Story));
+    let first = offer(0, progress);
+    if first.next == 0 { return Reply::Expeditions; }
+    let mut rows = 1;
+    let mut next = first.next;
+    while next > 0 {
+        rows += 1;
+        next = offer(next, progress).next;
+    }
+    let mut page = Page::Desk;
+    let mut cursor = Start;
+    let mut list = List { cursor: Start, top: 0, count: 0, selected: Page::Desk };
+    while true {
+        let mut cancel = Page::Visitors;
+        match page {
+            Page::Desk => {
+                cancel = Page::Done(Reply::Cancelled);
+                list = panel(desk, 2, cursor);
+                list = add(list, expeditions, Page::Done(Reply::Expeditions));
+                list = add(list, title, Page::Visitors);
+            },
+            Page::Visitors => {
+                cancel = Page::Desk;
+                list = panel(title, rows, cursor);
+                let mut entry = first;
+                while true {
+                    list = add(list, entry.label, entry.target);
+                    if entry.next == 0 { break; }
+                    entry = offer(entry.next, progress);
+                }
+            },
+            Page::Help => { list = add(panel(help, 1, cursor), back, Page::Visitors); },
+            Page::Fighters(index, id, count) => {
+                list = panel(prompt, count, cursor);
+                for slot in 0 .. party::summary().members {
+                    if eligible(id, slot) {
+                        let level = party::member(party::Actor::Formation(slot)).level;
+                        let name = text::character(party::formation_at(slot));
+                        list = add(list, fighter(name, level), Page::Done(Reply::Duel(index, slot)));
+                    }
+                }
+            },
+            Page::Done(reply) => { return reply; },
+        }
+        if cursor.first > 0 { widgets::arrow(false, 552.0, f32(list.top)); }
+        if cursor.first + Rows < list.count { widgets::arrow(true, 552.0, f32(list.top + Rows * 32 - 24)); }
+        await ui::next_tick();
+        let action = ui::action();
+        if action == Action::Cancel || action == Action::Menu {
+            ui::cue(3);
+            page = cancel;
+            cursor = Start;
+        } else if action == Action::Confirm {
+            ui::cue(2);
+            page = list.selected;
+            cursor = Start;
+        } else {
+            cursor = inventory_controls::navigate(action, list.count, cursor.row, cursor.first, 1, Rows);
+        }
+    }
+}
+// localized messages

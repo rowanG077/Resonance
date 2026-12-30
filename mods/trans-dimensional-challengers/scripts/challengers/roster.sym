@@ -1,0 +1,22 @@
+script library;
+use game::items;
+
+pub enum Reply {
+    Cancelled,
+    Expeditions,
+    Duel(i32, i32),
+}
+
+pub struct Visitor {
+    reward: items::Item,
+    flag: string,
+    minimum: i32,
+    title: Message,
+    rematch: Message,
+}
+
+// Indices are local to the current screen. Never save a pack's position.
+pub fn get(index: i32) -> Option<Visitor> {
+    let mut row = 0;
+    return None;
+}

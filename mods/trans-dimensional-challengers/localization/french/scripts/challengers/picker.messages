@@ -1,0 +1,8 @@
+message desk = "Équipe d'exploration Katz";
+message expeditions = "Expéditions";
+message title = "Défis interdimensionnels";
+message about = "À propos des défis";
+message help = "Défis interdimensionnels\nDes héros d'autres mondes viennent\nvous défier en duel. Vous pouvez les\naffronter aussi souvent que vous voulez.\n\nVotre première victoire vous vaut\nla poupée Narikiri de votre adversaire.\nÉquipez-la pour l'imiter en combat\nsans changer vos stats ni votre équipement.\n\nChacune a ses techniques et talents EX.\nSes progrès profitent à tous les porteurs.";
+message back = "Retour";
+message prompt = "Choisissez un combattant.";
+message fighter(name: text::Character, level: i32) = "{name}   Niv. {level}";
