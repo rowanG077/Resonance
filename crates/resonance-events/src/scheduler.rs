@@ -550,7 +550,7 @@ impl EventRuntime {
                 _ => false,
             });
         if let Some(caller) = caller {
-            if caller.program.authored().is_some() {
+            if caller.program.authored().is_some() || caller.owned_callback() {
                 self.cancel_task(self.tasks.root(caller.handle));
             } else {
                 operation.cancel();
@@ -1903,10 +1903,6 @@ impl EventRuntime {
             }
             let mut commands = Vec::new();
             let mut wait = None;
-            // Newly spawned authored instances also allocate branch-local tokens.
-            instance
-                .operations
-                .inherit_allocator(&self.world.operations);
             let budget = if instance.program.authored().is_some() {
                 AUTHORED_BUDGET
             } else {
@@ -1920,7 +1916,6 @@ impl EventRuntime {
                     resources: &self.resources,
                     program: &instance.program,
                     scenario: &self.program,
-                    operations: &mut instance.operations,
                     handle: instance.handle,
                     tasks: &mut self.tasks,
                     next_handle: &mut self.next_handle,
@@ -1967,19 +1962,15 @@ impl EventRuntime {
                     let wait = wait.with_context(|| {
                         format!("native {opcode:#04x} suspended without a completion condition")
                     })?;
-                    if matches!(wait, Wait::Transfer(_)) && instance.program.authored().is_some() {
-                        // The service already disabled input. A released caller reclaims
-                        // the foreground until this transfer completes or is cancelled.
-                        self.interaction = Some(self.tasks.root(instance.handle));
-                    }
-                    if instance.owned_callback() {
+                    // Scene services allocate the operation. Suspending ties its
+                    // cancellation to the task, including owned scenario callbacks.
+                    let authored = instance.program.authored().is_some();
+                    if authored || instance.owned_callback() || matches!(wait, Wait::Battle(_)) {
                         wait.track(&mut instance.operations)
                             .map_err(anyhow::Error::msg)?;
-                    } else if let Wait::Battle(operation) = &wait {
-                        instance
-                            .operations
-                            .track(operation)
-                            .map_err(anyhow::Error::msg)?;
+                    }
+                    if authored && matches!(wait, Wait::Transfer(_)) {
+                        self.interaction = Some(self.tasks.root(instance.handle));
                     }
                     instance.wait = Some(wait);
                     self.instances[slot] = Some(instance);

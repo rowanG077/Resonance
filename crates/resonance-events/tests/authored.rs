@@ -659,11 +659,11 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
             camera::set_orbit(320, 0, 15, 700);
             camera::set_bound(camera::Bound::PositionMinX, -450);
             camera::set_flag(camera::Flag::AnchorToActor, true);
-            camera::set(camera::Property::FovHundredths, 3550);
+            camera::set(camera::Property::FovHundredths, 3201);
             let previous = camera::set(camera::Property::FovHundredths, 3250);
             camera::set_fog(true, 400, 900, 12, 34, 56);
             await camera::wait();
-            story::set_flag(43, previous == 3550 && camera::get(camera::Property::FovHundredths) == 3250
+            story::set_flag(43, previous == 3201 && camera::get(camera::Property::FovHundredths) == 3250
                 && camera::flag(camera::Flag::Follow)
                 && camera::measure(camera::Measurement::Distance) == 700);
         }
@@ -872,19 +872,24 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
         use game::field;
         pub task main() {
             let actor = actors::controlled();
+            actors::set(actor, actors::Property::TintRed, 201);
             actors::set_position(actor, 10, 4, 0);
             actors::move_to(actor, 20, 4, 0, Pace::Duration(2ticks));
             while actors::is_moving(actor) {
                 await field::next_update();
             }
             actors::face(actor, -90);
-            if actors::heading(actor) == 270 {
+            // The flash clears under automatic lighting. The script property remains readable.
+            if actors::heading(actor) == 270 && actors::get(actor, actors::Property::TintRed) == 201 {
                 actors::emote(actor, Emote::Question, 12ticks);
             }
         }
         "#,
     );
-    let mut runtime = runtime();
+    let mut runtime = runtime_with(ResourceLibrary {
+        halve_actor_tint_writes: true,
+        ..Default::default()
+    });
     runtime.world.controlled_actor = 71;
     runtime
         .world

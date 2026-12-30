@@ -357,7 +357,7 @@ impl NativeHost<'_> {
         let Some(entry) = self.scenario.event(kind, key) else {
             return Ok(NativeResult::Continue(None));
         };
-        let completion = self.operations.begin()?;
+        let completion = self.world.operations.begin()?;
         self.queue_child(SpawnTarget::Callback {
             entry,
             key,
@@ -376,7 +376,6 @@ impl NativeHost<'_> {
             },
             flags,
         )?;
-        self.operations.track(&operation)?;
         *self.wait = Some(Wait::Complete(operation));
         Ok(NativeResult::Suspend)
     }

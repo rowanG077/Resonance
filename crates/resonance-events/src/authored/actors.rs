@@ -61,7 +61,7 @@ pub(super) const fn register(
                 if h.actor_id(a[0]).is_err() || h.actor_id(a[1]).is_err() {
                     return Ok(NativeResult::Continue(None));
                 }
-                let operation = h.operations.begin()?;
+                let operation = h.world.operations.begin()?;
                 h.world
                     .station_transfers
                     .push(crate::effect::station::Transfer::new(

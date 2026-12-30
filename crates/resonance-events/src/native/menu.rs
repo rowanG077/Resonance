@@ -65,13 +65,7 @@ impl NativeHost<'_> {
                 "crafting vendor is not cooked",
             )?;
         }
-        // A cancelled authored task should dismiss its screen. Original menus
-        // belong to the scene and resume with the original menu register ABI.
-        let operation = if self.program.authored().is_some() {
-            self.operations.begin()?
-        } else {
-            self.world.operations.begin()?
-        };
+        let operation = self.world.operations.begin()?;
         *self.wait = Some(if matches!(target, crate::menu::Target::Script { .. }) {
             Wait::Result(operation.clone())
         } else {

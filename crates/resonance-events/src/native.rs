@@ -77,7 +77,6 @@ pub(crate) struct NativeHost<'a> {
     pub program: &'a Program,
     pub scenario: &'a Program,
     pub handle: i32,
-    pub operations: &'a mut crate::operation::OperationScope,
     pub tasks: &'a mut crate::authored::Tasks,
     pub next_handle: &'a mut i32,
     pub event_actor: i16,
@@ -1098,7 +1097,10 @@ impl NativeHost<'_> {
                         if let Some(value) = write {
                             // When halving a tint, divide the signed value for
                             // property reads and the low byte for the model.
-                            let divisor = if self.resources.halve_actor_tint_writes {
+                            // Typed events use the same units for reads and writes.
+                            let divisor = if self.resources.halve_actor_tint_writes
+                                && self.program.authored().is_none()
+                            {
                                 2
                             } else {
                                 1

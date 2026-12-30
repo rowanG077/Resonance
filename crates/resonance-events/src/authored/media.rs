@@ -93,7 +93,7 @@ pub(super) const fn register(
             if h.world.audio_commands.len() >= 512 {
                 return Err("audio command queue is not being consumed".into());
             }
-            let operation = h.operations.begin()?;
+            let operation = h.world.operations.begin()?;
             let signal = Arc::new(AtomicBool::new(false));
             publish(
                 h,
@@ -132,7 +132,6 @@ pub(super) const fn register(
         .function_values("game::movies::play", &[MOVIE], None, true, |h, a, _| {
             let key = h.key::<movie::Definition>(&a[0])?;
             let operation = h.world.request_movie(key, None, h.resources)?;
-            h.operations.track(&operation)?;
             *h.wait = Some(Wait::Complete(operation));
             Ok(NativeResult::Suspend)
         })
@@ -173,7 +172,6 @@ pub(super) const fn register(
                     },
                     h.resources,
                 )?;
-                h.operations.track(&operation)?;
                 *h.wait = Some(Wait::Transfer(operation));
                 Ok(NativeResult::Suspend)
             },

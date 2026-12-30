@@ -2012,7 +2012,15 @@ impl NativeHost<'_> {
                 value = Some(match CameraProperty::try_from(a[0]) {
                     Ok(CameraProperty::Follow) => i32::from(camera.follow),
                     Ok(CameraProperty::AnchorToActor) => i32::from(camera.anchor_to_actor),
-                    Ok(CameraProperty::FovHundredths) => (camera.fov_degrees * 100.) as i32,
+                    Ok(CameraProperty::FovHundredths) => {
+                        let value = camera.fov_degrees * 100.;
+                        // A typed read must round-trip integer hundredths. Imported scripts truncate.
+                        if self.program.authored().is_some() {
+                            value.round() as i32
+                        } else {
+                            value as i32
+                        }
+                    }
                     Ok(CameraProperty::PositionRate) => rig.position_rate as i32,
                     Ok(CameraProperty::TargetRate) => rig.target_rate as i32,
                     Ok(CameraProperty::AxisX | CameraProperty::AxisY | CameraProperty::AxisZ) => {

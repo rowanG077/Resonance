@@ -43,24 +43,6 @@ impl NativeHost<'_> {
     }
 }
 
-// Transfers and skit requests originate in the scene's operation scope.
-// Keep cancellation ownership in the authored task as well.
-fn request(
-    host: &mut NativeHost<'_>,
-    call: NativeCall,
-    args: &[NativeValue],
-    memory: &mut Memory,
-) -> Result<NativeResult, String> {
-    if call == NativeCall::ChangeField {
-        host.check_transfer_control()?;
-    }
-    let result = host.scenario(call, args, memory)?;
-    if let Some(wait) = host.wait.as_ref() {
-        wait.track(host.operations)?;
-    }
-    Ok(result)
-}
-
 field_api! {
     clock::field_ticks() -> Ticks => GetFieldTicks;
     clock::reset_field_ticks() => ResetFieldTicks;
@@ -90,12 +72,14 @@ field_api! {
     };
     #[suspends]
     field::change(map: FIELD, x: I32, y: I32, z: I32, heading: I32) => |h, a, m| {
-        request(h, NativeCall::ChangeField, a, m)
+        h.check_transfer_control()?;
+        h.scenario(NativeCall::ChangeField, a, m)
     };
     #[suspends]
     world::enter(location: LOCATION, direction: I32) => |h, a, m| {
         let world = NativeValue::Scalar(WorldTransferId::Standard.into());
-        request(h, NativeCall::ChangeField, &[world, a[0].clone(), 0.into(), 0.into(), a[1].clone()], m)
+        h.check_transfer_control()?;
+        h.scenario(NativeCall::ChangeField, &[world, a[0].clone(), 0.into(), 0.into(), a[1].clone()], m)
     };
 
     skits::subtitle(body: Type::Message) => |h, a, _| {
@@ -122,16 +106,14 @@ field_api! {
         }
     };
     #[suspends]
-    skits::preview(skit: SKIT) => |h, a, m| {
-        request(h, NativeCall::PreviewSkit, a, m)
-    };
+    skits::preview(skit: SKIT) => PreviewSkit;
     #[suspends]
     skits::play(skit: SKIT, skippable: Bool) => |h, a, m| {
-        request(h, NativeCall::PlaySkit, &[a[0].clone(), a[1].clone(), 1.into()], m)
+        h.scenario(NativeCall::PlaySkit, &[a[0].clone(), a[1].clone(), 1.into()], m)
     };
     #[suspends]
     skits::play_once(skit: SKIT, skippable: Bool) => |h, a, m| {
-        request(h, NativeCall::PlaySkit, &[a[0].clone(), a[1].clone(), 0.into()], m)
+        h.scenario(NativeCall::PlaySkit, &[a[0].clone(), a[1].clone(), 0.into()], m)
     };
 
     audio::control_music(control: MUSIC_CONTROL) => AudioCommand;

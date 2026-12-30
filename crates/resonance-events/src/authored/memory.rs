@@ -32,12 +32,10 @@ fn choose(
     last_line: u8,
 ) -> Result<NativeResult, String> {
     let (notice, choice) = h.world.show_choice_notice(text, first_line, last_line)?;
-    let wait = Wait::Choice {
+    *h.wait = Some(Wait::Choice {
         result: choice,
         window: Box::new(Wait::Complete(notice)),
-    };
-    wait.track(h.operations)?;
-    *h.wait = Some(wait);
+    });
     Ok(NativeResult::Suspend)
 }
 
@@ -54,7 +52,6 @@ pub(super) const fn register(
                 let text = message(h, a[0])?;
                 let flags = u16::try_from(a[1]).map_err(|_| "invalid notice flags")?;
                 let notice = h.world.show_notice(text, flags)?;
-                h.operations.track(&notice)?;
                 *h.wait = Some(Wait::Complete(notice));
                 Ok(NativeResult::Suspend)
             },

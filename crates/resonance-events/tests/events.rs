@@ -8717,6 +8717,18 @@ fn field_interaction_wraps_only_the_first_present_actor() {
     }
 }
 
+fn start_authored_interaction(events: &mut EventRuntime) -> i32 {
+    events.world.insert_actor(102, Actor::new(1, [0.; 3]));
+    let actor = events.world.authored_actor(102).unwrap();
+    events
+        .start_authored(
+            interaction_task(),
+            "test::main",
+            &[NativeValue::Scalar(actor)],
+        )
+        .unwrap()
+}
+
 #[test]
 fn authored_interaction_waits_for_the_scenario_callback_without_releasing_control() {
     let child = script(&[
@@ -8731,15 +8743,7 @@ fn authored_interaction_waits_for_the_scenario_callback_without_releasing_contro
         Default::default(),
         world,
     );
-    events.world.insert_actor(102, Actor::new(1, [0.; 3]));
-    let actor = events.world.authored_actor(102).unwrap();
-    events
-        .start_authored(
-            interaction_task(),
-            "test::main",
-            &[NativeValue::Scalar(actor)],
-        )
-        .unwrap();
+    start_authored_interaction(&mut events);
     events.step().unwrap();
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 102);
     assert!(!events.world.input_enabled);
@@ -8864,15 +8868,7 @@ fn cancelling_an_interaction_task_cancels_its_legacy_dialogue_and_callback() {
         r#"empty = j"\0"; body = j"The seal opens.\0";"#,
     );
     let mut events = runtime(program, Default::default(), controlled_world());
-    events.world.insert_actor(102, Actor::new(1, [0.; 3]));
-    let actor = events.world.authored_actor(102).unwrap();
-    let handle = events
-        .start_authored(
-            interaction_task(),
-            "test::main",
-            &[NativeValue::Scalar(actor)],
-        )
-        .unwrap();
+    let handle = start_authored_interaction(&mut events);
     events.step().unwrap();
     let dialogue = events.world.dialogue[&0].operation.clone();
     assert!(events.world.mapped_input_disabled);
@@ -8887,6 +8883,26 @@ fn cancelling_an_interaction_task_cancels_its_legacy_dialogue_and_callback() {
 }
 
 #[test]
+fn cancelling_a_scenario_menu_retires_the_authored_interaction() {
+    use symphonia_constants::MenuCommand;
+    let child = script(&[(Call::OpenMenu, &[MenuCommand::Main as i32])]);
+    let resources = modeled_party_resources();
+    let mut world = controlled_world();
+    let session = resources.session_data.as_ref().unwrap();
+    world.party = Some(party::Party::new(session, Default::default()).unwrap());
+    let mut events = runtime(program_record(&[0x20ff], &child, 0, 102), resources, world);
+    start_authored_interaction(&mut events);
+    events.step().unwrap();
+    let menu = events.world.menu_request.take().unwrap();
+    events.cancel_screen(&menu.operation);
+    assert_eq!(menu.operation.progress().outcome, Some(Outcome::Cancelled));
+    assert_eq!(events.active_instances(), 0);
+    assert!(events.player_has_control());
+    events.step().unwrap();
+    assert!(!events.world.event_flags.contains(&43));
+}
+
+#[test]
 fn interaction_errors_retire_the_authored_parent() {
     let world = controlled_world();
     let mut events = runtime(
@@ -8894,15 +8910,7 @@ fn interaction_errors_retire_the_authored_parent() {
         Default::default(),
         world,
     );
-    events.world.insert_actor(102, Actor::new(1, [0.; 3]));
-    let actor = events.world.authored_actor(102).unwrap();
-    events
-        .start_authored(
-            interaction_task(),
-            "test::main",
-            &[NativeValue::Scalar(actor)],
-        )
-        .unwrap();
+    start_authored_interaction(&mut events);
     let error = format!("{:#}", events.step().unwrap_err());
     assert!(error.contains("unsupported native 0x76"), "{error}");
     assert_eq!(events.active_instances(), 0);
