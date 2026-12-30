@@ -8630,6 +8630,47 @@ fn ring_station_runs_its_interaction_and_keeps_glows_bounded() {
 }
 
 #[test]
+fn field_interaction_wraps_only_the_first_present_actor() {
+    let binding = resonance_content::field::document::Interaction {
+        actors: vec![102, 103],
+        task: "test::main".into(),
+    };
+    let resources = ResourceLibrary {
+        interactions: vec![(binding, interaction_task())],
+        ..Default::default()
+    };
+    // Both interaction records point at the same GetEventActor callback.
+    let mut words = vec![
+        16u16, 0, 0, 2, 0, 0, 0, 102, 0, 1, 0, 0, 0, 103, 0, 1, 0x20ff,
+    ];
+    words.extend(script(&[(Call::GetEventActor, &[])]));
+    let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
+    let mut events = runtime(
+        Arc::new(Program::decode(&bytes).unwrap()),
+        resources,
+        controlled_world(),
+    );
+    events.world.insert_actor(103, Actor::new(1, [0.; 3]));
+    for (first_visible, target, wrapped) in [
+        (None, 103, true),
+        (Some(true), 102, true),
+        (Some(false), 103, false),
+    ] {
+        if let Some(visible) = first_visible {
+            let mut first = Actor::new(1, [0.; 3]);
+            first.visible = visible;
+            events.world.insert_actor(102, first);
+        }
+        events.world.event_flags.remove(&43);
+        assert!(events.interact(target).unwrap());
+        steps(&mut events, 6);
+        assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), target);
+        assert_eq!(events.world.event_flags.contains(&43), wrapped);
+        assert!(events.player_has_control());
+    }
+}
+
+#[test]
 fn authored_interaction_waits_for_the_scenario_callback_without_releasing_control() {
     let child = script(&[
         (Call::GetEventActor, &[]),

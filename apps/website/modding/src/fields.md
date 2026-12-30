@@ -234,3 +234,88 @@ expressions in scripts.
 for examples of `/save_point/unlock` and numbered spans such as
 `/save_point/tutorial/0`. Translate a scene override in the matching
 scene localization file.
+
+## Add a service to an existing actor
+
+A field's `interactions` list lets a mod run a task when the player talks to
+an actor. In `overlay.sym`, import `assets::Field` and append a binding to the
+field you want to change.
+
+```rust
+let mut office = library.fields["fields/flanoir-0319"];
+let desk = Field::Interaction {
+    actors: [48, 46],
+    task: "visitors::desk::interact",
+};
+office.interactions = std::list::push(office.interactions, desk);
+library.fields["fields/flanoir-0319"] = office;
+```
+
+Look up the `ActorInteraction` callbacks in the field's scenario. Each listed
+actor must have one and can belong to only one binding in the field.
+The first available actor in the list offers the new service. In Flanoir
+the counter takes priority over the clerk. The other actor keeps its
+original interaction.
+
+Create `scripts/visitors/desk.sym` with a task taking one `actors::Actor`.
+Call `await actors::interact(actor)` to run the original scenario callback.
+To present choices, open a [typed screen](interface.md#call-a-typed-submenu)
+and match on the reply.
+
+For a short menu, use `field::choose`. The first and last selectable lines
+are inclusive and start at one on the final page. The reply is the chosen
+line number, or zero if the player dismissed the window.
+
+```text
+script field;
+use game::actors;
+use game::battle;
+use game::field;
+use game::story;
+
+asset Visitors: battle::Formation = "battle/formations/visitors";
+asset Forest: battle::Arena = "battle/arenas/forest";
+message prompt = "What would you like to do?\nExpeditions\nPractice";
+
+pub task interact(actor: actors::Actor) {
+    let line = await field::choose(prompt, 2, 3);
+    if line == 2 {
+        await actors::interact(actor);
+    } else if line == 3 {
+        let result = await battle::start(Visitors, Forest, battle::DefeatPolicy::ResumeEvent);
+        if result == battle::Outcome::Victory {
+            story::set_named_flag("visitors/practice-won", true);
+        }
+    }
+}
+```
+
+Replace the example keys with the formation and arena from your library.
+Use `battle::start_with_music` for a specific track. The outcome can be
+`Victory`, `Defeat` or `Escaped`. The `GameOver` policy ends the game on
+defeat. Choose `ResumeEvent` to handle a loss in the script.
+
+## Work with the party
+
+- `party::formation()` copies the current order into eight slots. Match
+  `party::Slot::Member(character)` and `party::Slot::Empty`. A copy kept in a
+  local variable survives an awaited battle. `party::formation_at(i)` takes
+  a zero-based occupied slot.
+- `party::remove_member` and `party::add_member` change the active formation.
+  They return whether the operation succeeded. `party::leader()` and
+  `party::set_leader` read and change the saved leader. During a scene,
+  `actors::show_member` and `actors::show_leader` control the visible model.
+- `battle::set_coliseum` and `battle::set_control` return the previous
+  settings. Restore these and any temporary party changes on every return
+  path. A cancelled task skips script cleanup. Keep these changes in the
+  foreground task that owns the encounter.
+- `party::recover(character)` restores that character's HP and TP and clears
+  ailments. Use `party::adjust_vitals` to affect the whole party.
+- Use a unique key for `story::named_flag` and `story::set_named_flag`.
+  Menu scripts can read the same saved flag.
+
+Run `cargo run -p resonance-script -- api field` to list the signatures,
+including camera controls, actor motion, travel, skits, audio, timers,
+equipment, recipes, titles and artes. Use asset declarations for resource
+arguments. Slot numbers, raw addresses and packed selectors used internally
+by the original scenarios are specific to those scripts.

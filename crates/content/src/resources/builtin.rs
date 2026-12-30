@@ -162,21 +162,26 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     )?;
     registry.family::<characters::Learning>("learning", None)?;
     registry.family::<titles::Entry>("titles", None)?;
+    registry.alias::<titles::Entry>("game::titles::Title")?;
     registry.family::<costumes::Entry>("costumes", None)?;
     registry.family::<arte::document::Entry>("artes", Some(arte::document::BINDINGS))?;
+    registry.alias::<arte::document::Entry>("game::artes::Arte")?;
     registry.family::<crate::action::Definition>("actions", None)?;
     registry.family::<crate::effect::Particle>("particles", None)?;
     registry.family::<crate::action::Effect>("battle_effects", None)?;
     registry.family::<crate::action::Projectile>("projectiles", None)?;
     registry.family::<ex_skills::Skill>("ex_skills", Some("bindings/ex-skills.jsonc"))?;
     registry.family::<cooking::Recipe>("recipes", Some("bindings/recipes.jsonc"))?;
+    registry.alias::<cooking::Recipe>("game::recipes::Recipe")?;
     registry.family::<cooking::Group>("ingredient_groups", None)?;
     registry.family::<menu_data::world_map::Shop>("shops", Some("bindings/shops.jsonc"))?;
+    registry.alias::<menu_data::world_map::Shop>("game::ui::Shop")?;
     registry.family::<menu_data::crafting::Recipe>("crafting_recipes", None)?;
     registry.family::<menu_data::crafting::Vendor>(
         "crafting_vendors",
         Some("bindings/crafting-vendors.jsonc"),
     )?;
+    registry.alias::<menu_data::crafting::Vendor>("game::ui::Vendor")?;
     registry.named_family::<battle_enemy::document::Entry>(
         "enemies",
         "Enemy",

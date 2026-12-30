@@ -37,7 +37,7 @@ pub(super) const ACTOR: Type = variants!(
 );
 pub(super) const MEMBER: Type = record! {
     "game::party::Member", position, level, leader: Bool, hp, max_hp, tp, max_tp,
-    name: TEXT, balance, experience, to_next, role, dual: Bool, battle_form: Bool, index,
+    name: TEXT, balance, experience, to_next, role, dual: Bool, battle_form: Bool, index, can_lead: Bool,
 };
 const EQUIPMENT: Type = record! {
     "game::party::Equipment", offers_thrust: Bool, doll: Bool, stats: STATS, slots, equipped: Type::Array { element: &I32, len: 7 }
@@ -130,6 +130,7 @@ pub(super) fn member(
         (role == Some(PartyCharacter::Lloyd)).into(),
         m.battle_form().is_some().into(),
         party.member_index(&m.character)? as i32,
+        m.can_lead_field().into(),
     ]))
 }
 

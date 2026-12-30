@@ -154,6 +154,9 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Api { host } => {
             let reference = match host {
+                Host::Field => symphonia_script_compiler::native_reference_with_parameters(
+                    resonance_events::authored::native_signatures(),
+                ),
                 Host::Menu => resonance_game::menu::script::native_reference(),
                 Host::Paint => resonance_game::menu::script::paint::native_reference(),
                 _ => native_reference(&host.declarations()),

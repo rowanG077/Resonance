@@ -289,7 +289,7 @@ mod tests {
         }
         let sources = resonance_script_content::modules();
         let services =
-            crate::authored::FieldServices::prepare(&sources, &mut Resources(library.clone()))
+            crate::authored::FieldServices::prepare(&sources, &mut Resources(library.clone()), &[])
                 .unwrap();
         assert!(Arc::ptr_eq(
             services.memory_tutorial.program(),

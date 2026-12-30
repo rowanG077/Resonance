@@ -4,6 +4,7 @@ use resonance_content::field::document::{Definition, Key};
 pub fn base(id: u32, key: &Key, collision: Option<String>) -> Definition {
     Definition {
         entry: None,
+        interactions: Vec::new(),
         script: format!("{key}/scenario.sym"),
         scene: format!("{key}/scene.jsonc"),
         actors: format!("{key}/actors.jsonc"),

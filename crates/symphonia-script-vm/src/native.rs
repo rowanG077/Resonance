@@ -245,10 +245,10 @@ impl<H> AuthoredBindings<H> {
             match declaration.result {
                 Some(ty) =>
                     matches!(ty.native_result_slots(), Some(1..=VALUE_SLOT_LIMIT))
-                        && !(ty.aggregate() && declaration.suspends),
+                        && (!declaration.suspends || ty.slots() == 1),
                 None => true,
             },
-            "native result must have a bounded layout; aggregate results cannot suspend or contain messages"
+            "native result must have a bounded layout; multi-slot results cannot suspend, and results cannot contain messages"
         );
         self.register_handler(
             declaration.opcode as usize,

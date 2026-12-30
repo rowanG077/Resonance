@@ -2134,8 +2134,7 @@ impl Party {
     }
     pub fn heal(&mut self, mut random: impl FnMut() -> u32) {
         for member in &mut self.members {
-            [member.hp, member.tp] = member.maximum_vitals();
-            member.ailments = Default::default();
+            member.recover();
             member.queued_buffs.clear();
             member.luck = (random() % 100) as u8;
             member.overlimit = member.overlimit.saturating_sub(10);

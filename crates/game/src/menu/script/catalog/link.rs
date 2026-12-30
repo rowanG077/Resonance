@@ -25,6 +25,10 @@ impl Catalog {
             self.check_event_links(service.program())
                 .context("link field service")?;
         }
+        for (binding, program) in &services.interactions {
+            self.check_event_links(program)
+                .with_context(|| format!("link field interaction {}", binding.task))?;
+        }
         Ok(())
     }
 

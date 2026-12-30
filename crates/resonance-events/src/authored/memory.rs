@@ -1,4 +1,4 @@
-//! Cooked memory-circle text and an atomic inventory/unlock operation.
+//! Field choices, cooked memory-circle text and an atomic inventory/unlock operation.
 use super::*;
 
 const POINT: Type = Type::Handle("game::memory::Circle");
@@ -24,6 +24,23 @@ fn message(h: &NativeHost<'_>, id: i32) -> Result<ResolvedMessage, String> {
     }
     Ok(ResolvedMessage::from_spans(spans))
 }
+
+fn choose(
+    h: &mut NativeHost<'_>,
+    text: ResolvedMessage,
+    first_line: u8,
+    last_line: u8,
+) -> Result<NativeResult, String> {
+    let (notice, choice) = h.world.show_choice_notice(text, first_line, last_line)?;
+    let wait = Wait::Choice {
+        result: choice,
+        window: Box::new(Wait::Complete(notice)),
+    };
+    wait.track(h.operations)?;
+    *h.wait = Some(wait);
+    Ok(NativeResult::Suspend)
+}
+
 pub(super) const fn register(
     bindings: AuthoredBindings<NativeHost<'_>>,
 ) -> AuthoredBindings<NativeHost<'_>> {
@@ -49,14 +66,33 @@ pub(super) const fn register(
             true,
             |h, a, _| {
                 let text = message(h, a[0])?;
-                let (notice, choice) = h.world.show_choice_notice(text, 1, 2)?;
-                let wait = Wait::Choice {
-                    result: choice,
-                    window: Box::new(Wait::Complete(notice)),
+                choose(h, text, 1, 2)
+            },
+        )
+        .named_function_values(
+            "game::field::choose",
+            &["body", "first_line", "last_line"],
+            &[Type::Message, Type::I32, Type::I32],
+            Some(Type::I32),
+            true,
+            |h, a, _| {
+                let (body, range) = a.split_at(Type::Message.slots());
+                let text = h.message(body)?;
+                let first = range[0].as_scalar()?;
+                let last = range[1].as_scalar()?;
+                // Scripts pass and receive one-based lines on the final page. Zero means cancel.
+                let page = text.rsplit('\u{c}').next().unwrap();
+                if first < 1
+                    || first > last
+                    || last > 256
+                    || last as usize > page.split('\n').count()
+                {
+                    return Err("invalid choice line range".into());
+                }
+                let body = ResolvedMessage {
+                    tokens: vec![TextToken::Text { text }],
                 };
-                wait.track(h.operations)?;
-                *h.wait = Some(wait);
-                Ok(NativeResult::Suspend)
+                choose(h, body, (first - 1) as u8, (last - 1) as u8)
             },
         )
         .function_values(

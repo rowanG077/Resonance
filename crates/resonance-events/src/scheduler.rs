@@ -727,29 +727,37 @@ impl EventRuntime {
         let Ok(key) = u32::try_from(actor) else {
             return Ok(false);
         };
-        if self
+        let resources = self.resources.clone();
+        // Follow the scenario's actor_exists check even for invisible anchors.
+        let present = |id: &i32| self.world.actors.get(id).is_some_and(|a| !a.retiring);
+        let interaction = resources
+            .interactions
+            .iter()
+            .find(|(binding, _)| binding.actors.iter().copied().find(present) == Some(actor));
+        let station = self
             .world
             .actors
             .get(&actor)
-            .is_some_and(|a| a.ring_station)
-        {
-            if !self.player_has_control() || self.interaction.is_some() {
+            .is_some_and(|a| a.ring_station);
+        if interaction.is_some() || station {
+            if !self.player_has_control() {
                 return Ok(false);
             }
-            let program = self
-                .resources
-                .station_script
-                .clone()
-                .context("ring-station script was not prepared")?;
+            let (program, task) = match interaction {
+                Some((binding, program)) => (program, binding.task.as_str()),
+                None => (
+                    resources
+                        .station_script
+                        .as_ref()
+                        .context("ring-station script was not prepared")?,
+                    "field::station::interact",
+                ),
+            };
             let handle = self
                 .world
                 .authored_actor(actor)
                 .map_err(anyhow::Error::msg)?;
-            self.start_authored(
-                program,
-                "field::station::interact",
-                &[symphonia_script_vm::NativeValue::Scalar(handle)],
-            )?;
+            self.start_authored(program.clone(), task, &[handle.into()])?;
             return Ok(true);
         }
         self.start_foreground(0, key, actor as i16)
@@ -1827,8 +1835,10 @@ impl EventRuntime {
                             anyhow::bail!("battle completed without a result");
                         };
                         crate::battle::Outcome::try_from(value).map_err(anyhow::Error::msg)?;
-                        self.memory
-                            .write(0x24, symphonia_script::Width::S32, value)?;
+                        if instance.program.authored().is_none() {
+                            self.memory
+                                .write(0x24, symphonia_script::Width::S32, value)?;
+                        }
                         Some(value)
                     } else if let Wait::Choice { result, window } = wait {
                         let progress = result.progress();

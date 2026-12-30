@@ -1,10 +1,11 @@
 //! Explicit source-event preparation, followed by activation in the field's
 //! existing scheduler. Preparing an event never advances gameplay or changes it.
 use anyhow::{Context, Result, ensure};
+use resonance_content::field::document::Interaction;
 use resonance_events::EventRuntime;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
-use symphonia_script::authored::{MessagePart, Type};
+use symphonia_script::authored::{Function, MessagePart, Type, ValueLayout};
 pub use symphonia_script_compiler::AssetReference;
 pub use symphonia_script_compiler::{ScriptKind, script_kind};
 use symphonia_script_compiler::{SourceResolver, compile};
@@ -59,11 +60,7 @@ impl PreparedEvent {
         )
     }
 
-    fn bind(
-        program: Arc<Program>,
-        task: String,
-        arguments: &[symphonia_script_vm::NativeValue],
-    ) -> Result<Self> {
+    fn task<'a>(program: &'a Program, task: &str) -> Result<&'a Function> {
         let authored = program.authored().context("expected an authored program")?;
         let function = authored
             .functions
@@ -72,8 +69,17 @@ impl PreparedEvent {
             .with_context(|| format!("event entry {task} was not found"))?;
         ensure!(
             function.is_task && function.results == 0,
-            "event entry must be a task without a return value"
+            "event entry {task} must be a task without a return value"
         );
+        Ok(function)
+    }
+
+    fn bind(
+        program: Arc<Program>,
+        task: String,
+        arguments: &[symphonia_script_vm::NativeValue],
+    ) -> Result<Self> {
+        let function = Self::task(&program, &task)?;
         symphonia_script_vm::Vm::validate_values(&program, function.entry, arguments)
             .with_context(|| format!("invalid arguments for event entry {task}"))?;
         Ok(Self {
@@ -170,18 +176,46 @@ pub fn prepare_resources(program: &Program, resources: &mut impl Resources) -> R
     Ok(())
 }
 
-/// Built-in field tasks prepared together with the scene's cooked resources.
+/// Field tasks prepared together with the scene's cooked resources.
 pub struct FieldServices {
     pub treasure: Arc<PreparedEvent>,
     pub memory_tutorial: Arc<PreparedEvent>,
     pub memory_unlock: Arc<PreparedEvent>,
     pub station: Arc<PreparedEvent>,
+    pub interactions: Vec<(Interaction, Arc<Program>)>,
 }
 impl FieldServices {
-    pub fn prepare(sources: &impl SourceResolver, resources: &mut impl Resources) -> Result<Self> {
+    pub fn prepare(
+        sources: &impl SourceResolver,
+        resources: &mut impl Resources,
+        bindings: &[Interaction],
+    ) -> Result<Self> {
         let treasure = prepare_field("field::treasure", sources, resources)?;
         let memory = prepare_field("field::memory", sources, resources)?;
         let station = prepare_field("field::station", sources, resources)?;
+        let mut modules = BTreeMap::new();
+        let mut interactions = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            use std::collections::btree_map::Entry::{Occupied, Vacant};
+            let (module, _) = binding
+                .task
+                .rsplit_once("::")
+                .context("missing interaction task module")?;
+            let program = match modules.entry(module) {
+                Occupied(entry) => entry.into_mut(),
+                Vacant(entry) => entry.insert(prepare_field(module, sources, resources)?),
+            };
+            let task = PreparedEvent::task(program, &binding.task)?;
+            ensure!(
+                task.parameter_layout
+                    == ValueLayout::Sequence(vec![ValueLayout::Scalar(Type::Handle(
+                        "game::actors::Actor"
+                    ))]),
+                "field interaction {} must take one actors::Actor",
+                binding.task
+            );
+            interactions.push((binding.clone(), program.clone()));
+        }
         let bind = |program, task: &str, args: &[symphonia_script_vm::NativeValue]| {
             PreparedEvent::bind(program, task.into(), args).map(Arc::new)
         };
@@ -190,6 +224,7 @@ impl FieldServices {
             memory_tutorial: bind(memory.clone(), "field::memory::tutorial", &[])?,
             memory_unlock: bind(memory, "field::memory::unlock", &[0.into()])?,
             station: bind(station, "field::station::interact", &[0.into()])?,
+            interactions,
         })
     }
 }

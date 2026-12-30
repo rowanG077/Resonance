@@ -129,6 +129,11 @@ impl Member {
         preview.equipment[slot] = id.cloned();
         preview
     }
+    pub(crate) fn recover(&mut self) {
+        [self.hp, self.tp] = self.maximum_vitals();
+        self.ailments = Default::default();
+    }
+
     pub fn maximum_vitals(&self) -> [u16; 2] {
         self.vitals_with_rules(self.rules.as_deref())
     }

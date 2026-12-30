@@ -12,7 +12,7 @@ use resonance_events::{
     ResourceLibrary,
 };
 use std::{collections::BTreeMap, sync::Arc};
-use symphonia_constants::GlobalId;
+use symphonia_constants::{EventKind, GlobalId};
 use symphonia_script::Program;
 use symphonia_script::scenario::known_global_address;
 pub mod attachments;
@@ -46,6 +46,23 @@ impl PreparedProgram {
     }
     pub fn new(program: Program) -> Self {
         Self(Arc::new(resonance_events::prepare_field_program(program)))
+    }
+    pub fn for_field(
+        program: Program,
+        definition: &resonance_content::field::document::Definition,
+    ) -> Result<Self> {
+        for binding in &definition.interactions {
+            for &actor in &binding.actors {
+                ensure!(
+                    program
+                        .event(EventKind::ActorInteraction.into(), actor as u32)
+                        .is_some(),
+                    "field interaction {} has no scenario callback for actor {actor}",
+                    binding.task
+                );
+            }
+        }
+        Ok(Self::new(program))
     }
 }
 
@@ -224,6 +241,7 @@ impl FieldSession {
             skits: Some(skits.clone()),
             memory_circle_text: notices,
             station_script: Some(services.station.program().clone()),
+            interactions: services.interactions.clone(),
             ..self.events.resources().clone()
         };
         self.events
@@ -1682,6 +1700,11 @@ fn start_with_entry(
     let mut resources = ResourceLibrary {
         rising_light_destination: entry.rising_light_destination,
         station_script: entry.services.as_ref().map(|s| s.station.program().clone()),
+        interactions: entry
+            .services
+            .as_ref()
+            .map(|s| s.interactions.clone())
+            .unwrap_or_default(),
         menu_data: entry.menu_data,
         text: entry.text,
         skits: entry.skits.clone(),

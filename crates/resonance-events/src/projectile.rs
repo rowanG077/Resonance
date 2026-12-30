@@ -162,6 +162,15 @@ impl GameWorld {
     }
 
     pub(crate) fn reap_authored_resources(&mut self) {
+        // A cancelled request must release its slot before the next task runs.
+        let cancelled = |op: &Operation| op.progress().outcome == Some(Outcome::Cancelled);
+        self.battle_request.take_if(|r| cancelled(&r.operation));
+        self.skit_request.take_if(|r| cancelled(&r.operation));
+        self.world_transition.take_if(|r| cancelled(&r.operation));
+        if let Some(request) = self.field_transition.take_if(|r| cancelled(&r.operation)) {
+            self.preload_field.take_if(|map| *map == request.map);
+        }
+        self.reap_cancelled_door_exit();
         self.resource_requests
             .retain(|request| request.operation.is_pending());
         self.authored_actors.retain(|handle, id| {

@@ -28,11 +28,13 @@ impl GameWorld {
 
 impl NativeHost<'_> {
     pub(super) fn actor_id(&self, handle: i32) -> Result<i32, String> {
+        // Skit services interpret the same slot numbers as portraits.
+        if self.world.skit.is_some() {
+            return Err("field actor operation during a skit".into());
+        }
         self.world.actor_id(handle)
     }
 }
-
-const ACTOR: Type = Type::Handle("game::actors::Actor");
 
 pub(super) const fn register(
     bindings: AuthoredBindings<NativeHost<'_>>,

@@ -170,6 +170,31 @@ fn message_preparation_checks_literals_and_typed_label_banks() {
 }
 
 #[test]
+fn field_interactions_require_an_actor_handle_and_scenario_callback() -> Result<()> {
+    use resonance_content::field::document::Definition;
+    use resonance_game::{authored::FieldServices, field::PreparedProgram};
+    let mut field: Definition = serde_json::from_value(serde_json::json!({
+        "script": "scenario.sym", "scene": "scene.jsonc", "actors": "actors.jsonc",
+        "interactions": [{"actors": [42], "task": "service::interact"}]
+    }))?;
+    field.validate()?;
+    let sources = BTreeMap::from([
+        ("field::treasure".into(), "script field; pub task open(x: i32) {}".into()),
+        ("field::memory".into(), "script field; pub task tutorial() {} pub task unlock(x: i32) {}".into()),
+        ("field::station".into(), "script field; use game::actors; pub task interact(x: actors::Actor) {}".into()),
+        ("service".into(), "script field; use game::actors; pub task interact(x: actors::Actor) { await actors::interact(x); } pub task wrong(x: i32) {}".into()),
+    ]);
+    FieldServices::prepare(&sources, &mut Available, &field.interactions)?;
+    let scenario = Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff])?;
+    assert!(PreparedProgram::for_field(scenario, &field).is_err());
+    field.interactions[0].task = "service::wrong".into();
+    assert!(FieldServices::prepare(&sources, &mut Available, &field.interactions).is_err());
+    field.interactions[0].actors.push(42);
+    assert!(field.validate().is_err());
+    Ok(())
+}
+
+#[test]
 fn field_bindings_reload_edits_and_define_restore_timing() {
     use resonance_content::{
         field::document,

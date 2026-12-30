@@ -629,3 +629,414 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
         );
     }
 }
+#[test]
+fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
+    let program = compile(
+        r#"
+        use game::actors;
+        use game::camera;
+        use game::story;
+        pub task main() {
+            camera::set_target_actor(actors::controlled());
+            camera::set_target_offset(0, 6, 9);
+            camera::set_orbit(320, 0, 15, 700);
+            camera::set_bound(camera::Bound::PositionMinX, -450);
+            camera::set_flag(camera::Flag::AnchorToActor, true);
+            camera::set(camera::Property::FovHundredths, 3550);
+            let previous = camera::set(camera::Property::FovHundredths, 3250);
+            camera::set_fog(true, 400, 900, 12, 34, 56);
+            await camera::wait();
+            story::set_flag(43, previous == 3550 && camera::get(camera::Property::FovHundredths) == 3250
+                && camera::flag(camera::Flag::Follow)
+                && camera::measure(camera::Measurement::Distance) == 700);
+        }
+    "#,
+    );
+    let mut runtime = runtime();
+    runtime.world.controlled_actor = 37;
+    runtime
+        .world
+        .insert_actor(37, resonance_events::Actor::new(1, [4., -5., 20.]));
+    runtime.start_authored(program, "test::main", &[]).unwrap();
+    runtime.step().unwrap();
+    let camera = runtime.world.field_camera.as_ref().unwrap().current();
+    assert_eq!(camera.actor, 37);
+    assert_eq!(camera.offset, [0., 6., 9.]);
+    assert_eq!(camera.position_bounds[0][0], -450.);
+    assert_eq!(camera.fog.as_ref().unwrap().color, [12, 34, 56]);
+    assert!(!runtime.world.event_flags.contains(&43));
+    runtime.step().unwrap();
+    assert!(!runtime.world.event_flags.contains(&43));
+    runtime.step().unwrap();
+    assert!(runtime.world.field_camera.as_ref().unwrap().settled());
+    assert!(!runtime.world.event_flags.contains(&43));
+    runtime.step().unwrap();
+    assert!(runtime.world.event_flags.contains(&43));
+}
+#[test]
+fn authored_inventory_handles_empty_slots_and_unbound_rewards() -> anyhow::Result<()> {
+    let program = compile(
+        r#"
+        use game::party;
+        use game::story;
+        use game::party::EquipmentSlot;
+        use game::party::EquippedItem;
+        asset Hero: game::characters::Character = "characters/test-1";
+        asset Sword: game::items::Item = "items/test-001";
+        asset Slash: game::artes::Arte = "battle/artes/test-001";
+        asset Knight: game::titles::Title = "titles/knight";
+        asset Soup: game::recipes::Recipe = "cooking/recipes/soup";
+        pub task main() {
+            party::unequip_item(Hero, EquipmentSlot::Weapon);
+            match party::equipped_item(Hero, EquipmentSlot::Weapon) {
+                EquippedItem::Empty => { story::set_flag(1, true); },
+                EquippedItem::Item(_) => { return; },
+            }
+            if party::take_item(Sword, 2) || party::item_count(Sword) != 1 { return; }
+            party::equip_item(Hero, Sword);
+            match party::equipped_item(Hero, EquipmentSlot::Weapon) {
+                EquippedItem::Empty => { return; },
+                EquippedItem::Item(item) => { story::set_flag(2, item == Sword); },
+            }
+            let initial = party::equipped_title(Hero);
+            party::learn_title(Knight);
+            let previous = party::equip_title(Knight);
+            story::set_flag(3, previous == initial && party::has_title(Knight)
+                && party::equipped_title(Hero) == Knight);
+            party::forget_arte(Hero, Slash);
+            if party::has_arte(Hero, Slash) { return; }
+            party::learn_arte(Hero, Slash);
+            story::set_flag(4, party::has_arte(Hero, Slash));
+            party::learn_recipe(Soup);
+            let rank = party::raise_recipe_proficiency(Hero, Soup, 2);
+            story::set_flag(5, party::has_recipe(Soup) && rank == 2
+                && party::recipe_proficiency(Hero, Soup) == rank);
+            if party::spend_gald(11) || party::gald() != 10 { return; }
+            story::set_flag(6, party::spend_gald(10) && party::gald() == 0);
+        }
+    "#,
+    );
+    let (_root, library) = source::library_with(|root| {
+        source::write(
+            root,
+            "titles/knight/title.jsonc",
+            &serde_json::json!({"character":source::character(1),"text":{"name":"Knight","description":""}}),
+        )?;
+        source::write(
+            root,
+            "cooking/recipes/soup/recipe.jsonc",
+            &serde_json::json!({
+                "order":1, "text":{"name":"Soup","description":""},
+                "effects":["hp_recovery"], "required":[source::item(3)],
+                "cooks":{"characters/test-1":{"stars":2,"recovery":[5,10,15]}}
+            }),
+        )
+    })?;
+    let files = source::files(&library)?;
+    let data = resonance_content::session::SessionData::load(&files)?;
+    let mut party = resonance_events::party::Party::new(&data, Default::default())?;
+    party.gald = 10;
+    let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        session_data: Some(Arc::new(data)),
+        ..Default::default()
+    });
+    runtime.world.party = Some(party);
+    runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    assert_eq!(runtime.world.event_flags, (1..=6).collect());
+    assert_eq!(runtime.world.party.as_ref().unwrap().spent_gald, 10);
+    Ok(())
+}
+#[test]
+fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
+    let program = compile(
+        r#"
+        use game::actors;
+        use game::actors::Pace;
+        use game::actors::Emote;
+        use game::field;
+        pub task main() {
+            let actor = actors::controlled();
+            actors::set_position(actor, 10, 4, 0);
+            actors::move_to(actor, 20, 4, 0, Pace::Duration(2ticks));
+            while actors::is_moving(actor) {
+                await field::next_update();
+            }
+            actors::face(actor, -90);
+            if actors::heading(actor) == 270 {
+                actors::emote(actor, Emote::Question, 12ticks);
+            }
+        }
+        "#,
+    );
+    let mut runtime = runtime();
+    runtime.world.controlled_actor = 71;
+    runtime
+        .world
+        .insert_actor(71, resonance_events::Actor::new(1, [0.; 3]));
+    runtime.start_authored(program, "test::main", &[]).unwrap();
+    for x in [10., 15., 20.] {
+        runtime.step().unwrap();
+        assert_eq!(runtime.world.actors[&71].position, [x, 4., 0.]);
+        assert!(runtime.world.emotes.is_empty());
+    }
+    runtime.step().unwrap();
+    let emote = &runtime.world.emotes[&0];
+    assert_eq!((emote.actor, emote.duration), (71, Some(12)));
+    assert_eq!(emote.kind, resonance_events::emote::Kind::Question);
+}
+
+#[test]
+fn field_choice_returns_the_selected_line_or_zero_after_the_window_closes() {
+    use resonance_events::dialogue::{ChoiceExit, TextToken};
+
+    let program = compile(
+        r#"
+        use game::field;
+        use game::story;
+        message fare(cost: i32) = "Pay {cost} gald?\nYes\nNo";
+        pub task main() {
+            let line = await field::choose(fare(50), 2, 3);
+            story::set_flag(40 + line, true);
+        }
+    "#,
+    );
+    for (reason, flag) in [(ChoiceExit::Confirm, 43), (ChoiceExit::Cancel, 40)] {
+        let mut runtime = runtime();
+        runtime
+            .start_authored(program.clone(), "test::main", &[])
+            .unwrap();
+        runtime.step().unwrap();
+        assert!(matches!(
+            &runtime.world.dialogue[&0].body.tokens[..],
+            [TextToken::Text { text }] if text == "Pay 50 gald?\nYes\nNo"
+        ));
+        let choice = runtime.world.choices.get_mut(&0).unwrap();
+        let lines = choice.selection.lines_mut().unwrap();
+        assert_eq!(
+            (lines.first_line, lines.last_line, lines.selected_line),
+            (1, 2, 1)
+        );
+        lines.selected_line = 2;
+        choice.finish(reason).unwrap();
+        runtime.step().unwrap();
+        assert!(!runtime.player_has_control());
+        assert!(!runtime.world.event_flags.contains(&flag));
+        runtime.world.dialogue[&0].operation.complete(None).unwrap();
+        runtime.step().unwrap();
+        assert!(runtime.world.event_flags.contains(&flag));
+        assert!(runtime.world.choices.is_empty());
+        assert!(runtime.world.dialogue.is_empty());
+        assert!(runtime.player_has_control());
+    }
+}
+
+#[test]
+fn field_choice_rejects_invalid_line_ranges_before_opening_a_window() {
+    for (first, last) in [(0, 1), (2, 1), (1, 3)] {
+        let program = compile(&format!(
+            r#"use game::field; pub task main() {{ let line = await field::choose("Yes\nNo", {first}, {last}); }}"#
+        ));
+        let mut runtime = runtime();
+        runtime.start_authored(program, "test::main", &[]).unwrap();
+        assert!(format!("{:#}", runtime.step().unwrap_err()).contains("invalid choice line range"));
+        assert!(runtime.world.choices.is_empty());
+        assert!(runtime.world.dialogue.is_empty());
+    }
+}
+
+#[test]
+fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
+    use resonance_content::skit::document;
+    let program = compile(
+        r#"
+        use game::clock;
+        use game::field;
+        use game::skits;
+        use game::story;
+        asset Scene: skits::Skit = "skits/test";
+        pub task main() {
+            clock::reset_field_ticks();
+            clock::reset_scenario_ticks();
+            clock::set_ring_timer(4ticks);
+            clock::set_field_countdown(2ticks);
+            await field::next_update();
+            story::set_flag(1, clock::scenario_ticks() == 1ticks && clock::field_ticks() == 1ticks
+                && clock::ring_timer() == 3ticks && clock::field_countdown() == 1ticks);
+            if !skits::set_prompts(false) || skits::set_prompts(false) { return; }
+            if skits::replay_count() != 1 { return; }
+            let replay = skits::replay_at(0);
+            if replay != Scene || !skits::viewed(replay) { return; }
+            await skits::play_once(replay, false);
+            await skits::preview(replay);
+            story::set_flag(2, true);
+        }
+    "#,
+    );
+    let (_root, library) = source::library_with(|root| {
+        source::write(
+            root,
+            "skits/test/skit.jsonc",
+            &serde_json::json!({"script":"skits/test/scenario.sym", "replay_order":7}),
+        )
+    })?;
+    let skits = document::capture(&mut library.snapshot(), &|| false)?;
+    let files = source::files(&library)?;
+    let data = resonance_content::session::SessionData::load(&files)?;
+    let mut party = resonance_events::party::Party::new(&data, Default::default())?;
+    let key = document::Key::new("skits/test")?;
+    party.viewed_skits.insert(key.clone());
+    let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        session_data: Some(Arc::new(data)),
+        skits: Some(Arc::new(skits)),
+        ..Default::default()
+    });
+    runtime.world.party = Some(party);
+    let handle = runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    runtime.step()?;
+    assert_eq!(runtime.world.event_flags, [1].into());
+    assert!(
+        runtime
+            .world
+            .party
+            .as_ref()
+            .unwrap()
+            .travel
+            .skit_prompts_disabled
+    );
+    let request = runtime.world.skit_request.as_ref().unwrap();
+    assert_eq!(request.key, key);
+    assert!(request.preview && request.skippable);
+    let operation = request.operation.clone();
+    runtime.cancel_authored(handle)?;
+    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
+    Ok(())
+}
+
+#[test]
+fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Result<()> {
+    use resonance_events::{AudioCommand, MusicCommand, NamedAudioCommand};
+    let program = compile(
+        r#"
+        use game::audio;
+        use game::audio::MusicControl;
+        use game::effects;
+        use game::effects::Transition;
+        use game::environment;
+        use game::field;
+        use game::story;
+        asset Map: field::Field = "fields/test";
+        asset Chime: audio::Sound = "audio/sounds/chime";
+        pub task main() {
+            if field::is_current(Map) { return; }
+            field::preload(Map);
+            environment::set_texture_animation(false);
+            environment::reset_texture_animation();
+            audio::control_music(MusicControl::Suspend);
+            audio::fade_music(64, 10ticks);
+            audio::sound_with_pan(Chime, -20, 72);
+            effects::transition(Transition::FadeToWhite, 12ticks);
+            effects::rumble(0, 3ticks, true);
+            await field::change(Map, -4, 2, 1, -90);
+            story::set_flag(1, true);
+        }
+    "#,
+    );
+    let (_root, library) = source::library_with(|root| {
+        source::write(
+            root,
+            "audio/sounds/chime/sound.jsonc",
+            &serde_json::json!({"kind":"effect","file":"audio/sounds/chime/sample.flac"}),
+        )
+    })?;
+    let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        ..Default::default()
+    });
+    runtime.world.texture_animation_enabled = true;
+    let handle = runtime.start_authored(program.clone(), "test::main", &[])?;
+    runtime.step()?;
+    let world = &runtime.world;
+    assert!(!world.texture_animation_enabled);
+    assert_eq!(world.texture_animation_tick, 0);
+    assert!(matches!(
+        world.audio_commands.as_slice(),
+        [
+            AudioCommand::Music(MusicCommand::Suspend),
+            AudioCommand::MusicVolume {
+                volume: 64,
+                duration_ticks: 10
+            },
+            AudioCommand::Named(NamedAudioCommand::Sound {
+                pan: 54,
+                volume: 72,
+                slot: None,
+                ..
+            }),
+        ]
+    ));
+    assert!(world.fade.as_ref().unwrap().white);
+    assert_eq!(world.rumble.unwrap().remaining(world.tick), Some(3));
+    let transfer = world.field_transition.as_ref().unwrap();
+    assert_eq!(transfer.map.as_str(), "fields/test");
+    assert_eq!(world.preload_field.as_ref(), Some(&transfer.map));
+    assert_eq!(transfer.position, [-4., 2., 1.]);
+    assert_eq!(transfer.heading, 270.);
+    assert!(transfer.operation.is_pending());
+    assert!(world.event_flags.is_empty());
+    let operation = transfer.operation.clone();
+    runtime.cancel_authored(handle)?;
+    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
+    assert!(runtime.world.field_transition.is_none());
+    assert!(runtime.world.preload_field.is_none());
+    runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    let retry = runtime.world.field_transition.as_ref().unwrap();
+    assert!(retry.operation.is_pending());
+    assert_ne!(retry.operation.id(), operation.id());
+    Ok(())
+}
+
+#[test]
+fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::Result<()> {
+    let program = compile(
+        r#"
+        use game::story;
+        use game::ui;
+        pub task main() {
+            await ui::main_menu();
+            story::set_synopsis(25, 2, 0);
+            story::set_flag(41, story::synopsis(25) == 2);
+        }
+    "#,
+    );
+    let (_root, library) = source::library_with(|_| Ok(()))?;
+    let data = resonance_content::session::SessionData::load(source::files(&library)?.as_ref())?;
+    let party = resonance_events::party::Party::new(&data, Default::default())?;
+    let mut runtime = runtime_with(ResourceLibrary {
+        library: Some(library),
+        menu_data: data.rules.clone(),
+        session_data: Some(Arc::new(data)),
+        ..Default::default()
+    });
+    runtime.world.party = Some(party);
+    let handle = runtime.start_authored(program.clone(), "test::main", &[])?;
+    runtime.step()?;
+    assert!(runtime.world.menu_request.is_some());
+    runtime.cancel_authored(handle)?;
+    assert!(runtime.world.menu_request.is_none());
+    runtime.start_authored(program, "test::main", &[])?;
+    runtime.step()?;
+    assert!(!runtime.world.event_flags.contains(&41));
+    let menu = runtime.world.menu_request.take().unwrap();
+    assert!(matches!(menu.target, resonance_events::menu::Target::Main));
+    menu.operation
+        .complete(Some(0))
+        .map_err(anyhow::Error::msg)?;
+    runtime.step()?;
+    assert!(runtime.world.event_flags.contains(&41));
+    Ok(())
+}

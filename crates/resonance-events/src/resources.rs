@@ -1,7 +1,7 @@
 use resonance_content::{
     characters::{self, CharacterBound},
     costumes,
-    field::document::{Model, ModelKey, ResourceSelection},
+    field::document::{Interaction, Model, ModelKey, ResourceSelection},
     items,
     resources::{Key, Resource},
     titles,
@@ -37,6 +37,7 @@ pub struct ResourceLibrary {
     pub particle_only_actor_blend: bool,
     pub memory_circle_text: MemoryCircleText,
     pub station_script: Option<std::sync::Arc<symphonia_script::Program>>,
+    pub interactions: Vec<(Interaction, std::sync::Arc<symphonia_script::Program>)>,
     pub landmark_modules: BTreeMap<String, std::sync::Arc<symphonia_script::Program>>,
     pub blink: Option<resonance_content::effect::BlinkCycle>,
     pub menu_data: Option<std::sync::Arc<resonance_content::menu_data::MenuData>>,

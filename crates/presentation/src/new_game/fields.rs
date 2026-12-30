@@ -40,9 +40,14 @@ impl FieldPackage {
         common: &crate::loading::startup::Common,
     ) -> Result<()> {
         use resonance_content::field::{document, settings};
-        let program = resonance_game::field::PreparedProgram::new(Arc::unwrap_or_clone(
-            resonance_content::scenario::program(&files, &self.assets.script)?,
-        ));
+        let definition = files.resource(&self.assets.key)?;
+        let program = resonance_game::field::PreparedProgram::for_field(
+            Arc::unwrap_or_clone(resonance_content::scenario::program(
+                &files,
+                &self.assets.script,
+            )?),
+            definition,
+        )?;
         let menu_scripts = crate::loading::startup::Common::menu_scripts(Some(common), &files)?;
         let menu = Arc::new(resonance_game::menu::Resources {
             session: common.data.clone(),
@@ -54,11 +59,10 @@ impl FieldPackage {
             files: files.clone(),
             scripts: Some(menu_scripts.clone()),
         });
-        let definition = files.resource(&self.assets.key)?;
         let library = files.library().context("field namespace missing")?;
         let scripts = preparation::compile_scripts(
             &files.script_sources()?,
-            definition.entry.as_ref(),
+            definition,
             ScriptResources::new(library, Some(&common.text), |path| files.read(path)),
         )?;
         menu_scripts.check_field(scripts.authored.as_ref(), &scripts.services)?;

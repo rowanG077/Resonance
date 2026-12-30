@@ -22,18 +22,6 @@ impl<'a> NativeHost<'a> {
             .find(|p| p.authored_handle == Some(handle))
             .ok_or_else(|| "portrait actor is stale".into())
     }
-
-    fn portrait_name(&self, index: i32) -> Result<&'a str, String> {
-        self.program
-            .authored()
-            .and_then(|module| {
-                usize::try_from(index)
-                    .ok()
-                    .and_then(|index| module.strings.get(index))
-            })
-            .map(String::as_str)
-            .ok_or_else(|| "portrait name is missing from the authored module".into())
-    }
 }
 fn coordinate(bits: i32) -> Result<f32, String> {
     let value = f32::from_bits(bits as u32);
@@ -124,7 +112,7 @@ pub(super) const fn register(
             None,
             false,
             |host, args, _| {
-                let name = host.portrait_name(args[1])?;
+                let name = host.script_string(args[1])?;
                 let catalogue = host.portrait_catalogue()?;
                 let portrait = host.portrait(args[0])?;
                 let (asset, _) = portrait.source(catalogue).map_err(|e| e.to_string())?;
@@ -140,7 +128,7 @@ pub(super) const fn register(
             None,
             false,
             |host, args, _| {
-                let name = host.portrait_name(args[1])?;
+                let name = host.script_string(args[1])?;
                 let position = [
                     i16::try_from(args[2])
                         .map_err(|_| "portrait layer X exceeds signed coordinates")?,

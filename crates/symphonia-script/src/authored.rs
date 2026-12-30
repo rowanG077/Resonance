@@ -270,9 +270,9 @@ pub fn validate_natives(
                 native.name
             ));
         }
-        if native.suspends && native.result.is_some_and(Type::aggregate) {
+        if native.suspends && native.result.is_some_and(|ty| ty.slots() != 1) {
             return Err(format!(
-                "native '{}' cannot suspend with an aggregate result",
+                "native '{}' cannot suspend with a multi-slot result",
                 native.name
             ));
         }

@@ -4,8 +4,6 @@ use super::*;
 use crate::{TreasureKind, TreasureReward};
 
 const CHEST: Type = Type::Handle("game::treasure::Chest");
-const ACTOR: Type = Type::Handle("game::actors::Actor");
-const ITEM: Type = Type::Asset("game::items::Item");
 
 const KIND: Type = Type::Enum {
     name: "game::treasure::Kind",
