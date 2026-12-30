@@ -1,5 +1,6 @@
 #[path = "../../game/tests/common/menu_fixture.rs"]
 mod source;
+use resonance_content::{library::Library, session::SessionData, skit::document};
 use resonance_events::{
     EventRuntime, GameWorld, Outcome, ResourceLibrary, authored::native_declarations,
 };
@@ -629,6 +630,22 @@ fn memory_circle_unlock_requires_confirmation_and_cancellation_releases_both_win
         );
     }
 }
+fn party_runtime(library: Library, data: SessionData) -> anyhow::Result<EventRuntime> {
+    let party = resonance_events::party::Party::new(&data, Default::default())?;
+    let mut runtime = runtime_with(ResourceLibrary {
+        skits: Some(Arc::new(document::capture(
+            &mut library.snapshot(),
+            &|| false,
+        )?)),
+        library: Some(library),
+        menu_data: data.rules.clone(),
+        session_data: Some(Arc::new(data)),
+        ..Default::default()
+    });
+    runtime.world.party = Some(party);
+    Ok(runtime)
+}
+
 #[test]
 fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     let program = compile(
@@ -733,16 +750,9 @@ fn authored_inventory_handles_empty_slots_and_unbound_rewards() -> anyhow::Resul
             }),
         )
     })?;
-    let files = source::files(&library)?;
-    let data = resonance_content::session::SessionData::load(&files)?;
-    let mut party = resonance_events::party::Party::new(&data, Default::default())?;
-    party.gald = 10;
-    let mut runtime = runtime_with(ResourceLibrary {
-        library: Some(library),
-        session_data: Some(Arc::new(data)),
-        ..Default::default()
-    });
-    runtime.world.party = Some(party);
+    let data = SessionData::load(source::files(&library)?.as_ref())?;
+    let mut runtime = party_runtime(library, data)?;
+    runtime.world.party.as_mut().unwrap().gald = 10;
     runtime.start_authored(program, "test::main", &[])?;
     runtime.step()?;
     assert_eq!(runtime.world.event_flags, (1..=6).collect());
@@ -795,15 +805,8 @@ fn authored_equipment_refuses_swaps_without_spending_stock() -> anyhow::Result<(
             }),
         )
     })?;
-    let files = source::files(&library)?;
-    let data = resonance_content::session::SessionData::load(&files)?;
-    let party = resonance_events::party::Party::new(&data, Default::default())?;
-    let mut runtime = runtime_with(ResourceLibrary {
-        library: Some(library),
-        session_data: Some(Arc::new(data)),
-        ..Default::default()
-    });
-    runtime.world.party = Some(party);
+    let data = SessionData::load(source::files(&library)?.as_ref())?;
+    let mut runtime = party_runtime(library, data)?;
     runtime.start_authored(program, "test::main", &[])?;
     runtime.step()?;
     assert_eq!(runtime.world.event_flags, (1..=9).collect());
@@ -835,8 +838,7 @@ fn authored_equipment_round_trips_the_narikiri_slot() -> anyhow::Result<()> {
         "#,
     );
     let (_root, library) = source::library_with(|_| Ok(()))?;
-    let files = source::files(&library)?;
-    let mut data = resonance_content::session::SessionData::load(&files)?;
+    let mut data = SessionData::load(source::files(&library)?.as_ref())?;
     let doll = source::item(4);
     let definition = data.items.get_mut(&doll).unwrap();
     definition.equipment_kind = Some(resonance_content::session::NARIKIRI_KIND);
@@ -851,13 +853,7 @@ fn authored_equipment_round_trips_the_narikiri_slot() -> anyhow::Result<()> {
         "ex_skills":{"name":"Test","initial":skills,"board":{"levels":levels,"compounds":{}}}
     }))?);
     data.initial.items.insert(doll.clone(), 1);
-    let party = resonance_events::party::Party::new(&data, Default::default())?;
-    let mut runtime = runtime_with(ResourceLibrary {
-        library: Some(library),
-        session_data: Some(Arc::new(data)),
-        ..Default::default()
-    });
-    runtime.world.party = Some(party);
+    let mut runtime = party_runtime(library, data)?;
     runtime.start_authored(program, "test::main", &[])?;
     runtime.step()?;
     assert!(runtime.world.event_flags.contains(&1));
@@ -966,7 +962,6 @@ fn field_choice_rejects_invalid_line_ranges_before_opening_a_window() {
 
 #[test]
 fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
-    use resonance_content::skit::document;
     let program = compile(
         r#"
         use game::clock;
@@ -988,6 +983,7 @@ fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
             if replay != Scene || !skits::viewed(replay) { return; }
             await skits::play_once(replay, false);
             await skits::preview(replay);
+            await skits::play(replay, false);
             story::set_flag(2, true);
         }
     "#,
@@ -999,19 +995,16 @@ fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
             &serde_json::json!({"script":"skits/test/scenario.sym", "replay_order":7}),
         )
     })?;
-    let skits = document::capture(&mut library.snapshot(), &|| false)?;
-    let files = source::files(&library)?;
-    let data = resonance_content::session::SessionData::load(&files)?;
-    let mut party = resonance_events::party::Party::new(&data, Default::default())?;
+    let data = SessionData::load(source::files(&library)?.as_ref())?;
+    let mut runtime = party_runtime(library, data)?;
     let key = document::Key::new("skits/test")?;
-    party.viewed_skits.insert(key.clone());
-    let mut runtime = runtime_with(ResourceLibrary {
-        library: Some(library),
-        session_data: Some(Arc::new(data)),
-        skits: Some(Arc::new(skits)),
-        ..Default::default()
-    });
-    runtime.world.party = Some(party);
+    runtime
+        .world
+        .party
+        .as_mut()
+        .unwrap()
+        .viewed_skits
+        .insert(key.clone());
     let handle = runtime.start_authored(program, "test::main", &[])?;
     runtime.step()?;
     runtime.step()?;
@@ -1025,12 +1018,24 @@ fn authored_timers_and_skit_replays_use_session_state() -> anyhow::Result<()> {
             .travel
             .skit_prompts_disabled
     );
-    let request = runtime.world.skit_request.as_ref().unwrap();
-    assert_eq!(request.key, key);
-    assert!(request.preview && request.skippable);
-    let operation = request.operation.clone();
+    let preview = runtime.world.skit_request.take().unwrap();
+    assert_eq!(preview.key, key);
+    assert!(preview.preview && preview.skippable);
+    preview
+        .operation
+        .complete(None)
+        .map_err(anyhow::Error::msg)?;
+    runtime.step()?;
+    let replay = runtime.world.skit_request.take().unwrap();
+    assert_eq!(replay.key, key);
+    assert!(!replay.preview && !replay.skippable);
     runtime.cancel_authored(handle)?;
-    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
+    assert_eq!(
+        replay.operation.progress().outcome,
+        Some(Outcome::Cancelled)
+    );
+    runtime.step()?;
+    assert!(!runtime.world.event_flags.contains(&2));
     Ok(())
 }
 
@@ -1050,7 +1055,6 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
         asset Chime: audio::Sound = "audio/sounds/chime";
         pub task main() {
             if field::is_current(Map) { return; }
-            field::preload(Map);
             environment::set_texture_animation(false);
             environment::reset_texture_animation();
             audio::control_music(MusicControl::Suspend);
@@ -1100,7 +1104,6 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
     assert_eq!(world.rumble.unwrap().remaining(world.tick), Some(3));
     let transfer = world.field_transition.as_ref().unwrap();
     assert_eq!(transfer.map.as_str(), "fields/test");
-    assert_eq!(world.preload_field.as_ref(), Some(&transfer.map));
     assert_eq!(transfer.position, [-4., 2., 1.]);
     assert_eq!(transfer.heading, 270.);
     assert!(transfer.operation.is_pending());
@@ -1109,7 +1112,6 @@ fn authored_travel_applies_scene_effects_and_waits_for_the_field() -> anyhow::Re
     runtime.cancel_authored(handle)?;
     assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
     assert!(runtime.world.field_transition.is_none());
-    assert!(runtime.world.preload_field.is_none());
     runtime.start_authored(program, "test::main", &[])?;
     runtime.step()?;
     let retry = runtime.world.field_transition.as_ref().unwrap();
@@ -1186,15 +1188,8 @@ fn stock_menu_returns_to_the_field_and_releases_cancelled_requests() -> anyhow::
     "#,
     );
     let (_root, library) = source::library_with(|_| Ok(()))?;
-    let data = resonance_content::session::SessionData::load(source::files(&library)?.as_ref())?;
-    let party = resonance_events::party::Party::new(&data, Default::default())?;
-    let mut runtime = runtime_with(ResourceLibrary {
-        library: Some(library),
-        menu_data: data.rules.clone(),
-        session_data: Some(Arc::new(data)),
-        ..Default::default()
-    });
-    runtime.world.party = Some(party);
+    let data = SessionData::load(source::files(&library)?.as_ref())?;
+    let mut runtime = party_runtime(library, data)?;
     let handle = runtime.start_authored(program.clone(), "test::main", &[])?;
     runtime.step()?;
     assert!(runtime.world.menu_request.is_some());

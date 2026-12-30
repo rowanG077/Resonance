@@ -81,7 +81,6 @@ mod memory;
 mod motion;
 mod portraits;
 mod services;
-mod skits;
 mod world;
 
 const fn variant(
@@ -307,7 +306,6 @@ impl Host for NativeHost<'_> {
         let bindings = actors::register(bindings);
         let bindings = memory::register(bindings);
         let bindings = media::register(bindings);
-        let bindings = skits::register(bindings);
         let bindings = services::register(bindings);
         let bindings = battle::register(bindings);
         let bindings = camera::register(bindings);

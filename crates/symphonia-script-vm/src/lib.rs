@@ -247,7 +247,8 @@ impl Vm {
         entry: u32,
         arguments: &[NativeValue],
     ) -> Result<Self, VmError> {
-        Self::validate_values(&program, entry, arguments)?;
+        // Activation validates resource identities against the live host in prepare_arguments.
+        Self::validate_values(&program, entry, arguments, |_, _| Ok(()))?;
         Self::start_slots(program, entry, arguments.iter().cloned().map(Value::native))
     }
     fn start_slots(

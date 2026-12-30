@@ -1,5 +1,5 @@
 //! Validate field callers and their bindings against the installed scripts.
-use super::Catalog;
+use super::{Catalog, Resources, ScreenResources};
 use crate::authored::{self, ScriptKind, script_kind};
 use anyhow::{Context, Result};
 use resonance_content::{
@@ -45,6 +45,10 @@ impl Catalog {
         sources: &BTreeMap<String, String>,
         snapshot: &mut Snapshot,
     ) -> Result<()> {
+        let mut resources = ScreenResources {
+            library: self.library.as_ref().context("missing script library")?,
+            font: self.font.as_deref(),
+        };
         let mut programs = BTreeMap::new();
         for (name, source) in sources {
             // Overworld rules have their own compiler host. Landmark tasks
@@ -52,7 +56,8 @@ impl Catalog {
             if name == "world::rules" || script_kind(name, source)? != ScriptKind::Field {
                 continue;
             }
-            let program = authored::compile_field(name, sources)?;
+            let program = authored::prepare_program(name, sources, &mut resources)
+                .with_context(|| format!("prepare field script {name}"))?;
             self.check_event_links(&program)
                 .with_context(|| format!("check menu links in field script {name}"))?;
             programs.insert(name.as_str(), program);
@@ -68,7 +73,9 @@ impl Catalog {
                 let task = format!("{}::{}", entry.module, entry.task);
                 resolve(&entry.module)
                     .and_then(|program| {
-                        authored::check_field_entry(program, &task, &entry.arguments)
+                        authored::check_field_entry(program, &task, &entry.arguments, |asset| {
+                            resources.asset(asset)
+                        })
                     })
                     .with_context(|| format!("check entry {task} in {}", key.entry_path()))?;
             }
@@ -114,7 +121,12 @@ mod tests {
 
     fn check_field_links(files: &Library) -> Result<()> {
         let mut snapshot = files.snapshot();
-        let mut sources = resonance_script_content::modules();
+        // This fixture has no stock items, sound effects or glyph banks.
+        let mut sources = std::collections::BTreeMap::from([
+            ("field::treasure".into(), "script field; use game::treasure; pub task open(x: treasure::Chest) {}".into()),
+            ("field::memory".into(), "script field; use game::memory; pub task tutorial() {} pub task unlock(x: memory::Circle) {}".into()),
+            ("field::station".into(), "script field; use game::actors; pub task interact(x: actors::Actor) {}".into()),
+        ]);
         sources.extend(preparation::scripts(&mut snapshot, &|| false)?);
         prepare(files)?.check_field_links(&sources, &mut snapshot)
     }
@@ -159,11 +171,17 @@ mod tests {
             (
                 "visitors::desk::wrong",
                 &[42],
-                "must take one actors::Actor",
+                "must take game::actors::Actor",
             ),
             (greet, &[42, 43], "no scenario callback for actor 43"),
+            (greet, &[42, 42], "duplicate interaction actor 42"),
         ] {
-            let error = format!("{:#}", check(&build(task, actors)?).unwrap_err());
+            let error = format!(
+                "{:#}",
+                build(task, actors)
+                    .and_then(|files| check(&files))
+                    .unwrap_err()
+            );
             assert!(error.contains(path) && error.contains(reason), "{error}");
         }
         Ok(())
@@ -171,21 +189,64 @@ mod tests {
 
     #[test]
     fn checker_rejects_an_invalid_replacement_for_a_builtin_field_service() -> Result<()> {
-        let files = library(&[
-            ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-            ("scripts/screen.sym", "script menu; pub task run() {}"),
+        for (replacement, reason) in [
+            ("pub task misspelled() {}", "was not found"),
             (
-                "fields/inn/field.jsonc",
-                r#"{"script":"fields/inn/scenario.sym",
-                "scene":"fields/inn/scene.jsonc","actors":"fields/inn/actors.jsonc"}"#,
+                "use game::memory; pub task open(x: memory::Circle) {}",
+                "must take game::treasure::Chest",
+            ),
+        ] {
+            let files = library(&[
+                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
+                ("scripts/screen.sym", "script menu; pub task run() {}"),
+                (
+                    "fields/inn/field.jsonc",
+                    r#"{"script":"fields/inn/scenario.sym",
+                    "scene":"fields/inn/scene.jsonc","actors":"fields/inn/actors.jsonc"}"#,
+                ),
+                (
+                    "scripts/field/treasure.sym",
+                    &format!("script field; {replacement}"),
+                ),
+            ])?;
+            let message = format!("{:#}", check_field_links(&files).unwrap_err());
+            assert!(
+                message.contains("field::treasure::open") && message.contains(reason),
+                "{message}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checker_resolves_field_assets_and_the_declared_types_of_entry_arguments() -> Result<()> {
+        for (script, reason) in [
+            (
+                r#"use game::battle; asset Foes: battle::Formation = "battle/formations/typo";
+                pub task arrive() {}"#,
+                "battle/formations/typo",
             ),
             (
-                "scripts/field/treasure.sym",
-                "script field; pub task misspelled() {}",
+                "use game::world; pub task arrive(place: world::Location) {}",
+                "game::world::Location",
             ),
-        ])?;
-        let message = format!("{:#}", check_field_links(&files).unwrap_err());
-        assert!(message.contains("field::treasure::open"), "{message}");
+        ] {
+            let files = library(&[
+                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
+                ("scripts/screen.sym", "script menu; pub task run() {}"),
+                ("scripts/camp.sym", &format!("script field; {script}")),
+                (
+                    "fields/inn/field.jsonc",
+                    r#"{
+                    "script":"fields/inn/scenario.sym","scene":"fields/inn/scene.jsonc",
+                    "actors":"fields/inn/actors.jsonc","entry":{"module":"camp","task":"arrive",
+                    "arguments":[{"family":"field","key":"fields/inn"}]}
+                }"#,
+                ),
+            ])?;
+            let error = format!("{:#}", check(&files).unwrap_err());
+            assert!(error.contains(reason), "{error}");
+        }
         Ok(())
     }
 

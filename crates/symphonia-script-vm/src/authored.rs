@@ -39,7 +39,7 @@ fn check_argument(
     program: &Program,
     values: &mut [NativeValue],
     ty: Type,
-    asset: &impl Fn(&mut NativeValue, &str) -> Result<(), Fault>,
+    asset: &mut impl FnMut(&mut NativeValue, &str) -> Result<(), Fault>,
     base: usize,
     text: &mut impl FnMut(usize),
 ) -> Result<(), Fault> {
@@ -122,7 +122,7 @@ fn check_layout(
     program: &Program,
     values: &mut [NativeValue],
     layout: &ValueLayout,
-    asset: &impl Fn(&mut NativeValue, &str) -> Result<(), Fault>,
+    asset: &mut impl FnMut(&mut NativeValue, &str) -> Result<(), Fault>,
 ) -> Result<(), Fault> {
     match layout {
         // Entry arguments and screen replies come from outside this VM.
@@ -186,12 +186,14 @@ impl Vm {
                 .copied()
                 .map(NativeValue::from)
                 .collect::<Vec<_>>(),
+            |_, _| Ok(()),
         )
     }
     pub fn validate_values(
         program: &Program,
         entry: u32,
         arguments: &[NativeValue],
+        mut check: impl FnMut(&super::AssetReference, &str) -> Result<(), String>,
     ) -> Result<(), VmError> {
         let error = |fault| VmError { pc: entry, fault };
         if program.instruction(entry).is_none() {
@@ -210,11 +212,11 @@ impl Vm {
                 program,
                 &mut arguments.to_vec(),
                 &function.parameter_layout,
-                &|value, kind| match value {
+                &mut |value, kind| match value {
                     NativeValue::Asset(reference)
                         if !reference.family.is_empty() && !reference.key.is_empty() =>
                     {
-                        Ok(())
+                        check(reference, kind).map_err(Fault::Host)
                     }
                     NativeValue::Scalar(index)
                         if program
@@ -246,14 +248,14 @@ impl Vm {
         check: super::AssetCheck<'_>,
         mut text: impl FnMut(usize),
     ) -> Result<(), Fault> {
-        let asset = |value: &mut NativeValue, kind: &str| {
+        let mut asset = |value: &mut NativeValue, kind: &str| {
             let check = check.ok_or(Fault::Type(ty))?;
             let NativeValue::Asset(asset) = value else {
                 return Err(Fault::Type(Type::Asset("resource")));
             };
             check(asset, kind).map_err(Fault::Host)
         };
-        check_argument(&self.program, values, ty, &asset, 0, &mut text)
+        check_argument(&self.program, values, ty, &mut asset, 0, &mut text)
     }
     pub(super) fn prepare_arguments(&mut self, host: &impl Host) -> Result<(), Fault> {
         if self.arguments_ready {
@@ -269,7 +271,7 @@ impl Vm {
                 &self.program,
                 &mut values,
                 &function.parameter_layout,
-                &|value, kind| {
+                &mut |value, kind| {
                     if let NativeValue::Scalar(index) = value {
                         let declaration = module
                             .assets
@@ -310,7 +312,7 @@ impl Vm {
             .iter()
             .map(Value::native_value)
             .collect::<Result<Vec<_>, _>>()?;
-        check_layout(&self.program, &mut values, layout, &|_, _| {
+        check_layout(&self.program, &mut values, layout, &mut |_, _| {
             Err(Fault::CallShape)
         })?;
         Ok(values)
@@ -354,7 +356,7 @@ impl Vm {
             return Err(Fault::CallShape);
         }
         let mut values = results.to_vec();
-        check_layout(&self.program, &mut values, layout, &|_, _| {
+        check_layout(&self.program, &mut values, layout, &mut |_, _| {
             Err(Fault::CallShape)
         })?;
         self.push_results(values.into_iter())

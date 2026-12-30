@@ -90,10 +90,23 @@ pub(crate) fn check_field_entry(
     program: &Program,
     task: &str,
     arguments: &[NativeValue],
+    mut asset: impl FnMut(&super::AssetReference) -> Result<()>,
 ) -> Result<()> {
     let function = Scene::Field.task(program, task)?;
-    Vm::validate_values(program, function.entry, arguments)
-        .with_context(|| format!("invalid arguments for event entry {task}"))
+    Vm::validate_values(program, function.entry, arguments, |reference, kind| {
+        asset(&super::AssetReference {
+            index: 0,
+            kind: kind.into(),
+            path: reference.key.clone(),
+        })
+        .map_err(|error| {
+            format!(
+                "expected {kind} for {} ({}): {error:#}",
+                reference.key, reference.family
+            )
+        })
+    })
+    .with_context(|| format!("invalid arguments for event entry {task}"))
 }
 
 pub(crate) fn check_landmark_task(program: &Program, task: &str) -> Result<()> {

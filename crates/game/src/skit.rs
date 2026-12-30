@@ -397,8 +397,9 @@ mod tests {
         // Unused helpers in the same program do not constrain this entry.
         let (_root, skits) = prepare_skits(source, &ResourceLibrary::default())?;
         let program = &skits[&472].program;
-        crate::authored::check_field_entry(program, "scene::fight", &[])?;
-        let field = crate::authored::check_field_entry(program, "scene::entry", &[]).unwrap_err();
+        crate::authored::check_field_entry(program, "scene::fight", &[], |_| Ok(()))?;
+        let field = crate::authored::check_field_entry(program, "scene::entry", &[], |_| Ok(()))
+            .unwrap_err();
         assert!(
             field.to_string().contains("game::skits::subtitle"),
             "{field}"
@@ -537,13 +538,13 @@ mod tests {
         let key = prepared[&472].key.clone();
         let retired = parent
             .world
-            .queue_skit(key.clone(), true, false, None)
+            .queue_skit(key.clone(), true, false)
             .map_err(anyhow::Error::msg)?;
         retired.cancel();
         assert!(Playback::start_pending(&prepared[&472], &mut parent).is_err());
         let active = parent
             .world
-            .queue_skit(key, true, false, None)
+            .queue_skit(key, true, false)
             .map_err(anyhow::Error::msg)?;
         assert_ne!(active.id(), retired.id());
         assert!(Playback::start_pending(&prepared[&450], &mut parent).is_err());

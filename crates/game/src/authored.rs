@@ -46,32 +46,14 @@ impl PreparedEvent {
         resources: &mut impl Resources,
     ) -> Result<Self> {
         let program = prepare_program(entry.module, sources, resources)?;
-        for argument in entry.arguments {
-            if let symphonia_script_vm::NativeValue::Asset(reference) = argument {
-                resources.asset(&AssetReference {
-                    index: 0,
-                    kind: reference.family.clone(),
-                    path: reference.key.clone(),
-                })?;
-            }
-        }
-        Self::bind(
-            program,
-            format!("{}::{}", entry.module, entry.task),
-            entry.arguments,
-        )
-    }
-
-    fn bind(
-        program: Arc<Program>,
-        task: String,
-        arguments: &[symphonia_script_vm::NativeValue],
-    ) -> Result<Self> {
-        check_field_entry(&program, &task, arguments)?;
+        let task = format!("{}::{}", entry.module, entry.task);
+        check_field_entry(&program, &task, entry.arguments, |asset| {
+            resources.asset(asset)
+        })?;
         Ok(Self {
             program,
             task,
-            arguments: arguments.to_vec(),
+            arguments: entry.arguments.to_vec(),
         })
     }
 
@@ -155,6 +137,24 @@ pub struct FieldServices {
     pub station: Arc<PreparedEvent>,
     pub interactions: Vec<(Interaction, Arc<Program>)>,
 }
+const ACTOR: &str = "game::actors::Actor";
+
+// Host-supplied handles share a scalar representation, but their identities
+// are not interchangeable. Check the signature before any live handle exists.
+fn check_service(program: &Program, task: &str, handle: Option<&'static str>) -> Result<()> {
+    let entry = scene::Scene::Field.task(program, task)?;
+    let parameters = handle
+        .into_iter()
+        .map(|name| ValueLayout::Scalar(Type::Handle(name)))
+        .collect();
+    ensure!(
+        entry.parameter_layout == ValueLayout::Sequence(parameters),
+        "{task} must take {}",
+        handle.unwrap_or("no arguments"),
+    );
+    Ok(())
+}
+
 impl FieldServices {
     pub fn prepare(
         sources: &impl SourceResolver,
@@ -173,14 +173,27 @@ impl FieldServices {
         let treasure = load("field::treasure")?;
         let memory = load("field::memory")?;
         let station = load("field::station")?;
-        let bind = |program, task: &str, args: &[symphonia_script_vm::NativeValue]| {
-            PreparedEvent::bind(program, task.into(), args).map(Arc::new)
+        let bind = |program: Arc<Program>, task: &str, handle| -> Result<_> {
+            check_service(&program, task, handle)?;
+            Ok(Arc::new(PreparedEvent {
+                program,
+                task: task.into(),
+                arguments: Vec::new(),
+            }))
         };
         Ok(Self {
-            treasure: bind(treasure, "field::treasure::open", &[0.into()])?,
-            memory_tutorial: bind(memory.clone(), "field::memory::tutorial", &[])?,
-            memory_unlock: bind(memory, "field::memory::unlock", &[0.into()])?,
-            station: bind(station, "field::station::interact", &[0.into()])?,
+            treasure: bind(
+                treasure,
+                "field::treasure::open",
+                Some("game::treasure::Chest"),
+            )?,
+            memory_tutorial: bind(memory.clone(), "field::memory::tutorial", None)?,
+            memory_unlock: bind(
+                memory,
+                "field::memory::unlock",
+                Some("game::memory::Circle"),
+            )?,
+            station: bind(station, "field::station::interact", Some(ACTOR))?,
             interactions,
         })
     }
@@ -201,15 +214,7 @@ impl FieldServices {
                 Occupied(entry) => entry.into_mut(),
                 Vacant(entry) => entry.insert(load(module)?),
             };
-            let task = scene::Scene::Field.task(program, &binding.task)?;
-            ensure!(
-                task.parameter_layout
-                    == ValueLayout::Sequence(vec![ValueLayout::Scalar(Type::Handle(
-                        "game::actors::Actor"
-                    ))]),
-                "field interaction {} must take one actors::Actor",
-                binding.task
-            );
+            check_service(program, &binding.task, Some(ACTOR))?;
             interactions.push((binding.clone(), program.clone()));
         }
         Ok(interactions)

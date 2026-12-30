@@ -84,7 +84,7 @@ impl Skits {
             return Ok(false);
         };
         world
-            .queue_skit(prompt.key.clone(), true, false, None)
+            .queue_skit(prompt.key.clone(), true, false)
             .map_err(anyhow::Error::msg)?;
         self.visible = false;
         self.remaining = 0;
@@ -417,7 +417,7 @@ pub(crate) mod tests {
         skits.control_ticks = REFRESH_TICKS - 1;
         skits.step(&events(), Some(&field(10)), true, None).unwrap();
         let mut world = resonance_events::GameWorld::default();
-        let earlier = world.queue_skit(skit(450), false, true, None).unwrap();
+        let earlier = world.queue_skit(skit(450), false, true).unwrap();
         assert!(skits.open(&mut world).is_err());
         assert_eq!(world.skit_request.as_ref().unwrap().key, skit(450));
         assert_eq!(skits.prompt().unwrap().key, &skit(600));

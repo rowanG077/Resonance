@@ -1564,7 +1564,7 @@ fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
     session
         .events
         .world
-        .queue_skit(key.clone(), true, false, None)
+        .queue_skit(key.clone(), true, false)
         .map_err(anyhow::Error::msg)?;
     assert!(session.pending_skit().is_some());
     let mut expected = resonance_events::GameplayRandom::new(41);

@@ -88,10 +88,6 @@ field_api! {
         };
         Ok(NativeResult::Continue(Some(i32::from(current == a[0]))))
     };
-    field::preload(map: FIELD) => PreloadField;
-    field::cancel_preload() => |h, _, m| {
-        h.scenario(NativeCall::PreloadField, &[(-1).into()], m)
-    };
     #[suspends]
     field::change(map: FIELD, x: I32, y: I32, z: I32, heading: I32) => |h, a, m| {
         request(h, NativeCall::ChangeField, a, m)
@@ -102,6 +98,12 @@ field_api! {
         request(h, NativeCall::ChangeField, &[world, a[0].clone(), 0.into(), 0.into(), a[1].clone()], m)
     };
 
+    skits::subtitle(body: Type::Message) => |h, a, _| {
+        let text = h.message(a)?;
+        let scene = h.world.skit.as_mut().ok_or("subtitle outside a skit")?;
+        scene.set_subtitle(text, h.world.tick);
+        Ok(NativeResult::Continue(None))
+    };
     skits::viewed(skit: SKIT) -> Bool => IsSkitViewed;
     skits::set_prompts(enabled: Bool) -> Bool => |h, a, m| {
         let command = NativeValue::Scalar(FieldSystemCommand::SetSkitPrompts.into());
@@ -122,6 +124,10 @@ field_api! {
     #[suspends]
     skits::preview(skit: SKIT) => |h, a, m| {
         request(h, NativeCall::PreviewSkit, a, m)
+    };
+    #[suspends]
+    skits::play(skit: SKIT, skippable: Bool) => |h, a, m| {
+        request(h, NativeCall::PlaySkit, &[a[0].clone(), a[1].clone(), 1.into()], m)
     };
     #[suspends]
     skits::play_once(skit: SKIT, skippable: Bool) => |h, a, m| {
