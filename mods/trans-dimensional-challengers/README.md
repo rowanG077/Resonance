@@ -26,12 +26,14 @@ the opponent packs if you disable the desk itself.
 
 ## Add an opponent
 
-Give the challenger a formation and a named Narikiri Doll. Set the doll’s
-`stack_limit` to 1 and leave its `price` at 0 to prevent selling or discarding
-it. Reserve it for the first win. Keep it out of drop tables and crafting
-recipes. Give each pack a unique flag such as
-`visitors/my-hero-won`. The desk records the first win in that flag after
-the reward enters the inventory. It stays set while the doll is equipped.
+Give each visitor a formation, a unique doll key and a unique win flag,
+even within one pack. Use your pack name as a prefix and keep both keys
+stable. The doll key selects the encounter. The flag records the first win
+once the reward enters the inventory and stays set while the doll is equipped.
+
+Set each doll’s `stack_limit` to 1 and leave its `price` at 0 to prevent
+selling or discarding it. Reserve it for the first win. Keep it out of
+drop tables and crafting recipes.
 
 Add two patches to the pack. The menu reads the doll, the labels and the
 minimum story progress from `scripts/challengers/roster.sym.patch`. The
@@ -49,7 +51,7 @@ opponent. A lower-level fighter can still enter.
  pub struct Visitor {
 @@ -21,1 +25,7 @@
 +    if row == index {
-+        return Some(Visitor { reward: VisitorDoll, flag: "visitors/my-hero-won",
++        return Some(Visitor { reward: VisitorDoll, flag: "visitor/my-hero-won",
 +            minimum: 1403000,
 +            title: visitor_first, rematch: visitor_again });
 +    }
@@ -77,10 +79,11 @@ Add `scripts/challengers/desk.sym.patch` to connect the same doll to its opponen
      return None;
 ```
 
-Use distinct names for each pack. Keep the unchanged context lines with
-their leading spaces so other packs can insert at the same points. Pack
-order determines the order of the opponents. A menu selection lasts only
-for that conversation.
+For more visitors, repeat the declarations and lookup branches in both
+patches with distinct names. Increment `row` once per visitor and update
+the hunk line counts. Keep the unchanged context lines with their leading
+spaces so other packs can insert at the same points. The menu follows pack
+and registration order.
 
 The [field overlay](overlay.sym) lists the offices. The [picker](scripts/challengers/picker.sym)
 filters the [roster](scripts/challengers/roster.sym) by story progress and
