@@ -429,7 +429,7 @@ impl Cast {
         }
         if ability == Ability::Shrink {
             // The transformation pose starts next update, after actors move.
-            world.actors.get_mut(&source.0).unwrap().motion = None;
+            world.actors.get_mut(&source.0).unwrap().interrupt_motion();
         } else {
             cast.play_pose(&mut events.world, &events.resources, true)?;
         }
@@ -892,7 +892,7 @@ impl Cast {
             if let Some(enemy) = &mut actor.enemy {
                 enemy.pause_ticks = ticks;
                 enemy.reaction = effect;
-                actor.motion = None;
+                actor.interrupt_motion();
             }
         }
     }
@@ -1101,7 +1101,7 @@ impl Cast {
         });
         actor.animation = Some(animation);
         actor.scripted_animation = true;
-        actor.motion = None;
+        actor.interrupt_motion();
         Ok(())
     }
     fn restore_pose(&mut self, world: &mut GameWorld) {

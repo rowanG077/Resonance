@@ -1140,7 +1140,7 @@ impl NativeHost<'_> {
             NativeCall::MoveActorRelative => {
                 if let Some(actor) = self.world.actors.get_mut(&a[0]) {
                     if a[2] == 0 && a[3] == 0 {
-                        actor.motion = None;
+                        actor.interrupt_motion();
                     } else {
                         let angle = (a[1] as f32).to_radians();
                         let distance = a[2] as f32;
@@ -1843,7 +1843,7 @@ impl NativeHost<'_> {
                 self.world.mapped_input_foreground = self.foreground;
                 self.world.input_enabled = false;
                 if let Some(actor) = self.world.actors.get_mut(&self.world.controlled_actor) {
-                    actor.motion = None;
+                    actor.interrupt_motion();
                 }
             }
             NativeCall::EnableMappedInput => {

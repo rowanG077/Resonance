@@ -128,7 +128,7 @@ pub(super) fn resolve_motion(
                 // Keep their horizontal motion and hold the last height.
                 [actor.position[0], actor.position[1], previous[2]]
             } else {
-                actor.motion = None;
+                actor.interrupt_motion();
                 previous
             }
         });
@@ -345,35 +345,50 @@ mod tests {
         field.events.world.actors[&1].position
     }
 
+    fn start_move(field: &mut FieldSession, id: i32, body: &str) -> anyhow::Result<i32> {
+        let mut sources = resonance_script_content::modules();
+        sources.insert(
+            "walk".into(),
+            format!(
+                r#"
+            script field;
+            use game::actors;
+            use game::actors::Pace;
+            use game::field;
+            pub task run(actor: actors::Actor) {{ {body} }}
+        "#
+            ),
+        );
+        let actor = field
+            .events
+            .world
+            .authored_actor(id)
+            .map_err(anyhow::Error::msg)?;
+        field.events.start_authored(
+            crate::authored::compile_field("walk", &sources)?,
+            "walk::run",
+            &[actor.into()],
+        )
+    }
+
     #[test]
-    fn scripted_steps_reach_their_xy_on_a_slope_and_release_facing_on_interruption()
-    -> anyhow::Result<()> {
+    fn slope_steps_reach_the_target_and_release_facing_on_input() -> anyhow::Result<()> {
         let mut field = walking_from([0., 0., 100.], &[]);
         field.walkmesh = super::WalkMesh::new(&[CollisionGroup {
             surface: 0,
             vertices: vec![[-100., -100., 0.], [100., -100., 200.], [0., 100., 100.]],
             triangles: vec![[0, 1, 2]],
         }])?;
-        let mut sources = resonance_script_content::modules();
-        sources.insert(
-            "walk".into(),
+        let task = start_move(
+            &mut field,
+            1,
             r#"
-            script field;
-            use game::actors;
-            use game::actors::Pace;
-            use game::field;
-            pub task run() {
-                let actor = actors::controlled();
-                actors::move_relative(actor, 0, -20, Pace::Speed(1), actors::Facing::KeepHeading);
-                actors::move_to(actor, 1, 0, 0, Pace::Speed(1));
-                while actors::is_moving(actor) { await field::next_update(); }
-                actors::move_relative(actor, 0, -20, Pace::Speed(1), actors::Facing::KeepHeading);
-            }
-        "#
-            .into(),
-        );
-        let program = crate::authored::compile_field("walk", &sources)?;
-        let task = field.events.start_authored(program, "walk::run", &[])?;
+            actors::move_relative(actor, 0, -20, Pace::Speed(1), actors::Facing::KeepHeading);
+            actors::move_to(actor, 1, 0, 0, Pace::Speed(1));
+            while actors::is_moving(actor) { await field::next_update(); }
+            actors::move_relative(actor, 0, -20, Pace::Speed(1), actors::Facing::KeepHeading);
+        "#,
+        )?;
         step(&mut field, [0.; 2]);
         let held = |field: &FieldSession| field.events.world.actors[&1].appearance.fixed_heading;
         assert!(held(&field).is_none());
@@ -382,6 +397,30 @@ mod tests {
         assert!(held(&field).is_some());
         step(&mut field, [0., -12.]);
         assert!(held(&field).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn npc_releases_its_held_heading_at_the_edge_of_the_floor() -> anyhow::Result<()> {
+        let start = [0., 120., 0.];
+        let mut field = walking_from([0.; 3], &[start]);
+        start_move(
+            &mut field,
+            100,
+            "actors::move_relative(actor, 0, -20, Pace::Speed(5), actors::Facing::KeepHeading);",
+        )?;
+        step(&mut field, [0.; 2]);
+        assert!(
+            field.events.world.actors[&100]
+                .appearance
+                .fixed_heading
+                .is_some()
+        );
+        step(&mut field, [0.; 2]);
+        let actor = &field.events.world.actors[&100];
+        assert_eq!(actor.position, start);
+        assert!(actor.motion.is_none());
+        assert!(actor.appearance.fixed_heading.is_none());
         Ok(())
     }
 

@@ -1025,7 +1025,7 @@ impl EventRuntime {
         if kind == 0 {
             self.world.input_enabled = false;
             if let Some(controlled) = self.world.actors.get_mut(&self.world.controlled_actor) {
-                controlled.finish_motion();
+                controlled.interrupt_motion();
             }
         }
         Ok(true)
@@ -1064,7 +1064,7 @@ impl EventRuntime {
         self.interaction = Some(handle);
         self.world.input_enabled = false;
         if let Some(actor) = self.world.actors.get_mut(&self.world.controlled_actor) {
-            actor.finish_motion();
+            actor.interrupt_motion();
         }
         Ok(handle)
     }
@@ -1215,7 +1215,7 @@ impl EventRuntime {
         for (&id, actor) in &mut self.world.actors {
             actor.sampled_field_model = None;
             actor.rendered_eye_frame = None;
-            actor.finish_motion();
+            actor.interrupt_motion();
             actor.attachment = None;
             actor.enemy = None;
             // Incomplete setup may leave NPCs or puzzle props overlapping the

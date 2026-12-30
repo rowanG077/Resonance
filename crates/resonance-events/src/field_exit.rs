@@ -94,7 +94,7 @@ impl GameWorld {
         if let Some(actor) = self.actors.get_mut(&self.controlled_actor) {
             actor.scripted_animation = false;
             match exit.phase {
-                Phase::Walking(_) => actor.motion = None,
+                Phase::Walking(_) => actor.interrupt_motion(),
                 Phase::Facing => actor.target_heading = actor.heading,
                 _ => {}
             }
@@ -202,7 +202,7 @@ impl GameWorld {
             }
             Phase::Walking(start) => {
                 if actor.motion.is_none() || self.tick - start > APPROACH_LIMIT {
-                    actor.motion = None;
+                    actor.interrupt_motion();
                     actor.target_heading = exit.door.heading;
                     actor.scripted_animation = true;
                     exit.phase = Phase::Facing;

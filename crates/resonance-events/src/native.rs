@@ -675,7 +675,7 @@ impl NativeHost<'_> {
                     && self.world.skit.is_none()
                     && let Some(actor) = self.world.actors.get_mut(&a[3])
                 {
-                    actor.motion = None;
+                    actor.interrupt_motion();
                     if let Some(autonomy) = &mut actor.autonomy {
                         autonomy.begin_conversation();
                     }

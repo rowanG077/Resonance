@@ -698,11 +698,17 @@ impl Actor {
                 MotionControl::Speed | MotionControl::Timed(_)
             )
     }
-    fn set_motion(&mut self, motion: Option<ActorMotion>, control: MotionControl) {
-        // A held facing belongs to the old move, even if input interrupts it.
-        if self.movement_rotation_lock {
+    /// Authored KeepHeading belongs to one move. Original scenarios can
+    /// deliberately carry a held pose into the next movement command.
+    pub fn interrupt_motion(&mut self) {
+        if self.has_authored_motion() {
             self.finish_motion();
+        } else {
+            self.motion = None;
         }
+    }
+    fn set_motion(&mut self, motion: Option<ActorMotion>, control: MotionControl) {
+        self.interrupt_motion();
         self.motion_control = control;
         self.motion = motion;
     }
@@ -879,7 +885,7 @@ impl Actor {
         }
     }
 
-    pub(crate) fn finish_motion(&mut self) {
+    fn finish_motion(&mut self) {
         if self.movement_rotation_lock {
             // A backwards move ends in the held pose, ready for the next turn.
             self.face(self.model_heading());
