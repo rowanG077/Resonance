@@ -292,6 +292,7 @@ pub(crate) fn continuous_model(
     a.actor == b.actor
         && a.resource == b.resource
         && a.visible == b.visible
+        && a.grounded_host == b.grounded_host
         && a.bones.len() == b.bones.len()
         && Vec3::from_array(a.world[3][..3].try_into().unwrap())
             .distance_squared(Vec3::from_array(b.world[3][..3].try_into().unwrap()))

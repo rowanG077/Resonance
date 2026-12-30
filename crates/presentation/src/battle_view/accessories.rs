@@ -358,6 +358,9 @@ mod tests {
             )
             .to_cols_array_2d(),
             particle_world: Mat4::IDENTITY.to_cols_array_2d(),
+            sole_points: None,
+            sole_lift: 0.,
+            grounded_host: None,
             bones: Arc::new(resonance_content::animation::pose::Palette::independent(
                 vec![Mat4::from_translation(Vec3::X * 2.).to_cols_array_2d()],
             )),

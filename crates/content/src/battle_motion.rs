@@ -99,6 +99,17 @@ pub mod byte {
         u8::try_from(Selector::deserialize(d)?.0).map_err(D::Error::custom)
     }
 }
+pub mod optional {
+    use super::*;
+    pub(crate) type Wire = Option<String>;
+
+    pub fn serialize<S: Serializer>(slot: &Option<u16>, s: S) -> Result<S::Ok, S::Error> {
+        slot.map(Selector).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+        Ok(Option::<Selector>::deserialize(d)?.map(|slot| slot.0))
+    }
+}
 pub mod optional_byte {
     use super::*;
     pub(crate) type Wire = Option<String>;

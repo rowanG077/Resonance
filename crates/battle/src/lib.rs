@@ -160,11 +160,11 @@ pub use ledger::{Ledger, TitleMilestone};
 pub use melee::{MeleeAnchor, MeleeDefinition, MeleeVolume};
 pub use model::{
     ActorShadowFrame, BodySphere, CommonPose, DefeatAppearance, EffectModelAttachment,
-    EffectModelDefinition, EffectModelFrame, EffectModelParent, MainMotionObservation,
-    ModelDefinition, ModelFrame, ModelMaterial, ModelRequest, ModelSample, ModelSampler, Models,
-    MotionBinding, Playback, Pose, PoseAttraction, PreparedEffectModel, ReactionMotions,
-    ShadowDefinition, WeaponAttachment, WeaponDefinition, WeaponFrame, WeaponLayerDefinition,
-    WeaponPlayback, WeaponSlot, WeaponTextureAnimation, WeaponTextureFrame,
+    EffectModelDefinition, EffectModelFrame, EffectModelParent, GroundedHost,
+    MainMotionObservation, ModelDefinition, ModelFrame, ModelMaterial, ModelRequest, ModelSample,
+    ModelSampler, Models, MotionBinding, Playback, Pose, PoseAttraction, PreparedEffectModel,
+    ReactionMotions, ShadowDefinition, WeaponAttachment, WeaponDefinition, WeaponFrame,
+    WeaponLayerDefinition, WeaponPlayback, WeaponSlot, WeaponTextureAnimation, WeaponTextureFrame,
 };
 #[cfg(feature = "test-support")]
 pub use movement::FixtureMotion;

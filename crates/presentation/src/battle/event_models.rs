@@ -13,7 +13,8 @@ use std::{
 };
 
 type MotionKey = (AnimationSource, u32, u16);
-type Selection = (u64, MotionKey, u32, u32);
+// Seeking within a clip changes the sampled frame without starting another blend.
+type Selection = (u64, MotionKey, u32);
 
 const BOSS_ALIAS: i32 = 17;
 const SOLDIER_ALIASES: [i32; 2] = [100, 101];
@@ -164,6 +165,7 @@ impl State {
                     resource,
                     skeleton: source.skeleton.clone(),
                     body_spheres: vec![],
+                    sole_points: None,
                     reception_spheres: None,
                     motions: BTreeMap::new(),
                     secondary_motion: body.secondary_motion.prepare(&body.bone_names)?,
@@ -378,12 +380,7 @@ impl State {
                     clip,
                     animation.sample(tick, 0, duration / scale) * scale,
                     animation.blend_weight(tick),
-                    Some((
-                        source.instance,
-                        key,
-                        animation.start_tick,
-                        animation.phase_tick,
-                    )),
+                    Some((source.instance, key, animation.start_tick)),
                 )
             } else {
                 (actor.definition.initial.clip, 0., 1., None)

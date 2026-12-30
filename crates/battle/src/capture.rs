@@ -11,6 +11,7 @@ struct Link {
     captor: ActorId,
     action: ActionId,
     anchor: MeleeAnchor,
+    placed: bool,
     hidden: bool,
     release_kind: crate::RecoilKind,
     release_hitstun: Option<u16>,
@@ -33,6 +34,12 @@ impl State {
 impl Battle {
     pub(crate) fn held_victim(&self, captor: ActorId) -> Option<ActorId> {
         self.runtime[captor.index()].capture.held_victim
+    }
+
+    /// Contact can start a capture after this update's attachment visit.
+    pub(crate) fn placed_captor(&self, victim: ActorId) -> Option<ActorId> {
+        let link = self.runtime[victim.index()].capture.held_by?;
+        link.placed.then_some(link.captor)
     }
 
     pub(crate) fn is_captured(&self, victim: ActorId) -> bool {
@@ -84,6 +91,7 @@ impl Battle {
             captor,
             action,
             anchor,
+            placed: false,
             hidden: false,
             release_kind: self.actors[victim.index()].reaction.recoil.kind,
             release_hitstun: None,
@@ -130,6 +138,8 @@ impl Battle {
         self.actors[victim.index()].position = position;
         if let Some(hitstun) = link.release_hitstun {
             self.release_captured(link.captor, hitstun);
+        } else if let Some(link) = &mut self.runtime[victim.index()].capture.held_by {
+            link.placed = true;
         }
         Ok(true)
     }
@@ -267,6 +277,8 @@ mod tests {
                     )],
                 });
             let mut victim_model = crate::tests::model_definition(8, [(0, 10.)]);
+            model.sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
+            victim_model.sole_points = Some(Arc::from([(0, [0., 0., -60.])]));
             victim_model.skeleton.bones.push(Bone {
                 name: "reception".into(),
                 parent: Some(0),
@@ -384,14 +396,19 @@ mod tests {
                     .find(|model| model.actor == victim)
                     .unwrap();
                 assert_eq!(body.visible, expected);
-                if battle.is_captured(victim) {
-                    let placement =
+                if battle.placed_captor(victim) == Some(captor) {
+                    let mut placement =
                         battle.models().unwrap().body_placements()[victim.index()].unwrap();
+                    // The hand's lift takes precedence over the victim's deeper sole.
+                    placement[3][1] += 5.;
                     assert_eq!(
                         body.world, placement,
                         "the victim follows the current hand pose"
                     );
+                } else {
+                    assert_eq!(body.world[3][1], 60.);
                 }
+                assert_eq!(frame.weapons[0].world, body.world);
                 assert_eq!(
                     frame
                         .weapons
@@ -409,6 +426,8 @@ mod tests {
                 continue;
             }
             assert_eq!(battle.held_victim(captor), Some(victim));
+            assert_eq!(battle.placed_captor(victim), None);
+            visible(&mut battle, true)?;
             let before = match battle.runtime[victim.index()].task() {
                 ActorTask::Hurt { remaining } => *remaining,
                 _ => panic!("capture did not retain hurt"),
@@ -445,6 +464,7 @@ mod tests {
                 matches!(battle.runtime[victim.index()].task(), ActorTask::Hurt { remaining } if *remaining == before)
             );
             assert!(battle.is_captured(victim));
+            assert_eq!(battle.placed_captor(victim), Some(captor));
             visible(&mut battle, false)?;
             if reflected {
                 let actor = &mut battle.actors[victim.index()];
@@ -500,6 +520,7 @@ mod tests {
                     bone: 1,
                 },
             )?;
+            assert_eq!(battle.placed_captor(victim), None);
             battle.captured_visibility(captor, false);
             visible(&mut battle, false)?;
             battle.enter_death(captor, &mut Vec::new());

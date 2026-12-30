@@ -127,6 +127,7 @@ pub fn enemy_profile_body() -> crate::battle_profile::ProfileBody {
     };
     battle_profile::ProfileBody {
         marker_radii: Default::default(),
+        sole_points: Default::default(),
         hosted_body: None,
         walk_speed: 5.,
         run_speed: 10.,
@@ -171,6 +172,7 @@ pub fn enemy_profile_body() -> crate::battle_profile::ProfileBody {
         idle_effect: None,
         movement_effect: None,
         size: battle_profile::Size::Huge,
+        aerial_guard_motion: None,
         death_motion: 0,
         overlimit_bone: "root".into(),
         overlimit_scale: 1.,

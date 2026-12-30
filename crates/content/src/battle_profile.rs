@@ -409,6 +409,10 @@ pub struct ProfileTraits {
     pub immune_to_unison: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub body_motion_disabled: bool,
+    /// Blend a replacement body motion from the pose reached so far when
+    /// it interrupts an earlier transition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blend_from_current_pose: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub push_immovable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -540,6 +544,10 @@ pub struct ProfileBody {
     /// Actor-local collision radii for markers whose names encode a different size.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub marker_radii: BTreeMap<String, f32>,
+    /// Points on the soles, relative to each named joint. These keep the
+    /// drawn body above the arena floor when poses blend between strides.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sole_points: BTreeMap<String, Vec<[f32; 3]>>,
     pub walk_speed: f32,
     pub run_speed: f32,
     pub turn_ticks: u8,
@@ -636,6 +644,11 @@ pub struct ProfileBody {
     pub movement_effect: Option<RecurringEffect>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size: Size,
+    /// Air guard normally shares the alternate hurt slot. A model can
+    /// select another motion, including its standing guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "crate::battle_motion::optional")]
+    pub aerial_guard_motion: Option<u16>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     #[serde(with = "crate::battle_motion::byte")]
     pub death_motion: u8,

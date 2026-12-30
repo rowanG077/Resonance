@@ -272,6 +272,31 @@ pub(crate) struct Weapon {
 
 pub(super) struct PreparedPlay(Vec<Option<(u16, Clock)>>);
 
+/// Scene time drives body layers directly and mapped weapons proportionally.
+#[derive(Clone, Copy)]
+pub(super) enum PoseStep {
+    Clock(bool),
+    Scene {
+        sample: super::ModelSample,
+        duration: f32,
+    },
+}
+
+impl PoseStep {
+    fn apply(
+        self,
+        animation: &mut AnimatedPose,
+        skeleton: &Skeleton,
+        motion: &Motion,
+    ) -> Result<()> {
+        match self {
+            Self::Clock(true) => animation.advance(skeleton, motion, None).map(|_| ()),
+            Self::Clock(false) => animation.sample_pending(skeleton, motion, None).map(|_| ()),
+            Self::Scene { sample, .. } => sample.apply(animation, skeleton, motion, None),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "item_preflight_tests.rs"]
 mod item_preflight_tests;
@@ -387,24 +412,40 @@ impl Weapon {
         self.layers.iter_mut().map(|layer| &mut layer.shown)
     }
 
-    pub(super) fn body_clocks(&mut self) -> impl Iterator<Item = &mut Clock> {
+    pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
         self.layers
             .iter_mut()
+            .filter_map(|layer| layer.animation.as_mut().map(|(_, pose)| pose))
+            .filter(|pose| pose.linked_body)
+    }
+
+    /// Restore saved visibility and texture time without rewinding mapped animation.
+    pub(super) fn retain_mapped_poses(&mut self, live: &mut Self) {
+        for ((saved, current), definition) in self
+            .layers
+            .iter_mut()
+            .zip(&mut live.layers)
             .zip(&self.definition.layers)
-            .filter(|(_, definition)| matches!(definition.playback, WeaponPlayback::Body { .. }))
-            .filter_map(|(layer, _)| {
-                layer
-                    .animation
-                    .as_mut()
-                    .map(|(_, animation)| &mut animation.clock)
-            })
+        {
+            if matches!(
+                definition.playback,
+                WeaponPlayback::Body { .. } | WeaponPlayback::Owner { .. }
+            ) {
+                std::mem::swap(&mut saved.animation, &mut current.animation);
+                std::mem::swap(&mut saved.secondary, &mut current.secondary);
+                saved.shown.clip = current.shown.clip;
+                saved.shown.frame = current.shown.frame;
+                saved.shown.bones = Arc::clone(&current.shown.bones);
+            }
+        }
     }
 
     pub(super) fn advance_outgoing_owner_pose(&mut self) -> Result<()> {
         if self.enabled {
             for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-                if matches!(definition.playback, WeaponPlayback::Owner { .. })
-                    && let Some((clip, animation)) = &mut layer.animation
+                if let Some((clip, animation)) = &mut layer.animation
+                    && (animation.linked_body
+                        || matches!(definition.playback, WeaponPlayback::Owner { .. }))
                 {
                     animation.advance(&definition.skeleton, &definition.motions[clip], None)?;
                 }
@@ -413,12 +454,16 @@ impl Weapon {
         Ok(())
     }
 
-    pub(super) fn advance_body_pose(&mut self) -> Result<()> {
+    pub(super) fn sample_body_pose(&mut self, advance: bool) -> Result<()> {
         for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-            if matches!(definition.playback, WeaponPlayback::Body { .. })
-                && let Some((clip, animation)) = &mut layer.animation
+            if let Some((clip, animation)) = &mut layer.animation
+                && animation.linked_body
             {
-                animation.advance(&definition.skeleton, &definition.motions[clip], None)?;
+                PoseStep::Clock(advance).apply(
+                    animation,
+                    &definition.skeleton,
+                    &definition.motions[clip],
+                )?;
             }
         }
         Ok(())
@@ -447,15 +492,16 @@ impl Weapon {
                 WeaponPlayback::Rigid => None,
                 WeaponPlayback::Local(initial)
                 | WeaponPlayback::Owner { initial, .. }
-                | WeaponPlayback::Body { initial, .. } => Some((
-                    initial.clip,
-                    AnimatedPose::new(
+                | WeaponPlayback::Body { initial, .. } => {
+                    let mut pose = AnimatedPose::new(
                         &layer.skeleton,
                         &layer.motions[&initial.clip],
                         initial,
                         &layer.secondary_motion,
-                    )?,
-                )),
+                    )?;
+                    pose.linked_body = matches!(layer.playback, WeaponPlayback::Body { .. });
+                    Some((initial.clip, pose))
+                }
             };
             let bones = match &animation {
                 Some((_, pose)) => pose.pose(&layer.skeleton, [false; 3])?.0,
@@ -522,7 +568,7 @@ impl Weapon {
             return Ok(next);
         }
         let mut next = Self::new(definition, owner)?;
-        next.apply_play(next.prepare_play(body, duration, 0)?);
+        next.apply_play(next.prepare_play(body, duration, 0)?, false);
         for (layer, definition) in next.layers.iter_mut().zip(&next.definition.layers) {
             if let Some((clip, animation)) = &mut layer.animation {
                 animation.sample(
@@ -553,7 +599,7 @@ impl Weapon {
     #[cfg(test)]
     pub fn play(&mut self, body: Playback, duration: f32, blend: u8) -> Result<()> {
         let prepared = self.prepare_play(body, duration, blend)?;
-        self.apply_play(prepared);
+        self.apply_play(prepared, false);
         Ok(())
     }
 
@@ -586,10 +632,13 @@ impl Weapon {
                 else {
                     return Ok(None);
                 };
-                let mapped = body
-                    .clip
-                    .checked_add(offset)
-                    .filter(|clip| layer.motions.contains_key(clip));
+                // Optional string clips with no playable interval use the authored fallback.
+                let mapped = body.clip.checked_add(offset).filter(|clip| {
+                    layer
+                        .motions
+                        .get(clip)
+                        .is_some_and(|motion| Playback::valid_duration(motion.duration_frames))
+                });
                 let clip = mapped.unwrap_or(fallback);
                 let motion = &layer.motions[&clip];
                 // The owner validated this playback before staging its attachments.
@@ -615,19 +664,19 @@ impl Weapon {
             .map(PreparedPlay)
     }
 
-    pub(super) fn apply_play(&mut self, prepared: PreparedPlay) {
+    pub(super) fn apply_play(&mut self, prepared: PreparedPlay, from_current: bool) {
         for (layer, prepared) in self.layers.iter_mut().zip(prepared.0) {
             if let (Some((current, animation)), Some((clip, clock))) =
                 (&mut layer.animation, prepared)
             {
-                animation.start(clock);
+                animation.start_blend(clock, from_current);
                 *current = clip;
             }
         }
     }
 
     pub fn step(&mut self, owner: &ModelFrame, advance: bool) -> Result<()> {
-        self.step_with_clocks(owner, advance, advance, [0.; 3])
+        self.step_with_clocks(owner, advance, advance, PoseStep::Clock(advance), [0.; 3])
     }
 
     pub(super) fn step_with_clocks(
@@ -635,6 +684,7 @@ impl Weapon {
         owner: &ModelFrame,
         advance: bool,
         carried_advance: bool,
+        body_step: PoseStep,
         draw_offset: [f32; 3],
     ) -> Result<()> {
         if !self.enabled {
@@ -682,16 +732,30 @@ impl Weapon {
             };
             let mut bones = if let Some((clip, animation)) = &mut layer.animation {
                 let motion = &definition.motions[clip];
-                let advance_pose = if layer.action_pose {
-                    carried_advance
-                } else {
-                    advance
+                let step = match (definition.playback, body_step) {
+                    (WeaponPlayback::Body { .. }, _) => body_step,
+                    (
+                        WeaponPlayback::Owner { offset, .. },
+                        PoseStep::Scene {
+                            mut sample,
+                            duration,
+                        },
+                    ) => {
+                        if sample.clip.checked_add(offset) == Some(*clip) {
+                            sample.frame = sample.frame / duration * motion.duration_frames;
+                            PoseStep::Scene { sample, duration }
+                        } else {
+                            // A fallback keeps its own phase but follows scene controls.
+                            animation.clock.stopped = false;
+                            animation.clock.rate = sample.rate;
+                            animation.clock.repeat = sample.repeat;
+                            PoseStep::Clock(advance)
+                        }
+                    }
+                    _ if layer.action_pose => PoseStep::Clock(carried_advance),
+                    _ => PoseStep::Clock(advance),
                 };
-                if advance_pose {
-                    animation.advance(&definition.skeleton, motion, None)?;
-                } else {
-                    animation.sample_pending(&definition.skeleton, motion, None)?;
-                }
+                step.apply(animation, &definition.skeleton, motion)?;
                 layer.shown.clip = Some(*clip);
                 layer.shown.frame = animation.clock.frame;
                 animation.pose(&definition.skeleton, [false; 3])?.0
@@ -772,6 +836,9 @@ mod tests {
                 ..Default::default()
             }
             .matrix(),
+            sole_points: None,
+            sole_lift: 0.,
+            grounded_host: None,
             particle_world: Transform {
                 translation: [100., 200., 300.],
                 ..Default::default()
@@ -840,8 +907,30 @@ mod tests {
     }
 
     #[test]
-    fn private_body_clip_keeps_the_linked_weapon_track_on_play_and_reequip() -> Result<()> {
-        let mut body = crate::tests::model_definition(10, [(0, 6.), (30, 20.), (111, 10.)]);
+    fn static_owner_mapping_uses_the_linked_weapons_fallback() -> Result<()> {
+        let mut layer = definition().layers.remove(0);
+        Arc::make_mut(layer.motions.get_mut(&90).unwrap()).duration_frames = 0.;
+        let definition = WeaponDefinition::new(WeaponSlot(0), 0, vec![layer], vec![])?;
+        let mut weapon = Weapon::new(Arc::new(definition), &owner())?;
+        weapon.play(
+            Playback {
+                clip: 30,
+                frame: 2.,
+                rate: 1.,
+                repeat: true,
+            },
+            10.,
+            0,
+        )?;
+        weapon.step(&owner(), true)?;
+        assert_eq!(weapon.frames().next().unwrap().clip, Some(60));
+        Ok(())
+    }
+
+    #[test]
+    fn private_body_clip_maps_weapon_time_on_play_reequip_and_scene_seek() -> Result<()> {
+        let mut body =
+            crate::tests::model_definition(10, [(0, 6.), (1, 10.), (30, 20.), (111, 10.)]);
         body.weapon_motion_slots.insert(111, 30);
         body.weapons.push(Arc::new(definition()));
         let actor = crate::tests::actor(crate::Side::Party);
@@ -863,6 +952,40 @@ mod tests {
         };
         verify(&model.weapons[0]);
         verify(&model.prepare_weapons(&[Arc::new(definition())])?[0]);
+
+        // The script seeks to frame 7 of 10. Its linked clip spans 20 frames.
+        let mut scene = crate::model::ModelSampler(model);
+        let sample = crate::ModelSample {
+            clip: 111,
+            frame: 7.,
+            blend_weight: 1.,
+            restart: false,
+            rate: 0.,
+            repeat: false,
+            blend_ticks: 0,
+        };
+        let (_, shown) = scene.sample(&actor, sample, false, &|_, _, local| local)?;
+        assert_eq!((shown[0].clip, shown[0].frame), (Some(90), 14.));
+
+        // Slot 61 is absent. The six-frame fallback should pause and wrap
+        // on its own timeline when the script changes the playback flags.
+        for (restart, rate, repeat, expected) in [
+            (true, 0., false, 0.),
+            (false, 4., false, 4.),
+            (false, 0., false, 4.),
+            (false, 4., false, 6.),
+            (false, 4., true, 4.),
+        ] {
+            let next = crate::ModelSample {
+                clip: 1,
+                restart,
+                rate,
+                repeat,
+                ..sample
+            };
+            let (_, shown) = scene.sample(&actor, next, true, &|_, _, local| local)?;
+            assert_eq!((shown[0].clip, shown[0].frame), (Some(60), expected));
+        }
         Ok(())
     }
 

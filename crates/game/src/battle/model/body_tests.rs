@@ -176,11 +176,11 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
         })?
         .into(),
     );
-    let motion = Motion {
-        duration_frames: 30.,
-        tracks: vec![],
-    };
-    for slot in [0, 2, 3, 4, 7, 9, 21] {
+    for slot in [0, 2, 3, 4, 7, 9, 21, 300, 301] {
+        let motion = Motion {
+            duration_frames: if slot == 301 { 0. } else { 30. },
+            tracks: vec![],
+        };
         let path = format!("models/previews/test-enemy/motion/{slot}.glb");
         files.insert(
             path.clone(),
@@ -207,7 +207,7 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
                 joints: Default::default(),
                 resource_slot: slot,
                 motion: path,
-                duration_seconds: 1.,
+                duration_seconds: motion.duration_frames / 30.,
                 animation_resource: None,
                 pose_chains: vec![],
             });
@@ -364,12 +364,108 @@ fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
 }
 
 #[test]
+fn sole_points_bind_each_local_offset_to_its_named_joint() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let mut source = rules(&files)?;
+    let mut profile = serde_json::to_value(&source.profile)?;
+    profile["sole_points"] = serde_json::json!({
+        "root": [[0, 0, -2]],
+        "body": [[1, -3, 0], [4, 5, 6]]
+    });
+    source.profile = serde_json::from_value(profile)?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    let points = model
+        .sole_points
+        .as_deref()
+        .context("missing sole bindings")?;
+    for expected in [(0, [0., 0., -2.]), (1, [1., -3., 0.]), (1, [4., 5., 6.])] {
+        assert!(points.contains(&expected), "{points:?}");
+    }
+    source
+        .profile
+        .sole_points
+        .insert("missing-foot".into(), vec![[0.; 3]]);
+    let error = prepare_body(&files, &monster, &enemy, &source, 0, setup(7)).unwrap_err();
+    assert!(error.to_string().contains("missing-foot"), "{error:#}");
+    Ok(())
+}
+
+#[test]
+fn aerial_guard_override_preserves_alternate_hurt() -> Result<()> {
+    let (files, mut monster, enemy) = snapshot()?;
+    let mut source = rules(&files)?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    assert_eq!(model.reactions.guard, [Some(2), Some(4)]);
+    let mut profile = serde_json::to_value(&source.profile)?;
+    assert!(profile.get("aerial_guard_motion").is_none());
+    profile["aerial_guard_motion"] = "slot-300".into();
+    source.profile = serde_json::from_value(profile)?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    assert_eq!(model.reactions.guard, [Some(2), Some(300)]);
+    assert_eq!(model.reactions.hurt, [Some(3), Some(4)]);
+
+    // A single key at frame zero is a valid GLB, but cannot drive a battle clock.
+    source.profile.aerial_guard_motion = Some(301);
+    let error = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))
+        .err()
+        .context("accepted a static guard")?;
+    assert!(error.to_string().contains("aerial guard motion 301"));
+
+    source.profile.aerial_guard_motion = None;
+    monster.preview.parts[0]
+        .scene
+        .clips
+        .retain(|clip| clip.resource_slot != 4);
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    assert_eq!(model.reactions.guard, [Some(2), None]);
+    source.profile.aerial_guard_motion = Some(4);
+    assert!(prepare_body(&files, &monster, &enemy, &source, 0, setup(7)).is_err());
+    Ok(())
+}
+
+#[test]
+fn explicit_aerial_guard_requires_a_mapped_clip_on_each_secondary_layer() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let mut secondary = battle_model::SecondaryBody {
+        model_slot: 1,
+        motion_offset: 1,
+        model: battle_model::ModelPart {
+            rig: enemy.body,
+            layer_skeletons: Default::default(),
+            layers: vec![monster.preview.parts[0].clone(); 2],
+        },
+    };
+    let prepare = |body: &battle_model::SecondaryBody, guard| {
+        battle::weapon::secondary_body(
+            &files,
+            body,
+            &[ResourceId(8), ResourceId(9)],
+            None,
+            setup(7).initial,
+            guard,
+        )
+    };
+    prepare(&secondary, None)?; // No mapped slot 5 for the implicit guard.
+    prepare(&secondary, Some(2))?;
+    assert!(prepare(&secondary, Some(300)).is_err()); // Static slot 301.
+    secondary.model.layers[1]
+        .scene
+        .clips
+        .retain(|clip| clip.resource_slot != 3);
+    assert!(prepare(&secondary, Some(2)).is_err());
+    assert!(prepare(&secondary, Some(u16::MAX)).is_err());
+    Ok(())
+}
+
+#[test]
 fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Result<()> {
     let (files, monster, enemy) = snapshot()?;
     let mut source = rules(&files)?;
+    source.profile.traits.blend_from_current_pose = true;
     for disabled in [false, true] {
         source.profile.traits.body_motion_disabled = disabled;
         let (mut actor, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+        assert!(model.reactions.blend_from_current_pose);
         actor.position = [300., 0., 0.];
         let mut party = actor.clone();
         party.side = Side::Party;

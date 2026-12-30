@@ -398,7 +398,7 @@ impl Models {
                 });
             // A companion's previous action may still have a temporary weapon equipped.
             if saved.action.take().is_some() {
-                model.install_weapons(saved.ordinary.clone());
+                model.restore_weapons(saved.ordinary.clone());
                 saved.overridden.clear();
             }
         }
@@ -447,7 +447,7 @@ impl Models {
             Some(_) => return,
         };
         if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
-            model.install_weapons(ordinary);
+            model.restore_weapons(ordinary);
         }
     }
 
@@ -525,7 +525,7 @@ impl Models {
                 return true;
             }
             if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
-                model.install_weapons(saved.ordinary.clone());
+                model.restore_weapons(saved.ordinary.clone());
             }
             false
         });
@@ -538,7 +538,9 @@ impl Models {
         clock: BattleClock,
         settle: bool,
     ) -> Result<()> {
-        self.advance_with_release(frame, clock, settle, None, &[])
+        self.advance_with_release(frame, clock, settle, None, &[])?;
+        frame.place_attachments();
+        Ok(())
     }
 
     pub(crate) fn advance_with_release(
@@ -596,7 +598,7 @@ impl Models {
                     return true;
                 }
                 if let Some(model) = self.models.get_mut(actor.index()).and_then(Option::as_mut) {
-                    model.install_weapons(saved.ordinary.clone());
+                    model.restore_weapons(saved.ordinary.clone());
                 }
                 false
             });
@@ -763,7 +765,7 @@ impl Models {
                 if cinematic && advance_pose && model.animation.pending_sample {
                     model.sample_main(false)?;
                     for weapon in &mut model.weapons {
-                        weapon.advance_body_pose()?;
+                        weapon.sample_body_pose(true)?;
                     }
                 }
                 if actor.activity != Activity::Idle {
@@ -872,9 +874,7 @@ impl Models {
                     .is_none_or(|scene| !scene.hidden.contains(&ActorId(index as u8)));
             let mut body = model.render_frame(actor);
             body.visible &= visible;
-            for (coordinate, delta) in body.world[3].iter_mut().zip(draw_offset) {
-                *coordinate += delta;
-            }
+            body.place_for_draw(draw_offset);
             for equipment in &model.weapons {
                 let hidden = actor
                     .hidden_normal_weapons
@@ -885,11 +885,6 @@ impl Models {
                     hidden
                 };
                 for mut weapon in equipment.frames().cloned() {
-                    if body.world[3] != model.shown.world[3]
-                        && let Some(attachment) = weapon.attachment
-                    {
-                        weapon.world = attachment.world(&body);
-                    }
                     weapon.visible &= visible;
                     if weapon.visible && draw_hidden != hidden {
                         weapon.normal_draw_override = Some(!draw_hidden);

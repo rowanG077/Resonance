@@ -314,7 +314,7 @@ impl Battle {
                         .models
                         .as_ref()
                         .context("dropped weapon has no models")?
-                        .anchor(owner, *anchor)?;
+                        .draw_anchor(owner, *anchor)?;
                     runtime.enemy_behavior.dropped_weapon = Some(DroppedWeapon {
                         world: glam::Mat4::from_rotation_translation(
                             glam::Quat::from_euler(
@@ -488,7 +488,7 @@ impl Battle {
             } else {
                 anchors
                     .iter()
-                    .map(|&anchor| models.anchor(owner, anchor))
+                    .map(|&anchor| models.draw_anchor(owner, anchor))
                     .collect::<Result<Vec<_>>>()?
             };
             models.select_primary_weapons(

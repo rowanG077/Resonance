@@ -2227,6 +2227,9 @@ mod tests {
             root_translation: [0.; 3],
             world: bevy::math::Mat4::from_translation(bevy::math::Vec3::new(10., 20., 30.))
                 .to_cols_array_2d(),
+            sole_points: None,
+            sole_lift: 0.,
+            grounded_host: None,
             particle_world: bevy::math::Mat4::from_translation(bevy::math::Vec3::new(
                 10., 20., 30.,
             ))

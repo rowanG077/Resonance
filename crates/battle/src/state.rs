@@ -447,9 +447,10 @@ pub enum Cue {
     /// Initialize at creation, before the ordinary emitter update.
     InitializedEffect(crate::EffectRequest),
     /// Resolve a detached emission after the current model pose is ready.
-    InitializedBoneEffect {
+    BoneEffect {
         request: crate::EffectRequest,
         anchor: crate::MeleeAnchor,
+        initialized: bool,
     },
     InitializedActionEffect {
         action: ActionId,
@@ -2257,23 +2258,6 @@ impl Battle {
                 crate::model::UpdatePhase::PoseOnly
             },
         )?;
-        for cue in cues.iter_mut() {
-            if let Cue::InitializedBoneEffect { request, anchor } = cue {
-                request.origin = self
-                    .models
-                    .as_ref()
-                    .context("carried effect has no model")?
-                    .anchor_at(
-                        request.owner,
-                        *anchor,
-                        body_placements
-                            .get(request.owner.index())
-                            .copied()
-                            .flatten(),
-                    )?;
-                *cue = Cue::InitializedEffect(request.clone());
-            }
-        }
         // Carried creatures consume the current pose before the host's placement
         // is published, just like this update's contact geometry.
         let hosted_positions = self.hosted_positions(&body_placements)?;
@@ -2348,6 +2332,26 @@ impl Battle {
                 crate::model::UpdatePhase::FinishPose
             },
         )?;
+        // Weapon palettes and simulated joints are ready only after the final pose pass.
+        for cue in cues.iter_mut() {
+            if let Cue::BoneEffect {
+                request,
+                anchor,
+                initialized,
+            } = cue
+            {
+                request.origin = self
+                    .models
+                    .as_ref()
+                    .context("carried effect has no model")?
+                    .draw_anchor(request.owner, *anchor)?;
+                *cue = if *initialized {
+                    Cue::InitializedEffect(request.clone())
+                } else {
+                    Cue::Effect(request.clone())
+                };
+            }
+        }
         let launches: Vec<_> = self
             .projectiles
             .iter()

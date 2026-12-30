@@ -136,6 +136,17 @@ pub(super) fn motions(
     Ok(motions)
 }
 
+pub(super) fn validate_aerial_guard(motions: &BTreeMap<u16, Arc<Motion>>, clip: u16) -> Result<()> {
+    let motion = motions
+        .get(&clip)
+        .with_context(|| format!("missing aerial guard motion {clip}"))?;
+    ensure!(
+        Playback::valid_duration(motion.duration_frames),
+        "invalid duration for aerial guard motion {clip}"
+    );
+    Ok(())
+}
+
 /// Prepare artwork against an immutable actor; gameplay traits are already installed.
 pub(super) fn body(
     files: &Files,
@@ -156,6 +167,9 @@ pub(super) fn body(
         "battle body bindings differ from the shared model"
     );
     let clip = |id| motions.contains_key(&id).then_some(id);
+    if let Some(id) = profile.aerial_guard_motion {
+        validate_aerial_guard(&motions, id)?;
+    }
     let hurt = if !profile.traits.suppress_hurt_motion {
         clip(MotionRole::Hurt.id())
     } else {
@@ -166,10 +180,15 @@ pub(super) fn body(
     } else {
         None
     };
+    let blend_from_current_pose = profile.traits.blend_from_current_pose;
     let reactions = if profile.traits.body_motion_disabled {
-        ReactionMotions::default()
+        ReactionMotions {
+            blend_from_current_pose,
+            ..Default::default()
+        }
     } else {
         ReactionMotions {
+            blend_from_current_pose,
             walk: clip(MotionRole::Walk.id()),
             run: clip(MotionRole::Run.id()),
             chant: clip(MotionRole::Chant.id()).or_else(|| clip(MotionRole::Cast.id())),
@@ -191,7 +210,7 @@ pub(super) fn body(
             }),
             stopping: clip(MotionRole::Stop.id()),
             hurt: [hurt, alternate],
-            guard: [clip(2), clip(4)],
+            guard: [clip(2), clip(profile.aerial_guard_motion.unwrap_or(4))],
             stunned: clip(21),
             breakfall: clip(MotionRole::Breakfall.id()),
             airborne: clip(MotionRole::Fall.id()),
@@ -228,7 +247,16 @@ pub(super) fn body(
         .diagnostics()
         .attempt("battle blink", profile.blinks())?
         .unwrap_or_default();
+    let mut sole_points = Vec::new();
+    for (name, points) in &profile.sole_points {
+        let bone = rig
+            .skeleton
+            .bone(name)
+            .with_context(|| format!("missing sole joint {name:?}"))?;
+        sole_points.extend(points.iter().map(|&point| (bone, point)));
+    }
     let mut model = ModelDefinition {
+        sole_points: (!sole_points.is_empty()).then(|| Arc::from(sole_points)),
         pose_attractions: ModelDefinition::prepare_pose_attractions(&scene.secondary_motion),
         tint: [64, 64, 64, profile.body_alpha],
         defeat_appearance: match (profile.death_motion, profile.traits.retain_defeated_body) {

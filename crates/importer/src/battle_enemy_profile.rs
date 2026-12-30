@@ -106,6 +106,7 @@ pub fn traits(flags: u32, body: u16) -> ProfileTraits {
         launch_immune: flags & 0x2000000 != 0,
         immune_to_unison: flags & 0x4000000 != 0,
         body_motion_disabled: flags & 0x8000000 != 0,
+        blend_from_current_pose: false,
         push_immovable: flags & 0x10000000 != 0,
         unrestricted_arena: flags & 0x40000000 != 0,
         enemy_contact_recovery: flags & 0x80000000 != 0,
@@ -277,6 +278,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
     let profile = Profile {
         body: ProfileBody {
             marker_radii: Default::default(),
+            sole_points: Default::default(),
             walk_speed: float(b, 0x20)?,
             run_speed: float(b, 0x24)?,
             turn_ticks: b[0x2c],
@@ -355,6 +357,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -
                 usize::from(b[0xeb]),
                 "size",
             )?,
+            aerial_guard_motion: None,
             death_motion: b[0x9c],
             overlimit_bone,
             overlimit_scale: float(b, 0xb4)?,

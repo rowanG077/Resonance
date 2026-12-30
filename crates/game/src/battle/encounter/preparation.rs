@@ -1049,6 +1049,7 @@ impl Assets {
                     &resources,
                     attachment,
                     initial,
+                    definition.profile.aerial_guard_motion,
                 )?;
                 Arc::get_mut(model)
                     .context("enemy body shared before secondary body")?

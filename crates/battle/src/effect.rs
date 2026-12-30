@@ -393,10 +393,10 @@ impl EffectFollow {
         use resonance_content::animation::transform_point;
         let model = frame.models.iter().find(|model| model.actor == actor)?;
         let bone = model.bones.get(usize::from(bone))?;
-        Some(transform_point(
-            model.particle_world,
-            transform_point(*bone, [0.; 3]),
-        ))
+        // Followers use the prior placement, but the current pose and its floor correction.
+        let mut origin = transform_point(model.particle_world, transform_point(*bone, [0.; 3]));
+        origin[1] += model.sole_lift;
+        Some(origin)
     }
 
     pub(crate) fn position(self, frame: &BattleFrame) -> Option<[f32; 3]> {

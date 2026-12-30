@@ -41,6 +41,7 @@ pub struct DefenseSystemDefinition {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct State {
     deployment_age: Option<u16>,
+    attached_arms: crate::ActorSet,
     cleaned_up: bool,
     base_defense: i32,
     self_age: u32,
@@ -327,6 +328,15 @@ impl Battle {
         Ok(Some(positions))
     }
 
+    /// Only arms placed by the controller share the core's draw lift.
+    pub(crate) fn attached_defense_core(&self, arm: ActorId) -> Option<ActorId> {
+        let core = self.prepared.defense_system.as_ref()?.core;
+        (self.defense_system.attached_arms.contains(arm)
+            && self.actors[arm.index()].available()
+            && self.actors[core.index()].available())
+        .then_some(core)
+    }
+
     /// Preserve fixed components and prior arm anchors after ordinary movement and pushing.
     pub(crate) fn attach_defense_arms(&mut self, positions: Option<[[f32; 3]; 4]>) {
         let Some(definition) = self.prepared.defense_system.as_ref() else {
@@ -336,6 +346,7 @@ impl Battle {
         let actor = &mut self.actors[repair.index()];
         actor.position = position;
         actor.heading = definition.repair_heading;
+        self.defense_system.attached_arms = Default::default();
         let Some(positions) = positions else {
             return;
         };
@@ -348,6 +359,7 @@ impl Battle {
                 let actor = &mut self.actors[arm.actor.index()];
                 actor.position = position;
                 actor.movement.vertical = 0.;
+                self.defense_system.attached_arms.insert(arm.actor);
             }
         }
     }
@@ -562,6 +574,7 @@ mod tests {
         }
         let mut model = crate::tests::model_definition(7, [(0, 30.), (32, 60.)]);
         model.skeleton.bones[0].bind.translation = [185., 0., 400.];
+        model.sole_points = Some(std::sync::Arc::from([(0, [0., 0., -405.])]));
         // Deployment moves the anchor; attachments retain the completed prior pose.
         std::sync::Arc::make_mut(model.motions.get_mut(&32).unwrap())
             .tracks
@@ -584,12 +597,13 @@ mod tests {
                     },
                 )],
             });
+        let arm = crate::tests::model_definition(8, [(0, 30.)]);
         battle.set_models(crate::Models::new(
             battle.actors(),
             vec![
                 None,
                 Some(std::sync::Arc::new(model)),
-                None,
+                Some(std::sync::Arc::new(arm)),
                 None,
                 None,
                 None,
@@ -600,6 +614,14 @@ mod tests {
             Default::default(),
             resonance_content::diagnostics::Diagnostics::new(true),
         )?);
+        let assert_unattached = |battle: &mut Battle| -> Result<()> {
+            let mut frame = battle.snapshot();
+            battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+            assert_eq!(frame.models[1].grounded_host, None);
+            assert_eq!(frame.models[1].world[3][1], frame.actors[2].position[1]);
+            Ok(())
+        };
+        assert_unattached(&mut battle)?;
         for update in 0..123 {
             if update == 1 {
                 battle.actors[core.index()].hp = 66;
@@ -631,10 +653,20 @@ mod tests {
             }
             battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
             assert_eq!(frame.models[0].clip, if update == 0 { 0 } else { 32 });
+            let lift = frame.models[0].sole_lift;
+            assert!((lift - 5.).abs() < 0.001);
+            let mut drawn = crate::model::world_at(&frame.actors[2], expected);
+            drawn[3][1] += lift;
+            assert_eq!(frame.models[1].world, drawn);
             assert_eq!(battle.defense_arm_waiting(ActorId(2)), update <= 120);
             for arm in (2..6).map(ActorId) {
                 assert!(!battle.target_available(ActorId(0), arm));
             }
+        }
+        for actor in [ActorId(2), core] {
+            battle.actors[actor.index()].availability = crate::ActorAvailability::Petrified;
+            assert_unattached(&mut battle)?;
+            battle.actors[actor.index()].availability = crate::ActorAvailability::Active;
         }
         // Defeating the closest helper must not redirect the party to an arm.
         battle.runtime[0].set_target(repair);
