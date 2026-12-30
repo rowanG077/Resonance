@@ -966,6 +966,32 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
 }
 
 #[test]
+fn timed_motion_finishes_even_when_one_step_rounds_to_zero() {
+    let program = compile(
+        r#"
+        use game::actors;
+        pub task main() {
+            actors::move_to(actors::controlled(), 8193, 0, 0, actors::Pace::Duration(2048ticks));
+        }
+        "#,
+    );
+    let mut runtime = runtime();
+    runtime.world.controlled_actor = 1;
+    runtime
+        .world
+        .insert_actor(1, resonance_events::Actor::new(1, [8192., 0., 0.]));
+    runtime.start_authored(program, "test::main", &[]).unwrap();
+    runtime.step().unwrap();
+    for _ in 0..2048 {
+        assert!(runtime.world.actors[&1].motion.is_some());
+        runtime.step().unwrap();
+    }
+    assert_eq!(runtime.world.actors[&1].position[0], 8193.);
+    runtime.step().unwrap();
+    assert!(runtime.world.actors[&1].motion.is_none());
+}
+
+#[test]
 fn negative_relative_distance_reverses_direction_for_both_paces() {
     for pace in ["Speed(5)", "Duration(2ticks)"] {
         let program = compile(&format!(

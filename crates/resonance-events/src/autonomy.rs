@@ -198,7 +198,7 @@ impl crate::GameWorld {
         // A field animation change immediately updates the actor. Complete this
         // walking step before a subsequent command can change its activity.
         if actor.motion.is_some() {
-            if !actor.input_motion
+            if actor.motion_control != crate::world::MotionControl::Input
                 && actor
                     .enemy
                     .as_ref()

@@ -104,6 +104,13 @@ pub(crate) enum CostumeOverride {
     Explicit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MotionControl {
+    Input,
+    Script,
+    Timed(u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct Actor {
     /// A removed actor completes its current presentation before being reclaimed.
@@ -215,7 +222,7 @@ pub struct Actor {
     pub field_weapon: Option<FieldWeapon>,
     pub field_weapon_owner: Option<resonance_content::characters::Key>,
     pub motion: Option<ActorMotion>,
-    pub(crate) input_motion: bool,
+    pub(crate) motion_control: MotionControl,
     /// Native movement rate remains readable after a scripted destination ends.
     pub(crate) movement_speed: f32,
     pub autonomy: Option<crate::Autonomy>,
@@ -667,7 +674,7 @@ impl Actor {
             field_weapon: None,
             field_weapon_owner: None,
             motion: None,
-            input_motion: false,
+            motion_control: MotionControl::Script,
             movement_speed: 0.,
             autonomy: None,
             scripted_animation: false,
@@ -684,12 +691,31 @@ impl Actor {
         self.face(heading);
     }
     pub fn set_input_motion(&mut self, motion: Option<ActorMotion>) {
-        self.input_motion = motion.is_some();
+        self.motion_control = MotionControl::Input;
         self.motion = motion;
     }
     pub(crate) fn set_script_motion(&mut self, motion: ActorMotion) {
-        self.input_motion = false;
+        self.motion_control = MotionControl::Script;
         self.motion = Some(motion);
+    }
+    pub(crate) fn move_toward(
+        &mut self,
+        target: [f32; 3],
+        pace: i32,
+        authored: bool,
+    ) -> Result<(), String> {
+        let mut from = self.position;
+        // Imported commands use the spatial distance even for grounded movement.
+        if self.grounded && authored {
+            from[2] = target[2];
+        }
+        let motion = ActorMotion::toward(from, target, pace)?;
+        self.set_movement_speed(motion.speed);
+        self.set_script_motion(motion);
+        if authored && pace < 0 {
+            self.motion_control = MotionControl::Timed(ActorMotion::duration(pace));
+        }
+        Ok(())
     }
     pub fn movement_speed(&self) -> f32 {
         self.motion.as_ref().map_or_else(
@@ -792,9 +818,22 @@ impl Actor {
             delta[if battle_space { 1 } else { 2 }] = 0.;
         }
         let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-        // A slow scripted move can still have several steps inside a single unit.
-        let subunit = motion.speed > 0. && motion.speed < 1.;
-        if distance < f32::EPSILON || (!subunit && distance < 1.) {
+        // Timed moves consume a tick even if a fractional step rounds back to
+        // the same position. The last tick covers the remaining displacement.
+        let fraction = match &mut self.motion_control {
+            MotionControl::Timed(0) => None,
+            MotionControl::Timed(remaining) => {
+                let fraction = 1. / *remaining as f32;
+                *remaining -= 1;
+                if distance == 0. {
+                    return;
+                }
+                Some(fraction)
+            }
+            _ if distance < 1. => None,
+            _ => Some((motion.speed / distance).min(1.)),
+        };
+        let Some(fraction) = fraction else {
             if self.movement_rotation_lock {
                 // A backwards move ends in the held pose, ready for the next turn.
                 self.face(self.model_heading());
@@ -809,14 +848,13 @@ impl Actor {
             }
             self.motion = None;
             return;
-        }
+        };
         let heading = if battle_space {
             delta[2].atan2(delta[0])
         } else {
             delta[0].atan2(-delta[1])
         };
         self.target_heading = heading.to_degrees().rem_euclid(360.);
-        let fraction = (motion.speed / distance).min(1.);
         for (i, delta) in delta.into_iter().enumerate() {
             self.position[i] += delta * fraction;
         }
@@ -828,6 +866,10 @@ pub struct ActorMotion {
     pub speed: f32,
 }
 impl ActorMotion {
+    fn duration(pace: i32) -> u32 {
+        (pace as u32 & 0x7fff_ffff).max(1)
+    }
+
     pub(crate) fn toward(
         from: [f32; 3],
         target: [f32; 3],
@@ -838,7 +880,7 @@ impl ActorMotion {
             .sum::<f32>()
             .sqrt();
         let speed = if speed_or_duration < 0 {
-            distance / (speed_or_duration as u32 & 0x7fff_ffff).max(1) as f32
+            distance / Self::duration(speed_or_duration) as f32
         } else {
             speed_or_duration as f32
         };

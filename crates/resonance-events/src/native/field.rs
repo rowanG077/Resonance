@@ -1149,9 +1149,7 @@ impl NativeHost<'_> {
                             actor.position[1] - angle.cos() * distance,
                             actor.position[2],
                         ];
-                        let motion = crate::ActorMotion::toward(actor.position, target, a[3])?;
-                        actor.set_movement_speed(motion.speed);
-                        actor.set_script_motion(motion);
+                        actor.move_toward(target, a[3], self.program.authored().is_some())?;
                         actor.movement_rotation_lock = a[4] != 0;
                         actor.update_rotation_lock(self.world.tick);
                     }
@@ -1160,15 +1158,7 @@ impl NativeHost<'_> {
             NativeCall::MoveActor => {
                 if let Some(actor) = self.world.actors.get_mut(&a[0]) {
                     let target = [a[1] as f32, a[2] as f32, a[3] as f32];
-                    let mut from = actor.position;
-                    // Timed field moves cover the axes that step_motion advances.
-                    // Imported commands use the original spatial distance.
-                    if actor.grounded && self.program.authored().is_some() {
-                        from[2] = target[2];
-                    }
-                    let motion = crate::ActorMotion::toward(from, target, a[4])?;
-                    actor.set_movement_speed(motion.speed);
-                    actor.set_script_motion(motion);
+                    actor.move_toward(target, a[4], self.program.authored().is_some())?;
                 }
             }
             NativeCall::SetActorOrientation => {
