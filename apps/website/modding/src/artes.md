@@ -147,6 +147,36 @@ its blend and any changes to playback speed.
 The contacts, `duration` and `chain_at` stay on the absolute action clock.
 If you stretch a GLB, check the [pose and hit timing](prism-cross.md).
 
+## Track the attacker with a camera shot
+
+Replace Ghost Wolf's update-zero `camera_distance` event with this entry
+in `execution.events` to push in during the first strike and pull back
+before the combo window opens.
+
+```json
+[0, {"camera_shot": {
+  "vertical_fov_degrees": 40,
+  "keys": [
+    {"tick": 0,  "focus_offset": [0, 85, 0], "distance": 1700, "yaw": 0,  "pitch": 10},
+    {"tick": 16, "focus_offset": [0, 85, 0], "distance": 950,  "yaw": 20, "pitch": 5},
+    {"tick": 40, "focus_offset": [0, 85, 0], "distance": 1700, "yaw": 0,  "pitch": 10}
+  ]
+}}]
+```
+
+Use at least two keys. Ticks start at zero relative to the event and
+increase through the last key, which ends the shot. Keep that key within
+the remaining action duration. The focus follows the attacker's movement
+root. The offset scales and turns with the actor, with Y pointing up.
+Yaw starts at the side view and increases toward the actor's front.
+In arenas with a camera wall, yaw turns from the normal tracking view
+and stops at the wall even when the attacker turns around.
+Positive pitch raises the camera. Use degrees, a pitch strictly between
+−90 and 90, a vertical field of view from 1 to under 179 and a positive
+distance. Keys in one shot interpolate through turns and zooms. Start
+a new `camera_shot` event for a cut. Spell scenes and Unison take priority.
+Dedicated Unison tracks and openers use the Unison camera.
+
 ## Change a normal attack
 
 Follow `normal_attacks.neutral.action` in `battle/profiles/lloyd/profile.jsonc`

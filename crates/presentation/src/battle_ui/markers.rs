@@ -1,10 +1,8 @@
 //! Target ornaments anchored to the presented actors.
 use super::{ActorMarkers, Batch, BattleFrame, CONTROLLER_COLORS, hud_color};
+use crate::battle::ScreenProjection;
 use anyhow::{Context as ContextExt, Result};
-use bevy::{
-    math::Affine3A,
-    prelude::{Transform, Vec3},
-};
+use bevy::prelude::Vec3;
 use resonance_battle::{ActorAvailability, Control, Side, conditions::Condition};
 
 const BLINK_PERIOD: u16 = 180;
@@ -84,36 +82,10 @@ pub(super) const LABELS: usize = 5;
 pub(super) const PARALYSIS: usize = LABELS + 1;
 pub(super) const COUNT: usize = PARALYSIS + 1;
 
-struct Projection {
-    view_from_world: Affine3A,
-    focal_length: f32,
-}
-
-impl Projection {
-    fn new(frame: &BattleFrame) -> Option<Self> {
-        let camera = frame.camera?;
-        let transform = Transform::from_translation(Vec3::from_array(camera.eye))
-            .looking_at(Vec3::from_array(camera.focus), Vec3::Y);
-        let fov = frame
-            .camera_fov_degrees
-            .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES);
-        Some(Self {
-            view_from_world: transform.compute_affine().inverse(),
-            // Markers use the HUD's 640 by 480 coordinates after scene projection.
-            focal_length: 240. / (fov.to_radians() / 2.).tan(),
-        })
-    }
-
+impl ScreenProjection {
     fn billboard(&self, anchor: [f32; 3], size: [f32; 2], offset_x: f32) -> Option<[f32; 4]> {
-        let view = self
-            .view_from_world
-            .transform_point3(Vec3::from_array(anchor));
-        if view.z >= 0. {
-            return None;
-        }
-        let scale = self.focal_length / -view.z;
-        let x = 320. + (view.x + offset_x) * scale;
-        let y = 240. - view.y * scale;
+        let ([x, y], scale) = self.point_and_scale(anchor)?;
+        let x = x + offset_x * scale;
         let [width, height] = size.map(|value| value * scale / 2.);
         Some([x - width, y - height, x + width, y + height])
     }
@@ -135,7 +107,7 @@ impl Markers {
             use resonance_battle::UnisonPhase::*;
             matches!(run.phase, Staging | CombinationPose | Restoring)
         });
-        let Some(projection) = Projection::new(frame) else {
+        let Some(projection) = ScreenProjection::new(frame) else {
             self.tracks = Default::default();
             return Ok(batches);
         };
@@ -272,6 +244,22 @@ mod tests {
     use super::*;
     use crate::field_ui::battle_ui::fixtures;
     use resonance_battle::{Activity, ActorId, BattleResult};
+
+    #[test]
+    fn markers_clip_at_the_same_depths_as_the_battle_scene() {
+        use crate::battle_view::{FAR, NEAR};
+        let mut frame = fixtures::frame(fixtures::actor(Default::default()));
+        let camera = frame.camera.as_mut().unwrap();
+        camera.eye = [0.; 3];
+        camera.focus = [0., 0., -1.];
+        frame.camera_fov_degrees = Some(40.);
+        let projection = ScreenProjection::new(&frame).unwrap();
+        let marker = |depth: f32| projection.billboard([0., 0., -depth], MARKER_SIZE, 0.);
+        assert!(marker(10.).is_none());
+        assert!(marker(NEAR).is_some());
+        assert!(marker(FAR).is_some());
+        assert!(marker(FAR + 1.).is_none());
+    }
 
     #[test]
     fn markers_follow_target_selection_and_dismiss_with_results() -> Result<()> {

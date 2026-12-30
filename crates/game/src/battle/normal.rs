@@ -273,6 +273,7 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
         Event::Braking(value) => AttackEvent::Braking(*value),
         Event::Gravity(value) => AttackEvent::Gravity(*value),
         Event::AnimationRate(value) => AttackEvent::AnimationRate(*value),
+        Event::CameraShot(shot) => AttackEvent::CameraShot(std::sync::Arc::new(shot.clone())),
         Event::CameraDistance {
             distance,
             duration,

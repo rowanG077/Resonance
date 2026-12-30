@@ -21,10 +21,18 @@ pub(crate) fn nearby(a: [f32; 3], b: [f32; 3]) -> bool {
     Vec3::from_array(a).distance_squared(Vec3::from_array(b)) <= 128. * 128.
 }
 pub(crate) fn continuous_camera(
-    a: resonance_battle::CameraPose,
-    b: resonance_battle::CameraPose,
-) -> bool {
-    nearby(a.eye, b.eye) && nearby(a.focus, b.focus)
+    from: &BattleFrame,
+    to: &BattleFrame,
+) -> Option<(resonance_battle::CameraPose, resonance_battle::CameraPose)> {
+    let (a, b) = (from.camera?, to.camera?);
+    // World-space rounding can hide a reversal that passes directly over the focus.
+    let yaw_delta = (b.yaw - a.yaw).rem_euclid(360.);
+    // A small turn in an authored orbit can move the eye hundreds of units.
+    (from.camera_shot == to.camera_shot
+        && (from.camera_shot.is_some() || nearby(a.eye, b.eye))
+        && nearby(a.focus, b.focus)
+        && (yaw_delta - 180.).abs() > 0.0001)
+        .then_some((a, b))
 }
 struct Skeleton {
     world: MatrixEndpoint,
@@ -159,24 +167,28 @@ impl Cache {
                 }
             }
         }
-        if let (Some(a), Some(b)) = (from.camera, to.frame.camera)
-            && continuous_camera(a, b)
-        {
-            self.frame.camera = Some(resonance_battle::CameraPose {
+        // A cut or a rounded midpoint directly above the focus holds both pose and lens.
+        self.frame.camera = from.camera;
+        self.frame.camera_fov_degrees = from.camera_fov_degrees;
+        if let Some((a, b)) = continuous_camera(from, &to.frame) {
+            let mut camera = resonance_battle::CameraPose {
                 eye: vector(a.eye, b.eye, t),
                 focus: vector(a.focus, b.focus, t),
                 pitch: angle(a.pitch, b.pitch, t),
                 yaw: angle(a.yaw, b.yaw, t),
                 radius: scalar(a.radius, b.radius, t),
-            });
-            self.frame.camera_fov_degrees = Some(scalar(
-                from.camera_fov_degrees
-                    .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES),
-                to.frame
-                    .camera_fov_degrees
-                    .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES),
-                t,
-            ));
+            };
+            if from.camera_shot.is_some() {
+                camera.place_eye();
+            }
+            if camera.is_projectable() {
+                self.frame.camera = Some(camera);
+                self.frame.camera_fov_degrees = Some(scalar(
+                    from.vertical_fov_degrees(),
+                    to.frame.vertical_fov_degrees(),
+                    t,
+                ));
+            }
         }
         for (pair, particle_world) in &mut self.models {
             let a = &from.models[pair.from];
@@ -763,6 +775,116 @@ mod tests {
         to.frame.models[0].world[3][0] = 1000.;
         let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.9);
         assert_eq!(frame.models, from.models);
+    }
+
+    #[test]
+    fn orbit_follows_a_turning_attacker_between_ticks() -> Result<()> {
+        use resonance_battle::{
+            ActionKey, ActionRequest, AttackEvent, CameraDefinition, PreparedAttack, Side,
+        };
+        use resonance_content::battle_normal::{CameraKey, CameraShot};
+        let key = |tick, distance, yaw, pitch| CameraKey {
+            tick,
+            distance,
+            yaw,
+            pitch,
+            focus_offset: [2., 60., 20.],
+        };
+        let shot = CameraShot {
+            vertical_fov_degrees: 40.,
+            keys: vec![
+                key(0, 1700., 0., 0.),
+                key(1, 1500., 30., 30.),
+                key(3, 1700., 30., 0.),
+            ],
+        };
+        let cut = CameraShot {
+            vertical_fov_degrees: 70.,
+            keys: vec![key(0, 1595., 30., 15.), key(2, 1700., 30., 0.)],
+        };
+        let mut attack = PreparedAttack::new(5);
+        attack.events = vec![
+            (0, AttackEvent::CameraShot(shot.into())),
+            (2, AttackEvent::Turn(15.)),
+            (3, AttackEvent::CameraShot(cut.into())),
+        ];
+        let mut owner = crate::test_support::actor(Side::Party, 100, 20);
+        owner.position = [-80., 0., 0.];
+        owner.heading = 90.;
+        owner.body.scale = 1.5;
+        let actor = ActorId::from_index(0)?;
+        let mut battle = crate::test_support::prepare_attack(owner, attack)?
+            .with_camera(CameraDefinition {
+                leader: actor,
+                stage_pitch: 0.,
+                auto_zoom: true,
+                yaw_limits: None,
+            })?
+            .finish()?;
+        battle.step(
+            ActionRequest {
+                actor,
+                target: ActorId::from_index(1)?,
+                action: ActionKey(0),
+            }
+            .into(),
+        )?;
+        let from = battle.step(Default::default())?;
+        let a = from.camera.unwrap();
+        assert!(
+            Vec3::from(a.focus).abs_diff_eq(Vec3::new(-50., 90., -3.), 0.001),
+            "{a:?}"
+        );
+        assert!(
+            Vec3::from(a.eye).abs_diff_eq(Vec3::new(599.519, 840., 1122.), 0.002),
+            "{a:?}"
+        );
+        let to = endpoint(battle.step(Default::default())?);
+        // Ghost Wolf turns quickly enough to exceed the ordinary camera cut threshold.
+        assert!(Vec3::from(a.eye).distance(to.frame.camera.unwrap().eye.into()) > 300.);
+        let mut cache = Cache::default();
+        let (shown, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
+        let middle = shown.camera.unwrap();
+        assert_eq!((middle.yaw, middle.pitch), (52.5, 22.5));
+        assert!((Vec3::from(middle.eye).distance(middle.focus.into()) - 1550.).abs() < 0.001);
+        // The next shot is close enough to blend, but starts a new cut on the same action.
+        let cut = endpoint(battle.step(Default::default())?);
+        assert_eq!(cut.frame.camera_fov_degrees, Some(70.));
+        let (shown, _) = cache.sample((2, 2), &to.frame, &[], &cut, 0.5);
+        assert_eq!(shown.camera, to.frame.camera);
+        assert_eq!(shown.camera_fov_degrees, Some(40.));
+        Ok(())
+    }
+
+    #[test]
+    fn rounded_vertical_sample_restores_the_committed_pose_and_lens() {
+        let from = BattleFrame {
+            camera: Some(resonance_battle::CameraPose {
+                eye: [4018.4885, 298.85843, 4018.4885],
+                focus: [4000., 0., 4000.],
+                pitch: 85.,
+                yaw: 45.,
+                radius: 300.,
+            }),
+            camera_fov_degrees: Some(30.),
+            ..Default::default()
+        };
+        let mut to = endpoint(from.clone());
+        let end = to.frame.camera.as_mut().unwrap();
+        end.eye = [3981.5112, 298.85843, 3981.5117];
+        // Reversals cut even when translation hides the crossing in world coordinates.
+        end.yaw = 225.;
+        assert!(continuous_camera(&from, &to.frame).is_none());
+        to.frame.camera.as_mut().unwrap().yaw = 224.9989;
+        to.frame.camera_fov_degrees = Some(50.);
+        let mut cache = Cache::default();
+        let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.25);
+        assert_ne!(frame.camera, from.camera);
+        assert_eq!(frame.camera_fov_degrees, Some(35.));
+        // The same cache entry now samples a midpoint rounded onto the focus in X and Z.
+        let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
+        assert_eq!(frame.camera, from.camera);
+        assert_eq!(frame.camera_fov_degrees, from.camera_fov_degrees);
     }
 
     fn particles() -> Result<Vec<ParticleFrame>> {

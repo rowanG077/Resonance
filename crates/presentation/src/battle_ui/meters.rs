@@ -61,20 +61,17 @@ pub(super) fn draw(
         let from = progress(escape.gauge);
         let to = next.escape.map_or(from, |e| progress(e.gauge));
         let fraction = sample(from, to);
-        let right = frame.camera.is_some_and(|camera| {
-            frame
-                .actors
-                .iter()
-                .find(|actor| {
-                    actor.side == Side::Party && actor.control != resonance_battle::Control::Auto
-                })
-                .is_some_and(|actor| {
-                    resonance_battle::project_screen_point(
-                        camera,
-                        [actor.position[0], 0., actor.position[2]],
-                    )[0] > 320.
-                })
-        });
+        let right = frame
+            .actors
+            .iter()
+            .find(|actor| {
+                actor.side == Side::Party && actor.control != resonance_battle::Control::Auto
+            })
+            .and_then(|actor| {
+                let ground = [actor.position[0], 0., actor.position[2]];
+                crate::battle::ScreenProjection::new(frame)?.point(ground)
+            })
+            .is_some_and(|[x, _]| x > 320.);
         let [x, y] = art.feedback.escape_positions[usize::from(right)].map(f32::from);
         let width = sample((128. * from).floor(), (128. * to).floor());
         batches[3].quad(

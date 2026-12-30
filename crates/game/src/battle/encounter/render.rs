@@ -568,7 +568,7 @@ pub(super) fn weapon_trail(
                 .and_then(|textures| textures.first())
                 .context("missing weapon trail texture")?;
             let mut palettes = vec![material.palette];
-            if party_weapon {
+            if party_weapon && !material.fixed_variant {
                 palettes.push(1);
                 if matches!(texture, TrailTexture::Common { slot: 0 }) {
                     palettes.extend(7..=14);
@@ -942,6 +942,7 @@ mod tests {
         let enemy = bank(BTreeMap::from([(2, vec![owner])]));
         let material = TrailMaterial {
             smooth: false,
+            fixed_variant: false,
             texture: Some(TrailTexture::Enemy { slot: 2 }),
             palette: 1,
             additive: true,
@@ -975,20 +976,21 @@ mod tests {
         let mut blade = trail;
         blade.material.texture = Some(TrailTexture::Common { slot: 0 });
         blade.material.palette = 0;
-        let party = weapon_trail(
-            &diagnostics,
-            ResourceId(2),
-            &blade,
-            true,
-            Some(&common),
-            None,
-        )?
-        .unwrap();
+        let prepare_blade = |blade: &Trail, bank| {
+            weapon_trail(&diagnostics, ResourceId(2), blade, true, Some(bank), None)
+        };
+        let party = prepare_blade(&blade, &common)?.unwrap();
         let fire = 2 + resonance_battle::Element::Fire as usize;
         assert_eq!(
             party.textures[fire].as_ref().unwrap().0.path,
             "blade-9.ktx2"
         );
+        // A fixed material requires only the authored palette, even on a party weapon.
+        blade.material.fixed_variant = true;
+        let single = bank(BTreeMap::from([(0, vec![texture("fixed", true, 1)])]));
+        let fixed = prepare_blade(&blade, &single)?.unwrap();
+        assert_eq!(fixed.textures.len(), 1);
+        assert_eq!(fixed.textures[0].as_ref().unwrap().0.path, "fixed-0.ktx2");
         Ok(())
     }
 }

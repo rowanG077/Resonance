@@ -927,8 +927,10 @@ pub struct BattleFrame {
     pub projectiles: Vec<ProjectileFrame>,
     pub projectile_shadows: Vec<crate::ProjectileShadowFrame>,
     pub camera: Option<crate::CameraPose>,
-    /// An event-owned lens; None selects the ordinary combat projection.
+    /// An attack or event can override the ordinary combat lens.
     pub camera_fov_degrees: Option<f32>,
+    /// Action and start tick distinguish continuous orbits from cuts between shots.
+    pub camera_shot: Option<(ActionId, u32)>,
     /// Entry or event cover rendered through the shared battle transition layer.
     pub event_fade: Option<crate::TransitionFrame>,
     /// Captured outgoing scene blended over an event camera/formation change.
@@ -943,6 +945,13 @@ pub struct BattleFrame {
     pub enemy_defeat_started: bool,
     /// Delivered once. Subsequent calls after an outcome are rejected.
     pub outcome: Option<BattleOutcome>,
+}
+
+impl BattleFrame {
+    pub fn vertical_fov_degrees(&self) -> f32 {
+        self.camera_fov_degrees
+            .unwrap_or(crate::VERTICAL_FOV_DEGREES)
+    }
 }
 
 pub use resonance_content::random::Random;
@@ -3284,6 +3293,22 @@ impl Battle {
     }
 
     pub(crate) fn frame(&self, cues: Vec<Cue>, outcome: Option<BattleOutcome>) -> BattleFrame {
+        let (camera, camera_fov_degrees, camera_shot) = if let Some(pose) = self
+            .enemy_presentation
+            .camera()
+            .or_else(|| self.summon_entry.camera())
+            .or_else(|| self.unison.camera())
+        {
+            (Some(pose), None, None)
+        } else if let Some((pose, fov, shot)) = self.attack_camera() {
+            (Some(pose), Some(fov), Some(shot))
+        } else {
+            (
+                self.camera.as_ref().map(|camera| camera.frame()),
+                None,
+                None,
+            )
+        };
         BattleFrame {
             clock: self.clock,
             combat_active: self.phase() == crate::BattlePhase::Combat,
@@ -3412,13 +3437,9 @@ impl Battle {
                 .values()
                 .filter_map(Projectile::shadow_frame)
                 .collect(),
-            camera: self
-                .enemy_presentation
-                .camera()
-                .or_else(|| self.summon_entry.camera())
-                .or_else(|| self.unison.camera())
-                .or_else(|| self.camera.as_ref().map(|camera| camera.frame())),
-            camera_fov_degrees: None,
+            camera,
+            camera_fov_degrees,
+            camera_shot,
             event_fade: None,
             event_dissolve: 0,
             projectiles: self.projectiles.values().map(|p| p.frame.clone()).collect(),

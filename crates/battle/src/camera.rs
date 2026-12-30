@@ -1,7 +1,9 @@
+mod attack;
 mod result;
 mod spell;
 use crate::{ActionId, Actor, ActorId, Control, SpellCamera, distance};
 use anyhow::{Result, ensure};
+pub(crate) use attack::AttackShot;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraPose {
@@ -80,11 +82,31 @@ pub(crate) struct Camera {
     pending_radius: f32,
     /// The last ordinary view used the leader's horizontal zoom and elevated eye.
     tracking_leader: bool,
+    /// The command strip can reframe the leader while attack clocks are held.
+    paused_tracking: bool,
     result: Option<result::ResultShot>,
     spell: Option<spell::Shot>,
     scene: Option<SpellCamera>,
+    /// Only the sole source of active scene bounds may supply its own shot.
+    scene_action: Option<ActionId>,
     distance_override: Option<DistanceOverride>,
     summon_focus: Option<SummonFocus>,
+    /// Ownership of the displayed pose survives consumption of the last timer tick.
+    displayed_scene: SceneFraming,
+    displayed_distance: Option<ActionId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SceneFraming {
+    Ordinary,
+    Action(ActionId),
+    Exclusive,
+}
+
+impl SceneFraming {
+    fn allows(self, action: ActionId) -> bool {
+        self == Self::Ordinary || self == Self::Action(action)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +128,10 @@ impl crate::Battle {
     /// Let the battle command strip frame the current leader while combat is held.
     pub fn frame_command_menu(&mut self) -> Result<()> {
         if self.timed_hold.is_some() {
+            // The strip still owns the view, but a held camera must not advance.
+            if let Some(camera) = &mut self.camera {
+                camera.paused_tracking = true;
+            }
             return Ok(());
         }
         self.step_camera(Update::PausedTracking)
@@ -181,8 +207,14 @@ impl crate::Battle {
 }
 
 impl CameraPose {
+    /// A vertical or degenerate view has no horizontal axis for projection.
+    pub fn is_projectable(self) -> bool {
+        let [x, _, z] = distance::normalize(sub(self.eye, self.focus));
+        x * x + z * z > 0.
+    }
+
     /// Rebuild all Cartesian coordinates from one current spherical pose.
-    fn place_eye(&mut self) {
+    pub fn place_eye(&mut self) {
         let (pitch_sin, pitch_cos) = self.pitch.to_radians().sin_cos();
         let (yaw_sin, yaw_cos) = self.yaw.to_radians().sin_cos();
         self.eye = add(
@@ -310,11 +342,15 @@ impl Camera {
             base_radius,
             pending_radius: radius,
             tracking_leader,
+            paused_tracking: false,
             result: None,
             spell: None,
             scene: None,
+            scene_action: None,
             distance_override: None,
             summon_focus: None,
+            displayed_scene: SceneFraming::Ordinary,
+            displayed_distance: None,
         };
         camera.pose.focus =
             controlled_focus(leader, &actors[target.index()], camera.definition.auto_zoom);
@@ -343,7 +379,14 @@ impl Camera {
     }
 
     pub(crate) fn request_scene(&mut self, request: SpellCamera) {
-        self.scene = Some(match self.scene.filter(|current| current.duration != 0) {
+        self.request_scene_from(None, request);
+    }
+
+    pub(crate) fn request_scene_from(&mut self, action: Option<ActionId>, request: SpellCamera) {
+        let current = self.scene.filter(|current| current.duration != 0);
+        // Merged bounds stay in effect for the entire combined interval.
+        self.scene_action = action.filter(|id| current.is_none() || self.scene_action == Some(*id));
+        self.scene = Some(match current {
             Some(current) => SpellCamera {
                 bounds: resonance_content::battle_scene::CameraBounds {
                     minimum_distance: current
@@ -384,11 +427,24 @@ impl Camera {
         });
     }
 
+    fn scene_framing(&self) -> SceneFraming {
+        if self.summon_focus.is_some() {
+            SceneFraming::Exclusive
+        } else if self.scene.is_some_and(|scene| scene.duration != 0) {
+            self.scene_action
+                .map_or(SceneFraming::Exclusive, SceneFraming::Action)
+        } else {
+            SceneFraming::Ordinary
+        }
+    }
+
     pub(crate) fn clear_scene(&mut self) {
         self.spell = None;
         self.scene = None;
         self.distance_override = None;
         self.summon_focus = None;
+        self.displayed_scene = SceneFraming::Ordinary;
+        self.displayed_distance = None;
     }
 
     pub(crate) fn step(
@@ -398,6 +454,7 @@ impl Camera {
         target_settling: bool,
         update: Update,
     ) -> Result<()> {
+        self.paused_tracking = matches!(update, Update::PausedTracking);
         if matches!(update, Update::Held) {
             return Ok(());
         }
@@ -588,6 +645,8 @@ impl Camera {
             self.pending_radius = self.pose.radius;
             self.spell = None;
         }
+        self.displayed_scene = self.scene_framing();
+        self.displayed_distance = shot.and_then(|request| request.action);
         // Selection and the caster close-up can move the camera without spending
         // the active scene's framing interval. Retain expiry only for pitch return.
         if matches!(update, Update::Tracking)

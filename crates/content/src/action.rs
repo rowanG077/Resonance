@@ -2,6 +2,7 @@
 use crate::{
     battle_action::{ActionPose, EnemyEvent, EnemyExecution, valid_animation_rate},
     battle_martial::{LandingKind, PoseStep},
+    battle_normal::Event as AttackEvent,
     battle_rules::ProfileKey,
     resources::{Key as ResourceKey, Resource},
     sound,
@@ -20,15 +21,8 @@ pub type ProjectileKey = ResourceKey<Projectile>;
 pub type TechniqueEvent = crate::battle_martial::TrackEvent<sound::Key, sound::Key>;
 pub type TechniqueTrack = crate::battle_martial::Attack<TechniqueEvent, sound::Key>;
 pub type Hit = crate::battle_action::ActionHit<EffectRef, sound::Key>;
-pub type Event = crate::battle_normal::Event<
-    Hit,
-    EffectRef,
-    sound::Key,
-    sound::Key,
-    ProjectileKey,
-    Feedback,
-    String,
->;
+pub type Event =
+    AttackEvent<Hit, EffectRef, sound::Key, sound::Key, ProjectileKey, Feedback, String>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
@@ -245,7 +239,7 @@ pub struct ProjectileBindings {
     pub rebound: Option<ProjectileKey>,
 }
 
-impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
+impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
     fn validate_for(&self, execution: &Execution) -> Result<()> {
         match (execution, self) {
             (Execution::Normal { .. }, Self::Projectile { .. }) => {
@@ -266,7 +260,7 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
                 | Self::Effect(_),
             ) => {
                 bail!(
-                    "enemy authored_callback supports only voice, emit_projectile and movement commands"
+                    "enemy authored_callback supports only voice, emit_projectile, camera_shot and movement commands"
                 )
             }
             _ => self.validate_parameters(),
@@ -277,6 +271,9 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
         match self {
             Self::Projectile { .. } => bail!("Unison tracks do not support projectile"),
             Self::Throw { .. } => bail!("Unison tracks do not support throw"),
+            Self::CameraShot(_) => {
+                bail!("Unison tracks use their own camera and do not support camera_shot")
+            }
             _ => self.validate_parameters(),
         }
     }
@@ -286,6 +283,7 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
             Self::AnimationRate(rate) | Self::Pose(ActionPose { rate, .. }) => {
                 ensure!(valid_animation_rate(*rate), "invalid animation_rate {rate}")
             }
+            Self::CameraShot(shot) => shot.validate()?,
             Self::WeightedVoice(choice) => choice.validate()?,
             Self::VoiceChoice { options, .. } => {
                 ensure!(
@@ -297,24 +295,37 @@ impl<H, E, S, V, P, F, M> crate::battle_normal::Event<H, E, S, V, P, F, M> {
         }
         Ok(())
     }
-}
 
-fn validate_track<E>(
-    path: &str,
-    duration: u16,
-    events: &[(u16, E)],
-    validate: impl Fn(&E) -> Result<()>,
-) -> Result<()> {
-    ensure!(duration > 0, "{path} requires a positive duration");
-    validate_events(path, events, validate)?;
-    if let Some((index, (at, _))) = events
-        .iter()
-        .enumerate()
-        .find(|(_, (at, _))| *at > duration)
-    {
-        bail!("{path}[{index}] starts at tick {at} after the final tick {duration}");
+    fn validate_timing(&self, at: u16, duration: u16) -> Result<()> {
+        if let Self::CameraShot(shot) = self {
+            shot.validate_end(at, duration)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn validate_track(
+        path: &str,
+        duration: u16,
+        blend_timing: bool,
+        events: &[(u16, Self)],
+        validate: impl Fn(&Self) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(duration > 0, "{path} requires a positive duration");
+        validate_events(path, events, validate)?;
+        for (index, (at, event)) in events.iter().enumerate() {
+            ensure!(
+                *at <= duration,
+                "{path}[{index}] starts at tick {at} after the final tick {duration}"
+            );
+            // Blends change elapsed time. PreparedAttack checks the resolved clock.
+            if !blend_timing {
+                event
+                    .validate_timing(*at, duration)
+                    .with_context(|| format!("{path}[{index}]"))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn validate_events<E>(
@@ -423,7 +434,7 @@ impl Resource for Definition {
                 "this action cannot use local motions"
             ),
         }
-        let model_event = |event: &crate::battle_normal::Event| event.validate_for(&self.execution);
+        let model_event = |event: &AttackEvent| event.validate_for(&self.execution);
         match &self.execution {
             Execution::Cast { release } => match release.as_ref() {
                 Release::Timeline(spell) => spell.validate(self)?,
@@ -454,17 +465,19 @@ impl Resource for Definition {
                 }
             },
             Execution::Unavailable => {}
-            Execution::Normal { track } => validate_track(
+            Execution::Normal { track } => AttackEvent::validate_track(
                 "execution.track.events",
                 track.duration,
+                false,
                 &track.events,
                 model_event,
             )?,
-            Execution::Opener { track } => validate_track(
+            Execution::Opener { track } => AttackEvent::validate_track(
                 "execution.track.events",
                 track.duration,
+                false,
                 &track.events,
-                crate::battle_normal::Event::validate_unison,
+                AttackEvent::validate_unison,
             )?,
             Execution::Technique {
                 track,
@@ -523,16 +536,18 @@ impl Resource for Definition {
                         row.seal,
                         row.contact_burst.is_some(),
                     )?;
-                    validate_track(
+                    AttackEvent::validate_track(
                         &format!("{path}.events"),
                         row.duration,
+                        row.blend_timing,
                         &row.events,
                         technique_event,
                     )?;
                     if let Some(steal) = &row.steal {
-                        validate_track(
+                        AttackEvent::validate_track(
                             &format!("{path}.steal.success_events"),
                             steal.success_duration,
+                            row.blend_timing,
                             &steal.success_events,
                             technique_event,
                         )?;
@@ -555,10 +570,13 @@ impl Resource for Definition {
                 }
             }
             Execution::Enemy { track } => {
-                track.validate()?;
-                for (index, (_, event)) in track.events().iter().enumerate() {
+                let Some(attack) = track.validated_attack()? else {
+                    return Ok(());
+                };
+                for (index, (at, event)) in attack.events.iter().enumerate() {
                     match event {
-                        EnemyEvent::AuthoredCallback { event, .. } => model_event(event),
+                        EnemyEvent::AuthoredCallback { event, .. } => model_event(event)
+                            .and_then(|_| event.validate_timing(*at, attack.duration)),
                         EnemyEvent::AnimationRate(rate) if !valid_animation_rate(*rate) => {
                             Err(anyhow::anyhow!("invalid animation_rate {rate}"))
                         }
@@ -573,9 +591,10 @@ impl Resource for Definition {
                 }
             }
             Execution::Martial(action) => {
-                validate_track(
+                AttackEvent::validate_track(
                     "execution.events",
                     action.duration,
+                    false,
                     &action.events,
                     |event| {
                         if let Event::Pose(value) = event {

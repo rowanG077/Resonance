@@ -1735,37 +1735,17 @@ impl Battle {
     }
 }
 
-pub fn project_screen_x(camera: crate::CameraPose, point: [f32; 3]) -> f32 {
-    project_screen_point(camera, point)[0]
-}
-
-pub fn project_screen_point(camera: crate::CameraPose, point: [f32; 3]) -> [f32; 2] {
-    let [eye_x, eye_y, eye_z] = project_view(camera, point);
-    let angle = (0.5 * crate::VERTICAL_FOV_DEGREES).to_radians();
-    let cotangent = 1. / angle.tan();
-    let projection = cotangent / (4_f32 / 3.);
-    let clip_x = eye_x * projection + eye_z * 0.;
-    let clip_y = eye_y * cotangent + eye_z * 0.;
-    [
-        320. + ((1. / -eye_z) * (clip_x * 640. / 2.)),
-        224. + ((1. / -eye_z) * (-clip_y * 448. / 2.)),
-    ]
-}
-
-fn project_view(camera: crate::CameraPose, point: [f32; 3]) -> [f32; 3] {
+/// Controls and target selection use ordinary battle framing, even during a camera shot.
+pub(crate) fn project_screen_x(camera: crate::CameraPose, point: [f32; 3]) -> f32 {
     let forward =
         crate::distance::normalize(std::array::from_fn(|i| camera.eye[i] - camera.focus[i]));
     let right = crate::distance::normalize([forward[2], 0., -forward[0]]);
-    let up = [
-        forward[1] * right[2],
-        forward[2] * right[0] - forward[0] * right[2],
-        -forward[1] * right[0],
-    ];
     let scalar_dot = |a: [f32; 3], b: [f32; 3]| (a[2] * b[2]) + ((a[0] * b[0]) + (a[1] * b[1]));
     let eye_x = -scalar_dot(camera.eye, right) + scalar_dot(point, right);
     let eye_z = -scalar_dot(camera.eye, forward) + scalar_dot(point, forward);
-    let eye_y = -scalar_dot(camera.eye, up) + scalar_dot(point, up);
-    [eye_x, eye_y, eye_z]
+    let angle = (0.5 * crate::VERTICAL_FOV_DEGREES).to_radians();
+    let projection = (1. / angle.tan()) / (4_f32 / 3.);
+    320. + (1. / -eye_z) * (eye_x * projection * 320.)
 }
 
 pub fn direction_from_heading(heading: f32) -> [f32; 3] {

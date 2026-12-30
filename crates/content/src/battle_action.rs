@@ -678,10 +678,10 @@ impl EnemyExecution {
         }
     }
 
-    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validated_attack(&self) -> anyhow::Result<Option<&EnemyAttack>> {
         use anyhow::ensure;
         let attack = match self {
-            Self::LeaveArena => return Ok(()),
+            Self::LeaveArena => return Ok(None),
             Self::Attack(attack) => attack,
             Self::Physical { attack, physical } => {
                 ensure!(
@@ -727,7 +727,7 @@ impl EnemyExecution {
                 && attack.events.windows(2).all(|p| p[0].0 <= p[1].0),
             "invalid enemy attack timeline"
         );
-        Ok(())
+        Ok(Some(attack))
     }
 
     pub fn events(&self) -> &[(u16, EnemyEvent)] {

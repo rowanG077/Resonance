@@ -975,8 +975,7 @@ impl View {
         let camera = frame
             .camera
             .context("battle frame has no prepared camera")?;
-        let camera_pose = Transform::from_translation(Vec3::from_array(camera.eye))
-            .looking_at(Vec3::from_array(camera.focus), Vec3::Y);
+        let camera_pose = crate::battle::camera_transform(camera);
         let camera_entity = self.camera.context("missing battle camera")?;
         crate::field_dissolve::battle(
             commands,
@@ -988,9 +987,7 @@ impl View {
         );
         *camera_transforms.get_mut(camera_entity)? = camera_pose;
         *globals.get_mut(camera_entity)? = camera_pose.into();
-        let lens = frame
-            .camera_fov_degrees
-            .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES);
+        let lens = frame.vertical_fov_degrees();
         ensure!(
             lens.is_finite() && lens > 0. && lens < 180.,
             "invalid battle lens"
@@ -2379,14 +2376,17 @@ fn scene_camera() -> Camera3d {
     }
 }
 
+pub(super) const NEAR: f32 = 50.;
+pub(super) const FAR: f32 = 21_288.;
+
 pub(super) fn battle_projection() -> Projection {
     // Configure the vertical field of view, clipping planes, and display aspect.
     Projection::custom(BattleProjection(crate::camera::TitleProjection(
         PerspectiveProjection {
             fov: resonance_battle::VERTICAL_FOV_DEGREES.to_radians(),
             aspect_ratio: 4. / 3.,
-            near: 50.,
-            far: 21288.,
+            near: NEAR,
+            far: FAR,
             ..default()
         },
     )))
@@ -2757,7 +2757,11 @@ mod tests {
             .add_message::<AssetEvent<Image>>()
             .init_resource::<ManualTextureViews>()
             .init_resource::<Assets<Image>>()
-            .add_systems(Update, camera_system);
+            .add_systems(
+                PostUpdate,
+                camera_system.in_set(bevy::camera::CameraUpdateSystems),
+            );
+        crate::battle::configure_publication(&mut app);
         let (warm, target) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
@@ -2850,6 +2854,21 @@ mod tests {
                 &RenderLayers::layer(LAYER)
             );
         }
+
+        // An attack changes the lens during publication. The rendered matrix
+        // must agree with the HUD on this very draw, even with no resize.
+        let scene = cameras[0];
+        let zoom = move |mut projections: Query<&mut Projection>| {
+            let mut projection = projections.get_mut(scene).unwrap();
+            let Projection::Custom(custom) = &mut *projection else {
+                unreachable!()
+            };
+            custom.get_mut::<BattleProjection>().unwrap().0.0.fov = 90_f32.to_radians();
+        };
+        app.add_systems(PostUpdate, zoom.in_set(crate::battle::PublishBattle));
+        app.update();
+        let clip = app.world().get::<Camera>(scene).unwrap().clip_from_view();
+        assert!((clip.y_axis.y - 1.).abs() < 0.00001);
     }
 
     #[test]

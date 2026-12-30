@@ -1,5 +1,6 @@
 //! Prepared attacks run resolved events on the actor's gameplay clock.
 use crate::WeaponSlot;
+use crate::action::Sequence;
 use crate::{
     ActionExecution, ActionId, Battle, Cue, MeleeDefinition, MotionBinding, Sound, VoicePriority,
     WeaponFlightDefinition,
@@ -65,7 +66,7 @@ impl AttackEvent {
         }
     }
 
-    fn has_pending_contact(&self, battle: &Battle, sequence: &crate::action::Sequence) -> bool {
+    fn has_pending_contact(&self, battle: &Battle, sequence: &Sequence) -> bool {
         match self {
             // ContinueContact shares the active window's struck list.
             Self::Contact { .. } | Self::Throw(_) => true,
@@ -101,6 +102,7 @@ impl AttackEvent {
         matches!(
             self,
             Self::Sound { .. }
+                | Self::CameraShot(_)
                 | Self::Cutin { .. }
                 | Self::PassThrough { enabled: false, .. }
                 | Self::ReactionArmor(0)
@@ -110,11 +112,13 @@ impl AttackEvent {
     fn run_timed(
         &self,
         battle: &mut Battle,
-        actor: crate::ActorId,
+        sequence: &mut Sequence,
         action: ActionId,
         cues: &mut Vec<Cue>,
     ) {
+        let actor = sequence.actor;
         match *self {
+            Self::CameraShot(ref shot) => sequence.start_camera_shot(battle, shot),
             Self::Sound {
                 sound: Some(sound),
                 priority,
@@ -181,6 +185,7 @@ pub enum AttackEvent {
     },
     StageTint(crate::StageTint),
     SceneCamera(crate::SpellCamera),
+    CameraShot(Arc<resonance_content::battle_normal::CameraShot>),
     CameraDistance {
         distance: f32,
         duration: u16,
@@ -649,7 +654,7 @@ impl PreparedAttack {
                         self.events[index + 1..]
                             .iter()
                             .all(|(_, event)| event.runs_during_landing()),
-                        "settling landing only permits sounds, cut-ins, collision and armor cleanup afterward"
+                        "settling landing only permits sounds, cut-ins, camera shots, collision and armor cleanup afterward"
                     );
                 }
                 AttackEvent::Move {
@@ -868,6 +873,10 @@ impl PreparedAttack {
                 AttackEvent::HoldEffects(duration) => ensure!(*duration != 0, "empty effect hold"),
                 AttackEvent::BattlePause(duration) => ensure!(*duration != 0, "empty battle pause"),
                 AttackEvent::UnisonFeedback { .. } => {}
+                AttackEvent::CameraShot(shot) => {
+                    shot.validate()?;
+                    shot.validate_end(*at, self.end_at)?;
+                }
                 AttackEvent::CameraDistance {
                     distance,
                     duration,
@@ -934,7 +943,7 @@ pub(crate) enum AttackRun {
 }
 
 impl Battle {
-    fn action_uses(&self, sequence: &crate::action::Sequence) -> u16 {
+    fn action_uses(&self, sequence: &Sequence) -> u16 {
         self.technique_catalogue_for_action(sequence.actor, sequence.action)
             .and_then(|catalogue| self.technique_uses(sequence.actor, catalogue))
             .unwrap_or(0)
@@ -1017,7 +1026,7 @@ impl Battle {
 
 fn advance_contact(
     id: ActionId,
-    sequence: &mut crate::action::Sequence,
+    sequence: &mut Sequence,
     contacts: &mut crate::contact::Contacts,
     cues: &mut Vec<Cue>,
     waiting: bool,
@@ -1093,11 +1102,7 @@ impl Traversal {
 
 impl Battle {
     /// Resolve the entry once before sampling the first combo input.
-    pub(crate) fn choose_attack_entry(
-        &mut self,
-        id: ActionId,
-        sequence: &mut crate::action::Sequence,
-    ) {
+    pub(crate) fn choose_attack_entry(&mut self, id: ActionId, sequence: &mut Sequence) {
         let ActionExecution::Attack(attack) = &sequence.definition.execution else {
             unreachable!("attack entry needs a prepared attack")
         };
@@ -1125,7 +1130,7 @@ impl Battle {
 pub(crate) fn step(
     battle: &mut Battle,
     id: ActionId,
-    sequence: &mut crate::action::Sequence,
+    sequence: &mut Sequence,
     run: AttackRun,
     contacts: &mut crate::contact::Contacts,
     items: &mut dyn crate::item::Provider,
@@ -1155,36 +1160,37 @@ pub(crate) fn step(
     // The impact and pose wait for ground. The commands after the terminal
     // landing use the original action age, even on an early touchdown.
     let age = sequence.age;
-    let step_landing_tail = |battle: &mut Battle, cues: &mut Vec<Cue>, recovering: bool| {
-        let (terminal, pose) =
-            attack
-                .events
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(i, (_, event))| match event {
-                    AttackEvent::Land {
-                        settle: Some(_),
-                        recovery_pose,
-                        ..
-                    } => Some((i, *recovery_pose)),
-                    _ => None,
-                })?;
-        for (at, event) in &attack.events[terminal + 1..] {
-            let at = u32::from(*at);
-            // Recovery discards the remaining timeline. Remove pending armor
-            // without playing later sounds or portraits early.
-            let due = match event {
-                AttackEvent::PassThrough { .. } => age >= at,
-                AttackEvent::ReactionArmor(0) if recovering => age <= at,
-                _ => age == at,
-            };
-            if due {
-                event.run_timed(battle, actor, id, cues);
+    let step_landing_tail =
+        |battle: &mut Battle, cues: &mut Vec<Cue>, sequence: &mut Sequence, recovering: bool| {
+            let (terminal, pose) =
+                attack
+                    .events
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find_map(|(i, (_, event))| match event {
+                        AttackEvent::Land {
+                            settle: Some(_),
+                            recovery_pose,
+                            ..
+                        } => Some((i, *recovery_pose)),
+                        _ => None,
+                    })?;
+            for (at, event) in &attack.events[terminal + 1..] {
+                let at = u32::from(*at);
+                // Recovery discards the remaining timeline. Remove pending armor
+                // without playing later feedback early.
+                let due = match event {
+                    AttackEvent::PassThrough { .. } => age >= at,
+                    AttackEvent::ReactionArmor(0) if recovering => age <= at,
+                    _ => age == at,
+                };
+                if due {
+                    event.run_timed(battle, sequence, id, cues);
+                }
             }
-        }
-        pose
-    };
+            pose
+        };
     let (mut next_event, mut delay) = match run {
         AttackRun::Starting | AttackRun::WaitingToStart => {
             let movement = &mut battle.actors[index].movement;
@@ -1203,7 +1209,7 @@ pub(crate) fn step(
         AttackRun::Active { next_event, delay } => (next_event, delay),
         AttackRun::Settling { recover_at } => {
             sequence.execution = crate::action::Execution::Attack(run);
-            let pose = step_landing_tail(battle, cues, age >= recover_at);
+            let pose = step_landing_tail(battle, cues, sequence, age >= recover_at);
             if age < recover_at {
                 advance_contact(id, sequence, contacts, cues, false)?;
                 return Ok(None);
@@ -1342,7 +1348,7 @@ pub(crate) fn step(
             AttackEvent::StageTint(tint) => cues.push(Cue::StageTint(*tint)),
             AttackEvent::SceneCamera(request) => {
                 if let Some(camera) = &mut battle.camera {
-                    camera.request_scene(*request);
+                    camera.request_scene_from(Some(id), *request);
                 }
             }
             AttackEvent::CameraDistance {
@@ -1359,9 +1365,10 @@ pub(crate) fn step(
                 }
             }
             AttackEvent::Sound { .. }
+            | AttackEvent::CameraShot(_)
             | AttackEvent::Cutin { .. }
             | AttackEvent::PassThrough { .. }
-            | AttackEvent::ReactionArmor(0) => event.run_timed(battle, actor, id, cues),
+            | AttackEvent::ReactionArmor(0) => event.run_timed(battle, sequence, id, cues),
             AttackEvent::TemporaryWeapons(definitions) => battle
                 .models
                 .as_mut()
@@ -1979,7 +1986,7 @@ pub(crate) fn step(
                     window.ends_at = landing + tail;
                 }
                 if airborne {
-                    step_landing_tail(battle, cues, false);
+                    step_landing_tail(battle, cues, sequence, false);
                     break;
                 }
             }
@@ -1990,7 +1997,7 @@ pub(crate) fn step(
                 recovery_pose,
             } => {
                 if battle.actors[index].airborne() {
-                    step_landing_tail(battle, cues, false);
+                    step_landing_tail(battle, cues, sequence, false);
                     break;
                 }
                 if let Some(pose) = pose {
@@ -2010,7 +2017,7 @@ pub(crate) fn step(
                     }));
                 }
                 if let Some(settle) = settle {
-                    step_landing_tail(battle, cues, *settle == 0);
+                    step_landing_tail(battle, cues, sequence, *settle == 0);
                     // Landing changes the pose, not the lifetime of an active strike.
                     advance_contact(id, sequence, contacts, cues, false)?;
                     if battle.runtime[index].body_bypass_ticks == 0 {
@@ -3929,7 +3936,16 @@ mod tests {
         prepared.resources.actor_setup[0].techniques[0]
             .capabilities
             .aerial = true;
-        let mut battle = prepared.finish().unwrap();
+        let mut battle = prepared
+            .with_camera(crate::CameraDefinition {
+                leader: ActorId(0),
+                stage_pitch: 0.,
+                auto_zoom: true,
+                yaw_limits: None,
+            })
+            .unwrap()
+            .finish()
+            .unwrap();
         let first = battle.step(attack_request(aim).into()).unwrap();
         (battle, first.actions[0].0)
     }
@@ -4105,6 +4121,7 @@ mod tests {
                         },
                     ),
                     (5, AttackEvent::sound(Some(Sound::Cue(1)))),
+                    (5, crate::tests::camera_shot(2, 30.)),
                     (
                         5,
                         AttackEvent::Cutin {
@@ -4149,6 +4166,10 @@ mod tests {
             let age = battle.action_age(action).unwrap();
             let frame = battle.step(BattleInput::default()).unwrap();
             record_feedback(age, &frame);
+            assert_eq!(
+                frame.camera_fov_degrees,
+                (5..7).contains(&age).then_some(30.)
+            );
             assert_eq!(battle.activity(ActorId(0)), crate::Activity::Action);
         }
         let landed_age = battle.action_age(action).unwrap();

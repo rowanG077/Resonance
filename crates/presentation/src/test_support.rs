@@ -187,6 +187,35 @@ pub(crate) fn prepare_battle(
     )
 }
 
+/// A single requestable party arte against a stationary enemy.
+pub(crate) fn prepare_attack(
+    owner: Actor,
+    attack: resonance_battle::PreparedAttack,
+) -> anyhow::Result<PreparedBattle> {
+    use resonance_battle::{
+        ActionDefinition, ActionKey, ActorSetup, PreparedTechnique, TechniqueId,
+    };
+    let setup = ActorSetup {
+        techniques: vec![PreparedTechnique {
+            action: ActionKey(0),
+            catalogue: TechniqueId(1),
+            player_range: [0., 120.],
+            ai_range: [0., 120.],
+            capabilities: Default::default(),
+            element: None,
+        }],
+        ..Default::default()
+    };
+    PreparedBattle::new(
+        vec![
+            (owner, setup),
+            (actor(Side::Enemy, 100, 20), Default::default()),
+        ],
+        vec![ActionDefinition::attack(attack, 0)].into(),
+        1,
+    )
+}
+
 /// Representative authored startup used by timing and replay tests.
 pub(crate) fn boot_logos() -> resonance_game::boot::Logos {
     let sequence = serde_json::from_value(serde_json::json!([

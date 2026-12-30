@@ -133,12 +133,7 @@ impl State {
 
 pub(super) fn install(app: &mut App) {
     app.add_systems(FixedUpdate, advance.after(super::advance))
-        .add_systems(
-            PostUpdate,
-            render
-                .in_set(PublishBattle)
-                .before(bevy::camera::CameraUpdateSystems),
-        );
+        .add_systems(PostUpdate, render.in_set(PublishBattle));
 }
 
 fn crack_color(formations: usize) -> Color {

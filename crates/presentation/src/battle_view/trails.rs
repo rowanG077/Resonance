@@ -280,14 +280,10 @@ impl Trails {
             }
         }
         let camera = frame.camera.context("battle rope has no camera")?;
-        let fov = frame
-            .camera_fov_degrees
-            .unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES)
-            .to_radians();
-        let eye = Vec3::from_array(camera.eye);
-        let rotation = Transform::from_translation(eye)
-            .looking_at(Vec3::from_array(camera.focus), Vec3::Y)
-            .rotation;
+        let fov = frame.vertical_fov_degrees().to_radians();
+        let transform = crate::battle::camera_transform(camera);
+        let eye = transform.translation;
+        let rotation = transform.rotation;
         let mut rope_slot = 0;
         for weapon in &frame.weapons {
             if !weapon.visible
@@ -564,7 +560,7 @@ impl Trail {
 impl Ribbon {
     fn variant(&self, frame: &BattleFrame, actor: ActorId) -> usize {
         let owner = &frame.actors[actor.index()];
-        if owner.side != resonance_battle::Side::Party {
+        if self.material.fixed_variant || owner.side != resonance_battle::Side::Party {
             return 0;
         }
         // A live element overrides an arte highlight. Solid ribbons use the
@@ -1014,6 +1010,7 @@ mod tests {
         let actor = ActorId::from_index(0)?;
         let material = TrailMaterial {
             smooth: false,
+            fixed_variant: false,
             texture: None,
             palette: 0,
             additive: false,
@@ -1153,6 +1150,19 @@ mod tests {
         trails.advance(&frame, true)?;
         assert_eq!(trails.history[&key].variant, 4);
         assert_eq!(vertices(&trails)?[0].color[..3], [0.75; 3]);
+        // A fixed material keeps its authored color under both highlight and enchantment.
+        let set_fixed = |trails: &mut Trails, fixed| {
+            trails
+                .ribbons
+                .get_mut(&ResourceId(7))
+                .unwrap()
+                .material
+                .fixed_variant = fixed;
+        };
+        set_fixed(&mut trails, true);
+        trails.advance(&frame, true)?;
+        assert_eq!(vertices(&trails)?, before);
+        set_fixed(&mut trails, false);
         frame.actors[actor.index()].elements.enchantment = None;
         frame.highlighted_weapon_trails.remove(actor);
         trails.advance(&frame, true)?;

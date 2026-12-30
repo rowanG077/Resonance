@@ -515,6 +515,55 @@ mod tests {
     }
 
     #[test]
+    fn camera_shot_deadline_uses_elapsed_ticks_across_blends() -> Result<()> {
+        use resonance_battle::{
+            ActionDefinition, Actor, Control, EquipmentAttributes, PreparedBattle, Side,
+        };
+        use resonance_content::{
+            action::{Definition, Execution},
+            resources::Resource,
+        };
+
+        let prepare = |length| -> Result<()> {
+            let key = |tick| json!({"tick":tick,"focus_offset":[0,85,0],"distance":950,"yaw":20,"pitch":5});
+            let action: Definition = from_value(json!({"execution":{"kind":"technique","track":{
+                "duration":10,"recovery":2,"blend_timing":true,
+                "pose_sequence":[
+                    {"start":{"at":0},"pose":{"clip":"slot-34","blend":3}},
+                    {"start":{"at":2},"pose":{"clip":"slot-35","blend":4}}
+                ],
+                "events":[[1,{"camera_shot":{"vertical_fov_degrees":40,"keys":[key(0),key(length)]}}]]
+            }}}))?;
+            action.validate()?;
+            let Execution::Technique { mut track, .. } = action.execution else {
+                unreachable!()
+            };
+            resolve_timing(&mut track, None, |_| None)?;
+            // The first blend moves the shot to tick 4. Both blends delay recovery to tick 15.
+            let (at, shot) = &track.events[1];
+            assert_eq!((*at, track.duration), (4, 15));
+            let mut attack = PreparedAttack::new(track.duration);
+            attack.events.push((*at, normal::movement_event(shot)?));
+            let actor = Actor::new(
+                Side::Party,
+                Control::Manual,
+                EquipmentAttributes::new(100, 30, Default::default()),
+            );
+            let actions = vec![ActionDefinition::attack(attack, 0)];
+            PreparedBattle::new(vec![(actor, Default::default())], actions.into(), 1)?.finish()?;
+            Ok(())
+        };
+        prepare(11)?;
+        let error = prepare(12).unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("camera_shot starting at tick 4 exceeds the final tick 15"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn resolved_deadline_bounds_starts_but_not_contact_lifetimes() -> Result<()> {
         let mut track: Attack = from_value(json!({
             "duration":10, "recovery":2, "blend_timing":true,

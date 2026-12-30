@@ -40,6 +40,22 @@ fn after_contact(attack: &PreparedAttack, dive_at: u16) -> Result<u16> {
         .context("landing exceeds action timeline")
 }
 
+fn after_strikes(attack: &PreparedAttack) -> Result<u16> {
+    let mut landing_at = 0;
+    for (at, event) in &attack.events {
+        let end = match event {
+            // A late camera cue must not delay landing or recovery.
+            AttackEvent::CameraShot(_) => continue,
+            AttackEvent::Contact { duration, .. } => at
+                .checked_add(*duration)
+                .context("strike exceeds landing timeline")?,
+            _ => *at,
+        };
+        landing_at = landing_at.max(end);
+    }
+    Ok(landing_at)
+}
+
 /// Authored events on the first waiting tick run before the ground check.
 /// Later feedback and cleanup still run on the original action clock.
 fn insert_landing(
@@ -134,26 +150,17 @@ impl Resources<'_> {
         let recovery_pose = take_recovery_pose(attack)?;
         let (effect, projectile) = match landing.kind {
             LandingKind::AfterStrikes => {
-                let mut landing_at = 0;
-                for (at, event) in &attack.events {
-                    let end = match event {
-                        AttackEvent::Contact { duration, .. } => at
-                            .checked_add(*duration)
-                            .context("strike exceeds landing timeline")?,
-                        _ => *at,
-                    };
-                    landing_at = landing_at.max(end);
-                }
-                attack.events.push((
+                let landing_at = after_strikes(attack)?;
+                return insert_landing(
+                    attack,
                     landing_at,
-                    AttackEvent::Land {
+                    [AttackEvent::Land {
                         pose: Some(landing_pose),
                         effect: None,
                         settle: Some(landing.settle),
                         recovery_pose: Some(recovery_pose),
-                    },
-                ));
-                return Ok(());
+                    }],
+                );
             }
             LandingKind::Chain { effect, projectile } => (effect, projectile),
             LandingKind::Dive { .. } => anyhow::bail!("dive requires a starting track"),
@@ -203,7 +210,23 @@ mod tests {
     }
 
     #[test]
-    fn landing_takes_the_idle_pose_even_if_a_clip_runs_short_or_long() -> Result<()> {
+    fn after_strikes_ignores_recovery_poses_and_late_camera_cues() -> Result<()> {
+        use resonance_content::battle_normal::{CameraKey, CameraShot};
+        let shot = AttackEvent::CameraShot(
+            CameraShot {
+                vertical_fov_degrees: 40.,
+                keys: [0, 4]
+                    .map(|tick| CameraKey {
+                        tick,
+                        focus_offset: [0.; 3],
+                        distance: 700.,
+                        yaw: 0.,
+                        pitch: 5.,
+                    })
+                    .into(),
+            }
+            .into(),
+        );
         let pose = AttackPose {
             motion: resonance_battle::MotionBinding {
                 model: resonance_battle::ResourceId(0),
@@ -222,13 +245,20 @@ mod tests {
             let mut attack = PreparedAttack::new(30);
             attack.events = vec![
                 (20, AttackEvent::Pose(pose)),
+                (23, shot.clone()),
                 (at, AttackEvent::Pose(idle)),
                 (100, AttackEvent::Pose(pose)),
             ];
             assert_eq!(take_recovery_pose(&mut attack)?.motion.clip, 0);
+            let at = after_strikes(&attack)?;
+            insert_landing(&mut attack, at, [landing()])?;
             assert!(matches!(
                 attack.events.as_slice(),
-                [(20, AttackEvent::Pose(_))]
+                [
+                    (20, AttackEvent::Pose(_)),
+                    (20, AttackEvent::Land { .. }),
+                    (23, AttackEvent::CameraShot(_))
+                ]
             ));
         }
         Ok(())

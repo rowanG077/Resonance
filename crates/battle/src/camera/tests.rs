@@ -1,5 +1,6 @@
 use super::*;
-use crate::tests::{actor, prepare_actors, step_idle};
+use crate::AttackEvent;
+use crate::tests::{actor, camera_shot, prepare_actors, step_idle};
 
 fn actors() -> Vec<Actor> {
     let mut leader = actor(crate::Side::Party);
@@ -165,6 +166,188 @@ fn selection_uses_explicit_target_while_gameplay_is_held() -> Result<()> {
     assert!(raised > before.focus[1]);
     camera.step(&actors, ActorId(1), false, Update::Tracking)?;
     assert!(camera.pose.focus[1] < raised);
+    Ok(())
+}
+
+const ONE_TICK_SCENE: SpellCamera = SpellCamera {
+    bounds: resonance_content::battle_scene::CameraBounds {
+        minimum_distance: 2450.,
+        minimum_elevation: 12.,
+    },
+    duration: 1,
+};
+
+fn shot_battle(party: Vec<AttackEvent>, enemy: Vec<AttackEvent>) -> Result<crate::Battle> {
+    let mut prepared = prepare_actors(actors(), 100);
+    for (actor, events) in [party, enemy].into_iter().enumerate() {
+        let mut action = crate::tests::action(12);
+        crate::tests::attack_mut(&mut action).events =
+            events.into_iter().map(|event| (0, event)).collect();
+        let key = prepared.resources.actions.insert(action);
+        crate::tests::assign_action(&mut prepared, actor, key);
+    }
+    prepared.with_camera(definition(true))?.finish()
+}
+
+fn start_shot(actor: u8) -> crate::BattleInput {
+    crate::ActionRequest {
+        actor: ActorId(actor),
+        target: ActorId(1 - actor),
+        action: crate::ActionKey(usize::from(actor)),
+    }
+    .into()
+}
+
+#[test]
+fn attack_shot_tracks_the_drawn_root_until_the_last_key() -> Result<()> {
+    use crate::tests::{model_definition, models};
+    let traverse = AttackEvent::TraverseTarget {
+        duration: 1,
+        clearance: 70.,
+        max_distance: 170.,
+    };
+    let mut battle = shot_battle(vec![camera_shot(2, 40.), traverse], vec![])?;
+    let body = std::sync::Arc::new(model_definition(1, [(0, 30.)]));
+    battle.set_models(models(battle.actors(), [Some(body), None, None])?);
+    let mut frame = battle.step(start_shot(0))?;
+    battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
+    let pose = frame.camera.unwrap();
+    assert_eq!(pose.radius, 700.);
+    assert_eq!(pose.focus, frame.models[0].world[3][..3]);
+    assert_ne!(pose.focus, frame.actors[0].position);
+
+    battle.actors[0].position[0] += 60.;
+    assert_eq!(
+        battle.snapshot().camera.unwrap().focus,
+        battle.actors[0].position
+    );
+    let middle = battle.step(Default::default())?;
+    assert_eq!(middle.camera.unwrap().radius, 600.);
+    assert_eq!(middle.camera_fov_degrees, Some(40.));
+    let end = battle.step(Default::default())?;
+    assert_eq!(end.camera_fov_degrees, None);
+    assert_eq!(end.camera, Some(battle.camera.as_ref().unwrap().frame()));
+    Ok(())
+}
+
+#[test]
+fn attack_turn_stays_on_the_same_side_of_the_arena_wall() -> Result<()> {
+    let mut battle = shot_battle(vec![camera_shot(2, 40.)], vec![])?;
+    let camera = battle.camera.as_mut().unwrap();
+    camera.definition.yaw_limits = Some([102., 256.]);
+    camera.pose.yaw = 102.;
+    battle.actors[0].heading = 90.;
+    let start = battle.step(start_shot(0))?;
+    assert_eq!(start.camera_fov_degrees, Some(40.));
+    assert_eq!(start.camera.unwrap().yaw, 102.);
+    for heading in [172., -175., -130.] {
+        battle.actors[0].heading = heading;
+        assert_eq!(battle.snapshot().camera.unwrap().yaw, 102.);
+    }
+    // The shot turns back off the wall while normal tracking remains at the limit.
+    let turn = battle.step(Default::default())?;
+    assert_eq!(turn.camera.unwrap().yaw, 122.);
+    assert_eq!(turn.camera_fov_degrees, Some(40.));
+    Ok(())
+}
+
+#[test]
+fn command_strip_reframes_the_leader_without_spending_attack_shot_ticks() -> Result<()> {
+    let mut battle = shot_battle(vec![camera_shot(10, 40.)], vec![])?;
+    let start = battle.step(start_shot(0))?;
+    let action = start.actions[0].0;
+    let pause = || crate::BattleInput {
+        paused: true,
+        ..Default::default()
+    };
+    assert_eq!(battle.step(pause())?.camera, start.camera);
+    for held in [false, true] {
+        let age = battle.action_age(action);
+        if held {
+            battle.request_timed_hold(3, None);
+        }
+        let before = battle.camera.as_ref().unwrap().frame();
+        battle.frame_command_menu()?;
+        let menu = battle.step(pause())?;
+        assert_eq!(menu.camera_fov_degrees, None);
+        assert_eq!(battle.action_age(action), age);
+        if held {
+            assert_eq!(menu.camera, Some(before));
+            assert_eq!(battle.timed_hold_remaining(), Some(3));
+        }
+        assert_eq!(
+            battle.step(Default::default())?.camera_fov_degrees,
+            Some(40.)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_focus_suspends_the_shot_only_while_displayed() -> Result<()> {
+    let fixed = AttackEvent::CameraDistance {
+        distance: 2200.,
+        duration: 1,
+        focus_offset: Some([0., 270., 0.]),
+    };
+    let mut battle = shot_battle(vec![camera_shot(10, 40.)], vec![fixed])?;
+    battle.step(start_shot(0))?;
+    // The request runs after tracking. Only the next pose uses its raised focus.
+    assert_eq!(battle.step(start_shot(1))?.camera_fov_degrees, Some(40.));
+    let fixed = battle.step(Default::default())?;
+    assert_eq!(fixed.camera_fov_degrees, None);
+    assert!(fixed.camera.unwrap().focus[1] > FOCUS_HEIGHT);
+    assert_eq!(
+        battle.step(Default::default())?.camera_fov_degrees,
+        Some(40.)
+    );
+    Ok(())
+}
+
+#[test]
+fn scene_shot_has_priority_until_interrupted() -> Result<()> {
+    let scene = vec![
+        AttackEvent::ActionScene {
+            party_protection: 10,
+        },
+        AttackEvent::SceneCamera(ONE_TICK_SCENE),
+        camera_shot(10, 25.),
+    ];
+    let mut battle = shot_battle(vec![camera_shot(10, 40.)], scene)?;
+    for (input, fov) in [
+        (start_shot(0), 40.),
+        (start_shot(1), 25.),
+        (Default::default(), 25.),
+        // The one-tick bounds have expired. The action scene still owns the view.
+        (Default::default(), 25.),
+    ] {
+        assert_eq!(battle.step(input)?.camera_fov_degrees, Some(fov));
+    }
+    battle.interrupt_actor(ActorId(1), &mut vec![]);
+    assert_eq!(
+        battle.step(Default::default())?.camera_fov_degrees,
+        Some(40.)
+    );
+    Ok(())
+}
+
+#[test]
+fn spell_and_summon_framing_reserve_the_view_through_the_last_tick() -> Result<()> {
+    let mut battle = shot_battle(vec![camera_shot(10, 40.)], vec![])?;
+    battle.step(start_shot(0))?;
+    for summon in [false, true] {
+        let camera = battle.camera.as_mut().unwrap();
+        if summon {
+            camera.request_summon_focus([0.; 3], 2450., 1);
+        } else {
+            camera.request_scene(ONE_TICK_SCENE);
+        }
+        assert_eq!(battle.snapshot().camera_fov_degrees, None);
+        battle.step_camera(Update::Tracking)?;
+        assert_eq!(battle.snapshot().camera_fov_degrees, None);
+        battle.step_camera(Update::Tracking)?;
+        assert_eq!(battle.snapshot().camera_fov_degrees, Some(40.));
+    }
     Ok(())
 }
 

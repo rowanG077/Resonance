@@ -83,6 +83,12 @@ impl Models {
         }
     }
 
+    /// Offset from the simulation root to the displayed root, unless the actor relocated.
+    pub(crate) fn draw_root_offset(&self, id: ActorId, position: [f32; 3]) -> Option<[f32; 3]> {
+        let (origin, end) = self.models.get(id.index())?.as_ref()?.draw_movement?;
+        (end == position).then(|| std::array::from_fn(|axis| origin[axis] - end[axis]))
+    }
+
     /// Remember the completed simulation position so scene relocations apply immediately.
     pub(crate) fn finish_draw_movement(&mut self, actors: &[Actor]) {
         for (slot, actor) in self.models.iter_mut().zip(actors) {

@@ -3,9 +3,77 @@ use crate::{
     battle_action::{ActionHit, ActionPose, MeleeContact, WeaponSlot},
     battle_voice::Sound,
 };
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub mod document;
+
+/// One continuous shot on the attacker's timeline. The last key ends the shot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CameraShot {
+    pub vertical_fov_degrees: f32,
+    pub keys: Vec<CameraKey>,
+}
+
+impl CameraShot {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (1.0..179.).contains(&self.vertical_fov_degrees),
+            "camera_shot.vertical_fov_degrees must be in [1, 179)"
+        );
+        ensure!(
+            self.keys.len() >= 2,
+            "camera_shot requires at least two keys"
+        );
+        ensure!(
+            self.keys[0].tick == 0,
+            "camera_shot.keys[0].tick must be zero"
+        );
+        for (i, key) in self.keys.iter().enumerate() {
+            ensure!(
+                i == 0 || self.keys[i - 1].tick < key.tick,
+                "camera_shot.keys[{i}].tick must increase"
+            );
+            ensure!(
+                key.distance.is_finite() && key.distance > 0.,
+                "camera_shot.keys[{i}].distance must be positive"
+            );
+            ensure!(
+                key.pitch.abs() < 90.,
+                "camera_shot.keys[{i}].pitch must be between -90 and 90 degrees"
+            );
+            ensure!(
+                key.yaw.is_finite() && key.focus_offset.into_iter().all(f32::is_finite),
+                "camera_shot.keys[{i}] needs finite yaw and focus_offset"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn validate_end(&self, start: u16, end: u16) -> Result<()> {
+        ensure!(
+            self.keys
+                .last()
+                .is_some_and(|key| key.tick <= end.saturating_sub(start)),
+            "camera_shot starting at tick {start} exceeds the final tick {end}"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CameraKey {
+    /// Gameplay ticks since the camera event.
+    pub tick: u16,
+    /// Local point following the attacker's root.
+    pub focus_offset: [f32; 3],
+    pub distance: f32,
+    /// Degrees from the side view toward the front of the attacker.
+    pub yaw: f32,
+    pub pitch: f32,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +174,7 @@ pub enum Event<
         enabled: bool,
         duration: u16,
     },
+    CameraShot(CameraShot),
     CameraDistance {
         distance: f32,
         duration: u16,
