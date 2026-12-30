@@ -2258,25 +2258,6 @@ impl Battle {
                 crate::model::UpdatePhase::PoseOnly
             },
         )?;
-        for cue in cues.iter_mut() {
-            if let Cue::BoneEffect {
-                request,
-                anchor,
-                initialized,
-            } = cue
-            {
-                request.origin = self
-                    .models
-                    .as_ref()
-                    .context("carried effect has no model")?
-                    .draw_anchor(request.owner, *anchor)?;
-                *cue = if *initialized {
-                    Cue::InitializedEffect(request.clone())
-                } else {
-                    Cue::Effect(request.clone())
-                };
-            }
-        }
         // Carried creatures consume the current pose before the host's placement
         // is published, just like this update's contact geometry.
         let hosted_positions = self.hosted_positions(&body_placements)?;
@@ -2351,6 +2332,26 @@ impl Battle {
                 crate::model::UpdatePhase::FinishPose
             },
         )?;
+        // Weapon palettes and simulated joints are ready only after the final pose pass.
+        for cue in cues.iter_mut() {
+            if let Cue::BoneEffect {
+                request,
+                anchor,
+                initialized,
+            } = cue
+            {
+                request.origin = self
+                    .models
+                    .as_ref()
+                    .context("carried effect has no model")?
+                    .draw_anchor(request.owner, *anchor)?;
+                *cue = if *initialized {
+                    Cue::InitializedEffect(request.clone())
+                } else {
+                    Cue::Effect(request.clone())
+                };
+            }
+        }
         let launches: Vec<_> = self
             .projectiles
             .iter()

@@ -727,22 +727,34 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
 #[test]
 fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
     use crate::{AttackEvent, Cue};
-    let mut body = definition();
-    let model = Arc::make_mut(&mut body);
+    let mut model = secondary_definition();
     model.initial.rate = 1.;
-    model.sole_points = Some(Arc::from([(1, [0., 0., -8.])]));
-    // Raise the contact bone one unit per tick under a stationary root.
+    // Give the animated foot its own track while the hand follows secondary motion.
+    model.skeleton.bones.push(Bone {
+        name: "foot".into(),
+        ..model.skeleton.bones[1].clone()
+    });
+    model.sole_points = Some(Arc::from([(3, [0., 0., -8.])]));
     let track = &mut Arc::make_mut(model.motions.get_mut(&0).unwrap()).tracks[0];
+    track.bone = 3;
     Arc::make_mut(&mut track.nodes[0])
         .translation
         .as_mut()
         .unwrap()
         .values[1][2] = 13.;
-    let origin = crate::AttackOrigin::Bone(MeleeAnchor {
-        resource: model.resource,
-        bone: 1,
-        group: None,
-    });
+    let carried = body_with_component_and_carried_loop()?
+        .weapons
+        .pop()
+        .unwrap();
+    let bone = |resource| {
+        crate::AttackOrigin::Bone(MeleeAnchor {
+            resource,
+            bone: 1,
+            group: None,
+        })
+    };
+    let tip = bone(carried.primary_resource());
+    model.weapons.push(carried);
     let mut prepared = crate::tests::prepared(vec![actor(), crate::tests::actor(Side::Enemy)], 10);
     let attack =
         crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
@@ -752,15 +764,18 @@ fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
     };
     let flash = AttackEvent::EffectAt {
         appearance,
-        origin,
+        origin: bone(model.resource),
         heading: None,
         scale: None,
         follow: false,
     };
-    let immediate = AttackEvent::InitializedEffect { appearance, origin };
+    let immediate = AttackEvent::InitializedEffect {
+        appearance,
+        origin: tip,
+    };
     attack.events = vec![(2, AttackEvent::Turn(180.)), (2, flash), (2, immediate)];
     let mut battle = prepared.finish()?;
-    battle.set_models(models(battle.actors(), [Some(body), None])?);
+    battle.set_models(models(battle.actors(), [Some(Arc::new(model)), None])?);
     let mut input = crate::BattleInput::from(crate::ActionRequest {
         actor: ActorId(0),
         target: ActorId(1),
@@ -775,7 +790,10 @@ fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
                 assert!(pose.sole_lift > 0. && pose.sole_lift < 5.);
                 let hand = WeaponAttachment::Bone(1).world(pose);
                 assert_eq!(first.origin, hand[3][..3]);
-                assert_eq!(second.origin, first.origin);
+                let weapon = &frame.weapons[0];
+                assert!(weapon.frame > 0.);
+                let tip = resonance_content::animation::multiply(weapon.world, weapon.bones[1]);
+                assert_eq!(second.origin, tip[3][..3]);
                 return Ok(());
             }
         }
