@@ -180,12 +180,21 @@ impl WeaponDefinition {
                 WeaponPlayback::Rigid => continue,
                 WeaponPlayback::Local(initial) | WeaponPlayback::Body { initial, .. } => initial,
                 WeaponPlayback::Owner {
-                    fallback, initial, ..
+                    offset,
+                    fallback,
+                    initial,
                 } => {
                     ensure!(
                         layer.motions.contains_key(&fallback),
                         "missing fallback weapon motion"
                     );
+                    // Each available mapping overrides the fallback at playback.
+                    for (&clip, motion) in layer.motions.range(offset..) {
+                        ensure!(
+                            Playback::valid_duration(motion.duration_frames),
+                            "invalid duration for mapped weapon motion {clip}"
+                        );
+                    }
                     initial
                 }
             };
@@ -743,6 +752,7 @@ impl Weapon {
                             PoseStep::Scene { sample, duration }
                         } else {
                             // A fallback keeps its own phase but follows scene controls.
+                            animation.clock.stopped = false;
                             animation.clock.rate = sample.rate;
                             animation.clock.repeat = sample.repeat;
                             PoseStep::Clock(advance)
@@ -903,6 +913,18 @@ mod tests {
     }
 
     #[test]
+    fn owner_mapping_may_be_absent_but_must_be_playable_if_present() -> Result<()> {
+        let mut layer = definition().layers.remove(0);
+        let mut mapped = layer.motions.remove(&90).unwrap();
+        let prepare = |layer| WeaponDefinition::new(WeaponSlot(0), 0, vec![layer], vec![]);
+        prepare(layer.clone())?;
+        Arc::make_mut(&mut mapped).duration_frames = 0.;
+        layer.motions.insert(90, mapped);
+        assert!(prepare(layer).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn private_body_clip_maps_weapon_time_on_play_reequip_and_scene_seek() -> Result<()> {
         let mut body =
             crate::tests::model_definition(10, [(0, 6.), (1, 10.), (30, 20.), (111, 10.)]);
@@ -948,7 +970,8 @@ mod tests {
             (true, 0., false, 0.),
             (false, 4., false, 4.),
             (false, 0., false, 4.),
-            (false, 4., true, 2.),
+            (false, 4., false, 6.),
+            (false, 4., true, 4.),
         ] {
             let next = crate::ModelSample {
                 clip: 1,

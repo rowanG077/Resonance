@@ -904,16 +904,13 @@ impl crate::Battle {
                 })
         };
         let (host, joint) = parent(actor)?;
-        let models = self.models()?;
+        if let Some(bone) = joint {
+            return Some(GroundedHost::Joint(host, bone));
+        }
         let mut source = host;
-        let mut grounded = models.definition(actor)?.sole_points.is_some();
         for _ in 0..self.actors.len() {
-            grounded |= models.definition(source)?.sole_points.is_some();
             let Some((next, _)) = parent(source) else {
-                return grounded.then_some(match joint {
-                    Some(bone) => GroundedHost::Joint(host, bone),
-                    None => GroundedHost::Lift { host, source },
-                });
+                return Some(GroundedHost::Lift { host, source });
             };
             source = next;
         }

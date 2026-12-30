@@ -714,13 +714,15 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
 
 #[test]
 fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
-    for lift in [0., 5.] {
+    for (lift, child_lift) in [(0., 0.), (0., 20.), (5., 20.)] {
         let mut host = definition();
         if lift != 0. {
             Arc::make_mut(&mut host).sole_points = Some(Arc::from([(0, [0., 0., -lift])]));
         }
         let mut child = definition();
-        Arc::make_mut(&mut child).sole_points = Some(Arc::from([(0, [0., 0., -20.])]));
+        if child_lift != 0. {
+            Arc::make_mut(&mut child).sole_points = Some(Arc::from([(0, [0., 0., -child_lift])]));
+        }
         let link = |actor, host| crate::HostedParticipant {
             actor: ActorId(actor),
             host: ActorId(host),
@@ -753,6 +755,10 @@ fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
         battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
         assert_eq!(frame.models[0].world[3][1], lift);
         for pair in frame.models.windows(2) {
+            assert_eq!(
+                pair[1].grounded_host,
+                Some(GroundedHost::Joint(pair[0].actor, 1))
+            );
             assert_eq!(pair[1].world, WeaponAttachment::Bone(1).world(&pair[0]));
             assert!(pair[1].sole_points.is_none());
         }
@@ -762,7 +768,7 @@ fn carried_body_inherits_host_sole_correction_until_release() -> Result<()> {
         battle.prepared.hosted_participants.remove(0);
         battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
         assert_eq!(frame.models[2].grounded_host, None);
-        assert_eq!(frame.models[2].world[3][1], 20.);
+        assert_eq!(frame.models[2].world[3][1], child_lift);
     }
     Ok(())
 }
