@@ -65,6 +65,7 @@ pub enum WaitObservation {
         wake: u32,
     },
     ControlReleased,
+    AwaitTransferControl,
     Camera {
         after: u32,
     },
@@ -166,7 +167,8 @@ pub(crate) fn wait(wait: &Wait, world: &GameWorld) -> WaitObservation {
         Wait::Tick(wake) => O::Tick { wake: *wake },
         Wait::ControlHandoff(wake) => O::ControlHandoff { wake: *wake },
         Wait::ControlReleased => O::ControlReleased,
-        Wait::Camera { after } => O::Camera { after: *after },
+        Wait::StartTransfer(_) => O::AwaitTransferControl,
+        Wait::Camera { after, .. } => O::Camera { after: *after },
         Wait::CameraPath { after, channel } => O::CameraPath {
             after: *after,
             channel: *channel,
@@ -201,9 +203,11 @@ pub(crate) fn wait(wait: &Wait, world: &GameWorld) -> WaitObservation {
             previous: previous.clone(),
             selected: selected.clone(),
         },
-        Wait::Complete(op) | Wait::ReturnZero(op) | Wait::Result(op) => O::Complete {
-            operation: operation(op, world),
-        },
+        Wait::Complete(op) | Wait::Transfer(op) | Wait::ReturnZero(op) | Wait::Result(op) => {
+            O::Complete {
+                operation: operation(op, world),
+            }
+        }
         Wait::Choice { result, window } => O::Choice {
             result: operation(result, world),
             window: Box::new(self::wait(window, world)),

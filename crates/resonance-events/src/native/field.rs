@@ -36,6 +36,18 @@ fn treasure_kind(value: i32) -> Result<crate::TreasureKind, &'static str> {
 }
 
 impl NativeHost<'_> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: crate::field_exit::Transfer,
+    ) -> Result<NativeResult, String> {
+        *self.wait = Some(if self.program.authored().is_some() {
+            Wait::StartTransfer(Box::new(transfer))
+        } else {
+            Wait::Transfer(transfer.start(self.world, self.resources)?)
+        });
+        Ok(NativeResult::Suspend)
+    }
+
     fn bone_start_tick(&self) -> u32 {
         // Field scripts configure the controller after the model update.
         self.world
@@ -199,11 +211,10 @@ impl NativeHost<'_> {
                         self.resources,
                     )?,
                 };
-                *self.wait = Some(crate::operation::Wait::Complete(operation));
+                *self.wait = Some(Wait::Transfer(operation));
                 return Ok(NativeResult::Suspend);
             }
             NativeCall::ChangeField => {
-                self.world.check_transition()?;
                 if a[0]
                     .as_scalar()
                     .is_ok_and(|id| id >= i32::from(WorldTransferId::Standard))
@@ -229,24 +240,13 @@ impl NativeHost<'_> {
                             self.resources,
                         )?,
                     };
-                    *self.wait = Some(crate::operation::Wait::Complete(operation));
+                    *self.wait = Some(Wait::Transfer(operation));
                 } else {
-                    let map = self.resources.key::<Field>(&a[0])?;
-                    let operation = self.world.operations.begin()?;
-                    let request = crate::FieldTransition {
-                        map,
+                    return self.transfer(crate::field_exit::Transfer::Field {
+                        map: self.resources.key::<Field>(&a[0])?,
                         position: [scalar(1)? as f32, scalar(2)? as f32, scalar(3)? as f32],
-                        heading: (scalar(4)? as f32).rem_euclid(360.),
-                        camera: self
-                            .world
-                            .field_camera
-                            .as_ref()
-                            .and_then(|rig| rig.entry.clone()),
-                        operation: operation.clone(),
-                    };
-                    self.world.begin_field_exit(request, self.resources)?;
-                    *self.wait = Some(crate::operation::Wait::Complete(operation));
-                    self.world.input_enabled = false;
+                        heading: scalar(4)? as f32,
+                    });
                 }
                 return Ok(NativeResult::Suspend);
             }
@@ -1102,7 +1102,7 @@ impl NativeHost<'_> {
             }
             NativeCall::ReturnFieldControl => {
                 self.world.mapped_input_disabled = false;
-                self.world.mapped_input_foreground = false;
+                self.world.mapped_input_foreground = None;
                 if let Some(party) = &mut self.world.party {
                     party.travel.skit_prompts_disabled = a[0] & 1 != 0;
                 }
@@ -1140,7 +1140,7 @@ impl NativeHost<'_> {
             NativeCall::MoveActorRelative => {
                 if let Some(actor) = self.world.actors.get_mut(&a[0]) {
                     if a[2] == 0 && a[3] == 0 {
-                        actor.motion = None;
+                        actor.interrupt_motion();
                     } else {
                         let angle = (a[1] as f32).to_radians();
                         let distance = a[2] as f32;
@@ -1149,17 +1149,7 @@ impl NativeHost<'_> {
                             actor.position[1] - angle.cos() * distance,
                             actor.position[2],
                         ];
-                        let speed = if a[3] < 0 {
-                            distance / (a[3] as u32 & 0x7fff_ffff).max(1) as f32
-                        } else {
-                            a[3] as f32
-                        };
-                        require(
-                            speed > 0. || distance.abs() < 1.,
-                            "actor movement has zero speed",
-                        )?;
-                        actor.set_script_motion(crate::world::ActorMotion { target, speed });
-                        actor.set_movement_speed(speed);
+                        actor.move_toward(target, a[3], self.program.authored().is_some())?;
                         actor.movement_rotation_lock = a[4] != 0;
                         actor.update_rotation_lock(self.world.tick);
                     }
@@ -1168,9 +1158,7 @@ impl NativeHost<'_> {
             NativeCall::MoveActor => {
                 if let Some(actor) = self.world.actors.get_mut(&a[0]) {
                     let target = [a[1] as f32, a[2] as f32, a[3] as f32];
-                    let motion = crate::ActorMotion::toward(actor.position, target, a[4])?;
-                    actor.set_movement_speed(motion.speed);
-                    actor.set_script_motion(motion);
+                    actor.move_toward(target, a[4], self.program.authored().is_some())?;
                 }
             }
             NativeCall::SetActorOrientation => {
@@ -1852,15 +1840,15 @@ impl NativeHost<'_> {
             }
             NativeCall::DisableMappedInput => {
                 self.world.mapped_input_disabled = true;
-                self.world.mapped_input_foreground = self.foreground;
+                self.world.mapped_input_foreground = self.foreground.then_some(self.handle);
                 self.world.input_enabled = false;
                 if let Some(actor) = self.world.actors.get_mut(&self.world.controlled_actor) {
-                    actor.motion = None;
+                    actor.interrupt_motion();
                 }
             }
             NativeCall::EnableMappedInput => {
                 self.world.mapped_input_disabled = false;
-                self.world.mapped_input_foreground = false;
+                self.world.mapped_input_foreground = None;
                 self.world.input_enabled = true;
             }
             NativeCall::SetEventBit | NativeCall::ClearEventBit | NativeCall::TestEventBit => {
@@ -2012,7 +2000,15 @@ impl NativeHost<'_> {
                 value = Some(match CameraProperty::try_from(a[0]) {
                     Ok(CameraProperty::Follow) => i32::from(camera.follow),
                     Ok(CameraProperty::AnchorToActor) => i32::from(camera.anchor_to_actor),
-                    Ok(CameraProperty::FovHundredths) => (camera.fov_degrees * 100.) as i32,
+                    Ok(CameraProperty::FovHundredths) => {
+                        let value = camera.fov_degrees * 100.;
+                        // A typed read must round-trip integer hundredths. Imported scripts truncate.
+                        if self.program.authored().is_some() {
+                            value.round() as i32
+                        } else {
+                            value as i32
+                        }
+                    }
                     Ok(CameraProperty::PositionRate) => rig.position_rate as i32,
                     Ok(CameraProperty::TargetRate) => rig.target_rate as i32,
                     Ok(CameraProperty::AxisX | CameraProperty::AxisY | CameraProperty::AxisZ) => {
@@ -2021,6 +2017,9 @@ impl NativeHost<'_> {
                     Ok(
                         CameraProperty::AngleX | CameraProperty::AngleY | CameraProperty::AngleZ,
                     ) => rig.angles[(a[0] - i32::from(CameraProperty::AngleX)) as usize] as i32,
+                    Ok(CameraProperty::Distance) if self.program.authored().is_some() => {
+                        rig.distance as i32
+                    }
                     Ok(CameraProperty::Distance) => camera.distance as i32,
                     _ => return Err("camera property query is not implemented".into()),
                 });
@@ -2041,7 +2040,8 @@ impl NativeHost<'_> {
                 camera.follow = true;
             }
             NativeCall::SetCameraEye => {
-                self.world.field_camera.get_or_insert_default().set_eye(
+                let rig = self.world.field_camera.get_or_insert_default();
+                rig.set_eye(
                     a[0],
                     [a[1] as f32, a[2] as f32, a[3] as f32],
                     &self.world.actors,
@@ -2174,25 +2174,22 @@ fn adjust_bone(
 
 fn camera_property(rig: &mut CameraRig, prop: i32, v: i32) -> Result<i32, String> {
     let prop = CameraProperty::try_from(prop).map_err(|_| "camera property is not implemented")?;
-    match prop {
-        CameraProperty::Follow
-        | CameraProperty::AnchorToActor
-        | CameraProperty::TargetMaxX
-        | CameraProperty::TargetMinY
-        | CameraProperty::TargetMaxY
-        | CameraProperty::TargetMinZ
-        | CameraProperty::TargetMaxZ => rig.target_settled = false,
-        CameraProperty::AxisX
-        | CameraProperty::AxisY
-        | CameraProperty::AxisZ
-        | CameraProperty::PositionMinX
-        | CameraProperty::PositionMaxX
-        | CameraProperty::PositionMinY
-        | CameraProperty::PositionMaxY
-        | CameraProperty::PositionMinZ
-        | CameraProperty::PositionMaxZ
-        | CameraProperty::TargetMinX => rig.position_settled = false,
-        _ => {}
+    if (CameraProperty::PositionMinX..=CameraProperty::TargetMaxZ).contains(&prop) {
+        let (bounds, first) = if prop < CameraProperty::TargetMinX {
+            rig.position_settled = false;
+            (
+                &mut rig.command_camera().position_bounds,
+                CameraProperty::PositionMinX,
+            )
+        } else {
+            rig.target_settled = false;
+            (
+                &mut rig.command_camera().target_bounds,
+                CameraProperty::TargetMinX,
+            )
+        };
+        let index = usize::from(prop.raw() - first.raw());
+        return Ok(std::mem::replace(&mut bounds[index / 2][index % 2], v as f32) as i32);
     }
     Ok(match prop {
         CameraProperty::PositionRate | CameraProperty::TargetRate => {
@@ -2213,57 +2210,32 @@ fn camera_property(rig: &mut CameraRig, prop: i32, v: i32) -> Result<i32, String
             let previous = std::mem::replace(rate, (v as f32).max(1.));
             old.unwrap_or(previous) as i32
         }
-        prop => {
+        CameraProperty::Follow | CameraProperty::AnchorToActor => {
+            rig.target_settled = false;
             let camera = rig.command_camera();
-            match prop {
-                CameraProperty::Follow
-                | CameraProperty::AnchorToActor
-                | CameraProperty::AxisX
-                | CameraProperty::AxisY
-                | CameraProperty::AxisZ => {
-                    let flag = match prop {
-                        CameraProperty::Follow => &mut camera.follow,
-                        CameraProperty::AnchorToActor => &mut camera.anchor_to_actor,
-                        _ => &mut camera.axes[(prop.raw() - CameraProperty::AxisX.raw()) as usize],
-                    };
-                    i32::from(std::mem::replace(flag, v & 1 != 0))
-                }
-                CameraProperty::FovHundredths => {
-                    let old = camera.fov_degrees as i32 * 100;
-                    require((100..17900).contains(&v), "invalid camera field of view")?;
-                    camera.fov_degrees = v as f32 / 100.;
-                    old
-                }
-                CameraProperty::PositionMinX
-                | CameraProperty::PositionMaxX
-                | CameraProperty::PositionMinY
-                | CameraProperty::PositionMaxY
-                | CameraProperty::PositionMinZ
-                | CameraProperty::PositionMaxZ
-                | CameraProperty::TargetMinX
-                | CameraProperty::TargetMaxX
-                | CameraProperty::TargetMinY
-                | CameraProperty::TargetMaxY
-                | CameraProperty::TargetMinZ
-                | CameraProperty::TargetMaxZ => {
-                    let (bounds, index) = if prop < CameraProperty::TargetMinX {
-                        (
-                            &mut camera.position_bounds,
-                            (prop.raw() - CameraProperty::PositionMinX.raw()) as usize,
-                        )
-                    } else {
-                        (
-                            &mut camera.target_bounds,
-                            (prop.raw() - CameraProperty::TargetMinX.raw()) as usize,
-                        )
-                    };
-                    let old = bounds[index / 2][index % 2];
-                    bounds[index / 2][index % 2] = v as f32;
-                    old as i32
-                }
-                _ => return Err("camera property is not implemented".into()),
-            }
+            let flag = if prop == CameraProperty::Follow {
+                &mut camera.follow
+            } else {
+                &mut camera.anchor_to_actor
+            };
+            i32::from(std::mem::replace(flag, v & 1 != 0))
         }
+        CameraProperty::AxisX | CameraProperty::AxisY | CameraProperty::AxisZ => {
+            rig.position_settled = false;
+            let axis = usize::from(prop.raw() - CameraProperty::AxisX.raw());
+            i32::from(std::mem::replace(
+                &mut rig.command_camera().axes[axis],
+                v & 1 != 0,
+            ))
+        }
+        CameraProperty::FovHundredths => {
+            let camera = rig.command_camera();
+            let old = camera.fov_degrees as i32 * 100;
+            require((100..17900).contains(&v), "invalid camera field of view")?;
+            camera.fov_degrees = v as f32 / 100.;
+            old
+        }
+        _ => return Err("camera property is not implemented".into()),
     })
 }
 

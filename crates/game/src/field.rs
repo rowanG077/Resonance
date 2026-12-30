@@ -12,7 +12,7 @@ use resonance_events::{
     ResourceLibrary,
 };
 use std::{collections::BTreeMap, sync::Arc};
-use symphonia_constants::GlobalId;
+use symphonia_constants::{EventKind, GlobalId};
 use symphonia_script::Program;
 use symphonia_script::scenario::known_global_address;
 pub mod attachments;
@@ -46,6 +46,30 @@ impl PreparedProgram {
     }
     pub fn new(program: Program) -> Self {
         Self(Arc::new(resonance_events::prepare_field_program(program)))
+    }
+    pub fn for_field(
+        program: Program,
+        definition: &resonance_content::field::document::Definition,
+    ) -> Result<Self> {
+        Self::check_callbacks(&program, definition)?;
+        Ok(Self::new(program))
+    }
+    pub(crate) fn check_callbacks(
+        program: &Program,
+        definition: &resonance_content::field::document::Definition,
+    ) -> Result<()> {
+        for binding in &definition.interactions {
+            for &actor in &binding.actors {
+                ensure!(
+                    program
+                        .event(EventKind::ActorInteraction.into(), actor as u32)
+                        .is_some(),
+                    "field interaction {} has no scenario callback for actor {actor}",
+                    binding.task
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -224,6 +248,7 @@ impl FieldSession {
             skits: Some(skits.clone()),
             memory_circle_text: notices,
             station_script: Some(services.station.program().clone()),
+            interactions: services.interactions.clone(),
             ..self.events.resources().clone()
         };
         self.events
@@ -1682,6 +1707,11 @@ fn start_with_entry(
     let mut resources = ResourceLibrary {
         rising_light_destination: entry.rising_light_destination,
         station_script: entry.services.as_ref().map(|s| s.station.program().clone()),
+        interactions: entry
+            .services
+            .as_ref()
+            .map(|s| s.interactions.clone())
+            .unwrap_or_default(),
         menu_data: entry.menu_data,
         text: entry.text,
         skits: entry.skits.clone(),
@@ -1975,6 +2005,88 @@ mod tests {
             Arc::new(resources),
         )
         .unwrap()
+    }
+
+    pub(super) fn service_runtime(
+        world: resonance_events::GameWorld,
+    ) -> (Arc<crate::authored::FieldServices>, EventRuntime) {
+        use crate::{authored::FieldServices, menu_fixture as source};
+        use resonance_content::{
+            library::Library,
+            session::{GameText, SessionData},
+        };
+        use std::sync::LazyLock;
+        use symphonia_script::authored::{AssetReference, Type};
+
+        struct Assets<'a>(&'a Library);
+        impl crate::authored::Resources for Assets<'_> {
+            fn asset(&mut self, kind: &str, path: &str) -> Result<AssetReference> {
+                self.0.asset_reference(kind, path)
+            }
+            fn message(&mut self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn substitution(&mut self, _: Type) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        static STOCK: LazyLock<(Arc<FieldServices>, Arc<ResourceLibrary>)> = LazyLock::new(|| {
+            let (_root, library) = source::library_with(|root| {
+                for (path, name) in [
+                    (source::item(3).entry_path(), "Apple Gel"),
+                    ("items/memory-gem/item.jsonc".into(), "Memory Gem"),
+                ] {
+                    source::write(
+                        root,
+                        &path,
+                        &serde_json::json!({
+                            "category":"article", "characters":"all", "stack_limit":20,
+                            "text":{"name":name,"description":"","details":""}
+                        }),
+                    )?;
+                }
+                for name in ["treasure-reward", "treasure-open", "treasure-bag"] {
+                    source::write(
+                        root,
+                        &format!("audio/sounds/effects/{name}/sound.jsonc"),
+                        &serde_json::json!({
+                            "kind":"effect", "file":format!("audio/sounds/effects/{name}/recipe.jsonc")
+                        }),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let services = FieldServices::prepare(
+                &resonance_script_content::modules(),
+                &mut Assets(&library),
+                &[],
+            )
+            .unwrap();
+            let files = source::files(&library).unwrap();
+            let resources = ResourceLibrary {
+                library: Some(library),
+                session_data: Some(Arc::new(SessionData::load(&files).unwrap())),
+                text: Arc::new(GameText::load(&files).unwrap()),
+                memory_circle_text: resonance_events::MemoryCircleText {
+                    tutorial: serde_json::from_str::<resonance_content::font::SystemText>(
+                        r#"["Press ",{"button":"a_pressed"}," to save."]"#,
+                    )
+                    .unwrap()
+                    .0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            (Arc::new(services), Arc::new(resources))
+        });
+        let (services, resources) = &*STOCK;
+        let program = Arc::new(Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap());
+        let events =
+            EventRuntime::with_state(program, resources.clone(), world, Default::default())
+                .unwrap();
+        (services.clone(), events)
     }
 
     pub(super) fn empty_session() -> FieldSession {

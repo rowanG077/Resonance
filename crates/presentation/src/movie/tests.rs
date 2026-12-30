@@ -770,7 +770,7 @@ fn named_opening_prepares_short_movies_and_preserves_cancellation() -> Result<()
     let error = Prepared::capture(&mut changed.snapshot(), &key, || false)
         .err()
         .context("movie accepted a missing selected caption glyph")?;
-    assert!(format!("{error:#}").contains("uncooked glyph"));
+    assert!(format!("{error:#}").contains("glyph 'y'"), "{error:#}");
     assert!(
         frozen
             .json::<BitmapFont>("fonts/subtitles/font.jsonc")?

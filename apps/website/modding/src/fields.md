@@ -38,9 +38,15 @@ This gives the pass a new key and its own script. Its scene, actors,
 collision and audio choices still point at resources from `0351`.
 When copying another field, also check its optional `battle_music`
 and `movies` list.
+
 The field's optional `entry` task runs independently of the scenario's
 `entry` event. Clearing the copied task keeps the [supply quest](story.md)
 reward in `0351` even if you load that mod before Moonlit Pass.
+
+Use public tasks for field entry points. Pass assets by family and key, for
+example `{"family":"field","key":"fields/inn"}`. Declare screens inside
+the script so the checker can verify their input and return types. The engine
+supplies live actor handles when an interaction starts.
 
 Ask Resonance for the document, even though there is no physical
 `field.jsonc` at that path in the mod.
@@ -234,3 +240,143 @@ expressions in scripts.
 for examples of `/save_point/unlock` and numbered spans such as
 `/save_point/tutorial/0`. Translate a scene override in the matching
 scene localization file.
+
+## Add a service to an existing actor
+
+A field's `interactions` list lets a mod run a task when the player talks to
+an actor. In `overlay.sym`, import `assets::Field` and append a binding to the
+field you want to change.
+
+```rust
+let mut office = library.fields["fields/flanoir-0319"];
+let desk = Field::Interaction {
+    actors: [48, 46],
+    task: "visitors::desk::interact",
+};
+office.interactions = std::list::push(office.interactions, desk);
+library.fields["fields/flanoir-0319"] = office;
+```
+
+Look up the `ActorInteraction` callbacks in the field's scenario. Each listed
+actor must have one and can belong to only one binding in the field.
+The first actor present in the scene takes priority, even if it is invisible
+or interaction is disabled. In Flanoir the counter takes priority over the
+clerk. The other actor keeps its original interaction. Run `--check-mods`
+to check the task signature and the listed callbacks before playing.
+
+Create `scripts/visitors/desk.sym` with a task taking one `actors::Actor`.
+Call `await actors::interact(actor)` to run the original scenario callback.
+To present choices, open a [typed screen](interface.md#call-a-typed-submenu)
+and match on the reply.
+
+Use `field::choose` for a single page of choices. Number lines from one
+and include both ends of the selectable range. The reply is the chosen
+line number, or zero if the player dismissed the window.
+
+```text
+script field;
+use game::actors;
+use game::battle;
+use game::field;
+use game::story;
+
+asset Visitors: battle::Formation = "battle/formations/visitors";
+asset Forest: battle::Arena = "battle/arenas/forest";
+message prompt = "What would you like to do?\nExpeditions\nPractice";
+
+pub task interact(actor: actors::Actor) {
+    let line = await field::choose(prompt, 2, 3);
+    if line == 2 {
+        await actors::interact(actor);
+    } else if line == 3 {
+        let result = await battle::start(Visitors, Forest, battle::DefeatPolicy::ResumeEvent);
+        if result == battle::Outcome::Victory {
+            story::set_named_flag("visitors/practice-won", true);
+        }
+    }
+}
+```
+
+Replace the example keys with the formation and arena from your library.
+The outcome can be `Victory`, `Defeat` or `Escaped`.
+The `GameOver` policy ends the game on
+defeat. Choose `ResumeEvent` to handle a loss in the script.
+
+## Change a single encounter
+
+Use `battle::start_with` for temporary battle settings. This example lets the
+first party member fight alone. Import `game::party` alongside `game::battle`.
+
+```text
+let fighter = battle::Fighter::Member(party::formation_at(0), battle::Control::SemiAuto);
+let empty = battle::Fighter::Empty;
+let options = battle::Options {
+    coliseum: true,
+    music: battle::Theme::Default,
+    lineup: battle::Lineup::Selected([fighter, empty, empty, empty]),
+};
+let result = await battle::start_with(Visitors, Forest, battle::DefeatPolicy::ResumeEvent, options);
+```
+
+- Select one to four distinct current party members, including reserves.
+  Empty slots are skipped. Use `battle::Lineup::Party` to keep the usual party
+  and controls.
+- Coliseum rules disable items and escape. Use `battle::Theme::Track(theme)`
+  for a specific `audio::Music` asset.
+- The lineup and its controls exist only in the battle. Cancelling leaves
+  the field party intact. A completed battle still applies its normal results,
+  including changes to vitals, progression and inventory.
+
+## Work with the party
+
+- `party::formation()` copies the current order into eight slots. Match
+  `party::Slot::Member(character)` and `party::Slot::Empty`. A copy kept in a
+  local variable survives an awaited battle. `party::formation_at(i)` takes
+  a zero-based occupied slot.
+- `party::remove_member` and `party::add_member` change the active formation.
+  Both return whether the formation changed. Removing the last member
+  returns `false`. Add their replacement first. `party::leader()` and
+  `party::set_leader` read and change the saved leader. During a scene,
+  `actors::show_member` and `actors::show_leader` control the visible model.
+- `battle::set_control` changes the saved setting and returns its old value.
+  Read it without changing it using `battle::control`.
+- `party::item_stack_limit(item)` includes the item's own limit and New Game
+  Plus benefits. `party::give_item` and `party::take_item` require a positive
+  count and return `false` without changing stock if the full amount won't fit
+  or isn't available.
+- `party::equip_item` and `party::unequip_item` return true only when the
+  equipment changes. If an item is unavailable, incompatible or cannot be
+  returned to a full stack, the operation returns false and leaves inventory
+  unchanged. Use `party::EquipmentSlot::Narikiri` to inspect or remove a doll.
+- `party::recover(character)` restores that character's HP and TP and clears
+  ailments. Use `party::adjust_vitals` to affect the whole party.
+- Use a unique key for `story::named_flag` and `story::set_named_flag`.
+  Menu scripts can read the same saved flag.
+
+## Move the player
+
+Keep field control until the move finishes. Returning from the task or calling
+`field::release_control()` hands movement back to the player, even with no stick input.
+
+```text
+let actor = actors::controlled();
+actors::move_to(actor, 120, 40, 0, actors::Pace::Speed(5));
+while actors::is_moving(actor) { await field::next_update(); }
+```
+
+A fully blocked speed move stops. Check the actor’s position if reaching the
+destination matters to the next step.
+
+## Leave the scene
+
+A successful `field::change` or `world::enter` replaces the source scene and
+ends its tasks. Finish persistent work before requesting the transfer.
+A released task waits for field control before a transfer starts.
+Pass an exit direction from 0 to 7 to `world::enter` or `world::Destination::Landmark`.
+These are the eight directions used by landmark entry overrides.
+
+Run `cargo run -p resonance-script -- api field` to list the signatures,
+including camera controls, actor motion, travel, skits, audio, timers,
+equipment, recipes, titles and artes. Use asset declarations for resource
+arguments. Slot numbers, raw addresses and packed selectors used internally
+by the original scenarios are specific to those scripts.

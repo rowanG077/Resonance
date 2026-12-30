@@ -1802,17 +1802,20 @@ impl Party {
         Ok(true)
     }
 
+    pub(crate) fn can_lead(&self, key: &CharacterKey) -> bool {
+        self.formation.contains(key) && self.member(key).is_some_and(Member::can_lead_field)
+    }
+
     pub fn restore_field_leader(&mut self) -> Option<CharacterKey> {
-        let available = |key: &CharacterKey| self.member(key).is_some_and(Member::can_lead_field);
         if !self
             .field_leader
             .as_ref()
-            .is_some_and(|key| self.formation.contains(key) && available(key))
+            .is_some_and(|key| self.can_lead(key))
         {
             self.field_leader = self
                 .formation
                 .iter()
-                .find(|key| available(key))
+                .find(|key| self.member(key).is_some_and(Member::can_lead_field))
                 .cloned()
                 .or_else(|| {
                     self.field_leader
@@ -2134,8 +2137,7 @@ impl Party {
     }
     pub fn heal(&mut self, mut random: impl FnMut() -> u32) {
         for member in &mut self.members {
-            [member.hp, member.tp] = member.maximum_vitals();
-            member.ailments = Default::default();
+            member.recover();
             member.queued_buffs.clear();
             member.luck = (random() % 100) as u8;
             member.overlimit = member.overlimit.saturating_sub(10);

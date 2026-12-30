@@ -1561,8 +1561,9 @@ fn costume_change_selects_a_body_and_survives_save() {
         models: [(base_handle, base_model)].into(),
         ..Default::default()
     };
-    let start = |resources: &ResourceLibrary| {
-        let mut world = GameWorld::default();
+    let change_script = script(&[(Call::SetCharacterCostume, &[4, 255])]);
+    let start = |resources: &ResourceLibrary, scenario| {
+        let mut world = controlled_world();
         world.party = Some(party::Party::new(&data, Default::default()).unwrap());
         let mut actor = Actor::new(base_handle, [0.; 3]);
         actor.character = Some(owner.clone());
@@ -1571,15 +1572,9 @@ fn costume_change_selects_a_body_and_survives_save() {
         cameo.party_member = false;
         world.insert_actor(40, cameo);
         world.insert_actor(4, actor);
-        runtime(
-            program(
-                &script(&[(Call::SetCharacterCostume, &[4, 255])]),
-                &[0x20ff],
-            ),
-            resources.clone(),
-            world,
-        )
+        runtime(scenario, resources.clone(), world)
     };
+    let direct = program(&change_script, &[0x20ff]);
     let current_costume = |events: &EventRuntime| {
         events
             .world
@@ -1591,7 +1586,7 @@ fn costume_change_selects_a_body_and_survives_save() {
             .costume
             .clone()
     };
-    let mut events = start(&resources);
+    let mut events = start(&resources, direct.clone());
     let request = events.world.resource_requests.first().unwrap().clone();
     assert_eq!(request.action, ResourceAction::Prepare);
     assert_eq!(
@@ -1630,7 +1625,7 @@ fn costume_change_selects_a_body_and_survives_save() {
             key: key.as_str().into(),
         })
     };
-    let resident = start(events.resources());
+    let resident = start(events.resources(), direct.clone());
     assert!(resident.main_finished());
     assert!(resident.world.resource_requests.is_empty());
     for events in [&events, &resident] {
@@ -1722,29 +1717,41 @@ fn costume_change_selects_a_body_and_survives_save() {
         asset(&selected)
     );
     assert_eq!(current_costume(&restored), selected);
-    let mut cancelled = start(&resources);
-    let pending = cancelled.world.resource_requests[0].operation.clone();
-    let tick = cancelled.tick();
-    cancelled.cancel();
-    assert_eq!(pending.progress().outcome, Some(Outcome::Cancelled));
-    assert!(cancelled.world.resource_requests.is_empty());
-    cancelled.step().unwrap();
-    assert_eq!(
-        cancelled.tick(),
-        tick + 1,
-        "cancelled preparation releases its clock gate"
-    );
-    assert_eq!(current_costume(&cancelled), original);
-    assert_eq!(
-        cancelled.world.actors[&4].model_resource(),
-        Some(base_handle)
-    );
-    assert!(
-        cancelled.world.actors[&4]
-            .appearance
-            .hidden_nodes
-            .is_empty()
-    );
+    let wrapped = program_record(&[0x20ff], &change_script, 0, 102);
+    for (scenario, interaction) in [(direct, false), (wrapped, true)] {
+        let mut cancelled = start(&resources, scenario);
+        let handle = interaction.then(|| {
+            let handle = start_authored_interaction(&mut cancelled, "test::main");
+            cancelled.step().unwrap();
+            handle
+        });
+        let pending = cancelled.world.resource_requests[0].operation.clone();
+        let tick = cancelled.tick();
+        if let Some(handle) = handle {
+            cancelled.cancel_authored(handle).unwrap();
+        } else {
+            cancelled.cancel();
+        }
+        assert_eq!(pending.progress().outcome, Some(Outcome::Cancelled));
+        assert!(cancelled.world.resource_requests.is_empty());
+        cancelled.step().unwrap();
+        assert_eq!(
+            cancelled.tick(),
+            tick + 1,
+            "cancelled preparation releases its clock gate"
+        );
+        assert_eq!(current_costume(&cancelled), original);
+        assert_eq!(
+            cancelled.world.actors[&4].model_resource(),
+            Some(base_handle)
+        );
+        assert!(
+            cancelled.world.actors[&4]
+                .appearance
+                .hidden_nodes
+                .is_empty()
+        );
+    }
 }
 
 #[test]
@@ -4214,6 +4221,66 @@ fn world_exits_decode_landmarks_separately_from_field_positions() {
     }
 }
 
+fn field_task(source: &str) -> Arc<Program> {
+    let sources = std::collections::BTreeMap::from([("test".into(), source.into())]);
+    Arc::new(
+        symphonia_script_compiler::compile("test", &sources, &authored::native_declarations())
+            .unwrap()
+            .program,
+    )
+}
+
+#[test]
+fn cancelled_child_world_transfer_releases_the_foreground() {
+    let source = r#"
+        script field;
+        use game::field;
+        use game::world;
+        asset Place: world::Location = "world/locations/scene-257";
+        pub task main() {
+            field::release_control();
+            await field::next_update();
+            let child = spawn travel(6);
+            await child;
+        }
+        pub task travel(direction: i32) { await world::enter(Place, direction); }
+    "#;
+    let mut events = runtime(
+        program(&[0x20ff], &[0x20ff]),
+        scene_resources(),
+        controlled_world(),
+    );
+    let tasks = field_task(source);
+    let root = events
+        .start_authored(tasks.clone(), "test::main", &[])
+        .unwrap();
+    events.step().unwrap();
+    assert!(events.player_has_control());
+    events.step().unwrap();
+    let transfer = events
+        .world
+        .world_transition
+        .as_ref()
+        .unwrap()
+        .operation
+        .clone();
+    assert!(!events.player_has_control());
+    events.cancel_authored(root).unwrap();
+    assert_eq!(transfer.progress().outcome, Some(Outcome::Cancelled));
+    assert!(events.world.world_transition.is_none());
+    assert!(events.player_has_control());
+
+    events
+        .start_authored(tasks, "test::travel", &[8.into()])
+        .unwrap();
+    let error = events.step().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("world exit direction"),
+        "{error:#}"
+    );
+    assert!(events.world.world_transition.is_none());
+}
+
 #[test]
 fn landmark_entry_is_exclusive_and_supplies_the_native_direction_word() {
     let child = script(&[(Call::YieldCommand, &[0, 1])]);
@@ -4480,6 +4547,57 @@ fn model(slots: impl IntoIterator<Item = u16>, duration_ticks: u32) -> ModelReso
             .collect(),
         ..Default::default()
     }
+}
+
+#[test]
+fn scripted_clips_advance_and_hold_the_wrapped_frame_while_patrol_is_paused() {
+    let source = r#"
+        script field;
+        use game::actors;
+        use game::field;
+        pub task main(actor: actors::Actor) {
+            actors::move_to(actor, 10, 0, 0, actors::Pace::Duration(1ticks));
+            await field::next_update();
+            actors::play_animation(actor, actors::Clip::Talk, 0ticks, false);
+            while !actors::animation_finished(actor) {
+                await field::next_update();
+            }
+            actors::play_animation(actor, actors::Clip::Idle, 0ticks, true);
+            await field::wait_ticks(15ticks);
+            if !actors::animation_finished(actor) {
+                actors::stop_animation(actor);
+            }
+        }
+    "#;
+    let mut world = controlled_world();
+    world.controlled_actor = 2;
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
+    let mut npc = Actor::new(1, [0.; 3]);
+    npc.autonomy = Some(resonance_events::Autonomy::new(
+        resonance_events::Behavior::FollowPath,
+        2.,
+        npc.position,
+    ));
+    npc.path.count = 1;
+    npc.path.points[0] = [100., 0., 0.];
+    world.insert_actor(1, npc);
+    let actor = world.authored_actor(1).unwrap();
+    let resources = ResourceLibrary {
+        models: [(1, model([animation::slot::IDLE, animation::slot::TALK], 10))].into(),
+        ..Default::default()
+    };
+    let mut events = runtime(program(&[0x20ff], &[0x20ff]), resources, world);
+    events
+        .start_authored(field_task(source), "test::main", &[actor.into()])
+        .unwrap();
+    steps(&mut events, 14);
+    assert_eq!(events.world.actors[&1].position, [10., 0., 0.]);
+    steps(&mut events, 16);
+    assert!(events.player_has_control());
+    let clip = events.world.actors[&1].field_model_animation().unwrap();
+    assert_eq!(clip.sample(events.world.tick, 0, 10.), 5.);
+    assert_eq!(clip.rate, 0.);
 }
 
 #[test]
@@ -4792,6 +4910,34 @@ fn explicit_party_selection_recreates_the_actor_but_alias_and_query_preserve_it(
             assert_eq!(actor.appearance.eyes.unwrap().tick, 10);
         }
     }
+}
+
+#[test]
+fn switching_party_members_immediately_retires_the_previous_camera_target() {
+    let task = field_task(
+        r#"
+        script field;
+        use game::actors;
+        use game::camera;
+        asset Other: game::characters::Character = "characters/test-3";
+        pub task main() {
+            let previous = actors::controlled();
+            actors::show_member(Other);
+            camera::set_target_actor(previous);
+        }
+        "#,
+    );
+    let resources = modeled_party_resources();
+    let base = resources.resolve(1, ResourceKind::Model).unwrap();
+    let mut world = world_with_player(&resources, base, [0.; 3]);
+    world.input_enabled = true;
+    world.field_camera = Some(resonance_events::camera::CameraRig::following(1));
+    let mut events = runtime(program(&[0x20ff], &[0x20ff]), resources, world);
+    events.start_authored(task, "test::main", &[]).unwrap();
+    let error = format!("{:#}", events.step().unwrap_err());
+    assert!(error.contains("actor handle is stale"), "{error}");
+    assert_eq!(events.world.controlled_actor, 3);
+    assert_eq!(events.world.field_camera.unwrap().current().actor, 3);
 }
 
 #[test]
@@ -8191,7 +8337,14 @@ fn camera_paths_take_over_tracks_and_new_tracks_restore_playback() {
         bindings: [(555, (ResourceKind::Camera, 22))].into(),
         camera_tracks: [(
             22,
-            resonance_content::camera_motion::CameraMotion::from_keys(&[key.clone()]).unwrap(),
+            resonance_content::camera_motion::CameraMotion::from_keys(&[
+                key.clone(),
+                resonance_content::CameraKey {
+                    time: 4.,
+                    ..key.clone()
+                },
+            ])
+            .unwrap(),
         )]
         .into(),
         ..Default::default()
@@ -8228,6 +8381,14 @@ fn camera_paths_take_over_tracks_and_new_tracks_restore_playback() {
             .abs()
             > 0.999999
     );
+    // Wait for the one-shot track, independent of the follow camera.
+    let task =
+        field_task("script field; use game::camera; pub task main() { await camera::wait(); }");
+    let handle = events.start_authored(task, "test::main", &[]).unwrap();
+    steps(&mut events, 3);
+    assert!(events.is_active(handle));
+    steps(&mut events, 8);
+    assert!(!events.is_active(handle));
 }
 
 #[test]
@@ -8280,6 +8441,21 @@ fn camera_tracks_hold_mapped_positions_then_resume_and_loop() {
     );
     assert_eq!(events.world.camera.as_ref().unwrap().frame(), 15.);
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 1);
+
+    // A mod can take over a looping scenario track without knowing its resource.
+    let task = field_task(
+        "script field; use game::camera; pub task main() {
+            camera::set_orbit(0, 0, 500);
+            await camera::wait();
+        }",
+    );
+    let handle = events.start_authored(task, "test::main", &[]).unwrap();
+    steps(&mut events, 6);
+    assert!(!events.is_active(handle));
+    assert_eq!(
+        events.world.field_camera.as_ref().unwrap().position,
+        [0., -500., 0.]
+    );
 }
 
 #[test]
@@ -8630,6 +8806,55 @@ fn ring_station_runs_its_interaction_and_keeps_glows_bounded() {
 }
 
 #[test]
+fn field_interaction_wraps_only_the_first_present_actor() {
+    let binding = resonance_content::field::document::Interaction {
+        actors: vec![102, 103],
+        task: "test::main".into(),
+    };
+    let resources = ResourceLibrary {
+        interactions: vec![(binding, interaction_task())],
+        ..Default::default()
+    };
+    // Both interaction records point at the same GetEventActor callback.
+    let mut words = vec![
+        16u16, 0, 0, 2, 0, 0, 0, 102, 0, 1, 0, 0, 0, 103, 0, 1, 0x20ff,
+    ];
+    words.extend(script(&[(Call::GetEventActor, &[])]));
+    let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
+    let mut events = runtime(
+        Arc::new(Program::decode(&bytes).unwrap()),
+        resources,
+        controlled_world(),
+    );
+    events.world.insert_actor(103, Actor::new(1, [0.; 3]));
+    for (first_visible, target, wrapped) in [
+        (None, 103, true),
+        (Some(true), 102, true),
+        (Some(false), 103, false),
+    ] {
+        if let Some(visible) = first_visible {
+            let mut first = Actor::new(1, [0.; 3]);
+            first.visible = visible;
+            events.world.insert_actor(102, first);
+        }
+        events.world.event_flags.remove(&43);
+        assert!(events.interact(target).unwrap());
+        steps(&mut events, 6);
+        assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), target);
+        assert_eq!(events.world.event_flags.contains(&43), wrapped);
+        assert!(events.player_has_control());
+    }
+}
+
+fn start_authored_interaction(events: &mut EventRuntime, entry: &str) -> i32 {
+    events.world.insert_actor(102, Actor::new(1, [0.; 3]));
+    let actor = events.world.authored_actor(102).unwrap();
+    events
+        .start_authored(interaction_task(), entry, &[NativeValue::Scalar(actor)])
+        .unwrap()
+}
+
+#[test]
 fn authored_interaction_waits_for_the_scenario_callback_without_releasing_control() {
     let child = script(&[
         (Call::GetEventActor, &[]),
@@ -8643,15 +8868,7 @@ fn authored_interaction_waits_for_the_scenario_callback_without_releasing_contro
         Default::default(),
         world,
     );
-    events.world.insert_actor(102, Actor::new(1, [0.; 3]));
-    let actor = events.world.authored_actor(102).unwrap();
-    events
-        .start_authored(
-            interaction_task(),
-            "test::main",
-            &[NativeValue::Scalar(actor)],
-        )
-        .unwrap();
+    start_authored_interaction(&mut events, "test::main");
     events.step().unwrap();
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 102);
     assert!(!events.world.input_enabled);
@@ -8669,8 +8886,7 @@ fn authored_interaction_waits_for_the_scenario_callback_without_releasing_contro
 
 #[test]
 fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
-    let sources = [(
-        "test".into(),
+    let authored = field_task(
         r#"
         script field;
         use game::field;
@@ -8687,15 +8903,7 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
             await field::wait_ticks(20ticks);
         }
         pub task other() { await field::wait_ticks(8ticks); }
-    "#
-        .into(),
-    )]
-    .into_iter()
-    .collect::<std::collections::BTreeMap<_, _>>();
-    let authored = Arc::new(
-        symphonia_script_compiler::compile("test", &sources, &authored::native_declarations())
-            .unwrap()
-            .program,
+    "#,
     );
     let callback = script(&[
         (Call::SetEventBit, &[90]),
@@ -8703,7 +8911,7 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
         (Call::YieldCommand, &[0, 6]),
         (Call::SetEventBit, &[91]),
     ]);
-    for delay in [1, 5, 12] {
+    for (delay, replace) in [(1, false), (5, false), (5, true), (12, false)] {
         let mut world = GameWorld::default();
         world.input_enabled = true;
         let mut events = runtime(
@@ -8735,6 +8943,15 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
             assert!(events.is_active(other));
             assert!(!events.world.event_flags.contains(&90)); // Callback waits for the other owner.
         }
+        if replace {
+            // The queued callback must never run on a new occupant of the slot.
+            events.world.insert_actor(102, Actor::new(2, [0.; 3]));
+            steps(&mut events, 12);
+            assert!(!events.world.event_flags.contains(&90));
+            assert!(!events.is_active(root));
+            assert!(events.player_has_control());
+            continue;
+        }
         for _ in 0..30 {
             if events.world.event_flags.contains(&91) {
                 break;
@@ -8761,7 +8978,7 @@ fn released_task_callbacks_wait_for_control_and_hold_it_until_completion() {
 }
 
 #[test]
-fn cancelling_an_interaction_task_cancels_its_legacy_dialogue_and_callback() {
+fn cancelled_and_unjoined_interactions_release_dialogue_and_input() {
     let child = script(&[
         (Call::DisableMappedInput, &[]),
         (Call::ConfigureDialogue, &[0, 4, -2, 4, 0, 0, 0, 1]),
@@ -8775,26 +8992,70 @@ fn cancelling_an_interaction_task_cancels_its_legacy_dialogue_and_callback() {
         102,
         r#"empty = j"\0"; body = j"The seal opens.\0";"#,
     );
-    let mut events = runtime(program, Default::default(), controlled_world());
-    events.world.insert_actor(102, Actor::new(1, [0.; 3]));
-    let actor = events.world.authored_actor(102).unwrap();
-    let handle = events
-        .start_authored(
-            interaction_task(),
-            "test::main",
-            &[NativeValue::Scalar(actor)],
-        )
-        .unwrap();
+    for entry in ["test::main", "test::detached"] {
+        let mut events = runtime(program.clone(), Default::default(), controlled_world());
+        let handle = start_authored_interaction(&mut events, entry);
+        events.step().unwrap();
+        let dialogue = events.world.dialogue[&0].operation.clone();
+        assert!(events.world.mapped_input_disabled);
+        if entry == "test::main" {
+            events.cancel_authored(handle).unwrap();
+        } else {
+            events.step().unwrap(); // Parent returns without joining the callback's owner.
+        }
+        assert!(!events.world.mapped_input_disabled);
+        assert_eq!(dialogue.progress().outcome, Some(Outcome::Cancelled));
+        assert!(events.world.dialogue.is_empty());
+        assert_eq!(events.active_instances(), 0);
+        events.step().unwrap();
+        assert!(events.world.event_flags.is_empty());
+        assert!(events.player_has_control());
+    }
+}
+
+fn interaction_with_screen(child: &[u16]) -> (EventRuntime, i32) {
+    let resources = modeled_party_resources();
+    let mut world = controlled_world();
+    let session = resources.session_data.as_ref().unwrap();
+    world.party = Some(party::Party::new(session, Default::default()).unwrap());
+    let mut events = runtime(program_record(&[0x20ff], child, 0, 102), resources, world);
+    let handle = start_authored_interaction(&mut events, "test::main");
     events.step().unwrap();
-    let dialogue = events.world.dialogue[&0].operation.clone();
-    assert!(events.world.mapped_input_disabled);
-    events.cancel_authored(handle).unwrap();
-    assert!(!events.world.mapped_input_disabled);
-    assert_eq!(dialogue.progress().outcome, Some(Outcome::Cancelled));
-    assert!(events.world.dialogue.is_empty());
+    (events, handle)
+}
+
+#[test]
+fn cancelling_a_scenario_menu_retires_the_authored_interaction() {
+    use symphonia_constants::MenuCommand;
+    let child = script(&[(Call::OpenMenu, &[MenuCommand::Main as i32])]);
+    let (mut events, _) = interaction_with_screen(&child);
+    let menu = events.world.menu_request.take().unwrap();
+    events.cancel_screen(&menu.operation);
+    assert_eq!(menu.operation.progress().outcome, Some(Outcome::Cancelled));
     assert_eq!(events.active_instances(), 0);
+    assert!(events.player_has_control());
     events.step().unwrap();
-    assert!(events.world.event_flags.is_empty());
+    assert!(!events.world.event_flags.contains(&43));
+}
+
+#[test]
+fn cancelling_the_interaction_withdraws_its_game_over_request() {
+    use symphonia_constants::SessionCommand;
+    let child = script(&[(
+        Call::ConfigureSession,
+        &[SessionCommand::GameOver as i32, 0],
+    )]);
+    let (mut events, handle) = interaction_with_screen(&child);
+    let operation = events
+        .world
+        .screen_request
+        .as_ref()
+        .unwrap()
+        .operation
+        .clone();
+    events.cancel_authored(handle).unwrap();
+    assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
+    assert!(events.world.screen_request.is_none());
     assert!(events.player_has_control());
 }
 
@@ -8806,15 +9067,7 @@ fn interaction_errors_retire_the_authored_parent() {
         Default::default(),
         world,
     );
-    events.world.insert_actor(102, Actor::new(1, [0.; 3]));
-    let actor = events.world.authored_actor(102).unwrap();
-    events
-        .start_authored(
-            interaction_task(),
-            "test::main",
-            &[NativeValue::Scalar(actor)],
-        )
-        .unwrap();
+    start_authored_interaction(&mut events, "test::main");
     let error = format!("{:#}", events.step().unwrap_err());
     assert!(error.contains("unsupported native 0x76"), "{error}");
     assert_eq!(events.active_instances(), 0);
@@ -8822,28 +9075,23 @@ fn interaction_errors_retire_the_authored_parent() {
 }
 
 fn interaction_task() -> Arc<Program> {
-    let sources = [(
-        "test".into(),
+    field_task(
         r#"
         script field;
         use game::actors;
         use game::story;
         use game::field;
+        pub task detached(actor: actors::Actor) {
+            let child = spawn main(actor);
+            await field::next_update();
+        }
         pub task main(actor: actors::Actor) {
             await actors::interact(actor);
             story::set_flag(43, true);
             await field::wait_ticks(2ticks);
             story::set_flag(44, true);
         }
-    "#
-        .into(),
-    )]
-    .into_iter()
-    .collect::<std::collections::BTreeMap<_, _>>();
-    Arc::new(
-        symphonia_script_compiler::compile("test", &sources, &authored::native_declarations())
-            .unwrap()
-            .program,
+    "#,
     )
 }
 
@@ -8856,6 +9104,8 @@ fn ordinary_interactions_supply_their_actor() {
         world,
     );
     assert!(events.player_has_control());
+    assert!(!events.interact(42).unwrap());
+    events.world.insert_actor(42, Actor::new(1, [0.; 3]));
     assert!(events.interact(42).unwrap());
     events.step().unwrap();
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 42);

@@ -18,7 +18,7 @@ pub(super) struct Scripts {
 
 fn prepare_scripts(
     mut snapshot: Snapshot,
-    entry: Option<&document::EntryTask>,
+    definition: &document::Definition,
     text: &GameText,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Scripts> {
@@ -29,17 +29,23 @@ fn prepare_scripts(
         ensure!(!cancelled(), "field script preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)
     });
-    compile_scripts(&sources, entry, resources)
+    compile_scripts(&sources, definition, resources)
 }
 
 pub(super) fn compile_scripts(
     sources: &std::collections::BTreeMap<String, String>,
-    entry: Option<&document::EntryTask>,
+    definition: &document::Definition,
     mut resources: ScriptResources<'_, impl FnMut(&str) -> Result<Arc<[u8]>>>,
 ) -> Result<Scripts> {
     use resonance_game::authored::{FieldEvent, FieldServices};
-    let services = Arc::new(FieldServices::prepare(sources, &mut resources)?);
-    let authored = entry
+    let services = Arc::new(FieldServices::prepare(
+        sources,
+        &mut resources,
+        &definition.interactions,
+    )?);
+    let authored = definition
+        .entry
+        .as_ref()
         .map(|entry| FieldEvent::prepare(entry, sources, &mut resources))
         .transpose()?;
     Ok(Scripts {
@@ -67,8 +73,7 @@ pub(super) fn capture(
         let mut audio_view = capture.view();
         let mut screen_view = capture.view();
         let script_view = capture.view();
-        let entry = definition.entry.as_ref();
-        let scripts = scope.spawn(move || prepare_scripts(script_view, entry, text, cancelled));
+        let scripts = scope.spawn(|| prepare_scripts(script_view, &definition, text, cancelled));
         let audio_definition = &definition.audio;
         let script = &definition.script;
         let audio = scope.spawn(move || -> Result<_> {
@@ -109,7 +114,7 @@ pub(super) fn capture(
                     .asset_reference(&asset.kind, &asset.path)?,
             );
         }
-        let program = resonance_game::field::PreparedProgram::new(program);
+        let program = resonance_game::field::PreparedProgram::for_field(program, &definition)?;
         Ok((scene, audio??, program, scripts))
     })?;
     drop(scene_view);

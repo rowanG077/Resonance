@@ -40,7 +40,6 @@ impl crate::GameWorld {
         key: resonance_content::skit::document::Key,
         skippable: bool,
         preview: bool,
-        operation: Option<crate::Operation>,
     ) -> Result<crate::Operation, String> {
         if self.skit.is_some()
             || self
@@ -50,13 +49,7 @@ impl crate::GameWorld {
         {
             return Err("nested skit request".into());
         }
-        let operation = match operation {
-            Some(operation) => operation,
-            None => self.operations.begin()?,
-        };
-        if !operation.is_pending() {
-            return Err("skit request was cancelled".into());
-        }
+        let operation = self.operations.begin()?;
         self.skit_request = Some(Request {
             key,
             skippable,

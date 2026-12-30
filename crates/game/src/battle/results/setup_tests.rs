@@ -287,3 +287,120 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
     assert_eq!(next.battle.technique_uses(actor, healer_id), Some(0));
     Ok(())
 }
+
+#[test]
+fn scripted_reserve_battle_restores_field_settings_and_resumes_with_the_outcome() -> Result<()> {
+    use crate::menu_fixture::character;
+    use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
+    use symphonia_script::{Program, Width};
+
+    let mut modules = resonance_script_content::modules();
+    modules.insert(
+        "bridge".into(),
+        r#"
+        script field;
+        use game::battle;
+        use game::party;
+        use game::story;
+        asset Foes: battle::Formation = "battle/formations/test-1";
+        asset Arena: battle::Arena = "battle/arenas/test";
+        pub task run() {
+            let leader = party::leader();
+            let reserve = party::formation_at(4);
+            let fighter = battle::Fighter::Member(reserve, battle::Control::SemiAuto);
+            let empty = battle::Fighter::Empty;
+            let options = battle::Options {
+                coliseum: true,
+                music: battle::Theme::Default,
+                lineup: battle::Lineup::Selected([fighter, empty, empty, empty]),
+            };
+            let result = await battle::start_with(Foes, Arena, battle::DefeatPolicy::ResumeEvent, options);
+            if result != battle::Outcome::Defeat { return; }
+            party::recover(reserve);
+            story::set_named_flag("test/tried", party::leader() == leader);
+        }
+    "#
+        .into(),
+    );
+
+    let program = crate::authored::compile_field("bridge", &modules)?;
+    let mut initial = Party::new(test_support::native_session(), Default::default())?;
+    initial.formation = (1..=5).map(character).collect();
+    initial.field_leader = Some(character(2));
+    initial.settings.battle_controls[0] = 2;
+    let reserve = character(5);
+    let mut world = GameWorld::default();
+    world.input_enabled = true;
+    world.party = Some(initial.clone());
+    let resources = ResourceLibrary {
+        library: Some(test_support::native_library().clone()),
+        ..Default::default()
+    };
+    let idle = Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff])?;
+    let mut runtime = EventRuntime::with_state(
+        Arc::new(idle),
+        Arc::new(resources),
+        world,
+        Default::default(),
+    )?;
+    let unchanged = |world: &GameWorld| {
+        let party = world.party.as_ref().unwrap();
+        assert_eq!(party.formation, initial.formation);
+        assert_eq!(party.field_leader, initial.field_leader);
+        assert_eq!(party.battle_rules, initial.battle_rules);
+        assert_eq!(
+            party.settings.battle_controls,
+            initial.settings.battle_controls
+        );
+    };
+    runtime.start_authored(program.clone(), "bridge::run", &[])?;
+    runtime.step()?;
+    unchanged(&runtime.world);
+    let request = runtime.world.battle_request.take().unwrap();
+    let field = runtime.world.party.as_ref().unwrap();
+    assert_eq!(
+        request.selected_members().unwrap(),
+        std::slice::from_ref(&reserve)
+    );
+    let mut candidate = request.battle_party(field);
+    assert_eq!(candidate.formation, [reserve.clone()]);
+    assert_eq!(candidate.field_leader.as_ref(), Some(&reserve));
+    assert!(candidate.battle_rules.coliseum);
+    assert_eq!(candidate.settings.battle_controls[0], 1);
+    let index = candidate.member_index(&reserve).unwrap();
+    candidate.members[index].hp = 0;
+    candidate.gald += 10;
+    Completed {
+        party: candidate,
+        gameplay_random: runtime.world.gameplay_random,
+        result: BattleResult::Defeat,
+    }
+    .commit(&mut runtime.world, &request)?;
+    runtime.step()?;
+    runtime.step()?;
+    unchanged(&runtime.world);
+    let party = runtime.world.party.as_ref().unwrap();
+    assert_eq!(party.gald, initial.gald + 10);
+    assert_eq!(
+        party.members[index].hp,
+        party.members[index].maximum_vitals()[0]
+    );
+    assert!(party.travel.named_flags.contains("test/tried"));
+    assert_eq!(runtime.memory().read(0x24, Width::S32).unwrap(), 0);
+
+    let task = runtime.start_authored(program.clone(), "bridge::run", &[])?;
+    runtime.step()?;
+    assert!(runtime.battle_pending());
+    runtime.cancel_authored(task)?;
+    assert!(runtime.world.battle_request.is_none());
+    unchanged(&runtime.world);
+
+    runtime.start_authored(program, "bridge::run", &[])?;
+    runtime.step()?;
+    assert!(runtime.skip_battle_as_victory().unwrap());
+    unchanged(&runtime.world);
+    let stats = &runtime.world.party.as_ref().unwrap().battles;
+    assert_eq!(stats.count(Some(&reserve)), 1);
+    assert_eq!(stats.count(Some(&character(1))), 0);
+    Ok(())
+}

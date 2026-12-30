@@ -20,7 +20,7 @@ impl GameWorld {
             .filter(|id| {
                 self.actors
                     .get(id)
-                    .is_some_and(|actor| actor.authored_handle == Some(handle))
+                    .is_some_and(|actor| !actor.retiring && actor.authored_handle == Some(handle))
             })
             .ok_or_else(|| "actor handle is stale".into())
     }
@@ -28,11 +28,13 @@ impl GameWorld {
 
 impl NativeHost<'_> {
     pub(super) fn actor_id(&self, handle: i32) -> Result<i32, String> {
+        // Skit services interpret the same slot numbers as portraits.
+        if self.world.skit.is_some() {
+            return Err("field actor operation during a skit".into());
+        }
         self.world.actor_id(handle)
     }
 }
-
-const ACTOR: Type = Type::Handle("game::actors::Actor");
 
 pub(super) const fn register(
     bindings: AuthoredBindings<NativeHost<'_>>,
@@ -59,7 +61,7 @@ pub(super) const fn register(
                 if h.actor_id(a[0]).is_err() || h.actor_id(a[1]).is_err() {
                     return Ok(NativeResult::Continue(None));
                 }
-                let operation = h.operations.begin()?;
+                let operation = h.world.operations.begin()?;
                 h.world
                     .station_transfers
                     .push(crate::effect::station::Transfer::new(
@@ -73,7 +75,20 @@ pub(super) const fn register(
             },
         )
         .function("game::actors::interact", &[ACTOR], None, true, |h, a, _| {
-            let id = h.actor_id(a[0])?;
-            h.call_event(0, id as u32, id as i16)
+            let actor = a[0];
+            let key = h.actor_id(actor)? as u32;
+            let kind = symphonia_constants::EventKind::ActorInteraction;
+            let Some(entry) = h.scenario.event(kind.into(), key) else {
+                return Ok(NativeResult::Continue(None));
+            };
+            let completion = h.world.operations.begin()?;
+            h.queue_child(SpawnTarget::Callback {
+                entry,
+                key,
+                actor,
+                completion: completion.clone(),
+            })?;
+            *h.wait = Some(Wait::Complete(completion));
+            Ok(NativeResult::Suspend)
         })
 }

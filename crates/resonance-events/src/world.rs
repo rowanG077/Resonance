@@ -104,6 +104,14 @@ pub(crate) enum CostumeOverride {
     Explicit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MotionControl {
+    Input,
+    Scenario,
+    Speed,
+    Timed(u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct Actor {
     /// A removed actor completes its current presentation before being reclaimed.
@@ -215,7 +223,7 @@ pub struct Actor {
     pub field_weapon: Option<FieldWeapon>,
     pub field_weapon_owner: Option<resonance_content::characters::Key>,
     pub motion: Option<ActorMotion>,
-    pub(crate) input_motion: bool,
+    pub(crate) motion_control: MotionControl,
     /// Native movement rate remains readable after a scripted destination ends.
     pub(crate) movement_speed: f32,
     pub autonomy: Option<crate::Autonomy>,
@@ -667,7 +675,7 @@ impl Actor {
             field_weapon: None,
             field_weapon_owner: None,
             motion: None,
-            input_motion: false,
+            motion_control: MotionControl::Scenario,
             movement_speed: 0.,
             autonomy: None,
             scripted_animation: false,
@@ -683,13 +691,58 @@ impl Actor {
         self.rendered_heading = Some(self.model_heading());
         self.face(heading);
     }
-    pub fn set_input_motion(&mut self, motion: Option<ActorMotion>) {
-        self.input_motion = motion.is_some();
+    pub fn has_authored_motion(&self) -> bool {
+        self.motion.is_some()
+            && matches!(
+                self.motion_control,
+                MotionControl::Speed | MotionControl::Timed(_)
+            )
+    }
+    /// Authored KeepHeading belongs to one move. Original scenarios can
+    /// deliberately carry a held pose into the next movement command.
+    pub fn interrupt_motion(&mut self) {
+        if self.has_authored_motion() {
+            self.finish_motion();
+        } else {
+            self.motion = None;
+        }
+    }
+    fn set_motion(&mut self, motion: Option<ActorMotion>, control: MotionControl) {
+        self.interrupt_motion();
+        self.motion_control = control;
         self.motion = motion;
     }
+    pub fn set_input_motion(&mut self, motion: Option<ActorMotion>) {
+        self.set_motion(motion, MotionControl::Input);
+    }
     pub(crate) fn set_script_motion(&mut self, motion: ActorMotion) {
-        self.input_motion = false;
-        self.motion = Some(motion);
+        self.set_movement_speed(motion.speed);
+        self.set_motion(Some(motion), MotionControl::Scenario);
+    }
+    pub(crate) fn move_toward(
+        &mut self,
+        target: [f32; 3],
+        pace: i32,
+        authored: bool,
+    ) -> Result<(), String> {
+        let mut from = self.position;
+        // Imported commands use the spatial distance even for grounded movement.
+        if self.grounded && authored {
+            from[2] = target[2];
+        }
+        let motion = ActorMotion::toward(from, target, pace)?;
+        // A typed move has its own pace. Only scenario commands change patrol speed.
+        if !authored {
+            self.set_script_motion(motion);
+        } else if pace < 0 {
+            self.set_motion(
+                Some(motion),
+                MotionControl::Timed(ActorMotion::duration(pace)),
+            );
+        } else {
+            self.set_motion(Some(motion), MotionControl::Speed);
+        }
+        Ok(())
     }
     pub fn movement_speed(&self) -> f32 {
         self.motion.as_ref().map_or_else(
@@ -782,8 +835,6 @@ impl Actor {
         if delta == 0. { 0. } else { delta.signum() }
     }
     pub(crate) fn step_motion(&mut self, battle_space: bool) {
-        let speed = self.movement_speed();
-        self.set_movement_speed(speed);
         let Some(motion) = &self.motion else {
             return;
         };
@@ -792,32 +843,68 @@ impl Actor {
             delta[if battle_space { 1 } else { 2 }] = 0.;
         }
         let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if distance < 1. {
-            if self.movement_rotation_lock {
-                // A backwards move ends in the held pose, ready for the next turn.
-                self.face(self.model_heading());
-                if !self.grounded {
-                    self.tilt = self.rendered_tilt.unwrap_or(self.tilt);
+        // Timed moves consume a tick even if a fractional step rounds back to
+        // the same position. The last tick covers the remaining displacement.
+        let fraction = match &mut self.motion_control {
+            MotionControl::Timed(remaining) => {
+                let fraction = 1. / *remaining as f32;
+                *remaining -= 1;
+                if distance == 0. {
+                    return;
                 }
-                self.movement_rotation_lock = false;
-                if self.heading_lock == 0 {
-                    self.appearance.fixed_heading = None;
-                    self.rendered_tilt = None;
-                }
+                fraction
             }
-            self.motion = None;
-            return;
-        }
+            MotionControl::Input | MotionControl::Scenario if distance < 1. => {
+                self.finish_motion();
+                return;
+            }
+            _ if distance == 0. => return,
+            _ => (motion.speed / distance).min(1.),
+        };
         let heading = if battle_space {
             delta[2].atan2(delta[0])
         } else {
             delta[0].atan2(-delta[1])
         };
         self.target_heading = heading.to_degrees().rem_euclid(360.);
-        let fraction = (motion.speed / distance).min(1.);
         for (i, delta) in delta.into_iter().enumerate() {
             self.position[i] += delta * fraction;
         }
+    }
+    // Let collision resolve the final step as scripted movement, then wake
+    // polling tasks in this same update.
+    pub(crate) fn finish_authored_motion(&mut self, previous: [f32; 3]) {
+        let Some(motion) = &self.motion else { return };
+        let finished = match self.motion_control {
+            MotionControl::Timed(0) => true,
+            MotionControl::Speed => {
+                // Stop when collision prevented the entire step. A slide
+                // along either axis still counts as progress.
+                let axes = if self.grounded { 2 } else { 3 };
+                let position = &self.position[..axes];
+                position == &motion.target[..axes] || position == &previous[..axes]
+            }
+            _ => false,
+        };
+        if finished {
+            self.finish_motion();
+        }
+    }
+
+    fn finish_motion(&mut self) {
+        if self.movement_rotation_lock {
+            // A backwards move ends in the held pose, ready for the next turn.
+            self.face(self.model_heading());
+            if !self.grounded {
+                self.tilt = self.rendered_tilt.unwrap_or(self.tilt);
+            }
+            self.movement_rotation_lock = false;
+            if self.heading_lock == 0 {
+                self.appearance.fixed_heading = None;
+                self.rendered_tilt = None;
+            }
+        }
+        self.motion = None;
     }
 }
 #[derive(Debug, Clone)]
@@ -826,6 +913,10 @@ pub struct ActorMotion {
     pub speed: f32,
 }
 impl ActorMotion {
+    fn duration(pace: i32) -> u32 {
+        (pace as u32 & 0x7fff_ffff).max(1)
+    }
+
     pub(crate) fn toward(
         from: [f32; 3],
         target: [f32; 3],
@@ -836,7 +927,7 @@ impl ActorMotion {
             .sum::<f32>()
             .sqrt();
         let speed = if speed_or_duration < 0 {
-            distance / (speed_or_duration as u32 & 0x7fff_ffff).max(1) as f32
+            distance / Self::duration(speed_or_duration) as f32
         } else {
             speed_or_duration as f32
         };
@@ -1063,7 +1154,7 @@ pub struct GameWorld {
     pub input: crate::input::Input,
     /// Native event pause, independent of an authored task's input ownership.
     pub mapped_input_disabled: bool,
-    pub(crate) mapped_input_foreground: bool,
+    pub(crate) mapped_input_foreground: Option<i32>,
     pub controlled_actor: i32,
     /// Block retained by the player's grab action, independent of script targets.
     pub grabbed_block: Option<i32>,
@@ -1269,11 +1360,13 @@ impl GameWorld {
         }
         Ok(())
     }
-    pub(crate) fn check_transition(&self) -> Result<(), String> {
-        if self.field_transition.is_some()
+    pub(crate) fn transition_pending(&self) -> bool {
+        self.field_transition.is_some()
             || self.world_transition.is_some()
             || self.field_exit.is_some()
-        {
+    }
+    pub(crate) fn check_transition(&self) -> Result<(), String> {
+        if self.transition_pending() {
             return Err("scene transition is already pending".into());
         }
         Ok(())

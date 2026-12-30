@@ -133,19 +133,16 @@ impl PreparedSkit {
             {
                 document::capture_scenario(&mut snapshot, &key, &cancelled)?
             } else {
-                let mut sources = preparation::scripts(&mut snapshot, &cancelled)?;
-                // Identifier escaping is injective; each owner's persistent namespace stays distinct.
-                let mut module = String::from("scene");
-                for byte in definition.script.bytes() {
-                    use std::fmt::Write;
-                    write!(module, "_{byte:02x}")?;
-                }
-                sources.insert(module.clone(), source.to_owned());
+                let sources = preparation::scripts(&mut snapshot, &cancelled)?;
                 let mut resources = ScriptResources::new(&library, Some(&parent.text), |path| {
                     snapshot.read(path, preparation::ASSET_LIMIT)
                 });
-                let program =
-                    resonance_game::authored::prepare_program(&module, &sources, &mut resources)?;
+                let program = resonance_game::authored::prepare_skit(
+                    &definition.script,
+                    source,
+                    &sources,
+                    &mut resources,
+                )?;
                 references.extend(resources.assets);
                 (
                     document::capture_selected(&mut snapshot, &key, &cancelled)?,

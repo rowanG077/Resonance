@@ -65,7 +65,7 @@ impl NativeHost<'_> {
             "nested skit request",
         )?;
         let skippable = preview || a[1].as_scalar()? != 0;
-        let operation = self.world.queue_skit(key, skippable, preview, None)?;
+        let operation = self.world.queue_skit(key, skippable, preview)?;
         *self.wait = Some(Wait::Complete(operation));
         Ok(NativeResult::Suspend)
     }

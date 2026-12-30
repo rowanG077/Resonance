@@ -46,6 +46,12 @@ fn font_groups_share_edits_without_alias_resolution_and_keep_explicit_coverage()
     );
     assert!(original.validate_text("AB😀C").is_ok());
     assert!(original.validate_text("Z").is_err());
+    original.validate_text("A B")?;
+    assert!(
+        original
+            .validate_message("A B", crate::font::Spacing::Font)
+            .is_err()
+    );
     let mut edited = fixture();
     edited["advance"] = json!(5);
     edited["glyphs"][0]["position"] = json!([8, 0]);

@@ -342,9 +342,15 @@ impl BitmapFont {
             !text.is_empty() && !text.chars().any(char::is_control),
             "invalid single-line text"
         );
-        for character in text.chars().filter(|&ch| ch != ' ') {
+        self.validate_message(text, Spacing::Menu)
+    }
+
+    /// Menu spacing supplies its own blank advance. Dialogue needs a space glyph.
+    pub fn validate_message(&self, text: &str, spacing: Spacing) -> Result<()> {
+        for character in text.chars().filter(|&ch| ch != '\n') {
             ensure!(
-                self.glyphs.contains_key(&character),
+                (character == ' ' && matches!(spacing, Spacing::Menu))
+                    || (!character.is_control() && self.glyphs.contains_key(&character)),
                 "glyph {character:?} was not prepared"
             );
         }

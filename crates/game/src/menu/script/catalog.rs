@@ -6,7 +6,7 @@ use crate::authored::{self, Resources};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     diagnostics::Diagnostics,
-    font::{BitmapFont, DialogueArt},
+    font::{BitmapFont, DialogueArt, Spacing},
     library::{DESCRIPTOR, Descriptor, GAME, Library, Source, VERSION},
     menu::MenuArt,
     menu_screen::{self, Key, Screen},
@@ -155,6 +155,7 @@ impl Catalog {
         let mut resources = ScreenResources {
             library,
             font: font.as_deref(),
+            spacing: Spacing::Menu,
         };
         let painters = super::paint::native_declarations();
         // Keep the two host capability sets separate even if a manifest names
@@ -333,7 +334,7 @@ pub fn check(library: &Library) -> Result<()> {
     menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
     let sources = preparation::scripts(&mut snapshot, &|| false)?;
     let catalog = Catalog::from_sources(library, &sources)?;
-    catalog.check_field_links(&sources)?;
+    catalog.check_field_links(&sources, &mut snapshot)?;
     // Only the game checker needs a complete library.
     for &root in ENGINE_ROOTS {
         ensure!(
@@ -352,20 +353,21 @@ pub fn check(library: &Library) -> Result<()> {
 struct ScreenResources<'a> {
     library: &'a Library,
     font: Option<&'a BitmapFont>,
+    spacing: Spacing,
 }
 
 impl Resources for ScreenResources<'_> {
-    fn asset(&mut self, reference: &authored::AssetReference) -> Result<()> {
-        self.library
-            .asset_reference(&reference.kind, &reference.path)
-            .map(drop)
+    fn asset(
+        &mut self,
+        kind: &str,
+        path: &str,
+    ) -> Result<symphonia_script::authored::AssetReference> {
+        self.library.asset_reference(kind, path)
     }
 
     fn message(&mut self, text: &str) -> Result<()> {
         if let Some(font) = self.font {
-            for line in text.split('\n').filter(|line| !line.is_empty()) {
-                font.validate_text(line)?;
-            }
+            font.validate_message(text, self.spacing)?;
         }
         Ok(())
     }

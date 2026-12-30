@@ -37,22 +37,22 @@ fn check_type(program: &Program, value: i32, ty: Type) -> Result<(), Fault> {
 
 fn check_argument(
     program: &Program,
-    values: &mut [NativeValue],
+    values: &[NativeValue],
     ty: Type,
-    asset: &impl Fn(&mut NativeValue, &str) -> Result<(), Fault>,
+    reference: &mut impl FnMut(Type, &NativeValue) -> Result<(), Fault>,
     base: usize,
     text: &mut impl FnMut(usize),
 ) -> Result<(), Fault> {
     if values.len() != ty.slots() {
         return Err(Fault::Type(ty));
     }
-    let mut field = |slots: &mut [NativeValue], ty: Type, offset| {
-        check_argument(program, slots, ty, asset, base + offset, text)
+    let mut field = |slots: &[NativeValue], ty: Type, offset| {
+        check_argument(program, slots, ty, reference, base + offset, text)
     };
     match ty {
-        Type::Asset(kind) => return asset(&mut values[0], kind),
+        Type::Asset(_) => return reference(ty, &values[0]),
         Type::TextReference { name, .. } if values[0].asset_ref().is_some() => {
-            return asset(&mut values[0], name);
+            return reference(Type::Asset(name), &values[0]);
         }
         Type::Enum { variants, .. } => {
             let variant = variants
@@ -62,7 +62,7 @@ fn check_argument(
             let mut offset = 1;
             for ty in variant.payload {
                 let end = offset + ty.slots();
-                field(&mut values[offset..end], *ty, offset)?;
+                field(&values[offset..end], *ty, offset)?;
                 offset = end;
             }
             if values[offset..]
@@ -77,7 +77,7 @@ fn check_argument(
             let mut offset = 0;
             for member in fields {
                 let end = offset + member.ty.slots();
-                field(&mut values[offset..end], member.ty, offset)?;
+                field(&values[offset..end], member.ty, offset)?;
                 offset = end;
             }
             return Ok(());
@@ -87,7 +87,7 @@ fn check_argument(
             if width == 0 {
                 return Ok(());
             }
-            for (i, value) in values.chunks_exact_mut(width).enumerate() {
+            for (i, value) in values.chunks_exact(width).enumerate() {
                 field(value, *element, i * width)?;
             }
             return Ok(());
@@ -105,8 +105,8 @@ fn check_argument(
             .get(&(first as u32))
             .map(|template| template.parameters.as_slice())
             .unwrap_or(&[]);
-        for (i, (parameter, value)) in parameters.iter().zip(&mut values[1..]).enumerate() {
-            field(std::slice::from_mut(value), parameter.ty, i + 1)?;
+        for (i, (parameter, value)) in parameters.iter().zip(&values[1..]).enumerate() {
+            field(std::slice::from_ref(value), parameter.ty, i + 1)?;
         }
         if values[1 + parameters.len()..]
             .iter()
@@ -115,14 +115,20 @@ fn check_argument(
             return Err(Fault::Type(ty));
         }
     }
+    if matches!(
+        ty,
+        Type::Handle(_) | Type::String | Type::Message | Type::TextReference { .. }
+    ) {
+        reference(ty, &values[0])?;
+    }
     Ok(())
 }
 
 fn check_layout(
     program: &Program,
-    values: &mut [NativeValue],
+    values: &[NativeValue],
     layout: &ValueLayout,
-    asset: &impl Fn(&mut NativeValue, &str) -> Result<(), Fault>,
+    reference: &mut impl FnMut(Type, &NativeValue) -> Result<(), Fault>,
 ) -> Result<(), Fault> {
     match layout {
         // Entry arguments and screen replies come from outside this VM.
@@ -130,12 +136,12 @@ fn check_layout(
         ValueLayout::Managed(_) | ValueLayout::Scalar(symphonia_script::stdlib::TEXT) => {
             Err(Fault::CallShape)
         }
-        ValueLayout::Scalar(ty) => check_argument(program, values, *ty, asset, 0, &mut |_| {}),
+        ValueLayout::Scalar(ty) => check_argument(program, values, *ty, reference, 0, &mut |_| {}),
         ValueLayout::Sequence(fields) => {
             let mut offset = 0;
             for field in fields {
                 let end = offset + field.slots().ok_or(Fault::CallShape)?;
-                check_layout(program, &mut values[offset..end], field, asset)?;
+                check_layout(program, &values[offset..end], field, reference)?;
                 offset = end;
             }
             Ok(())
@@ -149,8 +155,8 @@ fn check_layout(
             if width == 0 {
                 return Ok(());
             }
-            for value in values.chunks_exact_mut(width) {
-                check_layout(program, value, element, asset)?;
+            for value in values.chunks_exact(width) {
+                check_layout(program, value, element, reference)?;
             }
             Ok(())
         }
@@ -159,7 +165,7 @@ fn check_layout(
                 .get(&values[0].as_scalar().map_err(Fault::ResourceValue)?)
                 .ok_or(Fault::CallShape)?;
             let end = 1 + variant.slots().ok_or(Fault::CallShape)?;
-            check_layout(program, &mut values[1..end], variant, asset)?;
+            check_layout(program, &values[1..end], variant, reference)?;
             if values[end..]
                 .iter()
                 .any(|value| value != &NativeValue::Scalar(0))
@@ -186,12 +192,14 @@ impl Vm {
                 .copied()
                 .map(NativeValue::from)
                 .collect::<Vec<_>>(),
+            |_, _| Ok(()),
         )
     }
     pub fn validate_values(
         program: &Program,
         entry: u32,
         arguments: &[NativeValue],
+        mut check: impl FnMut(Type, &NativeValue) -> Result<(), String>,
     ) -> Result<(), VmError> {
         let error = |fault| VmError { pc: entry, fault };
         if program.instruction(entry).is_none() {
@@ -208,23 +216,17 @@ impl Vm {
             }
             check_layout(
                 program,
-                &mut arguments.to_vec(),
+                arguments,
                 &function.parameter_layout,
-                &|value, kind| match value {
-                    NativeValue::Asset(reference)
-                        if !reference.family.is_empty() && !reference.key.is_empty() =>
+                &mut |ty, value| {
+                    if matches!(ty, Type::Asset(_))
+                        && !value
+                            .asset_ref()
+                            .is_some_and(|asset| !asset.family.is_empty() && !asset.key.is_empty())
                     {
-                        Ok(())
+                        return Err(Fault::CallShape);
                     }
-                    NativeValue::Scalar(index)
-                        if program
-                            .authored()
-                            .and_then(|m| m.assets.get(*index as usize))
-                            .is_some_and(|a| a.kind == kind) =>
-                    {
-                        Ok(())
-                    }
-                    _ => Err(Fault::CallShape),
+                    check(ty, value).map_err(Fault::Host)
                 },
             )
             .map_err(error)
@@ -241,54 +243,41 @@ impl Vm {
 
     pub(super) fn check_values(
         &self,
-        values: &mut [NativeValue],
+        values: &[NativeValue],
         ty: Type,
         check: super::AssetCheck<'_>,
         mut text: impl FnMut(usize),
     ) -> Result<(), Fault> {
-        let asset = |value: &mut NativeValue, kind: &str| {
+        let mut reference = |ty, value: &NativeValue| {
+            let Type::Asset(kind) = ty else { return Ok(()) };
             let check = check.ok_or(Fault::Type(ty))?;
-            let NativeValue::Asset(asset) = value else {
-                return Err(Fault::Type(Type::Asset("resource")));
-            };
-            check(asset, kind).map_err(Fault::Host)
+            check(value.asset_ref().ok_or(Fault::Type(ty))?, kind).map_err(Fault::Host)
         };
-        check_argument(&self.program, values, ty, &asset, 0, &mut text)
+        check_argument(&self.program, values, ty, &mut reference, 0, &mut text)
     }
+
     pub(super) fn prepare_arguments(&mut self, host: &impl Host) -> Result<(), Fault> {
         if self.arguments_ready {
             return Ok(());
         }
         if let Some(module) = self.program.authored().filter(|m| m.managed.is_none()) {
             let function = &module.functions[self.frames[0].function as usize];
-            let mut values = self.locals[..function.parameters as usize]
+            let values = self.locals[..function.parameters as usize]
                 .iter()
                 .map(Value::native_value)
                 .collect::<Result<Vec<_>, _>>()?;
             check_layout(
                 &self.program,
-                &mut values,
+                &values,
                 &function.parameter_layout,
-                &|value, kind| {
-                    if let NativeValue::Scalar(index) = value {
-                        let declaration = module
-                            .assets
-                            .get(*index as usize)
-                            .filter(|a| a.kind == kind)
-                            .ok_or(Fault::CallShape)?;
-                        *value = NativeValue::Asset(
-                            host.resolve_asset(declaration).map_err(Fault::Host)?,
-                        );
+                &mut |ty, value| {
+                    if let Type::Asset(kind) = ty {
+                        host.validate_asset(value.asset_ref().ok_or(Fault::CallShape)?, kind)
+                            .map_err(Fault::Host)?;
                     }
-                    let NativeValue::Asset(reference) = value else {
-                        unreachable!()
-                    };
-                    host.validate_asset(reference, kind).map_err(Fault::Host)
+                    Ok(())
                 },
             )?;
-            for (slot, value) in self.locals.iter_mut().zip(values) {
-                *slot = Value::native(value);
-            }
         }
         self.arguments_ready = true;
         Ok(())
@@ -306,11 +295,11 @@ impl Vm {
         layout: &ValueLayout,
         slots: &[Value],
     ) -> Result<Vec<NativeValue>, Fault> {
-        let mut values = slots
+        let values = slots
             .iter()
             .map(Value::native_value)
             .collect::<Result<Vec<_>, _>>()?;
-        check_layout(&self.program, &mut values, layout, &|_, _| {
+        check_layout(&self.program, &values, layout, &mut |_, _| {
             Err(Fault::CallShape)
         })?;
         Ok(values)
@@ -353,11 +342,10 @@ impl Vm {
         if layout.slots() != Some(results.len()) {
             return Err(Fault::CallShape);
         }
-        let mut values = results.to_vec();
-        check_layout(&self.program, &mut values, layout, &|_, _| {
+        check_layout(&self.program, results, layout, &mut |_, _| {
             Err(Fault::CallShape)
         })?;
-        self.push_results(values.into_iter())
+        self.push_results(results.iter().cloned())
     }
 
     pub(super) fn local(&self, index: u16) -> Result<usize, Fault> {

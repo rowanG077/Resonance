@@ -222,6 +222,7 @@ pub(crate) enum Wait {
     ControlReleased,
     Camera {
         after: u32,
+        live_view: bool,
     },
     CameraPath {
         after: u32,
@@ -237,6 +238,9 @@ pub(crate) enum Wait {
     ActorAnimation(i32),
     ActorAnimationFrame(i32, i32),
     Complete(Operation),
+    /// A pending scene transfer holds field control for its owning task tree.
+    Transfer(Operation),
+    StartTransfer(Box<crate::field_exit::Transfer>),
     /// Session commands push zero after a void service finishes.
     ReturnZero(Operation),
     Signal {
@@ -289,6 +293,7 @@ impl Wait {
                 selected: selected.clone(),
             },
             Self::Complete(op) => Self::Complete(fork.fork(op)),
+            Self::Transfer(op) => Self::Transfer(fork.fork(op)),
             Self::ReturnZero(op) => Self::ReturnZero(fork.fork(op)),
             Self::Result(op) => Self::Result(fork.fork(op)),
             Self::Menu(op) => Self::Menu(fork.fork(op)),
@@ -300,6 +305,7 @@ impl Wait {
             | Self::Tick(_)
             | Self::ControlHandoff(_)
             | Self::ControlReleased
+            | Self::StartTransfer(_)
             | Self::Camera { .. }
             | Self::CameraPath { .. }
             | Self::ActorMotion(_)
@@ -319,7 +325,9 @@ impl Wait {
                 window.track(scope)
             }
             Self::Signal { operation: op, .. }
+            | Self::CostumeChange { operation: op, .. }
             | Self::Complete(op)
+            | Self::Transfer(op)
             | Self::ReturnZero(op)
             | Self::Result(op)
             | Self::Battle(op)
@@ -435,15 +443,19 @@ impl Wait {
                     .get(id)
                     .is_none_or(|a| (a.target_heading - a.heading).abs() < 0.01));
             }
+            Self::StartTransfer(_) => return Ok(false),
             Self::Tick(wake) | Self::ControlHandoff(wake) => {
                 return Ok(world.tick >= *wake);
             }
-            Self::Camera { after } => {
+            Self::Camera { after, live_view } => {
                 return Ok(world.tick > *after
-                    && world
-                        .field_camera
-                        .as_ref()
-                        .is_none_or(|camera| camera.settled()));
+                    && world.field_camera.as_ref().is_none_or(|rig| {
+                        if *live_view {
+                            rig.view_settled(world.camera.as_ref())
+                        } else {
+                            rig.settled()
+                        }
+                    }));
             }
             Self::CameraPath { after, channel } => {
                 return Ok(world.tick > *after
@@ -462,6 +474,7 @@ impl Wait {
             Self::Choice { result, .. } => result,
             Self::CostumeChange { operation: op, .. }
             | Self::Complete(op)
+            | Self::Transfer(op)
             | Self::ReturnZero(op)
             | Self::Result(op)
             | Self::Battle(op)
@@ -480,6 +493,7 @@ impl Wait {
                 Self::Signal { .. }
                 | Self::CostumeChange { .. }
                 | Self::Complete(_)
+                | Self::Transfer(_)
                 | Self::ReturnZero(_)
                 | Self::Result(_)
                 | Self::Choice { .. }

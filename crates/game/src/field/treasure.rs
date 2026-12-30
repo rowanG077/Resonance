@@ -55,72 +55,13 @@ impl Treasures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::menu_fixture as source;
-    use resonance_events::{
-        Actor, Animation, GameWorld, ResourceLibrary, TreasureChest, party::Party,
-    };
-    use std::sync::Arc;
+    use crate::{field::tests::service_runtime, menu_fixture as source};
+    use resonance_events::{Actor, Animation, GameWorld, TreasureChest, party::Party};
 
-    fn namespace() -> resonance_content::library::Library {
-        static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
-            std::sync::OnceLock::new();
-        SOURCE.get_or_init(|| source::library_with(|root| {
-            source::write(root,&source::item(3).entry_path(),&serde_json::json!({
-                "category":"article","characters":"all","stack_limit":20,
-                "text":{"name":"Apple Gel","description":"","details":""}
-            }))?;
-            for name in ["treasure-reward","treasure-open","treasure-bag"] {
-                source::write(root,&format!("audio/sounds/effects/{name}/sound.jsonc"),&serde_json::json!({
-                    "kind":"effect","file":format!("audio/sounds/effects/{name}/recipe.jsonc")
-                }))?;
-            }
-            Ok(())
-        }).unwrap().1).clone()
-    }
-
-    fn prepared_treasures() -> Treasures {
-        struct Resources(resonance_content::library::Library);
-        impl crate::authored::Resources for Resources {
-            fn asset(&mut self, reference: &crate::authored::AssetReference) -> Result<()> {
-                self.0.asset_reference(&reference.kind, &reference.path)?;
-                Ok(())
-            }
-            fn message(&mut self, _: &str) -> Result<()> {
-                Ok(())
-            }
-            fn substitution(&mut self, _: symphonia_script::authored::Type) -> Result<()> {
-                Ok(())
-            }
-        }
-        let sources = resonance_script_content::modules();
-        let event = crate::authored::PreparedEvent::prepare(
-            &sources,
-            crate::authored::Entry {
-                module: "field::treasure",
-                task: "open",
-                arguments: &[0.into()],
-            },
-            &mut Resources(namespace()),
-        )
-        .unwrap();
-        Treasures {
-            event: Some(Arc::new(event)),
-        }
-    }
-
-    fn fixture(full: bool) -> EventRuntime {
-        let library = namespace();
-        let files = source::files(&library).unwrap();
-        let data = Arc::new(resonance_content::session::SessionData::load(&files).unwrap());
-        let mut party = Party::new(&data, Default::default()).unwrap();
-        party.items.clear();
-        if full {
-            party.items.insert(source::item(3), 20);
-        }
+    fn fixture(full: bool) -> (Treasures, EventRuntime) {
         let mut world = GameWorld::default();
         world.controlled_actor = 1;
         world.input_enabled = true;
-        world.party = Some(party);
         world.actors.insert(1, Actor::new(1, [0.; 3]));
         let mut chest = Actor::new(2, [0., -100., 0.]);
         let mut animation = Animation::new(2, 12, 4, 0);
@@ -134,27 +75,23 @@ mod tests {
             reward: resonance_events::TreasureReward::Item(source::item(3)),
             kind: resonance_events::TreasureKind::Chest,
         });
-        let program = Arc::new(
-            symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap(),
-        );
-        let text = resonance_content::session::GameText::load(&files).unwrap();
-        EventRuntime::with_state(
-            program,
-            Arc::new(ResourceLibrary {
-                library: Some(library),
-                session_data: Some(data),
-                text: Arc::new(text),
-                ..Default::default()
-            }),
-            world,
-            Default::default(),
-        )
-        .unwrap()
+        let (services, mut events) = service_runtime(world);
+        let data = events.resources().session_data.as_ref().unwrap();
+        let mut party = Party::new(data, Default::default()).unwrap();
+        party.items.clear();
+        if full {
+            party.items.insert(source::item(3), 20);
+        }
+        events.world.party = Some(party);
+        let treasures = Treasures {
+            event: Some(services.treasure.clone()),
+        };
+        (treasures, events)
     }
+
     #[test]
     fn reward_waits_for_opening_and_acknowledgement_then_persists_once() {
-        let mut events = fixture(false);
-        let service = prepared_treasures();
+        let (service, mut events) = fixture(false);
         service.step(&mut events, true).unwrap();
         events.step().unwrap();
         assert!(!events.world.input_enabled);
@@ -198,8 +135,7 @@ mod tests {
     }
     #[test]
     fn full_inventory_closes_the_chest_and_leaves_it_available() {
-        let mut events = fixture(true);
-        let service = prepared_treasures();
+        let (service, mut events) = fixture(true);
         service.step(&mut events, true).unwrap();
         events.step().unwrap();
         events.world.tick = 10;
@@ -233,12 +169,11 @@ mod tests {
 
     #[test]
     fn named_chest_persists_gald_reward_independently_of_numbered_chests() {
-        let mut events = fixture(false);
+        let (service, mut events) = fixture(false);
         let flag = resonance_events::TreasureId::Named("my-field/gald".into());
         events.world.treasures[0].flag = flag.clone();
         events.world.treasures[0].reward = resonance_events::TreasureReward::Gald(200);
         events.world.treasures[0].kind = resonance_events::TreasureKind::CustomModel1;
-        let service = prepared_treasures();
         service.step(&mut events, true).unwrap();
         for _ in 0..12 {
             events.step().unwrap();

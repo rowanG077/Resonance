@@ -270,9 +270,9 @@ pub fn validate_natives(
                 native.name
             ));
         }
-        if native.suspends && native.result.is_some_and(Type::aggregate) {
+        if native.suspends && native.result.is_some_and(|ty| ty.slots() != 1) {
             return Err(format!(
-                "native '{}' cannot suspend with an aggregate result",
+                "native '{}' cannot suspend with a multi-slot result",
                 native.name
             ));
         }
@@ -557,6 +557,7 @@ pub struct Function {
     pub locals: u16,
     pub results: u16,
     pub is_task: bool,
+    pub public: bool,
 }
 
 /// The name distinguishes public types with identical storage, while the

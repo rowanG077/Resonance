@@ -71,7 +71,7 @@ fn only_equipped_visual_items_and_selected_costumes_are_retained() -> Result<()>
         .into()
     );
     assert_eq!(
-        required(&party, &data)?,
+        selected(&party, &data, party.formation.iter())?,
         [
             Key::Costume(character(1), costume(1, 1)),
             Key::Equipment(item(1)),

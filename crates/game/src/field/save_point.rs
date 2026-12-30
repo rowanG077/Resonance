@@ -246,75 +246,9 @@ impl SavePoints {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::menu_fixture as source;
+    use crate::field::tests::service_runtime;
     use resonance_events::{Actor, Animation, SavePoint, animation::slot};
-
-    use resonance_events::{MemoryCircleText, ResourceLibrary};
     use std::sync::Arc;
-
-    fn fixture(world: GameWorld) -> (SavePoints, EventRuntime) {
-        let (_source, library) = source::library_with(|root| {
-            source::write(
-                root,
-                "items/memory-gem/item.jsonc",
-                &serde_json::json!({
-                    "category":"article", "characters":"all", "stack_limit":20,
-                    "text":{"name":"Memory Gem","description":"","details":""}
-                }),
-            )?;
-            for name in ["treasure-reward", "treasure-open", "treasure-bag"] {
-                source::write(
-                    root,
-                    &format!("audio/sounds/effects/{name}/sound.jsonc"),
-                    &serde_json::json!({
-                        "kind":"effect", "file":format!("audio/sounds/effects/{name}/recipe.jsonc")
-                    }),
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        struct Resources(resonance_content::library::Library);
-        impl crate::authored::Resources for Resources {
-            fn asset(&mut self, reference: &crate::authored::AssetReference) -> Result<()> {
-                self.0.asset_reference(&reference.kind, &reference.path)?;
-                Ok(())
-            }
-            fn message(&mut self, _: &str) -> Result<()> {
-                Ok(())
-            }
-            fn substitution(&mut self, _: symphonia_script::authored::Type) -> Result<()> {
-                Ok(())
-            }
-        }
-        let sources = resonance_script_content::modules();
-        let services =
-            crate::authored::FieldServices::prepare(&sources, &mut Resources(library.clone()))
-                .unwrap();
-        assert!(Arc::ptr_eq(
-            services.memory_tutorial.program(),
-            services.memory_unlock.program()
-        ));
-        let program = Arc::new(
-            symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap(),
-        );
-        let resources = ResourceLibrary {
-            library: Some(library),
-            memory_circle_text: MemoryCircleText {
-                tutorial: serde_json::from_str::<resonance_content::font::SystemText>(
-                    r#"["Press ",{"button":"a_pressed"}," to save."]"#,
-                )
-                .unwrap()
-                .0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let events =
-            EventRuntime::with_state(program, Arc::new(resources), world, Default::default())
-                .unwrap();
-        (SavePoints::new(Some(Arc::new(services))), events)
-    }
 
     fn step(points: &mut SavePoints, events: &mut EventRuntime, control: bool, tick: u32) {
         points.step(events, control).unwrap();
@@ -380,7 +314,8 @@ mod tests {
             unlock_flag: Some(851),
             glow_scale: 0.08,
         });
-        let (mut points, mut events) = fixture(world);
+        let (services, mut events) = service_runtime(world);
+        let mut points = SavePoints::new(Some(services));
         step(&mut points, &mut events, true, 0);
         assert!(events.world.dialogue.is_empty());
         assert!(!events.world.save_points[0].active);

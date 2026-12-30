@@ -9,13 +9,79 @@ use std::collections::{BTreeMap, BTreeSet};
 use symphonia_script::authored::{
     AssetReference, MessagePart, NativeDeclaration, ScreenRequest, TextReferenceKind, Type,
 };
+use symphonia_script::{
+    NativeCall,
+    authored::Type::{Bool, I32},
+};
+use symphonia_script_vm::Memory;
 use symphonia_script_vm::{AuthoredBindings, Host, NativeBindings, NativeResult, NativeValue};
+
+const ACTOR: Type = Type::Handle("game::actors::Actor");
+const CHARACTER: Type = Type::Asset("game::characters::Character");
+const ITEM: Type = Type::Asset("game::items::Item");
+
+// Expose the meaningful cases, excluding query sentinels and packed encodings.
+macro_rules! field_enum {
+    ($name:literal, $kind:ident, $($case:ident),+ $(,)?) => {
+        Type::Enum {
+            name: $name,
+            variants: &[$(variant(stringify!($case), symphonia_constants::$kind::$case as i32, &[])),+],
+        }
+    };
+}
+
+// A direct binding preserves the existing service's arguments and return value.
+// Selectors, mixed results and operations with special lifetimes use an adapter.
+macro_rules! field_api {
+    (@suspends) => { false };
+    (@suspends suspends) => { true };
+    (@result) => { None::<Type> };
+    (@result $result:expr) => { Some($result) };
+    (@bind [$($ty:expr),*] $result:expr; $call:ident) => {{
+        const CALL: NativeCall = NativeCall::$call;
+        const PARAMS: &[Type] = &[$($ty),*];
+        const {
+            assert!(CALL.procedure().arguments.len() == PARAMS.len());
+            assert!(CALL.procedure().returns_value.unwrap() == $result.is_some());
+            // forward indexes one VM value per argument. Compound layouts
+            // and mixed returns need an explicit adapter.
+            $(assert!($ty.slots() == 1);)*
+            if let Some(result) = $result {
+                assert!(result.slots() == 1);
+            }
+        }
+        |h, a, m| h.forward(CALL, a, m)
+    }};
+    (@bind $types:tt $result:expr; |$h:tt, $a:tt, $m:tt| $body:expr) => {
+        |$h, $a, $m| $body
+    };
+    ($($(#[$suspends:ident])? $module:ident :: $name:ident ($($param:ident : $ty:expr),* $(,)?)
+       $(-> $result:expr)? => $($call:ident)? $(|$h:tt, $a:tt, $m:tt| $body:expr)?;)*) => {
+        pub(super) const fn register(api: AuthoredBindings<NativeHost<'_>>) -> AuthoredBindings<NativeHost<'_>> {
+            $(
+                let api = api.named_function_values(
+                    concat!("game::", stringify!($module), "::", stringify!($name)),
+                    &[$(stringify!($param)),*], &[$($ty),*],
+                    field_api!(@result $($result)?), field_api!(@suspends $($suspends)?),
+                    field_api!(@bind [$($ty),*] field_api!(@result $($result)?); $($call)? $(|$h, $a, $m| $body)?),
+                );
+            )*
+            api
+        }
+    };
+}
+
 mod actors;
+mod battle;
+mod camera;
 mod exploration;
+mod inventory;
 mod media;
 mod memory;
+mod motion;
 mod portraits;
-mod skits;
+mod services;
+mod world;
 
 const fn variant(
     name: &'static str,
@@ -115,16 +181,91 @@ pub(crate) enum SpawnTarget {
     Callback {
         entry: u32,
         key: u32,
-        event_actor: i16,
+        actor: i32,
         completion: crate::Operation,
     },
 }
 
 pub fn native_declarations() -> Vec<NativeDeclaration> {
-    NativeHost::AUTHORED_NATIVES.declarations().collect()
+    native_signatures().map(|(decl, _)| decl).collect()
 }
 
-impl NativeHost<'_> {
+pub fn native_signatures() -> impl Iterator<Item = (NativeDeclaration, &'static [&'static str])> {
+    NativeHost::AUTHORED_NATIVES.signatures()
+}
+
+impl<'a> NativeHost<'a> {
+    fn script_string(&self, index: i32) -> Result<&'a str, String> {
+        self.program
+            .authored()
+            .and_then(|module| {
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|index| module.strings.get(index))
+            })
+            .map(String::as_str)
+            .ok_or_else(|| "string is missing from the authored module".into())
+    }
+
+    fn active_party(&self) -> Result<&crate::party::Party, String> {
+        self.world
+            .party
+            .as_ref()
+            .ok_or_else(|| "party is not initialized".into())
+    }
+
+    fn party_mut(&mut self) -> Result<&mut crate::party::Party, String> {
+        self.world
+            .party
+            .as_mut()
+            .ok_or_else(|| "party is not initialized".into())
+    }
+
+    fn scenario(
+        &mut self,
+        call: NativeCall,
+        args: &[NativeValue],
+        memory: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        // Original scenarios can stage a camera for the next field. Typed
+        // controls always address the live view and leave that staging intact.
+        let entry = match call {
+            NativeCall::SetCameraOrbit
+            | NativeCall::SetCameraEye
+            | NativeCall::SetCameraTargetActor
+            | NativeCall::SetCameraTargetOffset
+            | NativeCall::SetCameraProperty
+            | NativeCall::ResetCameraBounds => {
+                self.world.camera = None;
+                let rig = self.world.field_camera.get_or_insert_default();
+                rig.stop_path();
+                rig.entry.take()
+            }
+            NativeCall::GetCameraProperty | NativeCall::ConfigureCameraFog => {
+                self.world.field_camera.get_or_insert_default().entry.take()
+            }
+            _ => None,
+        };
+        let result = Self::SCENARIO_NATIVES.invoke_values(call as u8, self, args, memory);
+        if entry.is_some() {
+            self.world.field_camera.get_or_insert_default().entry = entry;
+        }
+        result
+    }
+
+    fn forward(
+        &mut self,
+        call: NativeCall,
+        args: &[NativeValue],
+        memory: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        let mut values = std::borrow::Cow::Borrowed(args);
+        for &index in call.procedure().actors {
+            values.to_mut()[index] = self.actor_id(args[index].as_scalar()?)?.into();
+        }
+        self.scenario(call, &values, memory)
+    }
+
     pub(super) fn key<T: resonance_content::resources::Resource>(
         &self,
         value: &NativeValue,
@@ -183,123 +324,18 @@ impl Host for NativeHost<'_> {
         Some(self.resources)
     }
     const AUTHORED_NATIVES: AuthoredBindings<Self> = {
-        let bindings = AuthoredBindings::<Self>::new()
-            .function(
-                "game::field::release_control",
-                &[],
-                None,
-                false,
-                |host, _, _| {
-                    host.tasks.release_control(host.handle);
-                    Ok(NativeResult::Continue(None))
-                },
-            )
-            .function(
-                "game::field::wait_ticks",
-                &[Type::Ticks],
-                None,
-                true,
-                |host, args, _| host.wait_ticks(args[0] as u32),
-            )
-            .function("game::field::next_update", &[], None, true, |host, _, _| {
-                host.wait_ticks(1)
-            })
-            .function(
-                "game::story::flag",
-                &[Type::I32],
-                Some(Type::Bool),
-                false,
-                |host, args, _| {
-                    Ok(NativeResult::Continue(Some(i32::from(
-                        host.world.event_flags.contains(&flag(args[0])?),
-                    ))))
-                },
-            )
-            .function(
-                "game::story::set_flag",
-                &[Type::I32, Type::Bool],
-                None,
-                false,
-                |host, args, _| {
-                    let flag = flag(args[0])?;
-                    if args[1] != 0 {
-                        host.world.event_flags.insert(flag);
-                    } else {
-                        host.world.event_flags.remove(&flag);
-                    }
-                    Ok(NativeResult::Continue(None))
-                },
-            )
-            .function_values(
-                "game::party::add_member",
-                &[Type::Asset("game::characters::Character")],
-                Some(Type::Bool),
-                false,
-                |host, args, _| {
-                    let key = host.key::<resonance_content::characters::Entry>(&args[0])?;
-                    let data = host
-                        .resources
-                        .session_data
-                        .as_ref()
-                        .ok_or("party definitions are missing")?;
-                    let added = host
-                        .world
-                        .party
-                        .as_mut()
-                        .ok_or("party is not initialized")?
-                        .add_member(data, &key)?;
-                    Ok(NativeResult::Continue(Some(i32::from(added))))
-                },
-            )
-            .function_values(
-                "game::field::notice",
-                &[Type::Message],
-                None,
-                true,
-                |host, args, _| host.notice(args, 0),
-            )
-            .function_values(
-                "game::text::character",
-                &[Type::Asset("game::characters::Character")],
-                Some(Type::TextReference {
-                    name: "game::text::Character",
-                    kind: TextReferenceKind::Character,
-                }),
-                false,
-                |host, args, _| {
-                    let id = &args[0];
-                    host.text_reference(TextReferenceKind::Character, id)?;
-                    Ok(NativeResult::Resource(id.clone()))
-                },
-            )
-            .function_values(
-                "game::text::item",
-                &[Type::Asset("game::items::Item")],
-                Some(Type::TextReference {
-                    name: "game::text::Item",
-                    kind: TextReferenceKind::Item,
-                }),
-                false,
-                |host, args, _| {
-                    host.text_reference(TextReferenceKind::Item, &args[0])?;
-                    Ok(NativeResult::Resource(args[0].clone()))
-                },
-            );
+        let bindings = AuthoredBindings::<Self>::new();
         let bindings = exploration::register(bindings);
         let bindings = actors::register(bindings);
         let bindings = memory::register(bindings);
         let bindings = media::register(bindings);
-        let bindings = skits::register(bindings);
-        portraits::register(bindings).function_values(
-            "game::ui::open",
-            &[Type::Asset("game::ui::Screen")],
-            Some(Type::I32),
-            true,
-            |host, args, _| {
-                let key = host.key::<resonance_content::menu_screen::Screen>(&args[0])?;
-                host.queue_menu(crate::menu::Target::Script { key, input: None })
-            },
-        )
+        let bindings = services::register(bindings);
+        let bindings = battle::register(bindings);
+        let bindings = camera::register(bindings);
+        let bindings = world::register(bindings);
+        let bindings = motion::register(bindings);
+        let bindings = inventory::register(bindings);
+        portraits::register(bindings)
     };
 
     fn spawn_values(&mut self, function: u16, arguments: &[NativeValue]) -> Result<i32, String> {
@@ -335,26 +371,6 @@ impl NativeHost<'_> {
         Ok(handle)
     }
 
-    fn call_event(
-        &mut self,
-        kind: u32,
-        key: u32,
-        event_actor: i16,
-    ) -> Result<NativeResult, String> {
-        let Some(entry) = self.scenario.event(kind, key) else {
-            return Ok(NativeResult::Continue(None));
-        };
-        let completion = self.operations.begin()?;
-        self.queue_child(SpawnTarget::Callback {
-            entry,
-            key,
-            event_actor,
-            completion: completion.clone(),
-        })?;
-        *self.wait = Some(Wait::Complete(completion));
-        Ok(NativeResult::Suspend)
-    }
-
     fn notice(&mut self, arguments: &[NativeValue], flags: u16) -> Result<NativeResult, String> {
         let text = self.message(arguments)?;
         let operation = self.world.show_notice(
@@ -363,7 +379,6 @@ impl NativeHost<'_> {
             },
             flags,
         )?;
-        self.operations.track(&operation)?;
         *self.wait = Some(Wait::Complete(operation));
         Ok(NativeResult::Suspend)
     }

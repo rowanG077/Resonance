@@ -77,7 +77,6 @@ pub(crate) struct NativeHost<'a> {
     pub program: &'a Program,
     pub scenario: &'a Program,
     pub handle: i32,
-    pub operations: &'a mut crate::operation::OperationScope,
     pub tasks: &'a mut crate::authored::Tasks,
     pub next_handle: &'a mut i32,
     pub event_actor: i16,
@@ -676,7 +675,7 @@ impl NativeHost<'_> {
                     && self.world.skit.is_none()
                     && let Some(actor) = self.world.actors.get_mut(&a[3])
                 {
-                    actor.motion = None;
+                    actor.interrupt_motion();
                     if let Some(autonomy) = &mut actor.autonomy {
                         autonomy.begin_conversation();
                     }

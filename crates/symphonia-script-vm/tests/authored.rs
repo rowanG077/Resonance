@@ -48,6 +48,7 @@ fn function(name: &str, entry: u32, parameters: u16, locals: u16, results: u16) 
         locals,
         results,
         is_task: true,
+        public: true,
     }
 }
 

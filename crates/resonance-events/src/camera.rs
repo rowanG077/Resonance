@@ -291,7 +291,7 @@ impl CameraRig {
         {
             return Err("checkpoint requires the ordinary player-follow camera".into());
         }
-        Ok(CameraSettings {
+        let settings = CameraSettings {
             fog: camera.fog.clone(),
             axes: camera.axes,
             fixed_position: std::array::from_fn(|i| {
@@ -309,7 +309,10 @@ impl CameraRig {
             target_bounds: camera.target_bounds,
             position_rate: self.position_rate,
             target_rate: self.target_rate,
-        })
+        };
+        // A scripted orbit can be valid for playback but impossible to restore.
+        settings.validate()?;
+        Ok(settings)
     }
     pub fn current(&self) -> &FieldCamera {
         &self.cameras[self.selected]
@@ -386,13 +389,8 @@ impl CameraRig {
             (self.position, self.target) = motion.step(position);
             return;
         }
+        (self.angles, self.distance) = self.next_orbit();
         let camera = &mut self.cameras[self.selected];
-        let rate = self.position_rate.max(1.);
-        for i in 0..3 {
-            let delta = (camera.angles[i] - self.angles[i] + 180.).rem_euclid(360.) - 180.;
-            self.angles[i] = (self.angles[i] + delta.trunc() / rate).rem_euclid(360.);
-        }
-        self.distance += (camera.distance - self.distance) / rate;
         if camera.follow
             && let Some(position) = position(camera.actor)
         {
@@ -438,6 +436,35 @@ impl CameraRig {
             self.target_rate,
             &mut self.target_settled,
         );
+    }
+    fn next_orbit(&self) -> ([f32; 3], f32) {
+        let camera = self.current();
+        let rate = self.position_rate.max(1.);
+        let angles = std::array::from_fn(|i| {
+            let delta = (camera.angles[i] - self.angles[i] + 180.).rem_euclid(360.) - 180.;
+            (self.angles[i] + delta.trunc() / rate).rem_euclid(360.)
+        });
+        (
+            angles,
+            self.distance + (camera.distance - self.distance) / rate,
+        )
+    }
+    /// Unlike scenario waits on individual camera channels, a typed wait
+    /// follows the source currently driving the view.
+    pub(crate) fn view_settled(&self, track: Option<&crate::CameraTrack>) -> bool {
+        if let Some(path) = &self.motion {
+            return path.settled(symphonia_constants::WaitCondition::CameraPathComplete.raw());
+        }
+        if let Some(track) = track {
+            return !track.playing || track.rate <= 0. || track.finished();
+        }
+        // The eye may have caught up with an intermediate orbit. Use the same
+        // rounded step as playback so a sub-degree remainder cannot strand a wait.
+        let (angles, distance) = self.next_orbit();
+        self.settled()
+            && angles[0] == self.angles[0]
+            && angles[2] == self.angles[2]
+            && (distance == self.distance || (self.current().distance - self.distance).abs() < 1.)
     }
     pub fn settled(&self) -> bool {
         self.position_settled && self.target_settled
@@ -697,6 +724,9 @@ mod tests {
         assert_eq!(restored.position, original.position);
         assert_eq!(restored.target, original.target);
         assert_eq!(restored.settings(1).unwrap(), settings);
+        restored.position_rate = 1001.;
+        assert!(restored.settings(1).is_err());
+        restored.position_rate = settings.position_rate;
         restored.start_path();
         assert!(restored.settings(1).is_err());
         let mut invalid = settings;

@@ -100,9 +100,11 @@ pub(super) fn resolve_motion(
                 }
             }
         }
-        let position = if id == controlled_actor && grabbing {
-            // Grip already moves both bodies together. Projecting along a
-            // ramp normal would push the player into the block on release.
+        let position = if (id == controlled_actor && grabbing)
+            || (actor.enemy.is_none() && actor.has_authored_motion())
+        {
+            // Grip and authored steps specify horizontal displacement. Projecting
+            // along the ramp normal can make their XY target unreachable.
             walkmesh.resolve_motion(actor.position)
         } else if id == controlled_actor && (!scripted_control || actor.motion.is_none()) {
             walkmesh
@@ -126,7 +128,7 @@ pub(super) fn resolve_motion(
                 // Keep their horizontal motion and hold the last height.
                 [actor.position[0], actor.position[1], previous[2]]
             } else {
-                actor.motion = None;
+                actor.interrupt_motion();
                 previous
             }
         });
@@ -341,6 +343,108 @@ mod tests {
             })
             .unwrap();
         field.events.world.actors[&1].position
+    }
+
+    fn start_move(field: &mut FieldSession, id: i32, body: &str) -> anyhow::Result<i32> {
+        let mut sources = resonance_script_content::modules();
+        sources.insert(
+            "walk".into(),
+            format!(
+                r#"
+            script field;
+            use game::actors;
+            use game::actors::Pace;
+            use game::field;
+            pub task run(actor: actors::Actor) {{ {body} }}
+        "#
+            ),
+        );
+        let actor = field
+            .events
+            .world
+            .authored_actor(id)
+            .map_err(anyhow::Error::msg)?;
+        field.events.start_authored(
+            crate::authored::compile_field("walk", &sources)?,
+            "walk::run",
+            &[actor.into()],
+        )
+    }
+
+    #[test]
+    fn negative_distance_steps_backwards_for_both_paces() -> anyhow::Result<()> {
+        for pace in ["Speed(5)", "Duration(2ticks)"] {
+            let mut field = walking_from([0.; 3], &[]);
+            let task = start_move(
+                &mut field,
+                1,
+                &format!(
+                    r#"
+                actors::move_relative(actor, 0, -10, Pace::{pace}, actors::Facing::KeepHeading);
+                while actors::is_moving(actor) {{ await field::next_update(); }}
+            "#
+                ),
+            )?;
+            for y in [0., 5., 10.] {
+                assert_eq!(step(&mut field, [0.; 2]), [0., y, 0.], "{pace}");
+            }
+            assert!(!field.events.is_active(task));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn slope_steps_reach_the_target_and_release_facing_on_input() -> anyhow::Result<()> {
+        let mut field = walking_from([0., 0., 100.], &[]);
+        field.walkmesh = super::WalkMesh::new(&[CollisionGroup {
+            surface: 0,
+            vertices: vec![[-100., -100., 0.], [100., -100., 200.], [0., 100., 100.]],
+            triangles: vec![[0, 1, 2]],
+        }])?;
+        let task = start_move(
+            &mut field,
+            1,
+            r#"
+            actors::move_relative(actor, 0, -20, Pace::Speed(1), actors::Facing::KeepHeading);
+            actors::move_to(actor, 1, 0, 0, Pace::Speed(1));
+            while actors::is_moving(actor) { await field::next_update(); }
+            actors::move_relative(actor, 0, -20, Pace::Speed(1), actors::Facing::KeepHeading);
+        "#,
+        )?;
+        step(&mut field, [0.; 2]);
+        let held = |field: &FieldSession| field.events.world.actors[&1].appearance.fixed_heading;
+        assert!(held(&field).is_none());
+        assert_eq!(step(&mut field, [0.; 2]), [1., 0., 101.]);
+        assert!(!field.events.is_active(task));
+        assert!(held(&field).is_some());
+        step(&mut field, [0., -12.]);
+        assert!(held(&field).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_blocked_npc_releases_its_facing_and_waiting_script() -> anyhow::Result<()> {
+        // The first step hits the floor edge or the stationary player's cylinder.
+        for start in [[0., 120., 0.], [0., -92., 0.]] {
+            let mut field = walking_from([0.; 3], &[start]);
+            let task = start_move(
+                &mut field,
+                100,
+                r#"
+                actors::move_relative(actor, 0, -20, Pace::Speed(5), actors::Facing::KeepHeading);
+                while actors::is_moving(actor) { await field::next_update(); }
+            "#,
+            )?;
+            step(&mut field, [0.; 2]);
+            let actor = &field.events.world.actors[&100];
+            assert!(actor.appearance.fixed_heading.is_some());
+            step(&mut field, [0.; 2]);
+            let actor = &field.events.world.actors[&100];
+            assert_eq!(actor.position, start);
+            assert!(actor.appearance.fixed_heading.is_none());
+            assert!(!field.events.is_active(task));
+        }
+        Ok(())
     }
 
     #[test]

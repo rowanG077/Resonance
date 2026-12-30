@@ -4,8 +4,6 @@ use super::*;
 use crate::{TreasureKind, TreasureReward};
 
 const CHEST: Type = Type::Handle("game::treasure::Chest");
-const ACTOR: Type = Type::Handle("game::actors::Actor");
-const ITEM: Type = Type::Asset("game::items::Item");
 
 const KIND: Type = Type::Enum {
     name: "game::treasure::Kind",
@@ -139,7 +137,9 @@ pub(super) const fn register(
             |h, a, _| {
                 let tick = h.world.tick;
                 let clip = animation(h, a[0])?;
-                let done = if clip.rate < 0. {
+                let done = if clip.repeat {
+                    false
+                } else if clip.rate < 0. {
                     clip.elapsed(tick, 0) <= 0.
                 } else {
                     clip.elapsed(tick, 0) >= clip.duration_ticks as f32
@@ -155,32 +155,10 @@ pub(super) const fn register(
             |h, a, _| {
                 let tick = h.world.tick;
                 let clip = animation(h, a[0])?;
-                let frame = clip.elapsed(tick, 0).clamp(0., clip.duration_ticks as f32);
+                let frame = clip.sample(tick, 0, clip.duration_ticks as f32);
                 clip.seek(frame, tick);
                 clip.rate = 0.;
                 Ok(NativeResult::Continue(None))
-            },
-        )
-        .function_values(
-            "game::party::give_item",
-            &[ITEM, Type::I32],
-            Some(Type::Bool),
-            false,
-            |h, a, _| {
-                let id = h.key::<resonance_content::items::Entry>(&a[0])?;
-                let data = h
-                    .resources
-                    .session_data
-                    .as_ref()
-                    .ok_or("item definitions missing")?;
-                let count = u8::try_from(a[1].as_scalar()?).map_err(|_| "invalid item count")?;
-                let received = h
-                    .world
-                    .party
-                    .as_mut()
-                    .ok_or("party is missing")?
-                    .change_item(data, &id, i32::from(count))?;
-                Ok(NativeResult::Continue(Some(i32::from(received))))
             },
         )
         .function(

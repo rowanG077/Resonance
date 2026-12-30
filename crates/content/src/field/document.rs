@@ -39,6 +39,8 @@ pub struct Definition {
     pub script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<EntryTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactions: Vec<Interaction>,
     #[asset_schema(as = "crate::media::links::FieldSceneFile")]
     pub scene: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +60,16 @@ pub struct Definition {
     pub ring_scenery: RingScenery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battle_music: Option<crate::music::Key>,
+}
+
+/// The first actor present in the scenario runs this task when addressed.
+/// Other actors keep their ordinary interactions. The task can delegate to
+/// the original scenario with `await actors::interact(actor)`.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Interaction {
+    pub actors: Vec<i32>,
+    pub task: String,
 }
 
 /// A field-local task compiled from the same captured script modules as its services.
@@ -130,6 +142,26 @@ impl crate::resources::Resource for Definition {
         }
         if let Some(entry) = &self.entry {
             entry.validate()?;
+        }
+        let mut actors = BTreeSet::new();
+        for binding in &self.interactions {
+            ensure!(
+                binding.task.contains("::")
+                    && binding.task.split("::").all(crate::script_identifier),
+                "expected a qualified field interaction task, got {:?}",
+                binding.task
+            );
+            ensure!(
+                !binding.actors.is_empty(),
+                "field interaction requires an actor"
+            );
+            for &actor in &binding.actors {
+                ensure!(
+                    (0..=i32::from(i16::MAX)).contains(&actor),
+                    "invalid interaction actor {actor}"
+                );
+                ensure!(actors.insert(actor), "duplicate interaction actor {actor}");
+            }
         }
         Ok(())
     }

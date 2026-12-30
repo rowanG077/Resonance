@@ -158,7 +158,7 @@ impl Blocks {
                 player.position[axis] = position[axis] - direction[axis] * GRIP_DISTANCE;
             }
             player.face(facing.heading());
-            player.motion = None;
+            player.interrupt_motion();
             self.grip = Some(Grip {
                 block: id,
                 instance,
@@ -279,7 +279,7 @@ impl Blocks {
             }
         }
         let player = world.actors.get_mut(&grip.player).unwrap();
-        player.motion = None;
+        player.interrupt_motion();
         let binding = &grip.motions[motion];
         if player.animation.as_ref().is_none_or(|animation| {
             animation.resource != binding.resource
