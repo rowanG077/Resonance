@@ -711,12 +711,12 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     "#,
     );
     let mut runtime = runtime();
-    // A previous scenario can leave its path selected even after its last tween.
-    runtime
-        .world
-        .field_camera
-        .get_or_insert_default()
-        .start_path();
+    // A scenario can leave a path active and a camera staged for the next field.
+    let rig = runtime.world.field_camera.get_or_insert_default();
+    rig.start_path();
+    let mut entry = resonance_events::camera::EntryCamera::following(12);
+    entry.camera.fov_degrees = 40.;
+    rig.entry = Some(entry);
     runtime.world.controlled_actor = 37;
     runtime
         .world
@@ -730,6 +730,10 @@ fn authored_camera_follows_an_actor_and_waits_for_the_view_to_settle() {
     runtime.step().unwrap();
     let rig = runtime.world.field_camera.as_ref().unwrap();
     let camera = rig.current();
+    let staged = &rig.entry.as_ref().unwrap().camera;
+    assert_eq!(staged.actor, 12);
+    assert_eq!(staged.fov_degrees, 40.);
+    assert_eq!(camera.fov_degrees, 32.5);
     assert_eq!(camera.actor, 37);
     assert_eq!(camera.offset, [0., 6., 9.]);
     assert_eq!(camera.position_bounds[0][0], -450.);

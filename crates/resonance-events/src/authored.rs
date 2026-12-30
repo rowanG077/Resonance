@@ -227,20 +227,30 @@ impl<'a> NativeHost<'a> {
         args: &[NativeValue],
         memory: &mut Memory,
     ) -> Result<NativeResult, String> {
-        // A scenario path or track would otherwise overwrite the requested view each tick.
-        if matches!(
-            call,
+        // Original scenarios can stage a camera for the next field. Typed
+        // controls always address the live view and leave that staging intact.
+        let entry = match call {
             NativeCall::SetCameraOrbit
-                | NativeCall::SetCameraEye
-                | NativeCall::SetCameraTargetActor
-                | NativeCall::SetCameraTargetOffset
-                | NativeCall::SetCameraProperty
-                | NativeCall::ResetCameraBounds
-        ) {
-            self.world.camera = None;
-            self.world.field_camera.get_or_insert_default().stop_path();
+            | NativeCall::SetCameraEye
+            | NativeCall::SetCameraTargetActor
+            | NativeCall::SetCameraTargetOffset
+            | NativeCall::SetCameraProperty
+            | NativeCall::ResetCameraBounds => {
+                self.world.camera = None;
+                let rig = self.world.field_camera.get_or_insert_default();
+                rig.stop_path();
+                rig.entry.take()
+            }
+            NativeCall::GetCameraProperty | NativeCall::ConfigureCameraFog => {
+                self.world.field_camera.get_or_insert_default().entry.take()
+            }
+            _ => None,
+        };
+        let result = Self::SCENARIO_NATIVES.invoke_values(call as u8, self, args, memory);
+        if entry.is_some() {
+            self.world.field_camera.get_or_insert_default().entry = entry;
         }
-        Self::SCENARIO_NATIVES.invoke_values(call as u8, self, args, memory)
+        result
     }
 
     fn forward(
