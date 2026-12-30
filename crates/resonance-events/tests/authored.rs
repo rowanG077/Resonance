@@ -997,7 +997,6 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
         use game::field;
         pub task main() {
             let actor = actors::controlled();
-            actors::set(actor, actors::Property::TintRed, 201);
             actors::set_position(actor, 10, 4, 0);
             actors::move_to(actor, 12, 4, 40, Pace::Duration(4ticks));
             actors::automatic_animation(actor, 0ticks);
@@ -1009,17 +1008,13 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
                 await field::next_update();
             }
             actors::face(actor, -90);
-            // The flash clears under automatic lighting. The script property remains readable.
-            if actors::heading(actor) == 270 && actors::get(actor, actors::Property::TintRed) == 201 {
+            if actors::heading(actor) == 270 {
                 actors::emote(actor, Emote::Question, 12ticks);
             }
         }
         "#,
     );
-    let mut runtime = runtime_with(ResourceLibrary {
-        halve_actor_tint_writes: true,
-        ..Default::default()
-    });
+    let mut runtime = runtime();
     runtime.world.controlled_actor = 71;
     runtime
         .world

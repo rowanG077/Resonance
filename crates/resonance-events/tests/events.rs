@@ -4543,6 +4543,41 @@ fn model(slots: impl IntoIterator<Item = u16>, duration_ticks: u32) -> ModelReso
 }
 
 #[test]
+fn stopping_a_repeating_clip_holds_the_visible_frame_after_wraparound() {
+    let source = r#"
+        script field;
+        use game::actors;
+        use game::field;
+        pub task main() {
+            let actor = actors::controlled();
+            actors::play_animation(actor, actors::Clip::Idle, 0ticks, true);
+            await field::wait_ticks(15ticks);
+            if !actors::animation_finished(actor) {
+                actors::stop_animation(actor);
+            }
+        }
+    "#;
+    let mut world = controlled_world();
+    world.controlled_actor = 1;
+    world.current_field =
+        Some(resonance_content::field::document::Key::new("fields/scene-95").unwrap());
+    world.insert_actor(1, Actor::new(1, [0.; 3]));
+    let resources = ResourceLibrary {
+        models: [(1, model([animation::slot::IDLE], 10))].into(),
+        ..Default::default()
+    };
+    let mut events = runtime(program(&[0x20ff], &[0x20ff]), resources, world);
+    let handle = events
+        .start_authored(field_task(source), "test::main", &[])
+        .unwrap();
+    steps(&mut events, 19);
+    assert!(!events.is_active(handle));
+    let clip = events.world.actors[&1].field_model_animation().unwrap();
+    assert_eq!(clip.sample(events.world.tick, 0, 10.), 5.);
+    assert_eq!(clip.rate, 0.);
+}
+
+#[test]
 fn wing_profiles_follow_their_models_and_keep_instance_state_isolated() {
     use resonance_content::animation::{Bone, Skeleton, Transform};
     let resource = 10;

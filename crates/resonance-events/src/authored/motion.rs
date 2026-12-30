@@ -16,9 +16,6 @@ const PROPERTY: Type = field_enum!(
     TiltY,
     Opacity,
     ShadowAlpha,
-    TintRed,
-    TintGreen,
-    TintBlue,
     Radius,
 );
 const FLAG: Type = field_enum!(
@@ -121,7 +118,7 @@ field_api! {
     actors::set(actor: ACTOR, property: PROPERTY, value: I32) -> I32 => |h, a, m| {
         use ActorProperty::*;
         match ActorProperty::try_from(a[1].as_scalar()?).map_err(|_| "unknown actor property")? {
-            Opacity | ShadowAlpha | TintRed | TintGreen | TintBlue => {
+            Opacity | ShadowAlpha => {
                 u8::try_from(a[2].as_scalar()?).map_err(|_| "actor color outside 0..255")?;
             }
             Radius if a[2].as_scalar()? < 0 => return Err("negative actor radius".into()),

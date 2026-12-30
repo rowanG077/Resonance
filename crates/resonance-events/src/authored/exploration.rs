@@ -137,7 +137,9 @@ pub(super) const fn register(
             |h, a, _| {
                 let tick = h.world.tick;
                 let clip = animation(h, a[0])?;
-                let done = if clip.rate < 0. {
+                let done = if clip.repeat {
+                    false
+                } else if clip.rate < 0. {
                     clip.elapsed(tick, 0) <= 0.
                 } else {
                     clip.elapsed(tick, 0) >= clip.duration_ticks as f32
@@ -153,7 +155,7 @@ pub(super) const fn register(
             |h, a, _| {
                 let tick = h.world.tick;
                 let clip = animation(h, a[0])?;
-                let frame = clip.elapsed(tick, 0).clamp(0., clip.duration_ticks as f32);
+                let frame = clip.sample(tick, 0, clip.duration_ticks as f32);
                 clip.seek(frame, tick);
                 clip.rate = 0.;
                 Ok(NativeResult::Continue(None))

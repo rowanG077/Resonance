@@ -1096,10 +1096,7 @@ impl NativeHost<'_> {
                         if let Some(value) = write {
                             // When halving a tint, divide the signed value for
                             // property reads and the low byte for the model.
-                            // Typed events use the same units for reads and writes.
-                            let divisor = if self.resources.halve_actor_tint_writes
-                                && self.program.authored().is_none()
-                            {
+                            let divisor = if self.resources.halve_actor_tint_writes {
                                 2
                             } else {
                                 1
