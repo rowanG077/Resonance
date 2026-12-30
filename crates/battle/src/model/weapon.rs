@@ -272,11 +272,14 @@ pub(crate) struct Weapon {
 
 pub(super) struct PreparedPlay(Vec<Option<(u16, Clock)>>);
 
-/// Linked body layers use the scene's exact frame and blend, including on seeks.
+/// Scene time drives body layers directly and mapped weapons proportionally.
 #[derive(Clone, Copy)]
 pub(super) enum PoseStep {
     Clock(bool),
-    Scene(super::ModelSample),
+    Scene {
+        sample: super::ModelSample,
+        duration: f32,
+    },
 }
 
 impl PoseStep {
@@ -289,7 +292,7 @@ impl PoseStep {
         match self {
             Self::Clock(true) => animation.advance(skeleton, motion, None).map(|_| ()),
             Self::Clock(false) => animation.sample_pending(skeleton, motion, None).map(|_| ()),
-            Self::Scene(sample) => sample.apply(animation, skeleton, motion, None),
+            Self::Scene { sample, .. } => sample.apply(animation, skeleton, motion, None),
         }
     }
 }
@@ -726,12 +729,22 @@ impl Weapon {
             };
             let mut bones = if let Some((clip, animation)) = &mut layer.animation {
                 let motion = &definition.motions[clip];
-                let step = if animation.linked_body {
-                    body_step
-                } else if layer.action_pose {
-                    PoseStep::Clock(carried_advance)
-                } else {
-                    PoseStep::Clock(advance)
+                let step = match (definition.playback, body_step) {
+                    (WeaponPlayback::Body { .. }, _) => body_step,
+                    // Mapped weapon clips can have a different length. Seek them
+                    // with the scene, leaving unmapped fallback loops independent.
+                    (
+                        WeaponPlayback::Owner { offset, .. },
+                        PoseStep::Scene {
+                            mut sample,
+                            duration,
+                        },
+                    ) if sample.clip.checked_add(offset) == Some(*clip) => {
+                        sample.frame = sample.frame / duration * motion.duration_frames;
+                        PoseStep::Scene { sample, duration }
+                    }
+                    _ if layer.action_pose => PoseStep::Clock(carried_advance),
+                    _ => PoseStep::Clock(advance),
                 };
                 step.apply(animation, &definition.skeleton, motion)?;
                 layer.shown.clip = Some(*clip);
@@ -885,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn private_body_clip_keeps_the_linked_weapon_track_on_play_and_reequip() -> Result<()> {
+    fn private_body_clip_maps_weapon_time_on_play_reequip_and_scene_seek() -> Result<()> {
         let mut body = crate::tests::model_definition(10, [(0, 6.), (30, 20.), (111, 10.)]);
         body.weapon_motion_slots.insert(111, 30);
         body.weapons.push(Arc::new(definition()));
@@ -908,6 +921,20 @@ mod tests {
         };
         verify(&model.weapons[0]);
         verify(&model.prepare_weapons(&[Arc::new(definition())])?[0]);
+
+        // The script seeks to frame 7 of 10. Its linked clip spans 20 frames.
+        let mut scene = crate::model::ModelSampler(model);
+        let sample = crate::ModelSample {
+            clip: 111,
+            frame: 7.,
+            blend_weight: 1.,
+            restart: false,
+            rate: 0.,
+            repeat: false,
+            blend_ticks: 0,
+        };
+        let (_, shown) = scene.sample(&actor, sample, false, &|_, _, local| local)?;
+        assert_eq!((shown[0].clip, shown[0].frame), (Some(90), 14.));
         Ok(())
     }
 

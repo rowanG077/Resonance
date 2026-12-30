@@ -364,6 +364,33 @@ fn normal_attack_and_recovery_only_skip_declared_empty_slots() -> Result<()> {
 }
 
 #[test]
+fn sole_points_bind_each_local_offset_to_its_named_joint() -> Result<()> {
+    let (files, monster, enemy) = snapshot()?;
+    let mut source = rules(&files)?;
+    let mut profile = serde_json::to_value(&source.profile)?;
+    profile["sole_points"] = serde_json::json!({
+        "root": [[0, 0, -2]],
+        "body": [[1, -3, 0], [4, 5, 6]]
+    });
+    source.profile = serde_json::from_value(profile)?;
+    let (_, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
+    let points = model
+        .sole_points
+        .as_deref()
+        .context("missing sole bindings")?;
+    for expected in [(0, [0., 0., -2.]), (1, [1., -3., 0.]), (1, [4., 5., 6.])] {
+        assert!(points.contains(&expected), "{points:?}");
+    }
+    source
+        .profile
+        .sole_points
+        .insert("missing-foot".into(), vec![[0.; 3]]);
+    let error = prepare_body(&files, &monster, &enemy, &source, 0, setup(7)).unwrap_err();
+    assert!(error.to_string().contains("missing-foot"), "{error:#}");
+    Ok(())
+}
+
+#[test]
 fn aerial_guard_override_preserves_alternate_hurt() -> Result<()> {
     let (files, mut monster, enemy) = snapshot()?;
     let mut source = rules(&files)?;

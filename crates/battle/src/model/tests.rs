@@ -1695,25 +1695,20 @@ fn with_linked_body(mut body: ModelDefinition) -> Result<Arc<ModelDefinition>> {
 }
 
 #[test]
-fn only_body_layers_follow_rate_changes_with_either_blend_policy() -> Result<()> {
+fn only_body_layers_follow_rate_changes() -> Result<()> {
     let actor = actor();
-    for (mut definition, independent_rate) in [
+    for (definition, independent_rate) in [
         (Arc::new(body_with_component_and_carried_loop()?), 0.5),
         (body_with_mapped_weapons()?, 0.),
     ] {
-        for from_current in [false, true] {
-            Arc::make_mut(&mut definition)
-                .reactions
-                .blend_from_current_pose = from_current;
-            let mut model = Model::new(Arc::clone(&definition), ActorId(0), &actor)?;
-            let before = model.weapon_frames();
-            model.set_rate(1.)?;
-            model.step(&actor, true)?;
-            let after = model.weapon_frames();
-            assert_eq!(after[0].frame, before[0].frame + 1.);
-            assert_eq!(after[0].frame, model.shown.frame);
-            assert_eq!(after[1].frame, before[1].frame + independent_rate);
-        }
+        let mut model = Model::new(definition, ActorId(0), &actor)?;
+        let before = model.weapon_frames();
+        model.set_rate(1.)?;
+        model.step(&actor, true)?;
+        let after = model.weapon_frames();
+        assert_eq!(after[0].frame, before[0].frame + 1.);
+        assert_eq!(after[0].frame, model.shown.frame);
+        assert_eq!(after[1].frame, before[1].frame + independent_rate);
     }
     Ok(())
 }
@@ -1875,25 +1870,22 @@ fn unison_restore_discards_the_pose_of_a_temporary_weapon_in_the_same_slot() -> 
         model: ResourceId(7),
         clip: 1,
     };
-    for from_current in [false, true] {
-        let mut body = body_with_mapped_weapons()?;
-        Arc::make_mut(&mut body).reactions.blend_from_current_pose = from_current;
-        let mut temporary = (*body.weapons[1]).clone();
-        temporary.layers[0].resource = ResourceId(10);
-        let mut models = models(std::slice::from_ref(&actor), [Some(body)])?;
-        let ordinary = models.models[0].as_ref().unwrap().weapon_frames();
-        models.begin_unison_weapons();
-        models.override_weapons(ActorId(0), &[Arc::new(temporary)])?;
-        let model = models.models[0].as_mut().unwrap();
-        model.play(binding, 8., 0., false, 1)?;
-        model.step(&actor, true)?;
-        assert_eq!(model.weapon_frames()[0].frame, 8.);
-        models.end_unison_weapons();
-        let model = models.models[0].as_ref().unwrap();
-        let restored = model.weapon_frames();
-        assert_eq!(restored[0].frame, model.shown.frame);
-        assert_eq!(restored[1], ordinary[1]);
-    }
+    let body = body_with_mapped_weapons()?;
+    let mut temporary = (*body.weapons[1]).clone();
+    temporary.layers[0].resource = ResourceId(10);
+    let mut models = models(std::slice::from_ref(&actor), [Some(body)])?;
+    let ordinary = models.models[0].as_ref().unwrap().weapon_frames();
+    models.begin_unison_weapons();
+    models.override_weapons(ActorId(0), &[Arc::new(temporary)])?;
+    let model = models.models[0].as_mut().unwrap();
+    model.play(binding, 8., 0., false, 1)?;
+    model.step(&actor, true)?;
+    assert_eq!(model.weapon_frames()[0].frame, 8.);
+    models.end_unison_weapons();
+    let model = models.models[0].as_ref().unwrap();
+    let restored = model.weapon_frames();
+    assert_eq!(restored[0].frame, model.shown.frame);
+    assert_eq!(restored[1], ordinary[1]);
     Ok(())
 }
 
@@ -2740,7 +2732,7 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
     );
     // A seek resumes the same blend. Only a restart with current-pose
     // blending starts from the visible pose.
-    let mut body = with_linked_body((*definition()).clone())?;
+    let mut body = body_with_mapped_weapons()?;
     Arc::make_mut(&mut body).sole_points = Some(Arc::from([(1, [0., 0., -8.])]));
     for (from_current, restart, expected) in [
         (false, false, 6.),
@@ -2757,16 +2749,13 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
             restart,
             ..sample
         };
-        if !restart {
-            scene.seek(next)?;
-        }
         let (pose, weapons) = scene.sample(&actor, next, true, &|_, _, local| local)?;
         assert_eq!(pose.bones[1][3][0], expected);
         assert_eq!(pose.world[3][1], 5.);
         assert_eq!(weapons[0].world, pose.world);
         assert_eq!(weapons[0].bones[1], pose.bones[1]);
+        assert_eq!(weapons[1].bones[1], pose.bones[1]);
         assert_eq!(scene.0.shown.world, world(&actor));
-        assert_eq!(scene.0.animation.clock.rate, 0.5);
         let resumed = ModelSample {
             restart: false,
             frame: 9.,
@@ -2775,8 +2764,10 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
         };
         for advance in [true, false] {
             let (body, layers) = scene.sample(&actor, resumed, advance, &|_, _, local| local)?;
-            assert_eq!(layers[0].frame, resumed.frame);
-            assert_eq!(layers[0].bones[1], body.bones[1]);
+            for layer in layers {
+                assert_eq!(layer.frame, resumed.frame);
+                assert_eq!(layer.bones[1], body.bones[1]);
+            }
         }
     }
     let complete = ModelSample {

@@ -1776,10 +1776,7 @@ impl Model {
             });
             self.parts.clear();
         }
-        self.start_play(prepared, self.definition.reactions.blend_from_current_pose);
-    }
-
-    fn start_play(&mut self, prepared: PreparedPlay, from_current: bool) {
+        let from_current = self.definition.reactions.blend_from_current_pose;
         self.clip = prepared.clip;
         self.bound_clip = prepared.bound_clip;
         self.animation.start_blend(prepared.clock, from_current);
@@ -2681,19 +2678,6 @@ impl ModelSample {
             selected,
         )
     }
-
-    fn prepare(self, model: &Model) -> Result<PreparedPlay> {
-        model.prepare_play(
-            MotionBinding {
-                model: model.definition.resource,
-                clip: self.clip,
-            },
-            self.frame,
-            self.rate,
-            self.repeat,
-            self.blend_ticks,
-        )
-    }
 }
 
 /// Independent presentation playback using the same poses and attachments as combat.
@@ -2703,12 +2687,6 @@ pub struct ModelSampler(Model);
 impl ModelSampler {
     pub fn new(definition: Arc<ModelDefinition>, id: ActorId, actor: &Actor) -> Result<Self> {
         Ok(Self(Model::new(definition, id, actor)?))
-    }
-
-    /// A script seek or rate change resets playback clocks without starting a new blend.
-    pub fn seek(&mut self, sample: ModelSample) -> Result<()> {
-        self.0.start_play(sample.prepare(&self.0)?, false);
-        Ok(())
     }
 
     pub fn sample(
@@ -2730,9 +2708,19 @@ impl ModelSampler {
             "invalid scene actor sample"
         );
         if sample.restart {
-            model.apply_play(sample.prepare(model)?);
+            model.play(
+                MotionBinding {
+                    model: model.definition.resource,
+                    clip: sample.clip,
+                },
+                sample.frame,
+                sample.rate,
+                sample.repeat,
+                sample.blend_ticks,
+            )?;
         }
         let motion = model.definition.motion(bound)?;
+        let duration = motion.duration_frames;
         model.clip = sample.clip;
         model.bound_clip = bound;
         sample.apply(
@@ -2758,7 +2746,14 @@ impl ModelSampler {
             *value = adjust(index as u16, bone, *value);
         }
         model.present_body(actor, Some(advance), [0.; 3], local)?;
-        model.present_weapons(advance, advance, weapon::PoseStep::Scene(sample), [0.; 3])?;
+        let scene = weapon::PoseStep::Scene {
+            sample: ModelSample {
+                clip: model.weapon_motion_slot(sample.clip),
+                ..sample
+            },
+            duration,
+        };
+        model.present_weapons(advance, advance, scene, [0.; 3])?;
         model.sample_shadow(actor);
         let mut body = model.shown.clone();
         let mut weapons = model.weapon_frames();
