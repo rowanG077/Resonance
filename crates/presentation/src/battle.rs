@@ -457,6 +457,8 @@ pub(super) fn configure_publication(app: &mut App) {
         PostUpdate,
         PublishBattle
             .after(bevy::transform::TransformSystems::Propagate)
+            // Cache the lens selected for this frame before drawing the world and HUD.
+            .before(bevy::camera::CameraUpdateSystems)
             .before(bevy::asset::AssetEventSystems)
             // Layer::show queues Visibility changes. CheckVisibility consumes
             // InheritedVisibility, so these must reach propagation in this

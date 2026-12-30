@@ -3114,7 +3114,7 @@ impl Oracle {
                     "camera":frame.camera.map(|camera| json!({
                         "eye":camera.eye,"target":camera.focus,
                         "pitch":camera.pitch,"yaw":camera.yaw,"radius":camera.radius,
-                        "fov_degrees":frame.camera_fov_degrees.unwrap_or(resonance_battle::VERTICAL_FOV_DEGREES),
+                        "fov_degrees":frame.vertical_fov_degrees(),
                     })),
                     "secondary_models":secondary_body::observe(&secondary_bodies, &frame)?,
                     "models":frame.models.iter().map(|model|

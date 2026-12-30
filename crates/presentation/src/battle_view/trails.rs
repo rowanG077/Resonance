@@ -1151,10 +1151,18 @@ mod tests {
         assert_eq!(trails.history[&key].variant, 4);
         assert_eq!(vertices(&trails)?[0].color[..3], [0.75; 3]);
         // A fixed material keeps its authored color under both highlight and enchantment.
-        let blade = trails.ribbons.get_mut(&ResourceId(7)).unwrap();
-        blade.material.fixed_variant = true;
-        assert_eq!(blade.variant(&frame, actor), 0);
-        blade.material.fixed_variant = false;
+        let set_fixed = |trails: &mut Trails, fixed| {
+            trails
+                .ribbons
+                .get_mut(&ResourceId(7))
+                .unwrap()
+                .material
+                .fixed_variant = fixed;
+        };
+        set_fixed(&mut trails, true);
+        trails.advance(&frame, true)?;
+        assert_eq!(vertices(&trails)?, before);
+        set_fixed(&mut trails, false);
         frame.actors[actor.index()].elements.enchantment = None;
         frame.highlighted_weapon_trails.remove(actor);
         trails.advance(&frame, true)?;

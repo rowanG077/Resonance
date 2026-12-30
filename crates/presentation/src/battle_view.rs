@@ -2757,7 +2757,11 @@ mod tests {
             .add_message::<AssetEvent<Image>>()
             .init_resource::<ManualTextureViews>()
             .init_resource::<Assets<Image>>()
-            .add_systems(Update, camera_system);
+            .add_systems(
+                PostUpdate,
+                camera_system.in_set(bevy::camera::CameraUpdateSystems),
+            );
+        crate::battle::configure_publication(&mut app);
         let (warm, target) = {
             let mut images = app.world_mut().resource_mut::<Assets<Image>>();
             (
@@ -2850,6 +2854,21 @@ mod tests {
                 &RenderLayers::layer(LAYER)
             );
         }
+
+        // An attack changes the lens during publication. The rendered matrix
+        // must agree with the HUD on this very draw, even with no resize.
+        let scene = cameras[0];
+        let zoom = move |mut projections: Query<&mut Projection>| {
+            let mut projection = projections.get_mut(scene).unwrap();
+            let Projection::Custom(custom) = &mut *projection else {
+                unreachable!()
+            };
+            custom.get_mut::<BattleProjection>().unwrap().0.0.fov = 90_f32.to_radians();
+        };
+        app.add_systems(PostUpdate, zoom.in_set(crate::battle::PublishBattle));
+        app.update();
+        let clip = app.world().get::<Camera>(scene).unwrap().clip_from_view();
+        assert!((clip.y_axis.y - 1.).abs() < 0.00001);
     }
 
     #[test]

@@ -136,10 +136,10 @@ pub use casting::{
     CastPhase, CastReleasePose, CastReplacement, CastReplacementTrigger, CastingDefinition,
     CastingState, CastingThreat, CastingTraits,
 };
+use control::project_screen_x;
 pub use control::{
     ButtonInput, ControlDefinition, ControlInput, ControlMotions, ControllerPort, Locomotion,
-    NormalAttack, NormalContinuation, NormalControl, direction_from_heading, project_screen_point,
-    project_screen_x,
+    NormalAttack, NormalContinuation, NormalControl, direction_from_heading,
 };
 pub use damage::{
     Affinity, AttackElements, CombatAdjustments, CombatStats, DamageKind, DamageTraits, Element,
