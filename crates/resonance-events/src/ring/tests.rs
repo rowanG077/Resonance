@@ -655,6 +655,7 @@ fn foreground_interactions_end_radar_from_its_current_strength_without_deferred_
             Ability::Radar,
             &[(0, 42, &interaction), (0, SECONDARY_CALLBACK, &callback)],
         );
+        events.world.insert_actor(42, Actor::new(1, [0.; 3]));
         events.activate_ring(true).unwrap();
         steps(&mut events, interrupted_at);
         assert!(events.interact(42).unwrap());
@@ -676,7 +677,7 @@ fn foreground_interactions_end_radar_from_its_current_strength_without_deferred_
                 assert!(events.world.fog().is_none());
             }
         }
-        assert_eq!(events.world.actors.len(), 1);
+        assert_eq!(events.world.actors.len(), 2); // Player and conversation target.
         assert!(!events.player_has_control());
         steps(&mut events, 100);
         assert!(events.player_has_control());
@@ -717,6 +718,7 @@ fn radar_expiry_waits_for_a_pending_field_control_handoff() {
                 (0, SECONDARY_CALLBACK, &callback),
             ],
         );
+        events.world.insert_actor(42, Actor::new(1, [0.; 3]));
         events.activate_ring(true).unwrap();
         steps(&mut events, 600);
         if fading {

@@ -937,6 +937,10 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
             while actors::is_moving(actor) {
                 await field::next_update();
             }
+            actors::move_to(actor, 13, 5, 0, Pace::Speed(1));
+            while actors::is_moving(actor) {
+                await field::next_update();
+            }
             actors::face(actor, -90);
             // The flash clears under automatic lighting. The script property remains readable.
             if actors::heading(actor) == 270 && actors::get(actor, actors::Property::TintRed) == 201 {
@@ -960,6 +964,12 @@ fn actor_motion_uses_the_live_handle_and_field_tick_clock() {
         assert_eq!(runtime.world.actors[&71].position, [x, 4., 0.]);
         assert!(runtime.world.emotes.is_empty());
     }
+    // A diagonal speed step leaves a fraction of a unit on both axes.
+    runtime.step().unwrap();
+    runtime.step().unwrap();
+    assert!((12.7..12.71).contains(&runtime.world.actors[&71].position[0]));
+    runtime.step().unwrap();
+    assert_eq!(runtime.world.actors[&71].position, [13., 5., 0.]);
     runtime.step().unwrap();
     let emote = &runtime.world.emotes[&0];
     assert_eq!((emote.actor, emote.duration), (71, Some(12)));

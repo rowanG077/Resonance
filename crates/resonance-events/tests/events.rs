@@ -8973,6 +8973,8 @@ fn ordinary_interactions_supply_their_actor() {
         world,
     );
     assert!(events.player_has_control());
+    assert!(!events.interact(42).unwrap());
+    events.world.insert_actor(42, Actor::new(1, [0.; 3]));
     assert!(events.interact(42).unwrap());
     events.step().unwrap();
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 42);

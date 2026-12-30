@@ -721,11 +721,10 @@ impl EventRuntime {
     /// reachability belong to the game layer; the scheduler owns exclusivity
     /// and returns control when the foreground event finishes.
     pub fn has_interaction(&self, actor: i32) -> bool {
-        !self
-            .world
+        self.world
             .actors
             .get(&actor)
-            .is_some_and(|a| a.enemy.is_some())
+            .is_some_and(|a| !a.retiring && a.enemy.is_none())
             && u32::try_from(actor).ok().is_some_and(|key| {
                 self.program
                     .event(EventKind::ActorInteraction.into(), key)
