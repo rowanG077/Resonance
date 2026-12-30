@@ -157,8 +157,7 @@ pub(super) const fn register(
                     },
                     1 => crate::SceneDestination::Landmark {
                         key: h.key::<resonance_content::overworld::Landmark>(&a[2])?,
-                        direction: i16::try_from(a[3].as_scalar()?)
-                            .map_err(|_| "invalid exit direction")?,
+                        direction: world::exit_direction(a[3].as_scalar()?)?,
                     },
                     2 => crate::SceneDestination::ResumeWorld,
                     _ => return Err("invalid cinematic destination".into()),

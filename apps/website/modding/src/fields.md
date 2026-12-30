@@ -372,6 +372,8 @@ destination matters to the next step.
 A successful `field::change` or `world::enter` replaces the source scene and
 ends its tasks. Finish persistent work before requesting the transfer.
 A released task waits for field control before a transfer starts.
+Pass an exit direction from 0 to 7 to `world::enter` or `world::Destination::Landmark`.
+These are the eight directions used by landmark entry overrides.
 
 Run `cargo run -p resonance-script -- api field` to list the signatures,
 including camera controls, actor motion, travel, skits, audio, timers,

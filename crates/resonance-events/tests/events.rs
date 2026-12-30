@@ -4233,18 +4233,19 @@ fn cancelled_child_world_transfer_releases_the_foreground() {
         pub task main() {
             field::release_control();
             await field::next_update();
-            let child = spawn travel();
+            let child = spawn travel(6);
             await child;
         }
-        task travel() { await world::enter(Place, 6); }
+        pub task travel(direction: i32) { await world::enter(Place, direction); }
     "#;
     let mut events = runtime(
         program(&[0x20ff], &[0x20ff]),
         scene_resources(),
         controlled_world(),
     );
+    let tasks = field_task(source);
     let root = events
-        .start_authored(field_task(source), "test::main", &[])
+        .start_authored(tasks.clone(), "test::main", &[])
         .unwrap();
     events.step().unwrap();
     assert!(events.player_has_control());
@@ -4261,6 +4262,16 @@ fn cancelled_child_world_transfer_releases_the_foreground() {
     assert_eq!(transfer.progress().outcome, Some(Outcome::Cancelled));
     assert!(events.world.world_transition.is_none());
     assert!(events.player_has_control());
+
+    events
+        .start_authored(tasks, "test::travel", &[8.into()])
+        .unwrap();
+    let error = events.step().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("world exit direction"),
+        "{error:#}"
+    );
+    assert!(events.world.world_transition.is_none());
 }
 
 #[test]

@@ -33,6 +33,13 @@ const TRANSITION: Type = field_enum!(
     Dissolve
 );
 
+pub(super) fn exit_direction(direction: i32) -> Result<i16, String> {
+    match direction {
+        0..=7 => Ok(direction as i16),
+        _ => Err("world exit direction must be in 0..=7".into()),
+    }
+}
+
 field_api! {
     clock::field_ticks() -> Ticks => GetFieldTicks;
     clock::reset_field_ticks() => ResetFieldTicks;
@@ -66,7 +73,7 @@ field_api! {
     world::enter(location: LOCATION, direction: I32) => |h, a, _| {
         h.transfer(crate::field_exit::Transfer::World(crate::WorldTarget::Landmark {
             key: h.key::<resonance_content::overworld::Landmark>(&a[0])?,
-            direction: i16::try_from(a[1].as_scalar()?).map_err(|_| "invalid world exit direction")?,
+            direction: exit_direction(a[1].as_scalar()?)?,
         }))
     };
 
