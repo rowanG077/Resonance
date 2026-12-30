@@ -10,7 +10,7 @@ type ModelBatch = crate::model_asset::Batch<WorldSurface>;
 #[cfg(test)]
 use crate::native::MeshMaterial3d;
 use resonance_events::effect::Blend;
-use resonance_events::stride::Gait;
+use resonance_events::stride::OVERWORLD;
 use resonance_game::overworld::travel::{is_airborne, uses_long_range};
 use symphonia_constants::{GlobalId, StoryStage, WorldActorId};
 use symphonia_script::scenario::known_global_address;
@@ -1820,7 +1820,7 @@ fn flight_position(session: &game::Session, member: usize) -> (Position, f32) {
 fn locomotion_slot(mount: Mount, speed: f32) -> u16 {
     let speed = speed.abs();
     let running = match mount {
-        Mount::Foot | Mount::Noishe => Gait::at(speed, 1.) == Gait::Run,
+        Mount::Foot | Mount::Noishe => speed > OVERWORLD.walk_limit,
         _ => speed > 8.,
     };
     if speed <= 0.01 {
@@ -1833,7 +1833,12 @@ fn locomotion_slot(mount: Mount, speed: f32) -> u16 {
 }
 
 fn gait_rate(slot: u16, speed: f32) -> f32 {
-    if slot == 2 { Gait::Run } else { Gait::Walk }.rate(speed, 1.)
+    speed.abs()
+        / if slot == 2 {
+            OVERWORLD.run
+        } else {
+            OVERWORLD.walk
+        }
 }
 
 fn animation_sample<'a>(
@@ -2226,8 +2231,8 @@ mod tests {
             assert_eq!(locomotion_slot(mount, 8.), 1);
             assert_eq!(locomotion_slot(mount, 8.001), 2);
         }
-        assert!((gait_rate(1, limit) - Gait::Walk.rate(limit, 1.)).abs() < 1e-6);
-        assert!((gait_rate(2, 10.) - Gait::Run.rate(10., 1.)).abs() < 1e-6);
+        assert!((gait_rate(1, limit) - 2.4).abs() < 1e-6);
+        assert!((gait_rate(2, 10.) - 10. / 7.75).abs() < 1e-6);
     }
 
     #[test]

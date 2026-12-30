@@ -1,6 +1,6 @@
 //! Shared automatic poses for ordinary updates and immediate script releases.
 use super::{AnimationSource, slot};
-use crate::stride::Gait;
+use crate::stride::FIELD;
 use crate::{Actor, ModelResource};
 
 pub(crate) struct Locomotion {
@@ -30,7 +30,7 @@ impl Actor {
         let player = state.player_controlled;
         let priority: &[u16] = if let Some(speed) = state.movement_speed {
             let running = if player {
-                Gait::at(speed, state.stride_scale) == Gait::Run
+                speed.abs() > FIELD.walk_limit * state.stride_scale
             } else {
                 (!state.walking || self.enemy.is_some()) && speed > 7.
             };
@@ -58,9 +58,9 @@ impl Actor {
         let Some(mut next) = model.local_animation(resource, priority, tick) else {
             return;
         };
-        let gait = match next.slot {
-            WALK => Some(Gait::Walk),
-            RUN => Some(Gait::Run),
+        let stride = match next.slot {
+            WALK => Some(FIELD.walk),
+            RUN => Some(FIELD.run),
             _ => None,
         };
         if state.release.is_some()
@@ -72,7 +72,10 @@ impl Actor {
             next.repeat = !turn;
             next.blend_ticks = match state.release {
                 Some(ticks) if ticks > 0 => ticks as u32,
-                _ if turn || player && gait.is_some() => 2,
+                // The player holds frame zero on entry and one more update.
+                // The first stride advance is two updates after movement starts.
+                _ if player && stride.is_some() => 1,
+                _ if turn => 2,
                 _ => 8,
             };
             self.animation = Some(next);
@@ -80,10 +83,10 @@ impl Actor {
         // Scale player gait with movement speed. Script-directed movement
         // keeps its independent authored rate and blend duration.
         if player
-            && let (Some(speed), Some(gait), Some(clip)) =
-                (state.movement_speed, gait, &mut self.animation)
+            && let (Some(speed), Some(stride), Some(clip)) =
+                (state.movement_speed, stride, &mut self.animation)
         {
-            let rate = gait.rate(speed, state.stride_scale);
+            let rate = speed.abs() / (stride * state.stride_scale);
             if clip.rate != rate {
                 clip.hold_pose(tick);
                 clip.rate = rate;

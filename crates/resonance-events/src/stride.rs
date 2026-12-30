@@ -1,25 +1,24 @@
-pub const WALK_SPEED: f32 = 100. / 60.;
-pub const RUN_SPEED: f32 = 7.75;
+/// The walk modifier caps travel speed independently of animation selection.
 pub const MAXIMUM_WALK_SPEED: f32 = 4.;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Gait {
-    Walk,
-    Run,
+/// Ground speed at normal playback for each locomotion clip.
+pub struct Stride {
+    pub walk_limit: f32,
+    pub walk: f32,
+    pub run: f32,
 }
-impl Gait {
-    pub fn at(speed: f32, scale: f32) -> Self {
-        if speed.abs() > MAXIMUM_WALK_SPEED * scale {
-            Self::Run
-        } else {
-            Self::Walk
-        }
-    }
-    pub fn rate(self, speed: f32, scale: f32) -> f32 {
-        let stride = match self {
-            Self::Walk => WALK_SPEED,
-            Self::Run => RUN_SPEED,
-        };
-        speed.abs() / (stride * scale)
-    }
-}
+
+// GQSEAF, Iselia. In Dolphin the field player walks through speed 6
+// and advances by speed/4 or speed/20 source frames per update.
+// The imported clips use two animation ticks per source frame.
+pub const FIELD: Stride = Stride {
+    walk_limit: 6.,
+    walk: 2.,
+    run: 10.,
+};
+
+pub const OVERWORLD: Stride = Stride {
+    walk_limit: MAXIMUM_WALK_SPEED,
+    walk: 100. / 60.,
+    run: 7.75,
+};

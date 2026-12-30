@@ -181,6 +181,31 @@ fn services(image: &PeImage) -> Result<BTreeMap<u16, u32>> {
     Ok(services)
 }
 
+/// Match the energy of each Steam recording to the same GQSEAF cue in
+/// Dolphin. Both mixers played a single centered effect at volume 127,
+/// with music off. Gains are sqrt(GameCube / Steam stereo sample energy)
+/// after subtracting the idle output. Keep this in the editable recording
+/// so field and world contacts use the same mix and mods can replace it.
+fn footstep_gain(cue: u32) -> f32 {
+    match cue {
+        11 => 0.364,
+        12 => 0.550,
+        13 => 0.458,
+        14 => 0.337,
+        15 => 0.289,
+        16 => 0.503,
+        17 => 0.183,
+        18 => 0.463,
+        19 => 0.353,
+        20 => 0.251,
+        21 => 0.314,
+        22 => 0.359,
+        23 => 0.377,
+        27 => 0.388,
+        _ => 1.,
+    }
+}
+
 /// A few out-of-bank requests have matching recordings in related events.
 /// Reuse their playback recipes, including any loop and gain settings.
 fn restored_cue(native: u32) -> Option<&'static str> {
@@ -286,7 +311,9 @@ pub(crate) fn cook(
                 .context("effect range overflow")?;
             let bytes = lookup!(bytes[start..end] => "effect exceeds bank")?;
             let native = (bank as u16) << 8 | index as u16;
+            let mut gain = f32::from(row[4]) / full_volume;
             let key = if let Some(service) = services.remove(&native) {
+                gain *= footstep_gain(service);
                 let name = EffectId::try_from(u16::try_from(service)?)
                     .ok()
                     .and_then(EffectId::resource_name)
@@ -307,13 +334,7 @@ pub(crate) fn cook(
                 && half(&rows[index - 1], 12)? == 0;
             let bank_loop = row[2] & 1 != 0 && !companion;
             let mut wave = effects
-                .encode(
-                    library,
-                    &key,
-                    bytes,
-                    f32::from(row[4]) / full_volume,
-                    bank_loop,
-                )
+                .encode(library, &key, bytes, gain, bank_loop)
                 .with_context(|| format!("decode {name}:{index}"))?;
             // Linked heads start with centered pan, even for mono recordings.
             // Companions have no links of their own.

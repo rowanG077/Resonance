@@ -27,6 +27,8 @@ Keep the library private. The importer builds it from your own Steam files.
   and an English introduction in Luin. The Japanese Ossa Trail group reply
   combines three takes and keeps each original recording available.
   [Sound effects](../audio_effects.rs) reuse related recordings for six missing cues.
+  The 14 footstep recordings have individual gain settings measured against
+  GameCube playback in Dolphin. Field and world footsteps share those settings.
 
 ## Visuals
 

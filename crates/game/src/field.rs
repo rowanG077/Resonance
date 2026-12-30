@@ -1519,14 +1519,19 @@ pub(crate) mod tests {
             ("leg-01-right", None, [12., 0., 0.]),
         ]);
         let rig = model.attachments.as_mut().unwrap();
-        let stride = NodeTrack {
-            translation: Some(keys(Linear, [0., 0.5], [[-12., 0., 0.], [-24., 0., 0.]])),
-            ..NodeTrack::new(rig.skeleton.bones[0].bind)
-        };
-        let motion = Arc::new(clip(15., [stride]));
-        for slot in [slot::IDLE, slot::WALK, slot::RUN] {
-            rig.bind(None, slot, motion.clone()).unwrap();
-            model.clips.insert(slot, 30);
+        for (slot, frames) in [(slot::IDLE, 29), (slot::WALK, 40), (slot::RUN, 24)] {
+            let duration = frames as f32 / 30.;
+            let stride = NodeTrack {
+                translation: Some(keys(
+                    Linear,
+                    [0., duration],
+                    [[-12., 0., 0.], [-24., 0., 0.]],
+                )),
+                ..NodeTrack::new(rig.skeleton.bones[0].bind)
+            };
+            rig.bind(None, slot, Arc::new(clip(frames as f32, [stride])))
+                .unwrap();
+            model.clips.insert(slot, frames * 2);
         }
         for (run, prepared) in [(false, true), (true, true), (true, false)] {
             let mut model = model.clone();
@@ -1560,12 +1565,22 @@ pub(crate) mod tests {
                 field.actor_mut(1).appearance.fixed_heading = Some(30.);
             }
             let mut count = 0;
+            // Dolphin GQSEAF, Iselia. Lloyd moves at 3 or 12 units per update.
+            // Tick zero is the first update with movement.
+            let contacts: &[usize] = if run {
+                &[3, 21, 43, 61, 83, 101, 123, 141, 163]
+            } else {
+                &[3, 28, 56, 82, 110, 135, 163]
+            };
             let input = FieldInput {
                 run,
-                ..walk([1., 0.])
+                ..walk([if run { 1. } else { 0.25 }, 0.])
             };
-            for _ in 0..65 {
+            let mut heard = Vec::new();
+            for tick in 0..165 {
+                let before = field.audio().len();
                 field.send(input);
+                heard.extend(std::iter::repeat_n(tick, field.audio().len() - before));
                 let world = field.world();
                 if let Some(mark) = world
                     .effects
@@ -1578,9 +1593,9 @@ pub(crate) mod tests {
                     let (sin, cos) = actor.model_heading().to_radians().sin_cos();
                     let left_foot = (count % 2 == 0) == run;
                     let expected = if left_foot {
-                        let elapsed = field.animation(1).sample(world.tick, 0, 30.);
-                        // The left joint moves from -12 to -24 over the 30-tick clip.
-                        -12. - 12. * elapsed / 30.
+                        let animation = field.animation(1);
+                        let duration = animation.duration_ticks as f32;
+                        -12. - 12. * animation.sample(world.tick, 0, duration) / duration
                     } else {
                         12.
                     };
@@ -1611,8 +1626,12 @@ pub(crate) mod tests {
                     }
                 )
             };
-            observe!(format_args!("run {run}, prepared {prepared}");
-                field.audio().len() >= 4;
+            // Dolphin advances by 0.74999994 frames at this stick position.
+            // Exact quarter-stick input can reach a walk contact one tick earlier.
+            let tolerance = usize::from(!run);
+            observe!(format_args!("run {run}, prepared {prepared}, contacts {heard:?}");
+                heard.len() => contacts.len();
+                contacts.iter().zip(&heard).all(|(&expected, &actual)| expected.abs_diff(actual) <= tolerance);
                 field.audio().iter().all(footstep);
                 count => if prepared { field.audio().len() } else { 0 };
                 field.world().effects.refractions.is_empty();

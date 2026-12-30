@@ -3333,10 +3333,14 @@ scenes! {
         let set_speed = |e: &mut EventRuntime, speed| e.actor_mut(1).motion.as_mut().unwrap().speed = speed;
         let gait = |a: &Animation| (a.slot, a.rate, a.blend_ticks);
         run: set_speed(e, 2.);
-        after(1): e.animation(1).start_tick => 1, e.animation(1).rate => 1.2,
+        after(1): e.animation(1).start_tick => 1, e.animation(1).rate => 1.,
             e.animation(1).sample(e.tick(), 0, 80.) => previous;
-        run: set_speed(e, 8.);
-        after(1): gait(e.animation(1)) => (40, 8. / 7.75, 2);
+        run: set_speed(e, 6.);
+        after(1): gait(e.animation(1)) => (36, 3., 1);
+        run: set_speed(e, 7.);
+        after(1): gait(e.animation(1)) => (40, 0.7, 1);
+        run: set_speed(e, 12.);
+        after(1): gait(e.animation(1)) => (40, 1.2, 1);
         run: e.world.input_enabled = false, set_speed(e, 6.);
         let mut npc = Actor::new(1, [0.; 3]);
         run: npc.motion = e.actor(1).motion.clone(), e.world.actors.insert(2, npc);
