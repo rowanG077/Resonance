@@ -702,14 +702,13 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
     actor.body.scale = 2.;
     for (height, offset, expected) in [(0., 0., 10.), (13., -13., 10.), (25., 0., 25.)] {
         actor.position[1] = height;
-        let bank = models(std::slice::from_ref(&actor), [Some(definition.clone())])?;
+        let mut bank = models(std::slice::from_ref(&actor), [Some(definition.clone())])?;
+        actor.position[1] += offset;
+        bank.begin_draw_movement(std::slice::from_ref(&actor), 0);
+        actor.position[1] = height;
+        bank.finish_draw_movement(std::slice::from_ref(&actor));
         let model = bank.models[0].as_ref().unwrap();
         let mut drawn = model.render_frame(&actor);
-        let placement = (offset != 0.).then(|| {
-            let mut world = drawn.world;
-            world[3][1] += offset;
-            world
-        });
         drawn.place_for_draw([0., offset, 0.]);
         let hand = MeleeAnchor {
             resource: definition.resource,
@@ -717,10 +716,7 @@ fn sole_contacts_raise_only_the_drawing_and_leave_airborne_poses_alone() -> Resu
             group: None,
         };
         assert_eq!(bank.anchor(ActorId(0), hand)?[1], height + 6.);
-        assert_eq!(
-            bank.draw_anchor_at(ActorId(0), hand, placement)?[1],
-            expected + 6.
-        );
+        assert_eq!(bank.draw_anchor(ActorId(0), hand)?[1], expected + 6.);
         assert_eq!(drawn.world[3][1], expected);
         assert_eq!(model.shown.world[3][1], height);
         assert_eq!(drawn.bones, model.shown.bones);
@@ -744,7 +740,7 @@ fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
         .values[1][2] = 13.;
     let origin = crate::AttackOrigin::Bone(MeleeAnchor {
         resource: model.resource,
-        bone: 0,
+        bone: 1,
         group: None,
     });
     let mut prepared = crate::tests::prepared(vec![actor(), crate::tests::actor(Side::Enemy)], 10);
@@ -762,7 +758,7 @@ fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
         follow: false,
     };
     let immediate = AttackEvent::InitializedEffect { appearance, origin };
-    attack.events = vec![(2, flash), (2, immediate)];
+    attack.events = vec![(2, AttackEvent::Turn(180.)), (2, flash), (2, immediate)];
     let mut battle = prepared.finish()?;
     battle.set_models(models(battle.actors(), [Some(body), None])?);
     let mut input = crate::BattleInput::from(crate::ActionRequest {
@@ -775,10 +771,11 @@ fn detached_flash_uses_the_pose_sampled_on_its_emission_tick() -> Result<()> {
         battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
         for pair in frame.cues.windows(2) {
             if let [Cue::Effect(first), Cue::InitializedEffect(second)] = pair {
-                let height = frame.models[0].world[3][1];
-                assert!(height > 0. && height < 5.);
-                assert_eq!(first.origin[1], height);
-                assert_eq!(second.origin[1], height);
+                let pose = &frame.models[0];
+                assert!(pose.sole_lift > 0. && pose.sole_lift < 5.);
+                let hand = WeaponAttachment::Bone(1).world(pose);
+                assert_eq!(first.origin, hand[3][..3]);
+                assert_eq!(second.origin, first.origin);
                 return Ok(());
             }
         }

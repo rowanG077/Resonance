@@ -314,7 +314,7 @@ impl Battle {
                         .models
                         .as_ref()
                         .context("dropped weapon has no models")?
-                        .draw_anchor_at(owner, *anchor, None)?;
+                        .draw_anchor(owner, *anchor)?;
                     runtime.enemy_behavior.dropped_weapon = Some(DroppedWeapon {
                         world: glam::Mat4::from_rotation_translation(
                             glam::Quat::from_euler(
@@ -441,11 +441,7 @@ impl Battle {
         Ok(())
     }
 
-    pub(crate) fn advance_action_weapons(
-        &mut self,
-        cues: &mut Vec<crate::Cue>,
-        body_placements: &[Option<Matrix>],
-    ) -> Result<()> {
+    pub(crate) fn advance_action_weapons(&mut self, cues: &mut Vec<crate::Cue>) -> Result<()> {
         for (index, setup) in self.prepared.actor_setup.iter().enumerate() {
             let Some(decision) = &setup.enemy_decision else {
                 continue;
@@ -490,10 +486,9 @@ impl Battle {
             let origins = if group.is_some() && group == *idle_group {
                 Vec::new()
             } else {
-                let placement = body_placements.get(index).copied().flatten();
                 anchors
                     .iter()
-                    .map(|&anchor| models.draw_anchor_at(owner, anchor, placement))
+                    .map(|&anchor| models.draw_anchor(owner, anchor))
                     .collect::<Result<Vec<_>>>()?
             };
             models.select_primary_weapons(

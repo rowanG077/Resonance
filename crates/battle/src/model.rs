@@ -249,20 +249,22 @@ impl Models {
         self.anchor_at(actor, anchor, None)
     }
 
-    /// Visuals emitted from a joint use the drawing. Contacts and projectiles use anchor_at.
-    pub(crate) fn draw_anchor_at(
-        &self,
-        actor: ActorId,
-        anchor: MeleeAnchor,
-        mut placement: Option<Matrix>,
-    ) -> Result<[f32; 3]> {
-        if let Some(model) = self.models.get(actor.index()).and_then(Option::as_ref)
-            && model.shown.sole_points.is_some()
-        {
-            let world = placement.get_or_insert(model.shown.world);
-            world[3][1] += model.shown.floor_lift(*world);
+    /// Draw at this update's start position with the current pose, scale and heading.
+    /// Contacts and projectiles continue to use their simulation placements.
+    pub(crate) fn draw_anchor(&self, actor: ActorId, anchor: MeleeAnchor) -> Result<[f32; 3]> {
+        let model = self
+            .models
+            .get(actor.index())
+            .and_then(Option::as_ref)
+            .context("missing effect model")?;
+        let mut world = model.shown.world;
+        if model.world_override.is_none() {
+            if let Some((origin, _)) = model.draw_movement {
+                world[3][..3].copy_from_slice(&origin);
+            }
+            world[3][1] += model.shown.floor_lift(world);
         }
-        self.anchor_at(actor, anchor, placement)
+        self.anchor_at(actor, anchor, Some(world))
     }
 
     pub(crate) fn replacement_markers(

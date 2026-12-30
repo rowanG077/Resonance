@@ -2269,14 +2269,7 @@ impl Battle {
                     .models
                     .as_ref()
                     .context("carried effect has no model")?
-                    .draw_anchor_at(
-                        request.owner,
-                        *anchor,
-                        body_placements
-                            .get(request.owner.index())
-                            .copied()
-                            .flatten(),
-                    )?;
+                    .draw_anchor(request.owner, *anchor)?;
                 *cue = if *initialized {
                     Cue::InitializedEffect(request.clone())
                 } else {
@@ -2404,7 +2397,7 @@ impl Battle {
                 }
             }
         }
-        self.advance_action_weapons(cues, &body_placements)?;
+        self.advance_action_weapons(cues)?;
         if resolve_contacts {
             self.advance_volleys(cues, volleys)?;
         }
