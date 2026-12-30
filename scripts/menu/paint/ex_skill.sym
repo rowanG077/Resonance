@@ -82,9 +82,9 @@ fn highlight(x: i32, y: i32, width: i32, opacity: i32, active: bool) {
     layout::highlight(x, y, width, 24, 255);
     paint::opacity(opacity);
 }
-fn owner(b: Board, member: party::Member, doll: i32, form_name: Text) {
+fn owner(b: Board, member: party::Member, form_name: Text) {
     let mut name = member.name;
-    if doll > 0 && text::is_present(form_name) {
+    if text::is_present(form_name) {
         name = form_name;
         paint::portrait(Portrait::Doll(member.position), f32(b.left + 200), 16.0);
     } else {
@@ -302,7 +302,7 @@ pub task run() {
     widgets::frame(16.0, f32(336 + bottom), 604.0, 92.0, true, true, WindowStyle::Normal);
     layout::frame(16 + b.left, 60, 246, 140);
     layout::frame(16 + b.left, ListY - 8, 246, 16 + ListPitch * Rows);
-    owner(b, member, gems.doll, gems.form_name);
+    owner(b, member, gems.form_name);
     slots(b, gems.slots, gems.skills);
     let equipped = gems.slots[b.slot].level;
     let level = skin::pick(b.choosing_gem, ex_state::view.caption.gem, equipped);

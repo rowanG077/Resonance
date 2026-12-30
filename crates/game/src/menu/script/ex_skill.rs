@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, btree_map::Entry};
 const SLOT: Type = record!("game::ex_skill::Slot", level, skill_index);
 const GEM: Type = record!("game::ex_skill::Gem", item, count, first, skills);
 const GEMS: Type = record! {
-    "game::ex_skill::Gems", position, doll, form_name: TEXT,
+    "game::ex_skill::Gems", position, form_name: TEXT,
     available: Bool, levels: Type::Array { element: &GEM, len: 5 },
     slots: Type::Array { element: &SLOT, len: 4 },
     skills: Type::Array { element: &I32, len: 16 },
@@ -33,13 +33,12 @@ menu_reads! {
         let menu = h.service(Service::ExSkills)?;
         let member = owner(menu)?;
         let data = h.data()?;
-        let doll = items::optional_id(data, member.narikiri_doll.as_ref())?;
         let form = member.battle_form().map_or(Ok(-1), |f| t.insert(&f.ex_skills.name))?;
         // The Max gem spans the whole four-by-four board. Other levels and
         // equipped slots index the same handles. Captions are read on demand.
         let board = menu.ex_choices(5);
         let mut values = Vec::with_capacity(GEMS.slots());
-        values.extend([menu.character as i32, doll, form, (!board.is_empty()).into()]);
+        values.extend([menu.character as i32, form, (!board.is_empty()).into()]);
         for (index, item) in data.ex_skills.gem_items.iter().enumerate() {
             values.extend([
                 i32::from(data.item_ui_handle(item).map_err(|e| e.to_string())?),

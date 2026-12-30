@@ -23,6 +23,7 @@ pub(crate) struct Resident(pub(super) Arc<Mutex<Inventory>>);
 
 #[derive(Default)]
 pub(super) struct Inventory {
+    pub texture_formats: bevy::image::CompressedImageFormats,
     pub menu: Option<menu::MenuArtwork>,
     pub menus: HashMap<(u8, usize, menu::DrawRole, menu::MaterialKey), Layer>,
     pub field: Option<Artwork>,
@@ -31,6 +32,16 @@ pub(super) struct Inventory {
     pub dialogue: Option<DialogueOverlay>,
     pub game_over: Option<GameOverArt>,
     images: Option<[Handle<Image>; 2]>,
+}
+
+// The title's Load and Customize menus may open before common UI warm-up.
+pub(super) fn init_texture_formats(
+    resident: Res<Resident>,
+    formats: Option<Res<bevy::image::CompressedImageFormatSupport>>,
+) {
+    if let Some(formats) = formats {
+        resident.0.lock().unwrap().texture_formats = formats.0;
+    }
 }
 
 impl Resident {
@@ -339,13 +350,9 @@ impl Warm {
             head_heights: Default::default(),
             choice_trail: Default::default(),
         };
-        let texture_formats = world
-            .get_resource::<bevy::image::CompressedImageFormatSupport>()
-            .map_or(bevy::image::CompressedImageFormats::NONE, |formats| {
-                formats.0
-            });
         let game_over_data =
             resonance_game::game_over::Assets::from_prepared((*common.files).clone())?;
+        let texture_formats = resident.0.lock().unwrap().texture_formats;
         let mut game_over =
             world.resource_scope(|world, mut materials: Mut<Assets<Surface>>| {
                 GameOverArt::load(

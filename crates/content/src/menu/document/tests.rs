@@ -118,7 +118,7 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
     let library = fixture.open(&[])?;
     let image = resonance_asset_writer::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
     let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
-    art.prepare_resources(read, &library, &Diagnostics::new(true))?;
+    art.prepare_resources(read, &library)?;
     let items = library.catalogue::<crate::items::Entry>()?;
     let handle = |key| -> Result<usize> {
         let index = items.resolve(&crate::items::Key::new(key)?)?;
@@ -140,7 +140,7 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
         Some(([0, 0, 8, 8], MenuArt::ATLAS_TEXTURE))
     );
     let count = art.textures.len();
-    art.prepare_resources(read, &library, &Diagnostics::new(true))?;
+    art.prepare_resources(read, &library)?;
     assert_eq!(art.textures.len(), count);
     assert_eq!(art.texture(MenuArt::ATLAS_TEXTURE)?.path, "ui/icons.ktx2");
     assert_eq!(art.sprite(Sprite::ItemImages, berry)?, [0, 0, 8, 8]);
@@ -153,7 +153,7 @@ fn menu_font_is_optional_and_binds_only_valid_artwork() -> Result<()> {
     let mut art: MenuArt = serde_json::from_value(document())?;
     let image = resonance_asset_writer::ktx2::encode_levels(4, 4, &[&[255; 64]])?;
     let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
-    art.prepare_resources(read, &fixture.open(&[])?, &Diagnostics::new(true))?;
+    art.prepare_resources(read, &fixture.open(&[])?)?;
     assert!(art.font.is_none());
     fixture.publish(
         "mod",
@@ -169,11 +169,11 @@ fn menu_font_is_optional_and_binds_only_valid_artwork() -> Result<()> {
     let mut snapshot = library.snapshot();
     crate::menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
     assert!(snapshot.contains_key("fonts/menu/atlas.ktx2"));
-    art.prepare_resources(read, &library, &Diagnostics::new(true))?;
+    art.prepare_resources(read, &library)?;
     let (slot, atlas) = art.font.as_ref().unwrap();
     assert_eq!(art.texture(*slot)?.path, atlas.texture);
     assert!(atlas.covers('A') && !atlas.covers('界'));
-    art.prepare_resources(|_| Ok(b"bad"), &library, &Diagnostics::new(true))?;
+    art.prepare_resources(|_| Ok(b"bad"), &library)?;
     assert!(art.font.is_none());
     Ok(())
 }
@@ -194,7 +194,7 @@ fn screen_images_reuse_compatible_atlases_and_preserve_sprite_slots() -> Result<
             "images": {
                 "badge": {"image":"mod/art.ktx2","size":[16,8],"rect":[0,0,8,8]},
                 "stamp": {"image":"mod/art.ktx2","size":[16,8],"rect":[8,0,8,8]},
-                "banner": {"image":"mod/art.ktx2","size":[32,16],"rect":[0,0,32,16]},
+                "banner": {"image":"mod/art.ktx2","size":[8192,64],"rect":[5000,0,64,64]},
                 "gel": {"image":"mod/gel.ktx2","size":[32,16],"rect":[8,0,8,8]},
                 "icon": {"image":"ui/icons.ktx2","size":[32,16],"rect":[0,0,8,8]}
             }
@@ -204,11 +204,11 @@ fn screen_images_reuse_compatible_atlases_and_preserve_sprite_slots() -> Result<
     let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
     let mut art: MenuArt = serde_json::from_value(document())?;
     let mut stock = art.clone();
-    stock.prepare_resources(read, &fixture.open(&[])?, &Diagnostics::new(true))?;
+    stock.prepare_resources(read, &fixture.open(&[])?)?;
     let library = fixture.open(&["mod"])?;
     let screens = library.catalogue::<crate::menu_screen::Screen>()?;
     let images = &screens.values().next().unwrap().images;
-    art.prepare_resources(read, &library, &Diagnostics::new(true))?;
+    art.prepare_resources(read, &library)?;
     assert_eq!(stock.sprites.texture_slots, art.sprites.texture_slots);
     assert_eq!(art.textures.len(), stock.textures.len() + 2);
     assert_eq!(art.image_texture(&images["icon"])?, MenuArt::ATLAS_TEXTURE);
@@ -231,7 +231,6 @@ fn screen_images_reuse_compatible_atlases_and_preserve_sprite_slots() -> Result<
             }
         },
         &library,
-        &Diagnostics::new(true),
     )?;
     assert_eq!(art.textures.len(), stock.textures.len() + 2);
     assert!(art.image_texture(&images["badge"]).is_err());
@@ -240,92 +239,74 @@ fn screen_images_reuse_compatible_atlases_and_preserve_sprite_slots() -> Result<
 }
 
 #[test]
-fn doll_badges_prefer_the_neutral_portrait_then_the_item_icon() -> Result<()> {
+fn broken_doll_sheets_are_optional_except_in_strict_mode() -> Result<()> {
     use serde_json::json;
     let fixture = crate::library::tests::Fixture::new();
-    let publish = |path: &str, value| fixture.publish("base", path, value);
-    let actor = crate::battle_enemy::rules::tests::fixture()?;
-    let normals = crate::battle_normal::document::Role::ALL
-        .map(|role| (role, json!({"action":"battle/artes/guard","reach":[120,0]})));
-    publish(
-        "battle/party/test/party.jsonc",
-        json!({
-            "parts":[{"mesh":"body.glb"}], "victory":{"file":"victory.jsonc","costume":"default"}
-        }),
-    );
-    publish(
-        "battle/profiles/test/profile.jsonc",
-        json!({
-            "profile":actor.profile, "body_collider":actor.body_collider,
-            "default_strategy":crate::battle_rules::Strategy::from_ids([1;3])?,
-            "normal_attacks":BTreeMap::from(normals), "item_use_offset":[0,0,0],
-            "casting_voices":{"default":{"chant_ticks":0,"fallback_ticks":0}},
-            "contact_sound":"audio/sounds/hit"
-        }),
-    );
-    publish(
-        "audio/sounds/hit/sound.jsonc",
-        json!({"kind":"effect","file":"hit.flac"}),
-    );
-    publish(
-        "battle/artes/guard/action.jsonc",
-        json!({
-            "execution":{"kind":"martial","duration":1,"recovery":1,"events":[]}
-        }),
-    );
-    publish(
-        "battle/artes/guard/arte.jsonc",
-        json!({"action":"battle/artes/guard","rules":{}}),
-    );
-    publish("ex-skills/test/skill.jsonc", json!({}));
     let key = crate::items::Key::new("items/doll")?;
     let skills = ["ex-skills/test"; 4];
-    publish(
-        &key.entry_path(),
+    let item: crate::items::Entry = serde_json::from_value(json!({
+        "category": "doll", "stack_limit": 1,
+        "icon": {"image":"ui/item.ktx2","size":[32,16],"rect":[0,0,8,8]},
+        "properties": {"battle_form": {
+            "portrait": {"image":"ui/face.ktx2","size":[64,256]},
+            "model":"battle/party/test", "profile":"battle/profiles/test",
+            "artes":["battle/artes/guard"], "guard":"battle/artes/guard",
+            "normal_combo_limit":3, "shortcuts":[null,null,null,null],
+            "ex_skills":{"name":"Test","initial":skills,
+                "board":{"levels":[skills,skills,skills,skills],"compounds":{}}}
+        }}
+    }))?;
+    // The fallback belongs to the item catalogue even when the face wins.
+    fixture.publish(
+        "base",
+        "items/shared/item.jsonc",
+        json!({"category":"gel","icon":item.icon}),
+    );
+    fixture.publish(
+        "base",
+        MenuArt::FONT_PATH,
         json!({
-            "category": "doll", "stack_limit": 1,
-            "icon": {"image":"ui/item.ktx2","size":[32,16],"rect":[0,0,8,8]},
-            "properties": {"battle_form": {
-                "portrait": {"image":"ui/face.ktx2","size":[64,256]},
-                "model":"battle/party/test", "profile":"battle/profiles/test",
-                "artes":["battle/artes/guard"], "guard":"battle/artes/guard",
-                "normal_combo_limit":3, "shortcuts":[null,null,null,null],
-                "ex_skills":{"name":"Test","initial":skills,
-                    "board":{"levels":[skills,skills,skills,skills],"compounds":{}}}
-            }}
+            "texture":"ui/item.ktx2","width":32,"height":16,
+            "line_height":4,"glyph_size":[4,4],"advance":3,
+            "glyphs":[{"characters":"A","position":[0,0]}]
         }),
     );
+    let sheet = resonance_asset_writer::ktx2::encode_rgba8(32, 16, &[255; 32 * 16 * 4])?;
     let library = fixture.open(&[])?;
-    let image = resonance_asset_writer::ktx2::encode_rgba8(32, 16, &[255; 32 * 16 * 4])?;
-    let mut corrupt = image.clone();
-    let offset = u64::from_le_bytes(image[80..88].try_into()?) as usize;
-    corrupt[offset] ^= 0xff; // Damage the compressed payload but leave its header intact.
     let strict = Diagnostics::new(true);
-    let mut menu = MenuArt::decode(&serde_json::to_vec(&document())?, &strict)?;
-    menu.prepare_resources(|_| Ok(&image), &library, &strict)?;
-    let (rect, portrait) = menu.sprites.doll_portraits[&key];
-    assert_eq!(rect, [0, 0, 64, 64]);
-    assert_eq!(menu.texture(portrait)?.path, "ui/face.ktx2");
-
-    let read = |path: &str| {
-        Ok(if path == "ui/face.ktx2" {
-            &corrupt
-        } else {
-            &image
-        })
+    let mut source = document();
+    source["images"]["lloyd_portrait"] = image("ui/item.ktx2");
+    source["images"]["kratos_portrait"] = image("ui/face.ktx2");
+    let prepare = |diagnostics: &Diagnostics, available: &str| -> Result<MenuArt> {
+        let mut menu = MenuArt::decode(&serde_json::to_vec(&source)?, &strict)?;
+        menu.prepare_resources(|_| Ok(&sheet), &library)?;
+        menu.prepare_doll_portraits(std::iter::once((&key, &item)), diagnostics, |path| {
+            anyhow::ensure!(path == available, "bad image {path}");
+            Ok(())
+        })?;
+        Ok(menu)
     };
-    assert!(
-        menu.clone()
-            .prepare_resources(read, &library, &strict)
-            .is_err()
-    );
-    menu.prepare_resources(read, &library, &Diagnostics::default())?;
-    let icon = menu.sprite_with_texture(Sprite::ItemImages, 1)?.unwrap();
-    assert_eq!(menu.sprites.doll_portraits[&key], icon);
-
-    menu.prepare_resources(|_| Ok(&corrupt), &library, &Diagnostics::default())?;
+    assert!(prepare(&strict, "").is_err());
+    let menu = prepare(&Diagnostics::default(), "")?;
     assert!(menu.sprites.doll_portraits.is_empty());
-    assert_eq!(menu.sprite_with_texture(Sprite::ItemImages, 1)?, Some(icon));
+    assert!(!menu.textures.values().any(|t| t.path == "ui/face.ktx2"));
+    assert!(menu.sprite_with_texture(Sprite::ItemImages, 1).is_err());
+    let menu = prepare(&Diagnostics::default(), "ui/item.ktx2")?;
+    let (rect, slot) = menu.sprites.doll_portraits[&key];
+    assert_eq!(rect, [0, 0, 8, 8]);
+    assert_eq!(menu.font.as_ref().map(|(index, _)| *index), Some(slot));
+    assert_eq!(slot, MenuArt::PORTRAIT_TEXTURES.start);
+    assert_eq!(
+        menu.sprite_with_texture(Sprite::ItemImages, 1)?,
+        Some((rect, slot))
+    );
+    // A repaired face must work even when its unused fallback is still broken.
+    let menu = prepare(&strict, "ui/face.ktx2")?;
+    let (rect, slot) = menu.sprites.doll_portraits[&key];
+    assert_eq!(rect, [0, 0, 64, 64]);
+    assert_eq!(menu.texture(slot)?.path, "ui/face.ktx2");
+    assert!(menu.font.is_none());
+    assert!(!menu.textures.values().any(|t| t.path == "ui/item.ktx2"));
     Ok(())
 }
 

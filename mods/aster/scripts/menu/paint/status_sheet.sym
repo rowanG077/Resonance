@@ -38,6 +38,7 @@ fn gauge(tp: bool, y: i32, value: i32, limit: i32) {
 fn vitals(info: party::Member, stats: party::Stats) {
     // The small portrait also carries the game's ailment indicators.
     paint::portrait(paint::Portrait::Member(info.index), 32.0, 68.0);
+    paint::plane(1);
     gauge(false, 71, info.hp, stats.max_hp);
     gauge(true, 102, info.tp, stats.max_tp);
     pair(view::label(captions::Experience), format::unsigned_decimal(info.experience), 36, 136, 122, 17);
@@ -214,6 +215,8 @@ pub fn sheet(picker: bool, backdrop: i32) -> party::Title {
             paint::opacity(opacity * blend / 255);
             let last = party::Actor::Member(previous);
             profile(last, party::member(last), party::profile(last));
+            // Composite the incoming portrait above the previous doll badge.
+            paint::plane(2);
         }
         paint::opacity(opacity *(255 - blend) / 255);
         profile(actor, info, current);

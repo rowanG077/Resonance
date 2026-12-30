@@ -61,27 +61,22 @@ impl Fixture {
         let root = crate::test_support::asset_root();
         let library = resonance_content::library::Library::open_paths(&root, mods)?;
         let field = library.native_key::<resonance_content::field::document::Definition>(330)?;
-        let view = std::cell::RefCell::new(library.snapshot());
-        let read = |path: &str| -> Result<Vec<u8>> {
-            Ok(view
-                .borrow_mut()
-                .read(path, resonance_content::preparation::ASSET_LIMIT)?
-                .to_vec())
-        };
+        let mut snapshot = library.snapshot();
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-        let mut art = view
-            .borrow_mut()
-            .document::<MenuArt>("ui/menu.jsonc")?
-            .clone();
-        art.prepare_resources(&read, &library, &diagnostics)?;
-        let dialogue: DialogueArt = serde_json::from_slice(&read("ui/dialogue.jsonc")?)?;
-        dialogue.prepare_images(&read)?;
-        let font = serde_json::from_slice(&read(&dialogue.font)?)?;
-        let mut snapshot = view.into_inner();
         resonance_content::preparation::ui(&mut snapshot, &diagnostics, &|| false)?;
         resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
         let files =
             resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
+        let mut art = files.document::<MenuArt>("ui/menu.jsonc")?.clone();
+        prepare_menu_art(
+            &mut art,
+            &library,
+            files.diagnostics(),
+            bevy::image::CompressedImageFormats::NONE,
+            None,
+            |path| files.read(path),
+        )?;
+        let (dialogue, font) = DialogueArt::select(&library, |path| files.read(path))?;
         let scripts = Arc::new(Catalog::prepare(&files)?);
         let session_data = resonance_content::session::SessionData::load(&files)?;
         let data = session_data.rules.clone().unwrap();
@@ -118,8 +113,8 @@ impl Fixture {
         }
         Ok(Self {
             art,
-            font,
-            dialogue,
+            font: font.clone(),
+            dialogue: (*dialogue).clone(),
             session,
             data,
             files,
@@ -197,6 +192,8 @@ impl Fixture {
                 resident: &crate::field_ui::Resident::default(),
             },
         )?;
+        // Flush the AssetServer's queued in-memory images before moving the store.
+        app.update();
         world.insert_resource(app.world_mut().remove_resource::<Assets<Image>>().unwrap());
         world.insert_resource(materials);
         Ok(artwork)

@@ -984,6 +984,10 @@ let stats = party::stats(actor);
 
 Draw the portrait with `paint::portrait(Portrait::Party(slot), x, y)`.
 Status uses `Portrait::Member(person.index)` for the full roster.
+Both add the equipped [Narikiri Doll](equipment.md#narikiri-dolls-and-battle-forms)
+badge automatically. Use `Portrait::Doll(slot)` with a formation slot to draw
+just the 64×64 form portrait or its fallback item icon. If neither image
+is available, this draws nothing.
 
 To supply a custom panel, copy `scripts/menu/party_panel.sym`. In `draw`,
 put the replacement drawing between `paint::begin_panel(x, y)` and

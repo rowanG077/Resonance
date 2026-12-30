@@ -1,7 +1,6 @@
 //! Drawing roles and direct images; numbered GPU bindings are prepared in memory.
 use super::*;
 use crate::diagnostics::Diagnostics;
-use std::collections::BTreeSet;
 
 #[cfg(test)]
 mod tests;
@@ -135,6 +134,12 @@ struct Source {
 impl MenuArt {
     // Keep catalogue bindings distinct from the menu's fixed slots, including absent sheets.
     const FIRST_CATALOGUE_TEXTURE: usize = casino::FIRST_TEXTURE + casino::SHEETS.len();
+
+    /// Status portraits, casino and catalogue art are checked when their page is
+    /// drawn. Never drop window, atlas or world map bindings with a doll.
+    pub fn optional_image(slot: usize) -> bool {
+        Self::PORTRAIT_TEXTURES.contains(&slot) || slot >= casino::FIRST_TEXTURE
+    }
 
     pub fn decode(bytes: &[u8], diagnostics: &Diagnostics) -> Result<Self> {
         let raw: Source = serde_json::from_slice(bytes)?;
@@ -292,10 +297,12 @@ impl MenuArt {
     /// optional images stay unavailable only to the pages which draw them.
     pub fn prepare_resources<B: AsRef<[u8]>>(
         &mut self,
-        read: impl FnMut(&str) -> Result<B>,
+        mut read: impl FnMut(&str) -> Result<B>,
         library: &crate::library::Library,
-        diagnostics: &Diagnostics,
     ) -> Result<()> {
+        self.textures
+            .retain(|slot, _| *slot < Self::FIRST_CATALOGUE_TEXTURE);
+        self.sprites.doll_portraits.clear();
         let images = self.sprites.prepare_catalogues(library)?;
         let screens = library.catalogue::<crate::menu_screen::Screen>()?;
         let font = if library.contains_key(Self::FONT_PATH) {
@@ -312,54 +319,7 @@ impl MenuArt {
             screens.values().flat_map(|screen| screen.images.values()),
             font,
         );
-        let items = library.catalogue::<crate::items::Entry>()?;
-        let mut forms = Vec::new();
-        let mut badges = BTreeSet::new();
-        for (index, (key, item)) in items.iter().enumerate() {
-            let Some(form) = &item.properties.battle_form else {
-                continue;
-            };
-            let slot = usize::from(crate::menu_data::ui_handle(index)?);
-            let scope = format!("doll portrait {key}");
-            let portrait = if let Some(image) = &form.portrait
-                && diagnostics
-                    .attempt(&scope, crate::battle_ui::validate_portrait(image))?
-                    .is_some()
-            {
-                Some(self.bind_image(image.path.clone(), [image.width, image.height]))
-            } else {
-                None
-            };
-            // Keep the original bindings for other pages and language switches.
-            let icon = self.sprite_with_texture(Sprite::ItemImages, slot);
-            badges.extend(portrait);
-            if let Ok(Some((_, texture))) = &icon {
-                badges.insert(*texture);
-            }
-            // The first row of the battle HUD sheet is the neutral expression.
-            let neutral = portrait.map(|texture| ([0, 0, 64, 64], texture));
-            forms.push((key, scope, [Ok(neutral), icon]));
-        }
-        self.validate_images(read, &mut badges);
-        self.sprites.doll_portraits.clear();
-        for (key, scope, candidates) in forms {
-            for candidate in candidates {
-                let Some((rect, texture)) = diagnostics.attempt(&scope, candidate)?.flatten()
-                else {
-                    continue;
-                };
-                if badges.contains(&texture) {
-                    self.sprites
-                        .doll_portraits
-                        .insert(key.clone(), (rect, texture));
-                    break;
-                }
-                diagnostics.report(
-                    &scope,
-                    anyhow::anyhow!("invalid image {}", self.textures[&texture].path),
-                )?;
-            }
-        }
+        self.prepare_images(&mut read);
         if self
             .font
             .as_ref()
@@ -370,8 +330,8 @@ impl MenuArt {
         Ok(())
     }
     /// Independent image verification requires no gameplay catalogue.
-    pub fn prepare_images<B: AsRef<[u8]>>(&mut self, read: impl FnMut(&str) -> Result<B>) {
-        self.validate_images(read, &mut BTreeSet::new());
+    pub fn prepare_images<B: AsRef<[u8]>>(&mut self, mut read: impl FnMut(&str) -> Result<B>) {
+        self.validate_images(&mut read);
     }
     fn bind_catalogue_images<'a>(
         &mut self,
@@ -428,36 +388,86 @@ impl MenuArt {
             })
     }
 
-    fn validate_images<B: AsRef<[u8]>>(
+    /// Prepare both menu uses of a doll. The inventory always draws its icon,
+    /// even when the neutral face wins the badge. Share each decoded sheet
+    /// across these uses, including after a language change.
+    pub fn prepare_doll_portraits<'a>(
         &mut self,
-        mut read: impl FnMut(&str) -> Result<B>,
-        badge_textures: &mut BTreeSet<usize>,
-    ) {
-        for (index, texture) in &mut self.textures {
-            let result = (|| -> Result<()> {
+        items: impl Iterator<Item = (&'a crate::items::Key, &'a crate::items::Entry)>,
+        diagnostics: &Diagnostics,
+        mut prepare: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let mut sheets = BTreeMap::new();
+        for (key, item) in items {
+            let Some(form) = &item.properties.battle_form else {
+                continue;
+            };
+            let scope = format!("doll portrait {key}");
+            let portrait = if let Some(face) = &form.portrait
+                && diagnostics
+                    .attempt(&scope, crate::battle_ui::validate_portrait(face))?
+                    .is_some()
+            {
+                Some((&face.path, [face.width, face.height], [0, 0, 64, 64]))
+            } else {
+                None
+            };
+            let icon = item
+                .icon
+                .as_ref()
+                .map(|icon| (&icon.image, icon.size, icon.rect));
+            let mut selected = None;
+            for (path, size, rect) in portrait.into_iter().chain(icon) {
+                let slot = self.bind_image(path.clone(), size);
+                // The main atlas is already required to draw the wearer.
+                if slot != Self::ATLAS_TEXTURE
+                    && let Err(error) = sheets.entry(path.as_str()).or_insert_with(|| {
+                        crate::validate_asset_path(path).and_then(|_| prepare(path))
+                    })
+                {
+                    if selected.is_none() {
+                        diagnostics.report(&scope, anyhow::anyhow!("{path}: {error:#}"))?;
+                    }
+                    continue;
+                }
+                if selected.is_none() {
+                    let region = self.texture(slot).and_then(|texture| {
+                        ensure!(texture.contains(rect), "invalid portrait region: {path}");
+                        Ok((rect, slot))
+                    });
+                    selected = diagnostics.attempt(&scope, region)?;
+                }
+            }
+            if let Some(tile) = selected {
+                self.sprites.doll_portraits.insert(key.clone(), tile);
+            }
+        }
+        // A failed decode affects every use of a file, even at different
+        // logical sizes. A bad crop only affects the individual portrait.
+        self.textures.retain(|slot, texture| {
+            !Self::optional_image(*slot)
+                || !sheets
+                    .get(texture.path.as_str())
+                    .is_some_and(Result::is_err)
+        });
+        self.font
+            .take_if(|(slot, _)| !self.textures.contains_key(slot));
+        Ok(())
+    }
+
+    fn validate_images<B: AsRef<[u8]>>(&mut self, read: &mut impl FnMut(&str) -> Result<B>) {
+        for texture in self.textures.values_mut() {
+            let result = (|| {
                 crate::validate_asset_path(&texture.path)?;
                 anyhow::ensure!(
                     texture.width > 0 && texture.height > 0,
                     "empty menu image coordinates"
                 );
-                let bytes = read(&texture.path)?;
-                resonance_asset_writer::texture::dimensions(bytes.as_ref())?;
-                // A failed badge must leave the shared sheet available to its original
-                // page and to language switches. The menu atlas already backs the face.
-                if badge_textures.contains(index)
-                    && (!texture.path.ends_with(".ktx2")
-                        || *index != Self::ATLAS_TEXTURE
-                            && resonance_asset_writer::texture::validate_ui_ktx2(bytes.as_ref())
-                                .is_err())
-                {
-                    badge_textures.remove(index);
-                }
-                Ok(())
+                resonance_asset_writer::texture::dimensions(read(&texture.path)?.as_ref())
             })();
             // Selection validates the image. An unused broken portrait must not
             // prevent another page from opening, even in strict diagnostic mode.
             if result.is_err() {
-                badge_textures.remove(index);
                 texture.width = 0;
                 texture.height = 0;
             }

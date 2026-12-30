@@ -30,7 +30,8 @@ pub(crate) mod resident;
 pub(super) use menu::MenuDraws;
 pub(crate) use resident::Resident;
 pub(super) fn install(app: &mut App) {
-    app.init_resource::<Resident>();
+    app.init_resource::<Resident>()
+        .add_systems(PreStartup, resident::init_texture_formats);
     crate::native::init_material::<Surface>(app);
     crate::input_icons::install(app);
     skit::install(app);
@@ -90,7 +91,7 @@ pub(super) struct Language {
     input_atlas: std::sync::Arc<crate::input_icons::Atlas>,
     dialogue_images: BTreeMap<usize, Image>,
     menu: resonance_content::menu::MenuArt,
-    menu_images: BTreeMap<usize, Image>,
+    menu_images: menu::MenuImages,
     game_over: resonance_game::game_over::Assets,
     game_over_atlas: Option<Image>,
     game_over_background: Option<Image>,
@@ -111,34 +112,21 @@ impl Language {
         let mut menu = library
             .document::<resonance_content::menu::MenuArt>("ui/menu.jsonc")?
             .clone();
-        menu.prepare_resources(|path| files.read(path), library, files.diagnostics())?;
-        menu.validate_structure()?;
+        let retained = resident.and_then(|resident| {
+            let inventory = resident.0.lock().unwrap();
+            Some(inventory.menu.as_ref()?.retained_images(changed_media))
+        });
+        let menu_images = menu::prepare_menu_art(
+            &mut menu,
+            library,
+            files.diagnostics(),
+            formats,
+            retained,
+            |path| files.read(path),
+        )?;
         let game_over = resonance_game::game_over::Assets::from_prepared(files.clone())?;
         let (spec, font) = dialogue_art(library, &|path| files.read(path))?;
         let changed = |old: &str, new: &str| old != new || changed_media.contains(new);
-        let redirected = resident
-            .and_then(|resident| {
-                let inventory = resident.0.lock().unwrap();
-                Some(
-                    inventory
-                        .menu
-                        .as_ref()?
-                        .changed_images(&menu, |path| changed_media.contains(path)),
-                )
-            })
-            .unwrap_or_default();
-        let mut menu_images = BTreeMap::new();
-        for index in redirected {
-            let texture = menu.texture(index)?;
-            let image = ui_image(
-                &texture.path,
-                [texture.width, texture.height],
-                texture.repeat,
-                formats,
-                &|path| Ok(files.read(path)?.to_vec()),
-            )?;
-            menu_images.insert(index, image);
-        }
         let (old_spec, old_font) = DialogueArt::select(previous, |_| Ok(()))?;
         let mut dialogue_images = BTreeMap::new();
         for (index, ((old, _), (path, size))) in dialogue_textures(&old_spec, old_font)
@@ -341,6 +329,14 @@ fn dialogue_art<B>(
 }
 
 /// Decode before activation. Callers decide whether failure is fatal or optional.
+fn validate_ui_size(path: &str, size: [u32; 2]) -> Result<()> {
+    anyhow::ensure!(
+        size.iter().all(|v| (1..=4096).contains(v)),
+        "invalid UI image coordinates: {path}"
+    );
+    Ok(())
+}
+
 fn ui_image(
     path: &str,
     size: [u32; 2],
@@ -353,10 +349,7 @@ fn ui_image(
     } else {
         ImageAddressMode::ClampToEdge
     };
-    anyhow::ensure!(
-        size.iter().all(|v| (1..=4096).contains(v)),
-        "invalid UI image coordinates: {path}"
-    );
+    validate_ui_size(path, size)?;
     let bytes = read(path)?;
     let image = crate::texture::decode(
         path,
