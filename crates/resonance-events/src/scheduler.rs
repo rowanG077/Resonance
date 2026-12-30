@@ -679,6 +679,12 @@ impl EventRuntime {
                 matches!(&instance.wait, Some(Wait::Battle(operation)) if operation.is_pending())
             })
     }
+    fn field_suspended(&self) -> bool {
+        self.world.blocked_by_movie()
+            || self.battle_pending()
+            || !self.world.resource_requests.is_empty()
+            || self.world.screen_request.is_some()
+    }
     pub fn save_progress(&self) -> Result<crate::SavedProgress> {
         ensure!(!self.failed, "cannot save a failed event runtime");
         let mut party = self
@@ -1299,11 +1305,7 @@ impl EventRuntime {
     ) -> Result<()> {
         ensure!(!self.failed, "event runtime stopped after a script failure");
         self.world.reap_authored_resources();
-        if self.world.blocked_by_movie()
-            || self.battle_pending()
-            || !self.world.resource_requests.is_empty()
-            || self.world.screen_request.is_some()
-        {
+        if self.field_suspended() {
             return Ok(());
         }
         self.world.advance_field_models();
@@ -1733,6 +1735,38 @@ impl EventRuntime {
         }
     }
 
+    // Resolve foreground ownership after every task has had its turn. A battle
+    // requested in the same update must finish before the field can be replaced.
+    fn start_transfer(&mut self) -> Result<()> {
+        if self.world.transition_pending() || self.field_suspended() {
+            return Ok(());
+        }
+        let available = self.player_has_control();
+        for instance in self.instances.iter_mut().flatten() {
+            if !matches!(instance.wait, Some(Wait::StartTransfer(_))) {
+                continue;
+            }
+            let root = self.tasks.root(instance.handle);
+            if !available && self.interaction != Some(root) {
+                continue;
+            }
+            let Some(Wait::StartTransfer(transfer)) = instance.wait.take() else {
+                unreachable!()
+            };
+            let operation = transfer
+                .start(&mut self.world, &self.resources)
+                .map_err(anyhow::Error::msg)?;
+            instance
+                .operations
+                .track(&operation)
+                .map_err(anyhow::Error::msg)?;
+            instance.wait = Some(Wait::Transfer(operation));
+            self.interaction = Some(root);
+            break;
+        }
+        Ok(())
+    }
+
     fn execute(
         &mut self,
         resolve_motion: &mut dyn FnMut(&mut GameWorld, i32, [f32; 3]),
@@ -1768,9 +1802,7 @@ impl EventRuntime {
                 // pausing the camera and ambient setup scripts.
                 b.paused
                     || b.require_control && self.world.mapped_input_disabled
-                    || self.world.field_transition.is_some()
-                    || self.world.world_transition.is_some()
-                    || self.world.field_exit.is_some()
+                    || self.world.transition_pending()
                     || self.battle_pending()
             }) {
                 if let Some(Wait::Tick(wake)) = &mut instance.wait {
@@ -1920,7 +1952,6 @@ impl EventRuntime {
             };
             let result = {
                 let mut host = NativeHost {
-                    interaction: self.interaction,
                     resolve_motion,
                     world: &mut self.world,
                     resources: &self.resources,
@@ -1978,9 +2009,6 @@ impl EventRuntime {
                     if authored || instance.owned_callback() || matches!(wait, Wait::Battle(_)) {
                         wait.track(&mut instance.operations)
                             .map_err(anyhow::Error::msg)?;
-                    }
-                    if authored && matches!(wait, Wait::Transfer(_)) {
-                        self.interaction = Some(self.tasks.root(instance.handle));
                     }
                     instance.wait = Some(wait);
                     self.instances[slot] = Some(instance);
@@ -2062,6 +2090,7 @@ impl EventRuntime {
         }
         if self.world.resource_requests.is_empty() {
             self.world.update_costumes(&self.resources)?;
+            self.start_transfer()?;
         }
         Ok(())
     }

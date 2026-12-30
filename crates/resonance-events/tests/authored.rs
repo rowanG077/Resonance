@@ -1302,14 +1302,34 @@ fn released_field_transfer_reclaims_only_available_control_until_cancelled() -> 
     runtime.start_authored(program.clone(), "test::main", &[])?;
     runtime.step()?;
     let other = runtime.start_authored(program, "test::other", &[])?;
-    let error = format!("{:#}", runtime.step().unwrap_err());
-    assert!(
-        error.contains("another event owns field control"),
-        "{error}"
+    for _ in 0..8 {
+        runtime.step()?;
+        if !runtime.is_active(other) {
+            break;
+        }
+        assert!(!runtime.world.input_enabled);
+        assert!(runtime.world.field_transition.is_none());
+    }
+    assert!(!runtime.is_active(other));
+    let operation = runtime
+        .world
+        .field_transition
+        .as_ref()
+        .unwrap()
+        .operation
+        .clone();
+    assert!(!runtime.player_has_control());
+    runtime.step()?;
+    assert_eq!(
+        runtime
+            .world
+            .field_transition
+            .as_ref()
+            .unwrap()
+            .operation
+            .id(),
+        operation.id()
     );
-    assert!(runtime.is_active(other));
-    assert!(!runtime.world.input_enabled);
-    assert!(runtime.world.field_transition.is_none());
     Ok(())
 }
 

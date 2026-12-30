@@ -1335,11 +1335,13 @@ impl GameWorld {
         }
         Ok(())
     }
-    pub(crate) fn check_transition(&self) -> Result<(), String> {
-        if self.field_transition.is_some()
+    pub(crate) fn transition_pending(&self) -> bool {
+        self.field_transition.is_some()
             || self.world_transition.is_some()
             || self.field_exit.is_some()
-        {
+    }
+    pub(crate) fn check_transition(&self) -> Result<(), String> {
+        if self.transition_pending() {
             return Err("scene transition is already pending".into());
         }
         Ok(())

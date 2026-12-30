@@ -81,7 +81,6 @@ pub(crate) struct NativeHost<'a> {
     pub next_handle: &'a mut i32,
     pub event_actor: i16,
     pub foreground: bool,
-    pub interaction: Option<i32>,
     pub registers: &'a mut symphonia_script_vm::NativeRegisters,
     pub events: &'a mut Vec<EventCommand>,
     pub free_slots: u32,

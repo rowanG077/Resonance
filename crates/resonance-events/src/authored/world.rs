@@ -1,6 +1,6 @@
 //! Field travel, persistent clocks, skit replay and scene presentation.
 use super::*;
-use symphonia_constants::{FieldSystemCommand, RenderingCommand, SoundBinding, WorldTransferId};
+use symphonia_constants::{FieldSystemCommand, RenderingCommand, SoundBinding};
 use symphonia_script::authored::Type::Ticks;
 
 const FIELD: Type = Type::Asset("game::field::Field");
@@ -33,16 +33,6 @@ const TRANSITION: Type = field_enum!(
     Dissolve
 );
 
-impl NativeHost<'_> {
-    pub(super) fn check_transfer_control(&self) -> Result<(), String> {
-        match self.interaction {
-            Some(owner) if owner == self.tasks.root(self.handle) => Ok(()),
-            None if self.world.input_enabled => Ok(()),
-            _ => Err("another event owns field control".into()),
-        }
-    }
-}
-
 field_api! {
     clock::field_ticks() -> Ticks => GetFieldTicks;
     clock::reset_field_ticks() => ResetFieldTicks;
@@ -71,15 +61,13 @@ field_api! {
         Ok(NativeResult::Continue(Some(i32::from(current == a[0]))))
     };
     #[suspends]
-    field::change(map: FIELD, x: I32, y: I32, z: I32, heading: I32) => |h, a, m| {
-        h.check_transfer_control()?;
-        h.scenario(NativeCall::ChangeField, a, m)
-    };
+    field::change(map: FIELD, x: I32, y: I32, z: I32, heading: I32) => ChangeField;
     #[suspends]
-    world::enter(location: LOCATION, direction: I32) => |h, a, m| {
-        let world = NativeValue::Scalar(WorldTransferId::Standard.into());
-        h.check_transfer_control()?;
-        h.scenario(NativeCall::ChangeField, &[world, a[0].clone(), 0.into(), 0.into(), a[1].clone()], m)
+    world::enter(location: LOCATION, direction: I32) => |h, a, _| {
+        h.transfer(crate::field_exit::Transfer::World(crate::WorldTarget::Landmark {
+            key: h.key::<resonance_content::overworld::Landmark>(&a[0])?,
+            direction: i16::try_from(a[1].as_scalar()?).map_err(|_| "invalid world exit direction")?,
+        }))
     };
 
     skits::subtitle(body: Type::Message) => |h, a, _| {

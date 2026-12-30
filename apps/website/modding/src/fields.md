@@ -357,7 +357,7 @@ let result = await battle::start_with(Visitors, Forest, battle::DefeatPolicy::Re
 
 A successful `field::change` or `world::enter` replaces the source scene and
 ends its tasks. Finish persistent work before requesting the transfer.
-A transfer requires field control. A released task can reclaim it if free.
+A released task waits for field control before a transfer starts.
 
 Run `cargo run -p resonance-script -- api field` to list the signatures,
 including camera controls, actor motion, travel, skits, audio, timers,

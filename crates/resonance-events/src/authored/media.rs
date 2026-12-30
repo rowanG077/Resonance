@@ -141,7 +141,6 @@ pub(super) const fn register(
             None,
             true,
             |h, a, _| {
-                h.check_transfer_control()?;
                 let key = h
                     .key::<resonance_content::overworld::document::cinematics::Presentation>(
                         &a[0],
@@ -164,16 +163,13 @@ pub(super) const fn register(
                     2 => crate::SceneDestination::ResumeWorld,
                     _ => return Err("invalid cinematic destination".into()),
                 };
-                let operation = h.world.request_world_target(
+                h.transfer(crate::field_exit::Transfer::World(
                     crate::WorldTarget::Cinematic {
                         key,
                         original: None,
                         following,
                     },
-                    h.resources,
-                )?;
-                *h.wait = Some(Wait::Transfer(operation));
-                Ok(NativeResult::Suspend)
+                ))
             },
         )
 }

@@ -36,6 +36,18 @@ fn treasure_kind(value: i32) -> Result<crate::TreasureKind, &'static str> {
 }
 
 impl NativeHost<'_> {
+    pub(crate) fn transfer(
+        &mut self,
+        transfer: crate::field_exit::Transfer,
+    ) -> Result<NativeResult, String> {
+        *self.wait = Some(if self.program.authored().is_some() {
+            Wait::StartTransfer(Box::new(transfer))
+        } else {
+            Wait::Transfer(transfer.start(self.world, self.resources)?)
+        });
+        Ok(NativeResult::Suspend)
+    }
+
     fn bone_start_tick(&self) -> u32 {
         // Field scripts configure the controller after the model update.
         self.world
@@ -203,7 +215,6 @@ impl NativeHost<'_> {
                 return Ok(NativeResult::Suspend);
             }
             NativeCall::ChangeField => {
-                self.world.check_transition()?;
                 if a[0]
                     .as_scalar()
                     .is_ok_and(|id| id >= i32::from(WorldTransferId::Standard))
@@ -231,22 +242,11 @@ impl NativeHost<'_> {
                     };
                     *self.wait = Some(Wait::Transfer(operation));
                 } else {
-                    let map = self.resources.key::<Field>(&a[0])?;
-                    let operation = self.world.operations.begin()?;
-                    let request = crate::FieldTransition {
-                        map,
+                    return self.transfer(crate::field_exit::Transfer::Field {
+                        map: self.resources.key::<Field>(&a[0])?,
                         position: [scalar(1)? as f32, scalar(2)? as f32, scalar(3)? as f32],
-                        heading: (scalar(4)? as f32).rem_euclid(360.),
-                        camera: self
-                            .world
-                            .field_camera
-                            .as_ref()
-                            .and_then(|rig| rig.entry.clone()),
-                        operation: operation.clone(),
-                    };
-                    self.world.begin_field_exit(request, self.resources)?;
-                    *self.wait = Some(Wait::Transfer(operation));
-                    self.world.input_enabled = false;
+                        heading: scalar(4)? as f32,
+                    });
                 }
                 return Ok(NativeResult::Suspend);
             }

@@ -239,6 +239,7 @@ pub(crate) enum Wait {
     Complete(Operation),
     /// A pending scene transfer holds field control for its owning task tree.
     Transfer(Operation),
+    StartTransfer(Box<crate::field_exit::Transfer>),
     /// Session commands push zero after a void service finishes.
     ReturnZero(Operation),
     Signal {
@@ -303,6 +304,7 @@ impl Wait {
             | Self::Tick(_)
             | Self::ControlHandoff(_)
             | Self::ControlReleased
+            | Self::StartTransfer(_)
             | Self::Camera { .. }
             | Self::CameraPath { .. }
             | Self::ActorMotion(_)
@@ -439,6 +441,7 @@ impl Wait {
                     .get(id)
                     .is_none_or(|a| (a.target_heading - a.heading).abs() < 0.01));
             }
+            Self::StartTransfer(_) => return Ok(false),
             Self::Tick(wake) | Self::ControlHandoff(wake) => {
                 return Ok(world.tick >= *wake);
             }

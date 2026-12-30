@@ -39,6 +39,50 @@ impl DoorExit {
     }
 }
 
+/// An authored transfer may have to wait for the foreground before starting.
+#[derive(Debug, Clone)]
+pub(crate) enum Transfer {
+    Field {
+        map: resonance_content::field::document::Key,
+        position: [f32; 3],
+        heading: f32,
+    },
+    World(crate::WorldTarget),
+}
+
+impl Transfer {
+    pub fn start(
+        self,
+        world: &mut GameWorld,
+        resources: &ResourceLibrary,
+    ) -> Result<crate::Operation, String> {
+        match self {
+            Self::World(target) => world.request_world_target(target, resources),
+            Self::Field {
+                map,
+                position,
+                heading,
+            } => {
+                world.check_transition()?;
+                let operation = world.operations.begin()?;
+                let request = FieldTransition {
+                    map,
+                    position,
+                    heading: heading.rem_euclid(360.),
+                    camera: world
+                        .field_camera
+                        .as_ref()
+                        .and_then(|rig| rig.entry.clone()),
+                    operation: operation.clone(),
+                };
+                world.begin_field_exit(request, resources)?;
+                world.input_enabled = false;
+                Ok(operation)
+            }
+        }
+    }
+}
+
 impl GameWorld {
     pub(crate) fn reap_cancelled_door_exit(&mut self) {
         let Some(exit) = self.field_exit.take_if(|exit| {
