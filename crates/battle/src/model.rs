@@ -951,6 +951,12 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// A positive clip of at most two minutes at 30 Hz lets the clock advance
+    /// at every supported playback rate.
+    pub fn valid_duration(frames: f32) -> bool {
+        frames > 0. && frames <= 30. * 120.
+    }
+
     /// Predict a non-looping clip's completion with the same clock as Model.
     /// The starting update retains its sample. Rate requests run before each step.
     pub fn completion_tick(
@@ -1122,10 +1128,7 @@ struct Clock {
 impl Clock {
     fn new(play: Playback, end: f32, blend: u8) -> Result<Self> {
         ensure!(
-            // At 30 clip frames/second: at most two minutes, with 0.01–8x playback.
-            // Zero holds a pose. These bounds keep ordinary f32 addition advancing.
-            end > 0.
-                && end <= 30. * 120.
+            Playback::valid_duration(end)
                 && (0. ..=end).contains(&play.frame)
                 && valid_animation_rate(play.rate),
             "invalid battle animation interval or rate"
@@ -2702,7 +2705,7 @@ impl ModelSampler {
             .context("empty scene motion")?;
         let motion = model.definition.motion(bound)?;
         ensure!(
-            sample.frame.is_finite()
+            valid_animation_rate(sample.rate)
                 && (0. ..=motion.duration_frames).contains(&sample.frame)
                 && (0. ..=1.).contains(&sample.blend_weight),
             "invalid scene actor sample"

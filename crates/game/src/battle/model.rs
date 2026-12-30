@@ -136,6 +136,17 @@ pub(super) fn motions(
     Ok(motions)
 }
 
+pub(super) fn validate_aerial_guard(motions: &BTreeMap<u16, Arc<Motion>>, clip: u16) -> Result<()> {
+    let motion = motions
+        .get(&clip)
+        .with_context(|| format!("missing aerial guard motion {clip}"))?;
+    ensure!(
+        Playback::valid_duration(motion.duration_frames),
+        "invalid duration for aerial guard motion {clip}"
+    );
+    Ok(())
+}
+
 /// Prepare artwork against an immutable actor; gameplay traits are already installed.
 pub(super) fn body(
     files: &Files,
@@ -156,10 +167,9 @@ pub(super) fn body(
         "battle body bindings differ from the shared model"
     );
     let clip = |id| motions.contains_key(&id).then_some(id);
-    let aerial_guard = match profile.aerial_guard_motion {
-        Some(id) => Some(clip(id).with_context(|| format!("missing aerial guard motion {id}"))?),
-        None => clip(4),
-    };
+    if let Some(id) = profile.aerial_guard_motion {
+        validate_aerial_guard(&motions, id)?;
+    }
     let hurt = if !profile.traits.suppress_hurt_motion {
         clip(MotionRole::Hurt.id())
     } else {
@@ -200,7 +210,7 @@ pub(super) fn body(
             }),
             stopping: clip(MotionRole::Stop.id()),
             hurt: [hurt, alternate],
-            guard: [clip(2), aerial_guard],
+            guard: [clip(2), clip(profile.aerial_guard_motion.unwrap_or(4))],
             stunned: clip(21),
             breakfall: clip(MotionRole::Breakfall.id()),
             airborne: clip(MotionRole::Fall.id()),

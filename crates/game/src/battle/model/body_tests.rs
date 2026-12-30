@@ -176,11 +176,11 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
         })?
         .into(),
     );
-    let motion = Motion {
-        duration_frames: 30.,
-        tracks: vec![],
-    };
-    for slot in [0, 2, 3, 4, 7, 9, 21, 300] {
+    for slot in [0, 2, 3, 4, 7, 9, 21, 300, 301] {
+        let motion = Motion {
+            duration_frames: if slot == 301 { 0. } else { 30. },
+            tracks: vec![],
+        };
         let path = format!("models/previews/test-enemy/motion/{slot}.glb");
         files.insert(
             path.clone(),
@@ -207,7 +207,7 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
                 joints: Default::default(),
                 resource_slot: slot,
                 motion: path,
-                duration_seconds: 1.,
+                duration_seconds: motion.duration_frames / 30.,
                 animation_resource: None,
                 pose_chains: vec![],
             });
@@ -404,6 +404,13 @@ fn aerial_guard_override_preserves_alternate_hurt() -> Result<()> {
     assert_eq!(model.reactions.guard, [Some(2), Some(300)]);
     assert_eq!(model.reactions.hurt, [Some(3), Some(4)]);
 
+    // A single key at frame zero is a valid GLB, but cannot drive a battle clock.
+    source.profile.aerial_guard_motion = Some(301);
+    let error = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))
+        .err()
+        .context("accepted a static guard")?;
+    assert!(error.to_string().contains("aerial guard motion 301"));
+
     source.profile.aerial_guard_motion = None;
     monster.preview.parts[0]
         .scene
@@ -440,6 +447,7 @@ fn explicit_aerial_guard_requires_a_mapped_clip_on_each_secondary_layer() -> Res
     };
     prepare(&secondary, None)?; // No mapped slot 5 for the implicit guard.
     prepare(&secondary, Some(2))?;
+    assert!(prepare(&secondary, Some(300)).is_err()); // Static slot 301.
     secondary.model.layers[1]
         .scene
         .clips

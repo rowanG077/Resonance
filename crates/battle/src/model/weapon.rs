@@ -731,17 +731,22 @@ impl Weapon {
                 let motion = &definition.motions[clip];
                 let step = match (definition.playback, body_step) {
                     (WeaponPlayback::Body { .. }, _) => body_step,
-                    // Mapped weapon clips can have a different length. Seek them
-                    // with the scene, leaving unmapped fallback loops independent.
                     (
                         WeaponPlayback::Owner { offset, .. },
                         PoseStep::Scene {
                             mut sample,
                             duration,
                         },
-                    ) if sample.clip.checked_add(offset) == Some(*clip) => {
-                        sample.frame = sample.frame / duration * motion.duration_frames;
-                        PoseStep::Scene { sample, duration }
+                    ) => {
+                        if sample.clip.checked_add(offset) == Some(*clip) {
+                            sample.frame = sample.frame / duration * motion.duration_frames;
+                            PoseStep::Scene { sample, duration }
+                        } else {
+                            // A fallback keeps its own phase but follows scene controls.
+                            animation.clock.rate = sample.rate;
+                            animation.clock.repeat = sample.repeat;
+                            PoseStep::Clock(advance)
+                        }
                     }
                     _ if layer.action_pose => PoseStep::Clock(carried_advance),
                     _ => PoseStep::Clock(advance),
@@ -899,7 +904,8 @@ mod tests {
 
     #[test]
     fn private_body_clip_maps_weapon_time_on_play_reequip_and_scene_seek() -> Result<()> {
-        let mut body = crate::tests::model_definition(10, [(0, 6.), (30, 20.), (111, 10.)]);
+        let mut body =
+            crate::tests::model_definition(10, [(0, 6.), (1, 10.), (30, 20.), (111, 10.)]);
         body.weapon_motion_slots.insert(111, 30);
         body.weapons.push(Arc::new(definition()));
         let actor = crate::tests::actor(crate::Side::Party);
@@ -935,6 +941,25 @@ mod tests {
         };
         let (_, shown) = scene.sample(&actor, sample, false, &|_, _, local| local)?;
         assert_eq!((shown[0].clip, shown[0].frame), (Some(90), 14.));
+
+        // Slot 61 is absent. The six-frame fallback should pause and wrap
+        // on its own timeline when the script changes the playback flags.
+        for (restart, rate, repeat, expected) in [
+            (true, 0., false, 0.),
+            (false, 4., false, 4.),
+            (false, 0., false, 4.),
+            (false, 4., true, 2.),
+        ] {
+            let next = crate::ModelSample {
+                clip: 1,
+                restart,
+                rate,
+                repeat,
+                ..sample
+            };
+            let (_, shown) = scene.sample(&actor, next, true, &|_, _, local| local)?;
+            assert_eq!((shown[0].clip, shown[0].frame), (Some(60), expected));
+        }
         Ok(())
     }
 

@@ -65,10 +65,9 @@ pub(super) fn secondary_body(
         let clip = guard
             .checked_add(source.motion_offset)
             .context("secondary body aerial guard motion overflow")?;
-        ensure!(
-            layers.iter().all(|layer| layer.motions.contains_key(&clip)),
-            "missing secondary body aerial guard motion {clip}"
-        );
+        for layer in &layers {
+            super::model::validate_aerial_guard(&layer.motions, clip).context("secondary body")?;
+        }
     }
     Ok(Arc::new(WeaponDefinition::body(attachment, layers)?))
 }
