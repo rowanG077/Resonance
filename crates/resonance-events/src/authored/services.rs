@@ -125,12 +125,12 @@ field_api! {
     party::set_leader(character: CHARACTER) -> Bool => |h, a, _| {
         let key = h.character(&a[0])?;
         let party = h.party_mut()?;
-        let allowed = party.formation.contains(&key) && party.member(&key).is_some_and(crate::party::Member::can_lead_field);
+        let allowed = party.can_lead(&key);
         if allowed { party.field_leader = Some(key); }
         Ok(NativeResult::Continue(Some(i32::from(allowed))))
     };
     party::can_lead(character: CHARACTER) -> Bool => |h, a, _| {
-        Ok(NativeResult::Continue(Some(h.member(&a[0])?.can_lead_field().into())))
+        Ok(NativeResult::Continue(Some(h.active_party()?.can_lead(&h.character(&a[0])?).into())))
     };
     party::level(character: CHARACTER) -> I32 => |h, a, _| {
         Ok(NativeResult::Continue(Some(h.member(&a[0])?.level.into())))

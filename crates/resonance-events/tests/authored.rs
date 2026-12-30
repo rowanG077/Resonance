@@ -700,8 +700,9 @@ fn replacing_the_last_member_requires_another_leader() -> anyhow::Result<()> {
         asset Other: game::characters::Character = "characters/test-2";
         pub task main() {
             let hero = party::leader();
-            if party::remove_member(hero) || party::leader() != hero { return; }
+            if !party::can_lead(hero) || party::remove_member(hero) || party::leader() != hero { return; }
             if !party::add_member(Other) || !party::remove_member(hero) { return; }
+            if party::can_lead(hero) || party::set_leader(hero) { return; }
             story::set_flag(1, party::leader() == Other && !party::remove_member(Other));
         }
     "#,
@@ -1006,14 +1007,19 @@ fn field_choice_returns_the_selected_line_or_zero_after_the_window_closes() {
 }
 
 #[test]
-fn field_choice_rejects_invalid_line_ranges_before_opening_a_window() {
-    for (first, last) in [(0, 1), (2, 1), (1, 3)] {
+fn field_choice_rejects_invalid_input_before_opening_a_window() {
+    for (body, first, last, error) in [
+        (r"Yes\nNo", 0, 1, "invalid choice line range"),
+        (r"Yes\nNo", 2, 1, "invalid choice line range"),
+        (r"Yes\nNo", 1, 3, "invalid choice line range"),
+        ("Prompt\u{c}Yes\\nNo", 1, 2, "choices require a single page"),
+    ] {
         let program = compile(&format!(
-            r#"use game::field; pub task main() {{ let line = await field::choose("Yes\nNo", {first}, {last}); }}"#
+            r#"use game::field; pub task main() {{ let line = await field::choose("{body}", {first}, {last}); }}"#
         ));
         let mut runtime = runtime();
         runtime.start_authored(program, "test::main", &[]).unwrap();
-        assert!(format!("{:#}", runtime.step().unwrap_err()).contains("invalid choice line range"));
+        assert!(format!("{:#}", runtime.step().unwrap_err()).contains(error));
         assert!(runtime.world.choices.is_empty());
         assert!(runtime.world.dialogue.is_empty());
     }

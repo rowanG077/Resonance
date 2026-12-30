@@ -269,8 +269,8 @@ Call `await actors::interact(actor)` to run the original scenario callback.
 To present choices, open a [typed screen](interface.md#call-a-typed-submenu)
 and match on the reply.
 
-For a short menu, use `field::choose`. The first and last selectable lines
-are inclusive and start at one on the final page. The reply is the chosen
+Use `field::choose` for a single page of choices. Number lines from one
+and include both ends of the selectable range. The reply is the chosen
 line number, or zero if the player dismissed the window.
 
 ```text

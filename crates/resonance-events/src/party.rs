@@ -1802,17 +1802,20 @@ impl Party {
         Ok(true)
     }
 
+    pub(crate) fn can_lead(&self, key: &CharacterKey) -> bool {
+        self.formation.contains(key) && self.member(key).is_some_and(Member::can_lead_field)
+    }
+
     pub fn restore_field_leader(&mut self) -> Option<CharacterKey> {
-        let available = |key: &CharacterKey| self.member(key).is_some_and(Member::can_lead_field);
         if !self
             .field_leader
             .as_ref()
-            .is_some_and(|key| self.formation.contains(key) && available(key))
+            .is_some_and(|key| self.can_lead(key))
         {
             self.field_leader = self
                 .formation
                 .iter()
-                .find(|key| available(key))
+                .find(|key| self.member(key).is_some_and(Member::can_lead_field))
                 .cloned()
                 .or_else(|| {
                     self.field_leader

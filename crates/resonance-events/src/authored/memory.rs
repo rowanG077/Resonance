@@ -77,12 +77,14 @@ pub(super) const fn register(
                 let text = h.message(body)?;
                 let first = range[0].as_scalar()?;
                 let last = range[1].as_scalar()?;
-                // Scripts pass and receive one-based lines on the final page. Zero means cancel.
-                let page = text.rsplit('\u{c}').next().unwrap();
+                // Scripts pass and receive one-based lines on a single page. Zero means cancel.
+                if text.contains('\u{c}') {
+                    return Err("choices require a single page".into());
+                }
                 if first < 1
                     || first > last
                     || last > 256
-                    || last as usize > page.split('\n').count()
+                    || last as usize > text.split('\n').count()
                 {
                     return Err("invalid choice line range".into());
                 }
