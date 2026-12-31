@@ -175,7 +175,7 @@
               outputHashes."ffv1-0.0.0" = "sha256-/ENsKVXIivMPsubqzfKUdGE/4rz8jev3LO/L+/4EVjY=";
               outputHashes."texture-compressor-0.2.4" = "sha256-tE5N/hFVKwD8PJxaPM/Ozj1LgPBb4UfM2CIi1X/TaTg=";
               # Every wgpu crate comes from this one fork commit; update with Cargo.lock.
-              outputHashes."wgpu-core-30.0.1" = "sha256-anExGEjRmwqhixzTes4VNnM72IlbIh56gFkZ99myp5c=";
+              outputHashes."wgpu-core-30.0.1" = "sha256-bTFfbrAlXun55BHYeINhsLsF8RV+tEpHlyxyqJu3gbc=";
             };
             nativeBuildInputs = [
               pkgs.pkg-config
