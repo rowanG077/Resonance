@@ -24,13 +24,9 @@
       "name": "Auflösung",
       "description": "Mit Bestätigen Liste öffnen und Größe wählen.\nVorschau innerhalb von 15 Sekunden bestätigen.\nNativ entspricht der Bildschirmauflösung."
     },
-    "vsync": {
-      "name": "VSync",
-      "description": "Bildausgabe mit dem Bildschirm abgleichen,\num Bildrisse zu vermeiden."
-    },
-    "experimental_high_fps": {
-      "name": "Hohe FPS (experimentell)",
-      "description": "Flüssigere Bewegungen über 60 FPS.\nKleine Grafikfehler sind möglich."
+    "frame_pacing": {
+      "name": "Bildausgabe",
+      "description": "Aus lässt die Bildrate frei. VSync\nsynchronisiert mit dem Bildschirm.\nIntelligentes VSync passt das Timing\nfür flüssigere Bewegungen an."
     },
     "graphics_backend": {
       "name": "Grafik-API",
@@ -51,6 +47,9 @@
     "forget_artes": "Beide Lernoptionen ausschalten?\nJede Figur vergisst Elementvarianten\nund die Techniken des jeweils\nanderen Typs.\nFortfahren?"
   },
   "labels": {
+    "pacing_off": "Aus",
+    "pacing_vsync": "VSync",
+    "pacing_smart_vsync": "Intelligentes VSync",
     "text_language": "Textsprache",
     "text_language_help": "Die Sprache für Texte und Bilder\nändert sich beim Schließen dieses Menüs.",
     "audio_language": "Sprachausgabe",

@@ -69,8 +69,7 @@ impl Preferences {
                 audio_language: self.settings.audio_language.clone(),
                 graphics_backend: self.settings.graphics_backend,
                 anti_aliasing: self.settings.anti_aliasing,
-                vsync: self.settings.vsync,
-                experimental_high_fps: self.settings.experimental_high_fps,
+                frame_pacing: self.settings.frame_pacing,
                 display_mode: self.settings.display_mode,
                 resolution: self.settings.resolution,
                 ..defaults
@@ -195,7 +194,7 @@ mod input_tests {
     use resonance_content::input::{AxisDirection, PhysicalInput, StandardAction};
     #[test]
     fn desktop_settings_persist() -> Result<()> {
-        use resonance_content::menu_data::{DisplayMode, GraphicsBackend};
+        use resonance_content::menu_data::{DisplayMode, FramePacing, GraphicsBackend};
         let root = tempfile::tempdir()?;
         let path = root.path().join("config.toml");
         let mut preferences = Preferences::load(path.clone())?;
@@ -203,8 +202,7 @@ mod input_tests {
         assert_eq!(preferences.settings.audio_language, "english");
         assert_eq!(preferences.settings.display_mode, DisplayMode::Windowed);
         assert_eq!(preferences.settings.resolution, [640, 480]);
-        assert!(!preferences.settings.vsync);
-        assert!(!preferences.settings.experimental_high_fps);
+        assert_eq!(preferences.settings.frame_pacing, FramePacing::Off);
         assert_eq!(
             preferences.settings.graphics_backend,
             GraphicsBackend::Automatic
@@ -224,8 +222,7 @@ mod input_tests {
                     GraphicsBackend::Metal,
                 ][index % 4],
                 anti_aliasing,
-                vsync: index % 2 == 0,
-                experimental_high_fps: index % 2 == 0,
+                frame_pacing: FramePacing::ALL[index % FramePacing::ALL.len()],
                 resolution: [1920, 1080],
                 ..preferences.settings.clone()
             };

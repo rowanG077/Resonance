@@ -67,9 +67,11 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
     })?;
     let entities: std::collections::HashSet<_> = resident.entities().into_iter().collect();
     // Keep the production fractional clock on the offscreen graphics fixture.
-    let mut options = scenario.app.world_mut().resource_mut::<crate::RunOptions>();
-    options.capture = None;
-    options.speculative = true;
+    scenario
+        .app
+        .world_mut()
+        .resource_mut::<crate::RunOptions>()
+        .capture = None;
     scenario
         .app
         .insert_resource(TimeUpdateStrategy::ManualDuration(
@@ -497,9 +499,11 @@ fn save_loading_and_cached_world_entry_reveal_only_ready_scenes() -> Result<()> 
         "loading a save skipped its fade in"
     );
     capture(&mut scenario.app, "load-fade-in.png")?;
-    let mut options = scenario.app.world_mut().resource_mut::<crate::RunOptions>();
-    options.capture = None;
-    options.speculative = true;
+    scenario
+        .app
+        .world_mut()
+        .resource_mut::<crate::RunOptions>()
+        .capture = None;
     // Depart during the saved field's fade in as well as after a cached return.
     for visit in 0..2 {
         let events = scenario

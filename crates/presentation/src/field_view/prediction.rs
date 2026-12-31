@@ -136,11 +136,6 @@ pub(super) fn reset(
     fixed: Res<Time<Fixed>>,
     testing: Option<Res<crate::testing::Controls>>,
     loading: Option<Res<crate::loading::Pending>>,
-    preferences: Option<Res<crate::config::Preferences>>,
-    (session, title): (
-        Option<Res<crate::new_game::Session>>,
-        Option<Res<crate::saves::title::TitleMenu>>,
-    ),
 ) {
     // Shared enablement gate for every scene; scene systems only check readiness.
     // Readiness is rechecked by the owning scene before publishing the cache.
@@ -149,19 +144,8 @@ pub(super) fn reset(
         prediction.clear();
     }
     prediction.active = false;
-    let enabled = crate::input::active_menu(
-        session.as_ref().and_then(|session| session.menu()),
-        title.as_ref().map(|title| &title.0),
-    )
-    .and_then(|(_, menu)| menu.preferences())
-    .or_else(|| {
-        preferences
-            .as_ref()
-            .map(|preferences| &preferences.settings)
-    })
-    .is_some_and(|settings| settings.experimental_high_fps);
     prediction.alpha = if options.is_some_and(|o| {
-        (o.speculative || enabled) && !o.headless() && o.replay.is_none() && o.capture_at.is_none()
+        o.speculative && !o.headless() && o.replay.is_none() && o.capture_at.is_none()
     }) && testing.is_none_or(|t| !t.paused && !t.skipping)
         && loading.is_none()
         && !prediction.reported_error
@@ -593,10 +577,6 @@ mod tests {
             ));
             app.update();
             assert!(app.world().resource::<Prediction>().storage.is_none());
-            app.world_mut()
-                .resource_mut::<crate::config::Preferences>()
-                .settings
-                .experimental_high_fps = true;
             // Offset the render cadence from the simulation boundary, as a
             // window's refresh naturally does, including at one frame per tick.
             let mut elapsed = Duration::from_millis(5);
@@ -705,21 +685,17 @@ mod tests {
             assert!(app.world().resource::<Prediction>().title().is_none());
             app.world_mut().resource_mut::<crate::timing::Ready>().0 = true;
             app.world_mut()
-                .resource_mut::<crate::config::Preferences>()
-                .settings
-                .experimental_high_fps = false;
+                .resource_mut::<crate::RunOptions>()
+                .speculative = false;
             app.update();
             assert_eq!(app.world().resource::<Prediction>().alpha, 0.);
             assert!(app.world().resource::<Prediction>().cached.is_none());
-            app.world_mut()
-                .resource_mut::<crate::config::Preferences>()
-                .settings
-                .experimental_high_fps = true;
-            for mode in 0..3 {
+            for mode in 0..4 {
                 let mut options = crate::test_support::run_options("");
                 match mode {
                     0 => options.capture = Some("capture".into()),
                     1 => options.replay = Some("replay".into()),
+                    2 => options.record_playthrough = Some("playthrough".into()),
                     _ => options.capture_at = Some(crate::CaptureAt::TitleTick(1)),
                 }
                 app.insert_resource(options);
@@ -842,9 +818,7 @@ mod tests {
         };
         prediction.predict(key.clone(), capture);
         let mut world = World::new();
-        let mut options = crate::test_support::run_options("");
-        options.speculative = true;
-        world.insert_resource(options);
+        world.insert_resource(crate::test_support::run_options(""));
         let mut fixed = Time::<Fixed>::default();
         fixed.accumulate_overstep(std::time::Duration::from_millis(5));
         world.insert_resource(fixed);

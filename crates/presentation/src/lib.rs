@@ -76,6 +76,8 @@ pub use native::{MeshMaterial2d, MeshMaterial3d, set_display_targets};
 pub use renderer::render_plugins;
 mod testing;
 pub use display::Resolution;
+mod pacing;
+pub use pacing::PacingProbe;
 mod choice_cursor;
 mod draw_order;
 mod field_ambient;
@@ -155,8 +157,7 @@ struct PendingAudio(Option<PlaybackAssets>);
 
 #[derive(Resource, Clone)]
 pub struct RunOptions {
-    /// Force next-tick smoothing on, overriding the saved preference.
-    /// Deterministic captures always disable it.
+    /// Interpolate toward the next tick during live play. Probes can opt out.
     pub speculative: bool,
     pub saves: SaveOptions,
     pub assets: PathBuf,
@@ -308,13 +309,14 @@ pub fn run(options: RunOptions) -> Result<()> {
 }
 
 pub fn run_with_performance(options: RunOptions, performance: PerformanceOptions) -> Result<()> {
-    run_with_display(options, performance, None)
+    run_with_display(options, performance, None, None)
 }
 
 pub fn run_with_display(
     options: RunOptions,
     performance: PerformanceOptions,
     resolution: Option<Resolution>,
+    pacing: Option<PacingProbe>,
 ) -> Result<()> {
     let checkpoint = options
         .capture_at
@@ -328,10 +330,16 @@ pub fn run_with_display(
         !headless || resolution.unwrap_or_default() == Resolution::default(),
         "oracle recordings require native resolution"
     );
-    let (mut app, recording) = build_app(options, DisplaySource::Player(resolution))
+    let (mut app, recording) = build_app(options, DisplaySource::Player(resolution, pacing))
         .context("initializing game presentation")?;
     performance::install(&mut app, performance, headless)
         .context("initializing performance diagnostics")?;
+    if app
+        .world()
+        .contains_resource::<display::InteractiveDisplay>()
+    {
+        pacing::install(&mut app);
+    }
     let failures = app.world().resource::<diagnostics::FatalErrors>().clone();
     let result = if let Some((at, output)) = checkpoint {
         playthrough::capture(app, at, &output)
@@ -350,7 +358,7 @@ pub fn run_with_display(
 
 #[derive(Clone, Copy)]
 enum DisplaySource {
-    Player(Option<Resolution>),
+    Player(Option<Resolution>, Option<PacingProbe>),
     Fixed(Resolution),
     /// Live gameplay rendered to a private image, independent of oracle capture.
     Offscreen(Resolution),
@@ -383,7 +391,7 @@ fn build_app(
     })?;
     let mut app = App::new();
     diagnostics::install(&mut app);
-    let interactive_display = matches!(display_source, DisplaySource::Player(_))
+    let interactive_display = matches!(display_source, DisplaySource::Player(..))
         && !options.headless()
         && options.replay.is_none();
     saves::install(&mut app, &options.saves, interactive_display)
@@ -411,10 +419,24 @@ fn build_app(
     loading::startup::begin(&mut app, &assets, &options, interactive_display)?;
     let resolution = match display_source {
         DisplaySource::Fixed(size) | DisplaySource::Offscreen(size) => size,
-        DisplaySource::Player(override_size) if !interactive_display => {
+        DisplaySource::Player(override_size, _) if !interactive_display => {
             override_size.unwrap_or_default()
         }
-        DisplaySource::Player(override_size) => {
+        DisplaySource::Player(override_size, pacing) => {
+            if let Some(mode) = pacing {
+                use resonance_content::menu_data::FramePacing;
+                // The measurement launcher selects a starting mode only. A
+                // subsequent Customize edit takes effect in the same session.
+                let value = match mode {
+                    PacingProbe::Adaptive => FramePacing::Off,
+                    PacingProbe::Timed => FramePacing::SmartVsync,
+                };
+                app.world_mut()
+                    .resource_mut::<config::Preferences>()
+                    .settings
+                    .frame_pacing = value;
+                app.insert_resource(mode);
+            }
             let mut preferences = app.world_mut().resource_mut::<config::Preferences>();
             let size = override_size.unwrap_or(Resolution {
                 width: preferences.settings.resolution[0],
@@ -581,11 +603,6 @@ fn build_app(
         Update,
         field_ui::transition_failure.after(new_game::transition),
     );
-    if app.world().resource::<RunOptions>().speculative && !capture_only {
-        app.world_mut()
-            .resource_mut::<field_view::Prediction>()
-            .reserve()?;
-    }
     session_screen::install(&mut app);
     credits::install(&mut app);
     input::install(&mut app);

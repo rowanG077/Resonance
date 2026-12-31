@@ -157,8 +157,7 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
     let mut data = data();
     data.defaults.display_mode = DisplayMode::Fullscreen;
     data.defaults.resolution = [1920, 1080];
-    data.defaults.vsync = true;
-    data.defaults.experimental_high_fps = true;
+    data.defaults.frame_pacing = FramePacing::SmartVsync;
     data.defaults.text_language = "dutch".into();
     data.defaults.audio_language = "japanese".into();
     let original = CustomizeSettings {
@@ -174,13 +173,22 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
         label: "Nederlands".into(),
     });
     menu.customize.set_languages(&languages, &audio_choices());
-    for row in [VSYNC_OPTION, EXPERIMENTAL_HIGH_FPS_OPTION] {
-        select_row(&mut menu, row);
-        press(&mut menu, Left);
+    select_row(&mut menu, FRAME_PACING_OPTION);
+    for (action, expected) in [
+        (Right, FramePacing::Vsync),
+        (Right, FramePacing::SmartVsync),
+        (Right, FramePacing::Off),
+        (Left, FramePacing::SmartVsync),
+    ] {
+        press(&mut menu, action);
+        assert_eq!(menu.customize.draft.frame_pacing, expected);
         assert_no_preview(&menu);
     }
-    assert!(menu.customize.draft.vsync);
-    assert!(menu.customize.draft.experimental_high_fps);
+    press(&mut menu, Down);
+    assert_eq!(
+        menu.ui.get("menu::customize_state::row", -1) as usize,
+        FLEXIBLE_BATTLE_PARTY_OPTION
+    );
     select_row(&mut menu, DISPLAY_MODE_OPTION);
     for expected in [
         DisplayMode::Borderless,
@@ -224,8 +232,10 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
     assert!(menu.closed);
     assert_eq!(menu.customize.draft.display_mode, DisplayMode::Fullscreen);
     assert_eq!(menu.customize.draft.resolution, [1920, 1080]);
-    assert!(menu.preferences().unwrap().vsync);
-    assert!(menu.preferences().unwrap().experimental_high_fps);
+    assert_eq!(
+        menu.preferences().unwrap().frame_pacing,
+        FramePacing::SmartVsync
+    );
     assert_eq!(menu.preferences().unwrap().text_language, "dutch");
     assert_eq!(menu.preferences().unwrap().audio_language, "japanese");
     Ok(())
@@ -508,18 +518,16 @@ fn graphics_options_require_named_rows_and_keep_declared_defaults() -> anyhow::R
     let defaults = doc.validated_defaults()?;
     assert_eq!(doc.options.len(), CUSTOMIZE_OPTIONS);
     assert_eq!(doc.option_name(GRAPHICS_BACKEND_OPTION), "graphics_backend");
-    assert_eq!(doc.option_name(VSYNC_OPTION), "vsync");
+    assert_eq!(doc.option_name(FRAME_PACING_OPTION), "frame_pacing");
     assert_eq!(defaults.graphics_backend, GraphicsBackend::Automatic);
-    assert!(!defaults.vsync);
-    for key in ["graphics_backend", "vsync"] {
+    assert_eq!(defaults.frame_pacing, FramePacing::Off);
+    for key in ["graphics_backend", "frame_pacing"] {
         let mut incomplete = doc.clone();
         incomplete.options.remove(key);
         assert_eq!(
             incomplete.validated_defaults().unwrap_err().to_string(),
             format!("missing option entry {key}")
         );
-    }
-    for key in ["graphics_backend", "vsync", "experimental_high_fps"] {
         let mut defaults = serde_json::to_value(&doc.defaults)?;
         defaults.as_object_mut().unwrap().remove(key);
         assert!(serde_json::from_value::<options::Defaults>(defaults).is_err());

@@ -7,6 +7,7 @@ use menu::customize_state::Difficulty;
 use menu::customize_state::Window;
 use menu::customize_state::Background;
 use menu::customize_state::Display;
+use menu::customize_state::FramePacing;
 use menu::customize_state::TextLanguage;
 use menu::customize_state::AudioLanguage;
 use menu::customize_state::Colors;
@@ -90,8 +91,8 @@ fn enabled(id: i32, s: customize::Switches) -> bool {
         let flags = [s.battle_voiceover, s.event_voiceover, s.skit_notifications, s.movie_subtitles, s.battle_auto_zoom, s.rumble];
         return flags[id - 7];
     }
-    let flags = [s.vsync, s.experimental_high_fps, s.flexible_battle_party, s.combined_battles, s.learn_elemental_artes, s.learn_both_arte_paths];
-    return flags[id - 17];
+    let flags = [s.flexible_battle_party, s.combined_battles, s.learn_elemental_artes, s.learn_both_arte_paths];
+    return flags[id - 18];
 }
 fn option(id: i32, setting: customize::Option, list: Options, switches: [Text; 2], y: i32, opacity: i32) {
     let display = list.display;
@@ -118,8 +119,13 @@ fn option(id: i32, setting: customize::Option, list: Options, switches: [Text; 2
         layout::fitted(text, 320, y, 20, 24, 292, White);
     } else if id == Antialiasing {
         layout::fitted(display.antialiasing, 320, y, 20, 24, 292, White);
-    } else if id == Display || id == TextLanguage || id == AudioLanguage {
-        let text = skin::pick_text(id == Display, display.mode, setting.language);
+    } else if id == Display || id == FramePacing || id == TextLanguage || id == AudioLanguage {
+        let mut text = setting.language;
+        if id == Display {
+            text = display.mode;
+        } else if id == FramePacing {
+            text = display.pacing;
+        }
         let wrapped = std::text::concat(std::text::literal("< "), std::text::concat(text, std::text::literal(" >")));
         layout::fitted(wrapped, 320, y, 20, 24, 292, White);
     } else if id == Resolution {

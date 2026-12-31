@@ -1,19 +1,50 @@
 use super::*;
 
-pub const FLEXIBLE_BATTLE_PARTY_OPTION: usize = 19;
-pub const COMBINED_BATTLES_OPTION: usize = 20;
-pub const LEARN_ELEMENTAL_ARTES_OPTION: usize = 21;
-pub const LEARN_BOTH_ARTE_PATHS_OPTION: usize = 22;
 pub const DISPLAY_MODE_OPTION: usize = 13;
 pub const RESOLUTION_OPTION: usize = 14;
 pub const ANTI_ALIASING_OPTION: usize = 15;
 pub const GRAPHICS_BACKEND_OPTION: usize = 16;
-pub const VSYNC_OPTION: usize = 17;
-pub const EXPERIMENTAL_HIGH_FPS_OPTION: usize = 18;
-pub const CUSTOMIZE_OPTIONS: usize = 23;
+pub const FRAME_PACING_OPTION: usize = 17;
+pub const FLEXIBLE_BATTLE_PARTY_OPTION: usize = 18;
+pub const COMBINED_BATTLES_OPTION: usize = 19;
+pub const LEARN_ELEMENTAL_ARTES_OPTION: usize = 20;
+pub const LEARN_BOTH_ARTE_PATHS_OPTION: usize = 21;
+pub const CUSTOMIZE_OPTIONS: usize = 22;
 /// The editor adds each language row with multiple choices after the common options.
 pub const TEXT_LANGUAGE_OPTION: usize = CUSTOMIZE_OPTIONS;
 pub const AUDIO_LANGUAGE_OPTION: usize = CUSTOMIZE_OPTIONS + 1;
+
+/// Presentation policy for live play, independent of the simulation tick rate.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FramePacing {
+    #[default]
+    Off,
+    Vsync,
+    SmartVsync,
+}
+
+impl FramePacing {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Vsync, Self::SmartVsync];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Off => "pacing_off",
+            Self::Vsync => "pacing_vsync",
+            Self::SmartVsync => "pacing_smart_vsync",
+        }
+    }
+}
 
 /// Portable saved preference; Automatic follows the host platform's default.
 #[derive(
@@ -284,8 +315,7 @@ pub struct CustomizeSettings {
     pub learn_both_arte_paths: bool,
     pub graphics_backend: GraphicsBackend,
     pub anti_aliasing: AntiAliasing,
-    pub vsync: bool,
-    pub experimental_high_fps: bool,
+    pub frame_pacing: FramePacing,
     pub display_mode: DisplayMode,
     pub resolution: [u32; 2],
 }
@@ -328,8 +358,7 @@ impl Default for CustomizeSettings {
             learn_both_arte_paths: false,
             graphics_backend: Default::default(),
             anti_aliasing: Default::default(),
-            vsync: false,
-            experimental_high_fps: false,
+            frame_pacing: FramePacing::default(),
             display_mode: Default::default(),
             resolution: default_display_resolution(),
         }

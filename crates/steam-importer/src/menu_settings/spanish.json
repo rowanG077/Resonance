@@ -24,13 +24,9 @@
       "name": "Resolución",
       "description": "Confirma para abrir la lista y elegir.\nAcepta la vista previa en 15 segundos.\nNativa usa la resolución de tu pantalla."
     },
-    "vsync": {
-      "name": "VSync",
-      "description": "Sincroniza los fotogramas con la pantalla\npara reducir los cortes de imagen."
-    },
-    "experimental_high_fps": {
-      "name": "FPS altos (experimental)",
-      "description": "Suaviza el movimiento por encima de 60 FPS.\nPuede causar pequeños fallos visuales."
+    "frame_pacing": {
+      "name": "Ritmo de fotogramas",
+      "description": "No deja la frecuencia libre. VSync\nsincroniza la imagen con la pantalla.\nVSync inteligente ajusta los tiempos\npara suavizar el movimiento."
     },
     "graphics_backend": {
       "name": "API gráfica",
@@ -51,6 +47,9 @@
     "forget_artes": "¿Desactivar ambas opciones?\nCada personaje olvidará las variantes\nelementales y las técnicas del tipo\nopuesto al suyo.\n¿Confirmar?"
   },
   "labels": {
+    "pacing_off": "No",
+    "pacing_vsync": "VSync",
+    "pacing_smart_vsync": "VSync inteligente",
     "text_language": "Idioma del texto",
     "text_language_help": "El idioma de los textos e imágenes\ncambia al cerrar este menú.",
     "audio_language": "Idioma de las voces",

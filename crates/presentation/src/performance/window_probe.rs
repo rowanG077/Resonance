@@ -158,7 +158,6 @@ fn run(
         let settings = resonance_content::menu_data::CustomizeSettings {
             anti_aliasing,
             resolution: [resolution.width, resolution.height],
-            vsync: false,
             learn_both_arte_paths: true,
             learn_elemental_artes: true,
             flexible_battle_party: true,
