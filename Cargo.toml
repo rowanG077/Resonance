@@ -85,10 +85,10 @@ debug = 0
 
 [patch.crates-io]
 # Keep wgpu and naga on the same revision for the upload, tracker and presentation timing patches.
-naga = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
-naga-types = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
-wgpu = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
-wgpu-core = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
-wgpu-hal = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
-wgpu-naga-bridge = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
-wgpu-types = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
+naga = { git = "https://github.com/rowanG077/wgpu", rev = "6b63964a6bf36e4306be5c8ffa30aeaa3fafafdf" }
+naga-types = { git = "https://github.com/rowanG077/wgpu", rev = "6b63964a6bf36e4306be5c8ffa30aeaa3fafafdf" }
+wgpu = { git = "https://github.com/rowanG077/wgpu", rev = "6b63964a6bf36e4306be5c8ffa30aeaa3fafafdf" }
+wgpu-core = { git = "https://github.com/rowanG077/wgpu", rev = "6b63964a6bf36e4306be5c8ffa30aeaa3fafafdf" }
+wgpu-hal = { git = "https://github.com/rowanG077/wgpu", rev = "6b63964a6bf36e4306be5c8ffa30aeaa3fafafdf" }
+wgpu-naga-bridge = { git = "https://github.com/rowanG077/wgpu", rev = "6b63964a6bf36e4306be5c8ffa30aeaa3fafafdf" }
+wgpu-types = { git = "https://github.com/rowanG077/wgpu", rev = "6b63964a6bf36e4306be5c8ffa30aeaa3fafafdf" }

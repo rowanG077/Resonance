@@ -170,6 +170,8 @@ fn run(
             toml::to_string_pretty(&settings)?,
         )?;
     }
+    let speculative = std::env::var_os("RESONANCE_PROBE_SMOOTHING")
+        .map_or(benchmark.is_some(), |value| value != "0");
     std::fs::write(
         output.join("probe.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
@@ -178,7 +180,7 @@ fn run(
             "pass_diagnostics":benchmark.is_some_and(|(_,p)|p) && std::env::var_os("RESONANCE_PROBE_GPU_ONLY").is_none(),
             "pid":std::process::id(), "silent":true, "fixed_render_resolution":true,
             "forced_window_resize":benchmark.is_none(),
-            "offscreen":offscreen, "anti_aliasing":anti_aliasing,
+            "offscreen":offscreen, "anti_aliasing":anti_aliasing, "speculative":speculative,
             "encounter":encounter.as_ref().map(|(save, setup)| serde_json::json!({"save":save,"setup":format!("{setup:?}")})),
             "republish_each_frame":std::env::var_os("RESONANCE_BENCH_REPUBLISH").is_some(),
             "replay":replay.is_some(),
@@ -211,7 +213,7 @@ fn run(
             allow_incomplete_scripts: false,
             record_playthrough: None,
             record_title_ticks: 1000,
-            speculative: std::env::var_os("RESONANCE_PROBE_SMOOTHING").is_some(),
+            speculative,
         },
         if offscreen {
             crate::DisplaySource::Offscreen(resolution)

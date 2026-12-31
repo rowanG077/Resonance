@@ -1,13 +1,11 @@
-use super::PacingProbe;
 use bevy::{
     prelude::*,
     render::{
-        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
+        ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
         pipelined_rendering::RenderExtractApp, view::window::ExtractedWindow,
     },
     window::PrimaryWindow,
 };
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn now() -> u64 {
@@ -20,36 +18,39 @@ fn now() -> u64 {
     time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
-#[derive(Resource, Default, Clone, Copy)]
-struct Frame {
+// The main thread samples input and waits only after dispatch. The render
+// thread owns presentation feedback, including batches and clock changes.
+#[derive(Resource, Default)]
+pub(super) struct Sample {
     start: u64,
-    target: u64,
+    nominal: u64,
+    deadline: u64,
+    period: u64,
 }
 
-#[derive(Resource, Default, Clone)]
-struct Feedback(Arc<Mutex<Option<Receipt>>>);
-
-#[derive(Clone, Copy)]
-struct Receipt {
-    sample: u64,
-    display: u64,
-    period: u64,
+impl Sample {
+    pub(super) fn begin(&mut self, period: Option<Duration>) -> Option<Duration> {
+        self.start = now();
+        let nominal = period.map_or(0, |p| p.as_nanos() as u64);
+        let same_rate = self.nominal == nominal;
+        self.nominal = nominal;
+        let late = self.start.saturating_sub(self.deadline);
+        (same_rate && late < self.period / 8).then(|| Duration::from_nanos(late))
+    }
 }
 
 #[derive(Default, Resource)]
-pub(super) struct Planner {
-    mode: Option<PacingProbe>,
-    frame: Frame,
+struct Planner {
+    start: u64,
+    nominal: u64,
+    first_id: u64,
     since: u64,
     display: u64,
+    local_offset: Option<i128>,
     period: u64,
-    // Move the sampling phase earlier when the intended update regularly loses
-    // to its predecessor. Two samples per refresh leave a half-cycle window.
     offset: i32,
     observations: u32,
     late: i32,
-    deadline: u64,
-    nominal: u64,
     intervals: [u64; 7],
     index: usize,
     backlog: u8,
@@ -57,36 +58,14 @@ pub(super) struct Planner {
 }
 
 impl Planner {
-    pub(super) fn begin(
-        &mut self,
-        mode: PacingProbe,
-        period: Option<Duration>,
-    ) -> Option<Duration> {
-        let start = now();
-        let nominal = period.map_or(0, |p| p.as_nanos() as u64);
-        if self.mode != Some(mode) || self.nominal != nominal {
-            *self = Self {
-                mode: Some(mode),
-                since: start,
-                nominal,
-                ..default()
-            };
-        }
-        let target = if mode == PacingProbe::Timed {
-            self.target(start)
-        } else {
-            0
+    fn reset(&mut self, first_id: u64) {
+        *self = Self {
+            start: self.start,
+            nominal: self.nominal,
+            since: self.start,
+            first_id,
+            ..default()
         };
-        self.frame = Frame { start, target };
-        if !self.active(start) {
-            return None;
-        }
-        let overshoot = start.saturating_sub(self.deadline);
-        Some(if overshoot < self.period / 8 {
-            Duration::from_nanos(overshoot)
-        } else {
-            Duration::ZERO
-        })
     }
 
     fn lead(&self) -> u64 {
@@ -95,17 +74,43 @@ impl Planner {
         self.period * (52 + self.offset) as u64 / 32
     }
 
-    fn observe(&mut self, mode: PacingProbe, r: Receipt, now: u64) {
-        // Stage-local timestamps on Mesa/Wayland may use the host monotonic
-        // epoch. Never schedule a target if the event falls outside its lifetime.
-        if r.display > now || r.sample == 0 || r.sample < self.since {
+    fn present(
+        &mut self,
+        first_id: u64,
+        period: u64,
+        reports: &[(u64, u64)],
+        stage_local: bool,
+        now: u64,
+    ) -> u64 {
+        // Never carry an absolute timestamp to a different swapchain clock.
+        if self.first_id != first_id {
+            self.reset(first_id);
+        }
+        let target = self.target(self.start);
+        // Stage-local and host timestamps have independent origins. Anchor
+        // the latest report to receipt, keeping the tightest bound so delayed
+        // batches cannot push sampling later.
+        if stage_local && let Some(&(_, latest)) = reports.last() {
+            let offset = i128::from(now) - i128::from(latest);
+            self.local_offset = Some(self.local_offset.map_or(offset, |old| old.min(offset)));
+        }
+        for &(sample, stamp) in reports {
+            let display = i128::from(stamp) + self.local_offset.unwrap_or(0);
+            if let Ok(display) = display.try_into() {
+                self.observe((sample, display), period, now);
+            }
+        }
+        target
+    }
+
+    fn observe(&mut self, (sample, display): (u64, u64), mut period: u64, now: u64) {
+        if display > now || sample == 0 || sample < self.since {
             return;
         }
-        if r.display <= self.display || r.sample >= r.display {
+        if display <= self.display || sample >= display {
             return;
         }
-        let elapsed = r.display - self.display;
-        let mut period = r.period;
+        let elapsed = display - self.display;
         if period == 0 && (1_000_000..=50_000_000).contains(&elapsed) {
             // Some window systems only supply timestamps. A median rejects
             // both skipped refreshes and bunched feedback during a stall.
@@ -121,34 +126,34 @@ impl Planner {
             let mut sorted = self.intervals;
             sorted.sort_unstable();
             period = sorted[sorted.len() / 2];
-            if self.nominal != 0 && period.abs_diff(self.nominal) > self.nominal / 8 {
+            if self.nominal != 0 && (period == 0 || period > self.nominal + self.nominal / 8) {
                 period = self.nominal;
             }
         }
-        self.display = r.display;
+        self.display = display;
         if !(1_000_000..=50_000_000).contains(&period) {
             return;
         }
-        let timed = mode == PacingProbe::Timed;
-        let limit = if timed { 12 } else { 3 };
         if self.period.abs_diff(period) > period / 20 || elapsed > period * 8 {
             self.offset = 0;
             self.observations = 0;
             self.late = 0;
             self.backlog = 0;
-        } else if timed && elapsed > period * 3 / 2 {
+            self.drained = 0;
+        } else if elapsed > period * 3 / 2 {
             // A discarded FIFO image has no timestamp of its own. A gap
             // between completed presents is still evidence of a missed slot.
-            self.offset = (self.offset + 2).min(limit);
+            self.offset = (self.offset + 2).min(12);
         }
         self.period = period;
-        let age = r.display - r.sample;
-        if r.sample >= self.drained {
-            self.backlog = if age > self.lead() + 3 * period / 4 {
-                self.backlog.saturating_add(1)
-            } else {
-                0
-            };
+        let age = display - sample;
+        // Long compositor latency can be permanent. Only try another drain
+        // after an on-time frame sampled after the last one.
+        if age <= self.lead() + 3 * period / 4 && sample >= self.drained {
+            self.backlog = 0;
+            self.drained = 0;
+        } else if self.drained == 0 {
+            self.backlog = self.backlog.saturating_add(1);
         }
         if age > self.lead() + self.period / 4 {
             self.late += 1;
@@ -157,7 +162,7 @@ impl Planner {
         }
         self.observations += 1;
         if self.observations >= 32 {
-            self.offset = (self.offset + self.late.signum()).clamp(-8, limit);
+            self.offset = (self.offset + self.late.signum()).clamp(-8, 12);
             self.late = 0;
             self.observations = 0;
         }
@@ -172,46 +177,50 @@ impl Planner {
             return 0;
         }
         let intervals = (start - self.display + self.lead() + self.period / 2) / self.period;
-        self.display + intervals * self.period
+        let host = self.display + intervals * self.period;
+        (i128::from(host) - self.local_offset.unwrap_or(0))
+            .try_into()
+            .unwrap_or(0)
     }
 
-    fn next(&mut self, mode: PacingProbe, start: u64, done: u64) -> u64 {
+    fn next(&mut self, start: u64, done: u64) -> u64 {
         if !self.active(done) {
-            self.deadline = 0;
             return 0;
         }
-        let step = match mode {
-            PacingProbe::Adaptive => self.period / 2,
-            PacingProbe::Timed => self.period,
-        };
         let origin = self.display.saturating_sub(self.lead());
-        let index = (start.saturating_sub(origin) + step / 2) / step;
-        let mut next = origin + (index + 1) * step;
+        let index = (start.saturating_sub(origin) + self.period / 2) / self.period;
+        let mut next = origin + (index + 1) * self.period;
         // A FIFO can remain a whole frame behind indefinitely after startup
         // or a hitch. Give one queued image a turn, then wait for new reports.
-        if mode == PacingProbe::Timed && self.backlog >= 4 && next > done {
-            next += step;
+        if self.backlog >= 4 && next > done {
+            next += self.period;
             self.drained = next;
             self.backlog = 0;
         }
-        self.deadline = if next > done { next } else { 0 };
-        self.deadline
+        if next > done { next } else { 0 }
     }
 }
 
-fn extract(mut frame: ResMut<Frame>, plan: Extract<Res<Planner>>) {
-    *frame = plan.frame;
+fn extract(mut main: ResMut<MainWorld>, mut plan: ResMut<Planner>) {
+    let mut sample = main.resource_mut::<Sample>();
+    plan.start = sample.start;
+    if plan.start == 0 {
+        if plan.since != 0 {
+            *plan = default();
+        }
+        return;
+    }
+    if sample.nominal != plan.nominal || plan.since == 0 {
+        plan.nominal = sample.nominal;
+        plan.reset(0);
+    }
+    sample.deadline = plan.next(sample.start, now());
+    sample.period = plan.period;
 }
 
-fn request(
-    windows: Query<&ExtractedWindow, With<PrimaryWindow>>,
-    frame: Res<Frame>,
-    feedback: Res<Feedback>,
-    mut enabled: Local<Option<bool>>,
-    mut active: Local<bool>,
-) {
-    if frame.start == 0 {
-        *active = false;
+fn request(windows: Query<&ExtractedWindow, With<PrimaryWindow>>, mut plan: ResMut<Planner>) {
+    let start = plan.start;
+    if start == 0 {
         return;
     }
     let Some(surface) = windows
@@ -221,47 +230,51 @@ fn request(
     else {
         return;
     };
-    // SAFETY: hold the guard for the entire read. The HAL owns both the
-    // swapchain and queue. Only the request on this acquired image is changed.
+    // SAFETY: keep the HAL guard alive while using this acquired image.
     let texture = unsafe { surface.texture.as_hal::<wgpu::hal::api::Vulkan>() };
-    let timing = texture.as_ref().and_then(|t| t.presentation_timing());
-    if *enabled != Some(timing.is_some()) {
-        *enabled = Some(timing.is_some());
-        *active = false;
-        match timing {
-            Some(data) => info!(
-                "Vulkan presentation feedback enabled, FIFO targets={}",
-                data.can_target
-            ),
-            None => {
-                warn!("Vulkan presentation timing unavailable, using ordinary window presentation")
-            }
-        }
+    let Some(data) = texture.as_ref().and_then(|t| t.presentation_timing()) else {
+        plan.reset(0);
+        return;
+    };
+    let first = plan.display == 0;
+    let target = plan.present(
+        data.first_id,
+        data.refresh_ns,
+        data.presented(),
+        data.stage_local,
+        now(),
+    );
+    if first && plan.display != 0 {
+        info!(
+            "Vulkan presentation feedback received, FIFO targets={}",
+            data.can_target
+        );
     }
-    let Some(data) = timing else { return };
-    data.request(frame.start, frame.target);
-    if let Some((sample, display)) = data.presented {
-        if !*active {
-            info!(
-                "Vulkan presentation feedback received, reported refresh={} ns",
-                data.refresh_ns
-            );
-            *active = true;
-        }
-        *feedback.0.lock().unwrap() = Some(Receipt {
-            sample,
-            display,
-            period: data.refresh_ns,
-        });
-    }
+    data.request(start, target);
 }
 
 pub(super) fn install(app: &mut App) {
-    let feedback = Feedback::default();
-    app.init_resource::<Planner>();
+    app.init_resource::<Sample>();
+    // With no render thread, FIFO and the portable clock provide pacing.
+    let Some(sub) = app.get_sub_app_mut(RenderExtractApp) else {
+        return;
+    };
+    let Some(mut dispatch) = sub.take_extract() else {
+        return;
+    };
+    sub.set_extract(move |main, sub| {
+        // Submit the current frame before sleeping for the next input sample.
+        dispatch(main, sub);
+        let wake = main.resource::<Sample>().deadline;
+        if wake != 0 {
+            let done = now();
+            if wake > done {
+                std::thread::sleep(Duration::from_nanos(wake - done));
+            }
+        }
+    });
     app.sub_app_mut(RenderApp)
-        .insert_resource(feedback.clone())
-        .init_resource::<Frame>()
+        .init_resource::<Planner>()
         .add_systems(ExtractSchedule, extract)
         .add_systems(
             Render,
@@ -269,29 +282,6 @@ pub(super) fn install(app: &mut App) {
                 .after(RenderSystems::PrepareViews)
                 .before(RenderSystems::Render),
         );
-    // Dispatch to the render thread before waiting. Sleeping in Update would
-    // delay submission of the frame we just sampled.
-    // A non-pipelined renderer still gets FIFO and the portable clock.
-    let Some(sub) = app.get_sub_app_mut(RenderExtractApp) else {
-        return;
-    };
-    let mut dispatch = sub.take_extract().unwrap();
-    sub.set_extract(move |main, sub| {
-        dispatch(main, sub);
-        let mut plan = main.resource_mut::<Planner>();
-        let Some(mode) = plan.mode else {
-            return;
-        };
-        let start = plan.frame.start;
-        let done = now();
-        if let Some(r) = feedback.0.lock().unwrap().take() {
-            plan.observe(mode, r, done);
-        }
-        let wake = plan.next(mode, start, done);
-        if wake > done {
-            std::thread::sleep(Duration::from_nanos(wake - done));
-        }
-    });
 }
 
 #[cfg(test)]
@@ -300,58 +290,83 @@ mod tests {
     const PERIOD: u64 = 10_000_000;
     const BASE: u64 = 1_000_000_000;
 
-    fn receipt(display: u64, period: u64) -> Receipt {
-        Receipt {
-            sample: display - PERIOD * 3 / 2,
-            display,
-            period,
-        }
+    fn receipt(display: u64) -> (u64, u64) {
+        (display - PERIOD * 3 / 2, display)
     }
 
     #[test]
-    fn both_cadences_stay_on_grid_through_late_wakes_and_do_not_catch_up_after_a_stall() {
-        for (mode, step) in [
-            (PacingProbe::Adaptive, PERIOD / 2),
-            (PacingProbe::Timed, PERIOD),
-        ] {
-            let mut plan = Planner::default();
-            assert_eq!(plan.next(mode, BASE, BASE), 0);
-            plan.observe(mode, receipt(BASE, PERIOD), BASE);
-            let start = plan.next(mode, BASE, BASE);
-            let late = start + 300_000;
-            assert_eq!(plan.next(mode, late, late + 1_000_000), start + step);
-            assert_eq!(plan.next(mode, late, late + 2 * PERIOD), 0);
-            assert_eq!(plan.target(BASE + PERIOD * 10), 0);
-        }
+    fn batched_presentations_stay_on_time_and_targets_never_cross_swapchains() {
+        let mut plan = Planner {
+            start: BASE - 2 * PERIOD,
+            ..default()
+        };
+        let first = plan.start;
+        plan.present(first, PERIOD, &[receipt(BASE)], false, BASE);
+        let next = plan.next(BASE, BASE);
+        let now = BASE + 2 * PERIOD;
+        plan.start = now;
+        plan.present(
+            first,
+            PERIOD,
+            &[receipt(BASE + PERIOD), receipt(now)],
+            false,
+            now,
+        );
+        let start = plan.next(next + PERIOD, next + PERIOD);
+        assert_eq!(start, next + 2 * PERIOD);
+        plan.start = start;
+        assert!(plan.present(first, PERIOD, &[], false, start) > start);
+        assert_eq!(plan.present(0, PERIOD, &[], false, start), 0);
+        assert_eq!(plan.next(start, start), 0);
     }
 
     #[test]
-    fn changing_modes_drops_in_flight_feedback_from_the_previous_mode() {
+    fn stage_local_epoch_changes_targets_but_never_host_wakes() {
+        let run = |epoch| {
+            let first = BASE - 2 * PERIOD;
+            let mut plan = Planner {
+                start: first,
+                ..default()
+            };
+            for n in 0..8 {
+                let display = BASE + n * PERIOD;
+                let report = (receipt(display).0, epoch + n * PERIOD);
+                let delay = (n % 3 + 1) * 1_000_000;
+                plan.present(first, PERIOD, &[report], true, display + delay);
+            }
+            let start = BASE + 8 * PERIOD;
+            plan.start = start;
+            let target = plan.present(first, PERIOD, &[], true, start);
+            assert!(target > epoch + 8 * PERIOD);
+            (plan.next(start, start), target - epoch)
+        };
+        let expected = run(BASE);
+        assert!(expected.0 > BASE + 8 * PERIOD);
+        assert_eq!(run(BASE + PERIOD / 2), expected);
+        assert_eq!(run(PERIOD), expected);
+    }
+
+    #[test]
+    fn late_wakes_stay_on_grid_but_missed_frames_do_not_catch_up() {
         let mut plan = Planner::default();
-        plan.begin(PacingProbe::Adaptive, None);
-        let sample = plan.frame.start;
-        plan.observe(
-            PacingProbe::Adaptive,
-            Receipt {
-                sample,
-                display: sample + PERIOD,
-                period: PERIOD,
-            },
-            sample + PERIOD,
-        );
-        assert!(plan.active(sample + PERIOD));
-        plan.begin(PacingProbe::Timed, None);
-        assert_eq!(plan.frame.target, 0);
-        plan.observe(
-            PacingProbe::Timed,
-            Receipt {
-                sample: plan.since - 1,
-                display: plan.since + PERIOD,
-                period: PERIOD,
-            },
-            plan.since + PERIOD,
-        );
-        assert_eq!(plan.period, 0);
+        plan.observe(receipt(BASE), PERIOD, BASE);
+        let start = plan.next(BASE, BASE);
+        let late = start + 300_000;
+        assert_eq!(plan.next(late, late + 1_000_000), start + PERIOD);
+        assert_eq!(plan.next(late, late + 2 * PERIOD), 0);
+        assert_eq!(plan.target(BASE + PERIOD * 10), 0);
+    }
+
+    #[test]
+    fn feedback_from_an_earlier_session_or_another_clock_is_ignored() {
+        let mut plan = Planner {
+            since: BASE,
+            ..default()
+        };
+        let display = BASE + PERIOD;
+        plan.observe(receipt(display), PERIOD, display);
+        plan.observe((BASE + 1, display), PERIOD, display - 1);
+        assert_eq!(plan.target(BASE + PERIOD), 0);
     }
 
     #[test]
@@ -359,85 +374,67 @@ mod tests {
         let mut plan = Planner::default();
         for n in [0, 1, 2, 3, 5, 6] {
             let display = BASE + n * PERIOD;
-            plan.observe(PacingProbe::Adaptive, receipt(display, 0), display);
+            plan.observe(receipt(display), 0, display);
             assert_eq!(plan.period, if n < 4 { 0 } else { PERIOD });
         }
         let changed = BASE + 8 * PERIOD;
-        plan.observe(PacingProbe::Adaptive, receipt(changed, PERIOD * 2), changed);
+        plan.observe(receipt(changed), PERIOD * 2, changed);
         assert_eq!(plan.period, PERIOD * 2);
     }
 
     #[test]
-    fn slow_frames_cannot_lock_the_scheduler_to_half_the_monitor_rate() {
-        let mut plan = Planner {
-            nominal: PERIOD,
-            ..default()
-        };
-        for n in 0..12 {
-            let time = BASE + n * 2 * PERIOD;
-            plan.observe(PacingProbe::Adaptive, receipt(time, 0), time);
+    fn measured_cadence_can_correct_a_stale_rate_without_locking_to_slow_frames() {
+        for (nominal, interval) in [(2 * PERIOD, PERIOD), (PERIOD, 2 * PERIOD)] {
+            let mut plan = Planner {
+                nominal,
+                ..default()
+            };
+            for n in 0..12 {
+                let time = BASE + n * interval;
+                plan.observe(receipt(time), 0, time);
+            }
+            let start = plan.display + 3 * PERIOD / 8;
+            let next = plan.next(start, start);
+            assert!(next > start && next <= start + PERIOD);
+            assert_eq!(plan.next(next, next), next + PERIOD);
         }
-        let start = plan.display;
-        let next = plan.next(PacingProbe::Adaptive, start, start);
-        assert!(next > start && next < start + PERIOD);
-        assert_eq!(
-            plan.next(PacingProbe::Adaptive, next, next),
-            next + PERIOD / 2
-        );
     }
 
     #[test]
-    fn fifo_drains_a_sustained_backlog_once_and_ignores_pre_drain_reports() {
+    fn sustained_latency_only_drains_once_until_the_queue_recovers() {
         let mut plan = Planner::default();
-        for n in 0..9 {
+        let mut drains = Vec::new();
+        for n in 0..52 {
             let display = BASE + n * PERIOD;
-            let sample = display - 3 * PERIOD;
-            plan.observe(
-                PacingProbe::Timed,
-                Receipt {
-                    sample,
-                    display,
-                    period: PERIOD,
-                },
-                display,
-            );
+            let age = match n {
+                40..=43 => 3 * PERIOD / 2,
+                44 => 9 * PERIOD / 4,
+                _ => 3 * PERIOD,
+            };
+            plan.observe((display - age, display), PERIOD, display);
             let start = display + 3 * PERIOD / 8;
-            let next = plan.next(PacingProbe::Timed, start, start);
-            assert_eq!(next - start, if n == 3 { 2 * PERIOD } else { PERIOD });
+            if plan.next(start, start) > start + 3 * PERIOD / 2 {
+                drains.push(n);
+            }
         }
+        assert_eq!(drains, [3, 48]);
     }
 
     #[test]
     fn discarded_fifo_frames_move_sampling_earlier_even_when_shown_frames_are_on_time() {
         let mut plan = Planner::default();
-        plan.observe(PacingProbe::Timed, receipt(BASE, PERIOD), BASE);
-        let before = plan.next(PacingProbe::Timed, BASE, BASE);
+        plan.observe(receipt(BASE), PERIOD, BASE);
+        let before = plan.next(BASE, BASE);
         let lead = plan.target(before) - before;
         for n in 1..16 {
             let time = BASE + n * 2 * PERIOD;
-            plan.observe(PacingProbe::Timed, receipt(time, PERIOD), time);
+            plan.observe(receipt(time), PERIOD, time);
             assert!(plan.target(time) <= time + 2 * PERIOD);
         }
         let start = plan.display;
-        let wake = plan.next(PacingProbe::Timed, start, start);
+        let wake = plan.next(start, start);
         assert!(wake > start && wake <= start + PERIOD);
         assert!(plan.target(wake) - wake > lead);
-    }
-
-    #[test]
-    fn unrelated_clock_domains_cannot_create_a_future_wait() {
-        let mut plan = Planner::default();
-        let r = receipt(BASE, PERIOD);
-        plan.observe(PacingProbe::Adaptive, r, BASE - 1);
-        plan.observe(
-            PacingProbe::Adaptive,
-            Receipt {
-                sample: BASE + 1,
-                ..r
-            },
-            BASE,
-        );
-        assert_eq!(plan.target(BASE), 0);
     }
 
     #[test]
@@ -445,21 +442,13 @@ mod tests {
         let mut plan = Planner::default();
         for n in 0..32 {
             let display = BASE + n * PERIOD;
-            plan.observe(
-                PacingProbe::Adaptive,
-                Receipt {
-                    sample: display - PERIOD * 2,
-                    display,
-                    period: PERIOD,
-                },
-                display,
-            );
+            plan.observe((display - PERIOD * 2, display), PERIOD, display);
         }
         let start = plan.display;
-        let wake = plan.next(PacingProbe::Adaptive, start, start);
+        let wake = plan.next(start, start);
         let mut baseline = Planner::default();
-        baseline.observe(PacingProbe::Adaptive, receipt(start, PERIOD), start);
-        assert!(wake > start && wake < baseline.next(PacingProbe::Adaptive, start, start));
+        baseline.observe(receipt(start), PERIOD, start);
+        assert!(wake > start && wake < baseline.next(start, start));
         assert_eq!(plan.target(wake) % PERIOD, 0);
     }
 }

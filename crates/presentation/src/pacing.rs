@@ -4,7 +4,8 @@ use bevy::{
     ecs::system::NonSendMarker,
     prelude::*,
     time::{TimeSystems, TimeUpdateStrategy},
-    window::{Monitor, OnMonitor, PrimaryWindow, VideoModeSelection, WindowMode},
+    window::PrimaryWindow,
+    winit::WINIT_WINDOWS,
 };
 use resonance_content::menu_data::FramePacing;
 use std::time::{Duration, Instant};
@@ -12,84 +13,57 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 mod linux;
 
-// Only for the developer's two comparison runs.
-#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PacingProbe {
-    Adaptive,
-    Timed,
-}
-
-impl std::str::FromStr for PacingProbe {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "adaptive" => Ok(Self::Adaptive),
-            "timed" => Ok(Self::Timed),
-            _ => Err("expected adaptive or timed"),
-        }
-    }
-}
-
 pub(super) fn install(app: &mut App) {
     #[cfg(target_os = "linux")]
     linux::install(app);
     app.add_systems(First, sample.before(TimeSystems));
 }
 
+#[derive(Default)]
+struct Refresh {
+    checked: Option<Instant>,
+    period: Option<Duration>,
+}
+
 fn sample(
     _: NonSendMarker,
     display: Res<crate::display::InteractiveDisplay>,
-    windows: Query<(&Window, Option<&OnMonitor>), With<PrimaryWindow>>,
-    monitors: Query<&Monitor>,
+    window: Query<Entity, With<PrimaryWindow>>,
     time: Res<Time<Real>>,
     mut clock: ResMut<TimeUpdateStrategy>,
-    mut active: Local<bool>,
-    #[cfg(target_os = "linux")] probe: Option<Res<PacingProbe>>,
-    #[cfg(target_os = "linux")] mut planner: ResMut<linux::Planner>,
+    mut refresh: Local<Refresh>,
+    #[cfg(target_os = "linux")] mut sample: ResMut<linux::Sample>,
 ) {
-    let smart = display.frame_pacing == FramePacing::SmartVsync;
-    #[cfg(target_os = "linux")]
-    let mode = if smart {
-        Some(PacingProbe::Timed)
-    } else {
-        probe.as_deref().copied().filter(|probe| {
-            *probe == PacingProbe::Adaptive && display.frame_pacing == FramePacing::Off
-        })
-    };
-    #[cfg(target_os = "linux")]
-    let enabled = mode.is_some();
-    #[cfg(not(target_os = "linux"))]
-    let enabled = smart;
-    if !enabled {
-        if *active {
+    if display.frame_pacing != FramePacing::SmartVsync {
+        if refresh.checked.take().is_some() {
             #[cfg(target_os = "linux")]
             {
-                *planner = default();
+                *sample = default();
             }
             *clock = TimeUpdateStrategy::Automatic;
-            *active = false;
         }
         return;
     }
-    let period = windows.single().ok().and_then(|(window, output)| {
-        let rate = match window.mode {
-            WindowMode::Fullscreen(_, VideoModeSelection::Specific(video)) => {
-                video.refresh_rate_millihertz
-            }
-            _ => {
-                output
-                    .and_then(|m| monitors.get(m.0).ok())
-                    .or_else(|| monitors.single().ok())?
-                    .refresh_rate_millihertz?
-            }
-        };
-        1_000_000_000_000u64
-            .checked_div(rate.into())
-            .map(Duration::from_nanos)
-    });
+    // Bevy caches monitor metadata when the output connects. A mode
+    // change can update the native refresh rate without a new monitor.
+    if refresh
+        .checked
+        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+    {
+        refresh.period = WINIT_WINDOWS.with_borrow(|windows| {
+            let monitor = windows
+                .get_window(window.single().ok()?)?
+                .current_monitor()?;
+            let rate = monitor.refresh_rate_millihertz()?;
+            1_000_000_000_000u64
+                .checked_div(rate.into())
+                .map(Duration::from_nanos)
+        });
+        refresh.checked = Some(Instant::now());
+    }
+    let period = refresh.period;
     #[cfg(target_os = "linux")]
-    let adjustment = planner.begin(mode.unwrap(), period);
+    let adjustment = sample.begin(period);
     #[cfg(not(target_os = "linux"))]
     let adjustment: Option<Duration> = None;
     let now = Instant::now();
@@ -98,7 +72,6 @@ fn sample(
         None => refresh_sample(time.last_update(), now, period),
     };
     *clock = TimeUpdateStrategy::ManualInstant(sample);
-    *active = true;
 }
 
 // FIFO already supplies backpressure. Without presentation timestamps, remove
@@ -131,8 +104,8 @@ mod tests {
         );
         assert_eq!(wake(period * 2), period * 2);
         assert_eq!(
-            refresh_sample(Some(last), last + period, None),
-            last + period
+            refresh_sample(Some(last), last + period + Duration::from_micros(150), None),
+            last + period + Duration::from_micros(150)
         );
     }
 }

@@ -98,13 +98,8 @@ struct Args {
     /// Show wall-clock FPS, frame-time percentiles and low FPS (F3 toggles).
     #[arg(long, conflicts_with_all = ["record_music", "capture", "record_playthrough"])]
     perf_overlay: bool,
-    // Profiling only. Keep accepting a bare --speculative in benchmark launchers.
-    #[arg(long, hide = true, action = clap::ArgAction::Set, default_value_t = true,
-        num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    #[arg(long, hide = true, action = clap::ArgAction::Set, default_value_t = true)]
     speculative: bool,
-    // Developer comparison harness only. Players select presentation in Customize.
-    #[arg(long, hide = true, conflicts_with_all = ["record_music", "capture", "record_playthrough", "replay"])]
-    frame_pacing: Option<resonance_presentation::PacingProbe>,
     /// Stream frame timings and rolling summaries to a new JSONL file.
     #[arg(long, conflicts_with = "record_music")]
     perf_dump: Option<PathBuf>,
@@ -261,7 +256,6 @@ fn run(mut args: Args) -> anyhow::Result<()> {
             dump: args.perf_dump,
         },
         args.resolution,
-        args.frame_pacing,
     )
 }
 
@@ -322,11 +316,6 @@ mod tests {
     #[test]
     fn interpolation_defaults_on_and_can_be_disabled_for_profiling() {
         assert!(Args::try_parse_from(["resonance"]).unwrap().speculative);
-        assert!(
-            Args::try_parse_from(["resonance", "--speculative"])
-                .unwrap()
-                .speculative
-        );
         assert!(
             !Args::try_parse_from(["resonance", "--speculative=false"])
                 .unwrap()
