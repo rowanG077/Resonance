@@ -25,6 +25,7 @@ pub(super) struct Sample {
     start: u64,
     nominal: u64,
     deadline: u64,
+    variable_refresh: bool,
     period: u64,
 }
 
@@ -34,6 +35,9 @@ impl Sample {
         let nominal = period.map_or(0, |p| p.as_nanos() as u64);
         let same_rate = self.nominal == nominal;
         self.nominal = nominal;
+        if self.variable_refresh {
+            return Some(Duration::ZERO);
+        }
         let late = self.start.saturating_sub(self.deadline);
         (same_rate && late < self.period / 8).then(|| Duration::from_nanos(late))
     }
@@ -44,6 +48,7 @@ struct Planner {
     start: u64,
     nominal: u64,
     first_id: u64,
+    variable_refresh: bool,
     since: u64,
     display: u64,
     local_offset: Option<i128>,
@@ -75,22 +80,25 @@ impl Planner {
     fn present(
         &mut self,
         first_id: u64,
-        period: u64,
+        fixed_period: Option<u64>,
         reports: &[(u64, u64)],
         stage_local: bool,
         now: u64,
     ) -> u64 {
-        // Never carry an absolute timestamp to a different swapchain clock.
-        if self.first_id != first_id {
+        // A VRR minimum is not a deadline. Keep requesting feedback so we
+        // can resume pacing if the same swapchain returns to fixed refresh.
+        if self.first_id != first_id || self.variable_refresh != fixed_period.is_none() {
             self.reset(first_id);
+            self.variable_refresh = fixed_period.is_none();
         }
+        let Some(period) = fixed_period else { return 0 };
         let target = self.target(self.start);
-        // Stage-local and host timestamps have independent origins. Anchor
-        // the latest report to receipt, keeping the tightest bound so delayed
-        // batches cannot push sampling later.
+        // A late batch only bounds the clock offset from above. Relax the
+        // previous bound by 500 ppm per refresh to follow slow clock drift.
         if stage_local && let Some(&(_, latest)) = reports.last() {
-            let offset = i128::from(now) - i128::from(latest);
-            self.local_offset = Some(self.local_offset.map_or(offset, |old| old.min(offset)));
+            let bound = i128::from(now) - i128::from(latest);
+            let drift = i128::from(self.period / 2_000);
+            self.local_offset = Some(bound.min(self.local_offset.unwrap_or(bound) + drift));
         }
         for &(sample, stamp) in reports {
             let display = i128::from(stamp) + self.local_offset.unwrap_or(0);
@@ -199,6 +207,7 @@ fn extract(mut main: ResMut<MainWorld>, mut plan: ResMut<Planner>) {
     }
     sample.deadline = plan.next(sample.start, now());
     sample.period = plan.period;
+    sample.variable_refresh = plan.variable_refresh;
 }
 
 fn request(windows: Query<&ExtractedWindow, With<PrimaryWindow>>, mut plan: ResMut<Planner>) {
@@ -222,7 +231,7 @@ fn request(windows: Query<&ExtractedWindow, With<PrimaryWindow>>, mut plan: ResM
     let first = plan.display == 0;
     let target = plan.present(
         data.first_id,
-        data.refresh_ns,
+        (!data.variable_refresh).then_some(data.refresh_ns),
         data.presented(),
         data.stage_local,
         now(),
@@ -284,13 +293,13 @@ mod tests {
             ..default()
         };
         let first = plan.start;
-        plan.present(first, PERIOD, &[receipt(BASE)], false, BASE);
+        plan.present(first, Some(PERIOD), &[receipt(BASE)], false, BASE);
         let next = plan.next(BASE, BASE);
         let now = BASE + 2 * PERIOD;
         plan.start = now;
         plan.present(
             first,
-            PERIOD,
+            Some(PERIOD),
             &[receipt(BASE + PERIOD), receipt(now)],
             false,
             now,
@@ -298,33 +307,59 @@ mod tests {
         let start = plan.next(next + PERIOD, next + PERIOD);
         assert_eq!(start, next + 2 * PERIOD);
         plan.start = start;
-        assert!(plan.present(first, PERIOD, &[], false, start) > start);
-        assert_eq!(plan.present(0, PERIOD, &[], false, start), 0);
+        assert!(plan.present(first, Some(PERIOD), &[], false, start) > start);
+        assert_eq!(plan.present(0, Some(PERIOD), &[], false, start), 0);
         assert_eq!(plan.next(start, start), 0);
     }
 
     #[test]
-    fn stage_local_epoch_changes_targets_but_never_host_wakes() {
+    fn variable_refresh_cancels_fixed_targets_and_resumes_with_fresh_feedback() {
+        let first = BASE - 2 * PERIOD;
+        let mut plan = Planner {
+            start: first,
+            nominal: PERIOD,
+            ..default()
+        };
+        plan.present(first, Some(PERIOD), &[receipt(BASE)], false, BASE);
+        let mut time = BASE;
+        for _ in 0..6 {
+            time += PERIOD * 7 / 4;
+            plan.start = time;
+            assert_eq!(plan.present(first, None, &[receipt(time)], false, time), 0);
+            assert_eq!(plan.next(time, time), 0);
+        }
+        assert_eq!(plan.present(first, Some(PERIOD), &[], false, time), 0);
+        time += 2 * PERIOD;
+        plan.present(first, Some(PERIOD), &[receipt(time)], false, time);
+        assert!(plan.next(time, time) > time);
+    }
+
+    #[test]
+    fn stage_local_clocks_tolerate_drift_and_independent_epochs() {
+        // A 20 ppm difference accumulates two refreshes over this session.
+        const FRAMES: u64 = 100_000;
+        const LOCAL_PERIOD: u64 = PERIOD - PERIOD / 50_000;
         let run = |epoch| {
             let first = BASE - 2 * PERIOD;
             let mut plan = Planner {
                 start: first,
                 ..default()
             };
-            for n in 0..8 {
+            for n in 0..FRAMES {
                 let display = BASE + n * PERIOD;
-                let report = (receipt(display).0, epoch + n * PERIOD);
+                let report = (receipt(display).0, epoch + n * LOCAL_PERIOD);
                 let delay = (n % 3 + 1) * 1_000_000;
-                plan.present(first, PERIOD, &[report], true, display + delay);
+                plan.start = report.0;
+                plan.present(first, Some(PERIOD), &[report], true, display + delay);
             }
-            let start = BASE + 8 * PERIOD;
+            let start = BASE + FRAMES * PERIOD;
             plan.start = start;
-            let target = plan.present(first, PERIOD, &[], true, start);
-            assert!(target > epoch + 8 * PERIOD);
+            let target = plan.present(first, Some(PERIOD), &[], true, start);
+            assert!(target > epoch + FRAMES * LOCAL_PERIOD);
             (plan.next(start, start), target - epoch)
         };
         let expected = run(BASE);
-        assert!(expected.0 > BASE + 8 * PERIOD);
+        assert!(expected.0 > BASE + FRAMES * PERIOD);
         assert_eq!(run(BASE + PERIOD / 2), expected);
         assert_eq!(run(PERIOD), expected);
     }
