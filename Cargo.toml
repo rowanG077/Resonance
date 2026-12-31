@@ -84,12 +84,11 @@ incremental = true
 debug = 0
 
 [patch.crates-io]
-# wgpu 30.0.1 with our wgpu-core upload and tracker patches. The other crates
-# are unchanged from v30.0.1; taking them from the same branch keeps one copy.
-naga = { git = "https://github.com/rowanG077/wgpu", branch = "rowan/wgpu-core-30.0.1-patches" }
-naga-types = { git = "https://github.com/rowanG077/wgpu", branch = "rowan/wgpu-core-30.0.1-patches" }
-wgpu = { git = "https://github.com/rowanG077/wgpu", branch = "rowan/wgpu-core-30.0.1-patches" }
-wgpu-core = { git = "https://github.com/rowanG077/wgpu", branch = "rowan/wgpu-core-30.0.1-patches" }
-wgpu-hal = { git = "https://github.com/rowanG077/wgpu", branch = "rowan/wgpu-core-30.0.1-patches" }
-wgpu-naga-bridge = { git = "https://github.com/rowanG077/wgpu", branch = "rowan/wgpu-core-30.0.1-patches" }
-wgpu-types = { git = "https://github.com/rowanG077/wgpu", branch = "rowan/wgpu-core-30.0.1-patches" }
+# Keep wgpu and naga on the same revision for the upload, tracker and presentation timing patches.
+naga = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
+naga-types = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
+wgpu = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
+wgpu-core = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
+wgpu-hal = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
+wgpu-naga-bridge = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }
+wgpu-types = { git = "https://github.com/rowanG077/wgpu", rev = "620a335025b3d2886ac278f8bab679d48c0eccfb" }

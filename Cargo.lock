@@ -3593,7 +3593,7 @@ checksum = "bc0287524726960e07b119cebd01678f852f147742ae0d925e6a520dca956126"
 [[package]]
 name = "naga"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -3618,7 +3618,7 @@ dependencies = [
 [[package]]
 name = "naga-types"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -6235,7 +6235,7 @@ dependencies = [
 [[package]]
 name = "wgpu"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -6258,7 +6258,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -6290,7 +6290,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-apple"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6298,7 +6298,7 @@ dependencies = [
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "wgpu-hal",
 ]
@@ -6306,7 +6306,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -6352,7 +6352,7 @@ dependencies = [
 [[package]]
 name = "wgpu-naga-bridge"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -6361,7 +6361,7 @@ dependencies = [
 [[package]]
 name = "wgpu-types"
 version = "30.0.1"
-source = "git+https://github.com/rowanG077/wgpu?branch=rowan%2Fwgpu-core-30.0.1-patches#8a78a752c93913c47253a81a76086e2fa2462d3d"
+source = "git+https://github.com/rowanG077/wgpu?rev=620a335025b3d2886ac278f8bab679d48c0eccfb#620a335025b3d2886ac278f8bab679d48c0eccfb"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
