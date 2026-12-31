@@ -148,6 +148,12 @@ pub(crate) fn plugin(app: &mut App, interactive: bool) -> RenderPlugin {
             "Graphics selection: saved={preference:?}, selected={selected:?}, adapters={candidates:?}, fallback={fallback}"
         );
         settings.backends = Some(backends(selected).with_env());
+        #[cfg(any(target_os = "linux", windows))]
+        // Instance capabilities must be negotiated before the player can
+        // switch to Smart VSync. Only paced frames request timing feedback.
+        settings
+            .instance_flags
+            .insert(wgpu::InstanceFlags::PRESENT_TIMING);
         app.insert_resource(Candidates(candidates))
             .add_systems(Startup, detect)
             .add_systems(First, constrain);

@@ -91,7 +91,7 @@ pub(crate) fn await_preparation<T: Send + 'static>(
 
 pub(crate) fn run_options(assets: impl Into<std::path::PathBuf>) -> crate::RunOptions {
     crate::RunOptions {
-        speculative: false,
+        speculative: true,
         assets: assets.into(),
         mods: Vec::new(),
         saves: Default::default(),

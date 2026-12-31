@@ -4,7 +4,7 @@
 use super::*;
 use crate::menu::customize::Customize;
 use resonance_content::menu_data::{
-    ANTI_ALIASING_OPTION, AUDIO_LANGUAGE_OPTION, CustomizeSettings, DisplayMode,
+    ANTI_ALIASING_OPTION, AUDIO_LANGUAGE_OPTION, CustomizeSettings, DisplayMode, FramePacing,
     GRAPHICS_BACKEND_OPTION, RESOLUTION_OPTION, TEXT_LANGUAGE_OPTION,
 };
 use resonance_content::{input::StandardAction, options};
@@ -47,7 +47,7 @@ macro_rules! switches {
 }
 switches! {
     battle_voiceover, event_voiceover, skit_notifications, movie_subtitles, battle_auto_zoom,
-    rumble, vsync, experimental_high_fps, flexible_battle_party, combined_battles,
+    rumble, flexible_battle_party, combined_battles,
     learn_elemental_artes, learn_both_arte_paths,
 }
 
@@ -64,7 +64,7 @@ const OPTION: Type = record! {
 };
 const DISPLAY: Type = record! {
     "game::customize::Display",
-    mode: TEXT, native: Bool, antialiasing: TEXT, backend: TEXT,
+    mode: TEXT, pacing: TEXT, native: Bool, antialiasing: TEXT, backend: TEXT,
     available: Bool, active: TEXT, overridden: Bool,
 };
 const LABELS: Type = record! {
@@ -83,7 +83,7 @@ const CONTROLS: Type = record! {
 const SETTINGS: Type = record! {
     "game::customize::Settings",
     message_speed, battle_rank, window, background, display_mode, text_language, audio_language,
-    width, height, anti_aliasing, graphics_backend, stereo: Bool,
+    width, height, anti_aliasing, graphics_backend, frame_pacing, stereo: Bool,
     volumes: Type::Array { element: &I32, len: 5 },
     colors: PALETTE, switches: SWITCHES,
 };
@@ -124,6 +124,7 @@ fn draft(menu: &Menu) -> NativeResult {
         d.resolution[1] as i32,
         d.anti_aliasing as i32,
         d.graphics_backend as i32,
+        d.frame_pacing as i32,
         d.stereo.into(),
     ];
     values.extend(d.volumes.channels().map(i32::from));
@@ -137,7 +138,7 @@ fn draft(menu: &Menu) -> NativeResult {
 fn apply(s: &mut Customize, values: &[i32]) -> Result<(), String> {
     let (&[speed, rank, window, background], rest) = values.split_first_chunk().unwrap();
     let (&[mode, text, audio], rest) = rest.split_first_chunk().unwrap();
-    let (&[w, h, aa, backend, stereo], rest) = rest.split_first_chunk().unwrap();
+    let (&[w, h, aa, backend, pacing, stereo], rest) = rest.split_first_chunk().unwrap();
     let byte = |v| u8::try_from(v).map_err(|_| "invalid settings value");
     let previous = s.display_state();
     let mut next = s.draft.clone();
@@ -145,6 +146,9 @@ fn apply(s: &mut Customize, values: &[i32]) -> Result<(), String> {
     next.battle_rank = byte(rank)?;
     next.window = byte(window)?;
     next.background = byte(background)?;
+    next.frame_pacing = *FramePacing::ALL
+        .get(pacing as usize)
+        .ok_or("invalid frame pacing")?;
     next.stereo = stereo != 0;
     let (levels, rest) = rest.split_at(next.volumes.channels().len());
     for (i, &v) in levels.iter().enumerate() {
@@ -375,6 +379,7 @@ menu_reads! {
         let mut values = Vec::with_capacity(LABELS.slots());
         values.extend([
             caption(s.display_mode().label_key())?,
+            caption(d.frame_pacing.label_key())?,
             (s.native_resolution() == Some(d.resolution)).into(),
             caption(d.anti_aliasing.label_key())?,
             caption(d.graphics_backend.label_key())?,

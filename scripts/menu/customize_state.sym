@@ -7,14 +7,15 @@ pub const Difficulty: i32 = 1;
 pub const Window: i32 = 2;
 pub const Background: i32 = 3;
 pub const Display: i32 = 13;
-pub const TextLanguage: i32 = 23;
-pub const AudioLanguage: i32 = 24;
+pub const TextLanguage: i32 = 22;
+pub const AudioLanguage: i32 = 23;
 pub const Colors: i32 = 4;
 pub const Volume: i32 = 5;
 pub const Controls: i32 = 6;
 pub const Resolution: i32 = 14;
 pub const Antialiasing: i32 = 15;
 pub const Backend: i32 = 16;
+pub const FramePacing: i32 = 17;
 pub const Groups: i32 = 7;
 pub const Channels: i32 = 5;
 pub fn count(text_languages: i32, audio_languages: i32) -> i32 {

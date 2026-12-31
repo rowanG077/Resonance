@@ -13,9 +13,7 @@ cargo run --locked --profile release-fast --bin resonance -- \
 ```
 
 By default, F3 toggles the overlay and F4 saves recent samples. The log measures
-wall time between frames, including VSync and stalls. To compare smoothing,
-disable experimental high FPS in Customize for the baseline, then repeat with
-`--speculative` and a new dump path. Use normal speed for timings.
+wall time between frames, including VSync and stalls.
 
 For a repeatable windowed run, the classroom benchmark writes `frames.jsonl`
 and `probe.json` in a new directory. The last argument sets field time in seconds

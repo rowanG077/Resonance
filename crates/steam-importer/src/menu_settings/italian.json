@@ -24,13 +24,9 @@
       "name": "Risoluzione",
       "description": "Conferma per aprire la lista e scegliere.\nAccetta l'anteprima entro 15 secondi.\nNativa usa la risoluzione dello schermo."
     },
-    "vsync": {
-      "name": "VSync",
-      "description": "Sincronizza i fotogrammi con lo schermo\nper ridurre gli strappi dell'immagine."
-    },
-    "experimental_high_fps": {
-      "name": "FPS elevati (sperimentale)",
-      "description": "Rende più fluidi i movimenti oltre i 60 FPS.\nPossibili piccoli difetti grafici."
+    "frame_pacing": {
+      "name": "Ritmo dei fotogrammi",
+      "description": "No lascia la frequenza libera.\nVSync sincronizza i fotogrammi.\nVSync intelligente regola i tempi\nper un movimento più fluido."
     },
     "graphics_backend": {
       "name": "API grafica",
@@ -51,6 +47,9 @@
     "forget_artes": "Disattivare entrambe le opzioni?\nOgnuno dimenticherà le varianti\nelementali e le tecniche del tipo\nopposto al proprio.\nConfermi?"
   },
   "labels": {
+    "pacing_off": "No",
+    "pacing_vsync": "VSync",
+    "pacing_smart_vsync": "VSync intelligente",
     "text_language": "Lingua del testo",
     "text_language_help": "La lingua dei testi e delle immagini\ncambia alla chiusura di questo menu.",
     "audio_language": "Lingua delle voci",

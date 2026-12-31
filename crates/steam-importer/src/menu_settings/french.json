@@ -24,13 +24,9 @@
       "name": "Résolution",
       "description": "Validez pour ouvrir la liste puis choisir.\nConfirmez dans les 15 secondes.\nNative utilise la résolution de votre écran."
     },
-    "vsync": {
-      "name": "VSync",
-      "description": "Synchronisez l'image avec l'écran\npour limiter les déchirures."
-    },
-    "experimental_high_fps": {
-      "name": "FPS élevés (expérimental)",
-      "description": "Fluidifie les mouvements au-delà de 60 FPS.\nPeut causer de légers défauts visuels."
+    "frame_pacing": {
+      "name": "Cadence des images",
+      "description": "Sans limite ou synchronisé avec\nl’écran grâce à la VSync. La VSync\nintelligente ajuste le rythme pour\nfluidifier le mouvement."
     },
     "graphics_backend": {
       "name": "API graphique",
@@ -51,6 +47,9 @@
     "forget_artes": "Désactiver les deux options ?\nChacun oubliera les variantes\nélémentaires et les techniques\ndu type opposé au sien.\nConfirmer ?"
   },
   "labels": {
+    "pacing_off": "Sans",
+    "pacing_vsync": "VSync",
+    "pacing_smart_vsync": "VSync intelligente",
     "text_language": "Langue du texte",
     "text_language_help": "La langue des textes et des images\nchange à la fermeture de ce menu.",
     "audio_language": "Langue des voix",

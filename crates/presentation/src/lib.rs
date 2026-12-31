@@ -85,6 +85,7 @@ mod field_audio;
 mod field_regressions;
 #[cfg(test)]
 mod field_test;
+mod pacing;
 pub(crate) use field_audio::battle as battle_audio;
 mod sparse_animation;
 pub use field_audio::record_field_audio;
@@ -155,8 +156,7 @@ struct PendingAudio(Option<PlaybackAssets>);
 
 #[derive(Resource, Clone)]
 pub struct RunOptions {
-    /// Force next-tick smoothing on, overriding the saved preference.
-    /// Deterministic captures always disable it.
+    /// Interpolate toward the next tick during live play. Probes can opt out.
     pub speculative: bool,
     pub saves: SaveOptions,
     pub assets: PathBuf,
@@ -564,6 +564,7 @@ fn build_app(
         );
     let title = (setup_title, glow::setup, display::initialize).chain();
     if interactive_display {
+        pacing::install(&mut app);
         loading::screen::install(&mut app);
         app.add_systems(Startup, (setup, display::initialize).chain());
         app.add_systems(
@@ -581,11 +582,6 @@ fn build_app(
         Update,
         field_ui::transition_failure.after(new_game::transition),
     );
-    if app.world().resource::<RunOptions>().speculative && !capture_only {
-        app.world_mut()
-            .resource_mut::<field_view::Prediction>()
-            .reserve()?;
-    }
     session_screen::install(&mut app);
     credits::install(&mut app);
     input::install(&mut app);

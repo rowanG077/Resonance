@@ -13,6 +13,7 @@ use menu::customize_state::Difficulty;
 use menu::customize_state::Window;
 use menu::customize_state::Background;
 use menu::customize_state::Display;
+use menu::customize_state::FramePacing;
 use menu::customize_state::TextLanguage;
 use menu::customize_state::AudioLanguage;
 use menu::customize_state::Channels;
@@ -84,6 +85,8 @@ fn adjust(a: Action, row: i32) {
         s.background = common::wrap(s.background, 6, step);
     } else if id == Display && !draft.display_blocked {
         s.display_mode = common::wrap(s.display_mode, 3, step);
+    } else if id == FramePacing {
+        s.frame_pacing = common::wrap(s.frame_pacing, 3, step);
     } else if id == TextLanguage {
         s.text_language = common::wrap(math::max(0, s.text_language), draft.text_languages, step);
     } else if id == AudioLanguage {
@@ -108,22 +111,16 @@ fn adjust(a: Action, row: i32) {
             12 => {
                 s.switches.rumble = on;
             },
-            17 => {
-                s.switches.vsync = on;
-            },
             18 => {
-                s.switches.experimental_high_fps = on;
-            },
-            19 => {
                 s.switches.flexible_battle_party = on;
             },
-            20 => {
+            19 => {
                 s.switches.combined_battles = on;
             },
-            21 => {
+            20 => {
                 s.switches.learn_elemental_artes = on;
             },
-            22 => {
+            21 => {
                 s.switches.learn_both_arte_paths = on;
             },
             _ => {

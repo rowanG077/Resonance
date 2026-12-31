@@ -2,7 +2,7 @@
 use crate::input::{Keymap, StandardAction};
 use crate::menu_data::{
     AUDIO_LANGUAGE_OPTION, AntiAliasing, CUSTOMIZE_OPTIONS, CustomizeOption, CustomizeSettings,
-    DisplayMode, GraphicsBackend, TEXT_LANGUAGE_OPTION, Volumes, WindowColors,
+    DisplayMode, FramePacing, GraphicsBackend, TEXT_LANGUAGE_OPTION, Volumes, WindowColors,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -48,8 +48,7 @@ pub const OPTIONS: [&str; CUSTOMIZE_OPTIONS] = [
     "resolution",
     "anti_aliasing",
     "graphics_backend",
-    "vsync",
-    "experimental_high_fps",
+    "frame_pacing",
     "flexible_battle_party",
     "combined_battles",
     "learn_elemental_artes",
@@ -149,8 +148,7 @@ pub struct Defaults {
     pub learn_both_arte_paths: bool,
     pub graphics_backend: GraphicsBackend,
     pub anti_aliasing: AntiAliasing,
-    pub vsync: bool,
-    pub experimental_high_fps: bool,
+    pub frame_pacing: FramePacing,
     pub display_mode: DisplayMode,
     pub resolution: [u32; 2],
 }
@@ -214,8 +212,7 @@ impl Defaults {
             learn_both_arte_paths: self.learn_both_arte_paths,
             graphics_backend: self.graphics_backend,
             anti_aliasing: self.anti_aliasing,
-            vsync: self.vsync,
-            experimental_high_fps: self.experimental_high_fps,
+            frame_pacing: self.frame_pacing,
             display_mode: self.display_mode,
             resolution: self.resolution,
         };
@@ -252,8 +249,7 @@ impl Defaults {
             learn_both_arte_paths: settings.learn_both_arte_paths,
             graphics_backend: settings.graphics_backend,
             anti_aliasing: settings.anti_aliasing,
-            vsync: settings.vsync,
-            experimental_high_fps: settings.experimental_high_fps,
+            frame_pacing: settings.frame_pacing,
             display_mode: settings.display_mode,
             resolution: settings.resolution,
         })

@@ -17,7 +17,7 @@ use crate::input::MenuOwner;
 #[cfg(test)]
 use bevy::input::{ButtonState, keyboard::KeyboardInput};
 use raw_window_handle::RawDisplayHandle;
-use resonance_content::menu_data::DisplayMode;
+use resonance_content::menu_data::{DisplayMode, FramePacing};
 use resonance_content::{HEIGHT, SCENE_HEIGHT, WIDTH};
 
 #[cfg(test)]
@@ -125,6 +125,7 @@ pub(super) fn window(size: Resolution) -> Window {
 /// their explicitly requested render size and never change the host display.
 #[derive(Resource, Default)]
 pub(super) struct InteractiveDisplay {
+    pub(super) frame_pacing: FramePacing,
     applied: Option<(resonance_content::menu_data::DisplayMode, [u32; 2])>,
     monitor: Option<Entity>,
     preview: Option<GraphicsPreview>,
@@ -176,7 +177,7 @@ struct GraphicsPreview {
     display_mode: resonance_content::menu_data::DisplayMode,
     resolution: [u32; 2],
     anti_aliasing: resonance_content::menu_data::AntiAliasing,
-    vsync: bool,
+    frame_pacing: FramePacing,
 }
 
 impl From<&resonance_content::menu_data::CustomizeSettings> for GraphicsPreview {
@@ -185,7 +186,7 @@ impl From<&resonance_content::menu_data::CustomizeSettings> for GraphicsPreview 
             display_mode: settings.display_mode,
             resolution: settings.resolution,
             anti_aliasing: settings.anti_aliasing,
-            vsync: settings.vsync,
+            frame_pacing: settings.frame_pacing,
         }
     }
 }
@@ -444,10 +445,10 @@ pub(super) fn apply_preferences(
     aa.set_if_neq(crate::anti_aliasing::AntiAliasingSettings(
         settings.anti_aliasing,
     ));
-    let present_mode = if settings.vsync {
-        PresentMode::Fifo
-    } else {
-        PresentMode::AutoNoVsync
+    applied.frame_pacing = settings.frame_pacing;
+    let present_mode = match settings.frame_pacing {
+        FramePacing::Off => PresentMode::AutoNoVsync,
+        FramePacing::Vsync | FramePacing::SmartVsync => PresentMode::Fifo,
     };
     if window.present_mode != present_mode {
         window.present_mode = present_mode;
@@ -1393,42 +1394,48 @@ mod tests {
     }
 
     #[test]
-    fn vsync_previews_reverts_and_applies_saved_settings() {
+    fn frame_pacing_previews_reverts_and_applies_saved_settings() {
         let (mut app, _) = preview_app();
-        let present_mode = |app: &mut App| {
-            app.world_mut()
+        let check = |app: &mut App, pacing, expected| {
+            app.update();
+            assert_eq!(
+                app.world().resource::<InteractiveDisplay>().frame_pacing,
+                pacing
+            );
+            let window = app
+                .world_mut()
                 .query_filtered::<&Window, With<PrimaryWindow>>()
                 .single(app.world())
-                .unwrap()
-                .present_mode
+                .unwrap();
+            assert_eq!(window.present_mode, expected);
         };
-        assert_eq!(present_mode(&mut app), PresentMode::AutoNoVsync);
-        app.world_mut()
-            .resource_mut::<crate::saves::title::TitleMenu>()
-            .0
-            .customize
-            .draft
-            .vsync = true;
-        app.update();
-        assert_eq!(present_mode(&mut app), PresentMode::Fifo);
-        assert!(
-            !app.world()
-                .resource::<crate::config::Preferences>()
-                .settings
-                .vsync
-        );
+        check(&mut app, FramePacing::Off, PresentMode::AutoNoVsync);
+        for pacing in [FramePacing::Vsync, FramePacing::SmartVsync] {
+            app.world_mut()
+                .resource_mut::<crate::saves::title::TitleMenu>()
+                .0
+                .customize
+                .draft
+                .frame_pacing = pacing;
+            check(&mut app, pacing, PresentMode::Fifo);
+            assert_eq!(
+                app.world()
+                    .resource::<crate::config::Preferences>()
+                    .settings
+                    .frame_pacing,
+                FramePacing::Off
+            );
+        }
         app.world_mut()
             .resource_mut::<crate::saves::title::TitleMenu>()
             .0
             .closed = true;
-        app.update();
-        assert_eq!(present_mode(&mut app), PresentMode::AutoNoVsync);
+        check(&mut app, FramePacing::Off, PresentMode::AutoNoVsync);
         app.world_mut()
             .resource_mut::<crate::config::Preferences>()
             .settings
-            .vsync = true;
-        app.update();
-        assert_eq!(present_mode(&mut app), PresentMode::Fifo);
+            .frame_pacing = FramePacing::SmartVsync;
+        check(&mut app, FramePacing::SmartVsync, PresentMode::Fifo);
     }
 
     fn monitor(size: [u32; 2], video_sizes: &[[u32; 2]]) -> Monitor {

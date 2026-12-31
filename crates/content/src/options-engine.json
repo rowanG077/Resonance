@@ -24,13 +24,9 @@
       "name": "Resolution",
       "description": "Confirm opens the list and selects a size.\nConfirm the preview within 15 seconds.\nNative matches your monitor's resolution."
     },
-    "vsync": {
-      "name": "VSync",
-      "description": "Synchronize frames with the display.\nHelps prevent screen tearing."
-    },
-    "experimental_high_fps": {
-      "name": "Enable experimental high FPS",
-      "description": "Smooths movement above 60 FPS.\nMay cause small visual glitches."
+    "frame_pacing": {
+      "name": "Frame Pacing",
+      "description": "Off renders freely. VSync waits for refresh.\nSmart VSync times frames to the display\nfor smoother motion."
     },
     "graphics_backend": {
       "name": "Graphics Backend",
@@ -52,6 +48,9 @@
     "display": "Keep these display settings?"
   },
   "labels": {
+    "pacing_off": "Off",
+    "pacing_vsync": "VSync",
+    "pacing_smart_vsync": "Smart VSync",
     "text_language": "Text Language",
     "text_language_help": "Choose the language for text and images.\nChanges apply when you close this menu.",
     "audio_language": "Audio Language",
