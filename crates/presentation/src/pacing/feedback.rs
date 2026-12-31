@@ -2,20 +2,15 @@ use bevy::{
     prelude::*,
     render::{
         ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems,
-        pipelined_rendering::RenderExtractApp, view::window::ExtractedWindow,
+        pipelined_rendering::RenderExtractApp, renderer::RenderAdapter,
+        view::window::ExtractedWindow,
     },
     window::PrimaryWindow,
 };
 use std::time::Duration;
 
-fn now() -> u64 {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: time is a writable timespec.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
+fn now(adapter: &RenderAdapter) -> u64 {
+    adapter.get_presentation_timestamp().0 as u64
 }
 
 // The main thread samples input and waits only after dispatch. The render
@@ -30,8 +25,12 @@ pub(super) struct Sample {
 }
 
 impl Sample {
-    pub(super) fn begin(&mut self, period: Option<Duration>) -> Option<Duration> {
-        self.start = now();
+    pub(super) fn begin(
+        &mut self,
+        adapter: &RenderAdapter,
+        period: Option<Duration>,
+    ) -> Option<Duration> {
+        self.start = now(adapter);
         let nominal = period.map_or(0, |p| p.as_nanos() as u64);
         let same_rate = self.nominal == nominal;
         self.nominal = nominal;
@@ -106,7 +105,7 @@ impl Planner {
         }
         let elapsed = display - self.display;
         // A slow frame is indistinguishable from a slow display. Leave FIFO
-        // in control until Vulkan or the monitor supplies a refresh rate.
+        // in control until the driver or monitor supplies a refresh rate.
         let period = if period == 0 { self.nominal } else { period };
         self.display = display;
         if !(1_000_000..=50_000_000).contains(&period) {
@@ -177,7 +176,7 @@ impl Planner {
     }
 }
 
-fn extract(mut main: ResMut<MainWorld>, mut plan: ResMut<Planner>) {
+fn extract(mut main: ResMut<MainWorld>, mut plan: ResMut<Planner>, adapter: Res<RenderAdapter>) {
     let mut sample = main.resource_mut::<Sample>();
     plan.start = sample.start;
     if plan.start == 0 {
@@ -190,12 +189,16 @@ fn extract(mut main: ResMut<MainWorld>, mut plan: ResMut<Planner>) {
         plan.nominal = sample.nominal;
         plan.reset(0);
     }
-    sample.deadline = plan.next(sample.start, now());
+    sample.deadline = plan.next(sample.start, now(&adapter));
     sample.period = plan.period;
     sample.variable_refresh = plan.variable_refresh;
 }
 
-fn request(windows: Query<&ExtractedWindow, With<PrimaryWindow>>, mut plan: ResMut<Planner>) {
+fn request(
+    windows: Query<&ExtractedWindow, With<PrimaryWindow>>,
+    mut plan: ResMut<Planner>,
+    adapter: Res<RenderAdapter>,
+) {
     let start = plan.start;
     if start == 0 {
         return;
@@ -207,26 +210,36 @@ fn request(windows: Query<&ExtractedWindow, With<PrimaryWindow>>, mut plan: ResM
     else {
         return;
     };
-    // SAFETY: keep the HAL guard alive while using this acquired image.
-    let texture = unsafe { surface.texture.as_hal::<wgpu::hal::api::Vulkan>() };
-    let Some(data) = texture.as_ref().and_then(|t| t.presentation_timing()) else {
-        plan.reset(0);
-        return;
-    };
-    let first = plan.display == 0;
-    let target = plan.present(
-        data.first_id,
-        (!data.variable_refresh).then_some(data.refresh_ns),
-        data.presented(),
-        now(),
-    );
-    if first && plan.display != 0 {
-        info!(
-            "Vulkan presentation feedback received, FIFO targets={}",
-            data.can_target
+    let acquired = now(&adapter);
+    let mut submit = |data: &wgpu::hal::PresentationTiming| {
+        let first = plan.display == 0;
+        let target = plan.present(
+            data.first_id,
+            (!data.variable_refresh).then_some(data.refresh_ns),
+            data.presented(),
+            acquired,
         );
+        if first && plan.display != 0 {
+            info!(
+                "Presentation feedback received, FIFO targets={}",
+                data.can_target
+            );
+        }
+        data.request(start, target);
+    };
+    // SAFETY: the acquired texture stays alive and timing data never escapes the HAL guard.
+    if let Some(texture) = unsafe { surface.texture.as_hal::<wgpu::hal::api::Vulkan>() }
+        && let Some(data) = texture.presentation_timing()
+    {
+        return submit(data);
     }
-    data.request(start, target);
+    #[cfg(windows)]
+    if let Some(texture) = unsafe { surface.texture.as_hal::<wgpu::hal::api::Dx12>() }
+        && let Some(data) = texture.presentation_timing()
+    {
+        return submit(data);
+    }
+    plan.reset(0);
 }
 
 pub(super) fn install(app: &mut App) {
@@ -243,7 +256,7 @@ pub(super) fn install(app: &mut App) {
         dispatch(main, sub);
         let wake = main.resource::<Sample>().deadline;
         if wake != 0 {
-            let done = now();
+            let done = now(main.resource::<RenderAdapter>());
             if wake > done {
                 std::thread::sleep(Duration::from_nanos(wake - done));
             }

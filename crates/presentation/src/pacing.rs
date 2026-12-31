@@ -10,12 +10,12 @@ use bevy::{
 use resonance_content::menu_data::FramePacing;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", windows))]
+mod feedback;
 
 pub(super) fn install(app: &mut App) {
-    #[cfg(target_os = "linux")]
-    linux::install(app);
+    #[cfg(any(target_os = "linux", windows))]
+    feedback::install(app);
     app.add_systems(First, sample.before(TimeSystems));
 }
 
@@ -32,11 +32,12 @@ fn sample(
     time: Res<Time<Real>>,
     mut clock: ResMut<TimeUpdateStrategy>,
     mut refresh: Local<Refresh>,
-    #[cfg(target_os = "linux")] mut sample: ResMut<linux::Sample>,
+    #[cfg(any(target_os = "linux", windows))] adapter: Res<bevy::render::renderer::RenderAdapter>,
+    #[cfg(any(target_os = "linux", windows))] mut sample: ResMut<feedback::Sample>,
 ) {
     if display.frame_pacing != FramePacing::SmartVsync {
         if refresh.checked.take().is_some() {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             {
                 *sample = default();
             }
@@ -62,9 +63,9 @@ fn sample(
         refresh.checked = Some(Instant::now());
     }
     let period = refresh.period;
-    #[cfg(target_os = "linux")]
-    let adjustment = sample.begin(period);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", windows))]
+    let adjustment = sample.begin(&adapter, period);
+    #[cfg(not(any(target_os = "linux", windows)))]
     let adjustment: Option<Duration> = None;
     let now = Instant::now();
     let sample = match adjustment {
