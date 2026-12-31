@@ -51,8 +51,6 @@ struct Planner {
     offset: i32,
     observations: u32,
     late: i32,
-    intervals: [u64; 7],
-    index: usize,
     backlog: u8,
     drained: u64,
 }
@@ -103,7 +101,7 @@ impl Planner {
         target
     }
 
-    fn observe(&mut self, (sample, display): (u64, u64), mut period: u64, now: u64) {
+    fn observe(&mut self, (sample, display): (u64, u64), period: u64, now: u64) {
         if display > now || sample == 0 || sample < self.since {
             return;
         }
@@ -111,27 +109,12 @@ impl Planner {
             return;
         }
         let elapsed = display - self.display;
-        if period == 0 && (1_000_000..=50_000_000).contains(&elapsed) {
-            // Some window systems only supply timestamps. A median rejects
-            // both skipped refreshes and bunched feedback during a stall.
-            let expected = if self.nominal != 0 {
-                self.nominal
-            } else {
-                self.period
-            };
-            if expected == 0 || elapsed <= expected + expected / 4 {
-                self.intervals[self.index] = elapsed;
-                self.index = (self.index + 1) % self.intervals.len();
-            }
-            let mut sorted = self.intervals;
-            sorted.sort_unstable();
-            period = sorted[sorted.len() / 2];
-            if self.nominal != 0 && (period == 0 || period > self.nominal + self.nominal / 8) {
-                period = self.nominal;
-            }
-        }
+        // A slow frame is indistinguishable from a slow display. Leave FIFO
+        // in control until Vulkan or the monitor supplies a refresh rate.
+        let period = if period == 0 { self.nominal } else { period };
         self.display = display;
         if !(1_000_000..=50_000_000).contains(&period) {
+            self.period = 0;
             return;
         }
         if self.period.abs_diff(period) > period / 20 || elapsed > period * 8 {
@@ -370,34 +353,29 @@ mod tests {
     }
 
     #[test]
-    fn missing_refresh_metadata_filters_jitter_and_a_gap_does_not_halve_the_rate() {
+    fn slow_startup_does_not_set_the_display_rate() {
         let mut plan = Planner::default();
-        for n in [0, 1, 2, 3, 5, 6] {
-            let display = BASE + n * PERIOD;
-            plan.observe(receipt(display), 0, display);
-            assert_eq!(plan.period, if n < 4 { 0 } else { PERIOD });
+        for n in 0..12 {
+            let time = BASE + n * 2 * PERIOD;
+            plan.observe(receipt(time), 0, time);
+            assert_eq!(plan.next(time, time), 0);
+            assert_eq!(plan.target(time), 0);
         }
-        let changed = BASE + 8 * PERIOD;
-        plan.observe(receipt(changed), PERIOD * 2, changed);
-        assert_eq!(plan.period, PERIOD * 2);
-    }
 
-    #[test]
-    fn measured_cadence_can_correct_a_stale_rate_without_locking_to_slow_frames() {
-        for (nominal, interval) in [(2 * PERIOD, PERIOD), (PERIOD, 2 * PERIOD)] {
-            let mut plan = Planner {
-                nominal,
-                ..default()
-            };
-            for n in 0..12 {
-                let time = BASE + n * interval;
-                plan.observe(receipt(time), 0, time);
-            }
-            let start = plan.display + 3 * PERIOD / 8;
-            let next = plan.next(start, start);
-            assert!(next > start && next <= start + PERIOD);
-            assert_eq!(plan.next(next, next), next + PERIOD);
+        plan.nominal = PERIOD;
+        for n in 12..24 {
+            let time = BASE + n * 2 * PERIOD;
+            plan.observe(receipt(time), 0, time);
         }
+        let start = plan.display;
+        let wake = plan.next(start, start);
+        assert!(wake > start);
+        assert_eq!(plan.next(wake, wake), wake + PERIOD);
+
+        let changed = start + 2 * PERIOD;
+        plan.observe(receipt(changed), PERIOD * 2, changed);
+        let wake = plan.next(changed, changed);
+        assert_eq!(plan.next(wake, wake), wake + 2 * PERIOD);
     }
 
     #[test]
