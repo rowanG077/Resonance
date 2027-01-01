@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "game_id": "GQSEAF",
+  "disc_sha256": "e9328d7b825269d1d834c3c53fa71cef6b8e4b973b516113d5a53f32bff1bce3",
+  "field_sha256": "bcb378b82644d3f8558ccec9f985a5ded86050e7f6b1c243d93edb5a13ffec82",
+  "emulator": "Dolphin 2609a, mem1-v2",
+  "formation": 399,
+  "arena": 30,
+  "party_bindings": [31, 23, 35, 28, 37, 26, 20, 23, 26],
+  "combined_scenes": 18,
+  "uncombined_controls": 11,
+  "party_cases_sha256": "434d62aa09fdbc736163b7808e4b7ca6c4d5c9b52676e56306fca6180203a4ae",
+  "unison_sha256": "dc7515f13b10ae5c865188facdcef21f86a19ae2d301dc8c38fc110fa254e960",
+  "roster_sha256": "0c3c4bcbabc9e82400529178763e3f837a263ecd89ff28b32ba8c21028296034",
+  "alternate_sha256": "bb88835a82a2f0f223e1d898c5a73583d8617f85b2cacc2ddac283603a72be29",
+  "observations_sha256": "aef9279a0d7948280179acbf01afae2be849514fde5826655e33590c576890f4"
+}

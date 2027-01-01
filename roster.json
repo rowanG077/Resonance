@@ -1,0 +1,11 @@
+[
+  {"character":1,"equipment":[135,274,0,0,0,0],"costume":0,"luck":3,"strength":9999,"defense":9999,"intelligence":9999,"evasion":9999,"accuracy":785},
+  {"character":2,"equipment":[159,291,0,0,0,0],"costume":0,"luck":62,"strength":9999,"defense":9999,"intelligence":9999,"evasion":9999,"accuracy":650},
+  {"character":3,"equipment":[175,301,340,0,0,0],"costume":0,"luck":34,"strength":299,"defense":96,"intelligence":641,"evasion":510,"accuracy":509},
+  {"character":4,"equipment":[190,311,0,0,0,0],"costume":0,"luck":53,"strength":9999,"defense":9999,"intelligence":9999,"evasion":9999,"accuracy":553},
+  {"character":5,"equipment":[205,311,348,0,0,0],"costume":0,"luck":20,"strength":340,"defense":100,"intelligence":500,"evasion":700,"accuracy":700},
+  {"character":6,"equipment":[228,274,321,0,0,357],"costume":0,"luck":44,"strength":400,"defense":120,"intelligence":500,"evasion":500,"accuracy":680},
+  {"character":7,"equipment":[242,291,332,0,0,0],"costume":3,"luck":3,"strength":480,"defense":200,"intelligence":400,"evasion":550,"accuracy":600},
+  {"character":8,"equipment":[258,301,0,0,0,0],"costume":0,"luck":62,"strength":9999,"defense":9999,"intelligence":9999,"evasion":9999,"accuracy":800},
+  {"character":9,"equipment":[228,0,0,0,0,0],"costume":0,"luck":18,"strength":621,"defense":242,"intelligence":604,"evasion":627,"accuracy":706}
+]
